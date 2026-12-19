@@ -6,6 +6,7 @@ src=here.parent
 sys.path[:0]=[str(src/p) for p in ('mcp','desktop/bridge','release/runtime')]
 import Myrmeon as c,operator_live as bridge
 calls=[]
+preview=dict(verdict='READY',allowed=True)
 account=dict(venue="polymarket",product="PREDICTION_CLAIM",account_id="mock",revision=1,live_enabled=False,verification="LIVE_ACCOUNT_READ_VERIFIED",environment="LIVE",state="CONFIGURED")
 row=dict(request="WAITING",actions=["WITHDRAW"],write="NOT_STARTED",liability="NONE")
 def native(name,*a,**kw):
@@ -35,6 +36,9 @@ def native(name,*a,**kw):
     if op in ("PREVIEW","SUBMIT"):
         assert data["terms"]["account_scope"]=="mock"
         assert data["terms"]["order"]["quantity"]=="10"
+    if op=="PREVIEW":
+        return dict(status="OK",request_id=data["request_id"],review_sha256="f"*64,
+                    **preview)
     if op=="SUBMIT":
         assert data["review_sha256"]=="f"*64
         if "--pending" in sys.argv:
@@ -83,6 +87,10 @@ with tempfile.TemporaryDirectory() as tmp:
     terms = c.personal_terms(spot_buy, spot_domain, 10, 1)
     assert terms["order"]["quantity"] == "0.02" and terms["order"]["max_order"] == "50"
     assert terms["order"]["quantity_kind"] == "BASE"
+    assert terms["schema"] == "myrmeon-order-request/2" and terms["wait_policy"] == "NO_WAIT"
+    try: c.personal_terms(dict(spot_buy, wait_policy="UNTIL_DEADLINE"), spot_domain, 10, 1)
+    except ValueError: pass
+    else: assert False, "Immediate orders cannot opt in"
     print("PASS spot quantity and payment cap independent of wallet defaults")
     small = wallet_for("6", {})
     large = wallet_for("50", {})
@@ -98,8 +106,25 @@ with tempfile.TemporaryDirectory() as tmp:
     r=review()
     assert r["account_only"] and not calls
     assert op.confirm(r["id"],r["review_sha256"])["status"]=="PERSONAL_ACCOUNT_ENABLED" and not calls
+    for verdict in ("WAITABLE", "BLOCKED", "UNKNOWN", None):
+        preview.update(verdict=verdict,allowed=False,reason="ACCOUNT_RESOURCE_STALE")
+        try: review()
+        except ValueError as exc: assert "ACCOUNT_RESOURCE_STALE" in str(exc)
+        else: assert False, "Unready request advanced to confirmation"
+    d["single_execution"]["wait_policy"]="UNTIL_DEADLINE"
+    preview.update(verdict="WAITABLE")
+    waiting=review()
+    assert "允许等待" in waiting["summary"] and "WAITABLE" in waiting["summary"]
+    preview.update(verdict="BLOCKED",reason="ACCOUNT_CONFLICT")
+    try: review()
+    except ValueError as exc: assert "ACCOUNT_CONFLICT" in str(exc)
+    else: assert False, "A hard denial cannot queue"
+    del d["single_execution"]["wait_policy"]
+    assert calls==["PREVIEW"]*6
+    preview.clear()
+    preview.update(verdict="READY",allowed=True)
     r=review()
-    assert calls==["PREVIEW"]
+    assert "不排队" in r["summary"]
     ident=r["id"]
     assert op.confirm(ident,r["review_sha256"])["status"]==("AWAITING_JOURNAL" if "--pending" in sys.argv else "PERSONAL_ORDER_RECEIVED")
     try: op.confirm(ident,r["review_sha256"])

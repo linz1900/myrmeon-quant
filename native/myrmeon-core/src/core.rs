@@ -2006,10 +2006,10 @@ impl EconomicCore {
                 Some(out)
             }
             PersonalRequestChanged => {
-                // Only these v1 forms have known resource semantics. An
+                // Both request versions have the same resource semantics. An
                 // admission can reserve quote before OrderInstalled is emitted.
                 let terms = event.payload.get("terms")?;
-                if terms.str_field("schema").ok()? != "myrmeon-order-request/1"
+                if !matches!(terms.str_field("schema").ok()?, "myrmeon-order-request/1" | "myrmeon-order-request/2")
                     || event.order_ref.is_some()
                 {
                     return None;

@@ -446,3 +446,64 @@ fn partial_spot_cancel_unknown_keeps_reserve_until_late_fill_and_settlement() {
         assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
     }
 }
+
+#[test]
+fn t08_wait_consent_is_versioned_and_bound_to_the_reviewed_resting_order() {
+    let (mut core, t, m) = fixture();
+    let legacy = request();
+    assert!(core.validate_personal_terms(&legacy).is_ok());
+    assert!(!EconomicCore::personal_wait_allowed(&legacy));
+    let wait = legacy.clone().set("schema", Json::str("myrmeon-order-request/2"));
+    let now = wait.clone().set("wait_policy", Json::str("NO_WAIT"));
+    assert!(EconomicCore::personal_wait_allowed(&wait));
+    assert!(!EconomicCore::personal_wait_allowed(&now));
+    assert!(core.validate_personal_terms(&now).is_ok());
+    assert!(core.submit_personal_request(&wait, &confirmation(&now), &t, &m).is_err());
+    assert!(core.submit_personal_request(&wait, &confirmation(&wait), &t, &m).is_ok());
+    assert!(core.submit_personal_request(&now, &confirmation(&now), &t, &m).is_err());
+    let mut replay = fixture().0;
+    for event in core.drain_events() {
+        replay.replay_event(&event).unwrap();
+    }
+    assert_eq!(replay.semantic_digest(), core.semantic_digest());
+    for kind in ["FAK", "FOK"] {
+        let order = wait.get("order").unwrap().clone().set("order_type", Json::str(kind));
+        let invalid = wait.clone().set("order", order);
+        assert!(core.validate_personal_terms(&invalid).is_err());
+        assert!(!EconomicCore::personal_wait_allowed(&invalid));
+    }
+    let (f, legacy_market) = spot_ticket("100");
+    assert!(f.core.validate_personal_terms(&legacy_market).is_ok());
+    assert!(!EconomicCore::personal_wait_allowed(&legacy_market));
+    let market = legacy_market.set("schema", Json::str("myrmeon-order-request/2"));
+    assert!(f.core.validate_personal_terms(&market).is_err());
+    assert!(f.core.validate_personal_terms(&market.clone().set("wait_policy", Json::str("NO_WAIT"))).is_ok());
+    for tif in ["IOC", "FOK", "GTC"] {
+        let order = market.get("order").unwrap().clone().set("order_type", Json::str("LIMIT"))
+            .set("price", Json::str("2000")).set("time_in_force", Json::str(tif));
+        let versioned = market.clone().set("order", order);
+        assert_eq!(f.core.validate_personal_terms(&versioned).is_ok(), tif == "GTC");
+        assert_eq!(EconomicCore::personal_wait_allowed(&versioned), tif == "GTC");
+    }
+}
+
+#[test]
+fn t08_journal_ack_cannot_restart_an_immediate_send_window() {
+    let (mut f, market) = spot_ticket("100");
+    let market = market.set("schema", Json::str("myrmeon-order-request/2"))
+        .set("wait_policy", Json::str("NO_WAIT"));
+    let id = market.str_field("request_id").unwrap();
+    let before = f.core.ledger().to_state_json();
+    f.core.submit_personal_request(&market, &confirmation(&market), &f.logical, &f.mono).unwrap();
+    let later = f.logical.ticks_ns + f.core.config().order_deadline_ns;
+    for at in [later, later + 1] {
+        let order = f.core.admit_personal_request(id, &f.strategy, 1,
+            myrmeon_core::Price::parse("2000").unwrap(), &Default::default(),
+            &LogicalTime::new(f.timeline.clone(), at), &MonoTime::new("boot", at)).unwrap();
+        assert!(order.is_none());
+    }
+    let receipt = f.core.personal_request(id).unwrap();
+    assert_eq!(receipt.str_field("request"), Ok("REJECTED"));
+    assert_eq!(receipt.str_field("write"), Ok("PROVEN_NOT_SENT"));
+    assert_eq!(f.core.ledger().to_state_json(), before);
+}

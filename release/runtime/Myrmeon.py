@@ -2499,6 +2499,16 @@ def personal_control(lane, operation, request_id, **fields):
     return result
 
 
+def personal_wait_policy(intent):
+    if "wait_policy" not in intent:
+        return "NO_WAIT"
+    order = intent.get("order", {})
+    if (intent["wait_policy"] != "UNTIL_DEADLINE"
+            or (order.get("order_type"), order.get("time_in_force")) not in (("GTC", None), ("LIMIT", "GTC"))):
+        raise ValueError("只有 GTC 限价单可选择等待。 / Only resting GTC orders can wait.")
+    return "UNTIL_DEADLINE"
+
+
 def personal_terms(intent, domain, expiry, generation):
     check_personal_payment_cap(intent)
     def amount(raw):
@@ -2524,9 +2534,9 @@ def personal_terms(intent, domain, expiry, generation):
             order[key] = data[key]
     order["market_spec"] = (dict(base=market["base"], quote=market["quote"], fee_upper_bps=intent["fee_upper_bps"])
         if market else {key:intent[key] for key in ("asset_id","market","tick_size","fee_upper_bps")})
-    return dict(schema="myrmeon-order-request/1", request_id=token, account_scope=domain["account"],
+    return dict(schema="myrmeon-order-request/2", request_id=token, account_scope=domain["account"],
                 book="personal", origin="PERSONAL", authorization_generation=generation, policy_version=1,
-                deadline_ns=str(expiry), wait_policy="UNTIL_DEADLINE", order=order)
+                deadline_ns=str(expiry), wait_policy=personal_wait_policy(intent), order=order)
 
 
 def personal_fingerprint(lane, value):
@@ -2621,6 +2631,7 @@ def personal_account(args, lane, intent, account, expiry, replacement=None):
 
 def personal_connect(args, root, lane, intent, account, expiry):
     check_personal_payment_cap(intent)
+    personal_wait_policy(intent)
     if not account["live_enabled"]:
         if account.get("service_config") or account.get("approved_lane_sha256"):
             raise ValueError("Review the disabled account registration before activation")
@@ -2648,6 +2659,8 @@ def personal_connect(args, root, lane, intent, account, expiry):
         bound, replacement = desktop_binding(root, account)
         if not args.start or replacement or bound != lane:
             raise ValueError("Existing account service binding changed")
+        if "wait_policy" in intent:
+            raise ValueError("Legacy contracts do not support a personal waiting policy")
         return additional_contract(args, bound, intent, account, expiry)
     if (service["domain"]["account"] != account["account_id"] or service["venue"]["credential_revision"] != account["revision"]
             or service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1"):
@@ -2674,7 +2687,12 @@ def personal_connect(args, root, lane, intent, account, expiry):
     pin = ["personal-order/1",terms,digest,intent]
     review = personal_fingerprint(lane,pin)
     zh = args.language == "zh"
-    display = ("确认提交个人实盘订单，等待至 " if zh else "Submit a personal live order. Wait until ") + intent["expires_at"]
+    waiting = terms["wait_policy"] == "UNTIL_DEADLINE"
+    if waiting:
+        display = ("确认个人实盘订单，允许等待并自动提交至 " if zh else "Allow automatic submission when ready until ")
+    else:
+        display = ("确认个人实盘订单，未就绪时不排队。截止 " if zh else "Submit only when ready. No queue. Expires ")
+    display += intent["expires_at"]
     display += "\n" + account["account_id"] + " · " + token + " · " + json.dumps(intent.get("outcome",""),ensure_ascii=True)
     if "asset_id" in intent:
         display += "\n" + json.dumps(dict(market=intent["market"]["id"],asset_id=intent["asset_id"],tick_size=intent["tick_size"]))
@@ -2687,8 +2705,12 @@ def personal_connect(args, root, lane, intent, account, expiry):
         for label, key in zip(names, ("budget", "fee", "reserve", "available")):
             if response.get(key) is not None:
                 display += f"\n{label} {response[key]} {quote}"
-        if response.get("allowed") is False:
-            raise ValueError(display + "\n" + str(response.get("reason") or "BLOCKED"))
+    verdict = response.get("verdict")
+    if not ((verdict == "READY" and response.get("allowed") is True)
+            or (waiting and verdict == "WAITABLE" and response.get("allowed") is False
+                and response.get("reason"))):
+        raise ValueError(display + "\n" + str(response.get("reason") or verdict or "UNKNOWN"))
+    display += "\n" + verdict
     display += "\n" + json.dumps({k:response[k] for k in ("request","reason","budget","reserve","fee","summary") if k in response},ensure_ascii=True)
     result = dict(lane=str(lane),review_sha256=review,strategy="personal-order",summary=display,
                   personal=dict(terms=terms,digest=digest),execution_id=token)
@@ -2754,6 +2776,8 @@ def connect_live(args):
     if "execution" in intent and getattr(args,"manual_operator",False):
         common = {"kind","execution","max_position_notional","fee_upper_bps","capital","max_order","expires_at"}
     variants = {"SINGLE_EXECUTION": {"execution_id", "order"}, "CONTINUOUS": {"strategy"}}
+    if getattr(args, "personal_desktop", False) and "wait_policy" in intent:
+        variants["SINGLE_EXECUTION"].add("wait_policy")
     if getattr(args, "manual_operator", False) and "ticket_settings" in intent:
         variants["SINGLE_EXECUTION"].add("ticket_settings")
     if getattr(args, "manual_operator", False) and "wind_down" in intent:

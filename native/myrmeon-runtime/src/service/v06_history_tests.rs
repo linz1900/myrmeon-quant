@@ -620,3 +620,46 @@ fn personal_cash_follows_verified_cuts_only_when_unbounded(){
         assert_eq!(v06_total(&sim,&sim.rt.config.quote), if follow {amount} else {Cash::parse("30000").unwrap()});
     }
 }
+
+#[test]
+fn t08_missing_evidence_needs_explicit_consent_and_submit_rechecks() {
+    let mut sim = v06_fixture();
+    let message = v06_preview_message(&sim.rt);
+    let req = message.get("request").unwrap();
+    let terms = req.get("terms").unwrap().clone()
+        .set("schema", Json::str("myrmeon-order-request/2"))
+        .set("deadline_ns", Json::str(i64::MAX.to_string()));
+    let call = |terms: Json, op: &str| {
+        message.clone().set("request", req.clone()
+            .set("operation", Json::str(op))
+            .set("review_sha256", Json::str(Digest::of_json(&terms).hex()))
+            .set("terms", terms))
+    };
+    let before = sim.rt.core().ledger().to_state_json();
+    let no = terms.clone().set("wait_policy", Json::str("NO_WAIT"));
+    let blocked = personal::dispatch(&mut sim.rt, &call(no.clone(), "PREVIEW")).unwrap();
+    assert_eq!(blocked.str_field("verdict"), Ok("BLOCKED"), "{blocked:?}");
+    assert!(personal::dispatch(&mut sim.rt, &call(no, "SUBMIT")).is_err());
+    let disabled = personal::dispatch(&mut sim.rt, &call(terms.clone(), "PREVIEW")).unwrap();
+    assert_eq!(disabled.str_field("reason"), Ok("ACCOUNT_WATCH_DISABLED"));
+    assert_eq!(disabled.str_field("verdict"), Ok("BLOCKED"));
+    v06_install_clean(&mut sim, &[], 0);
+    let waitable = personal::dispatch(&mut sim.rt, &call(terms.clone(), "PREVIEW")).unwrap();
+    assert_eq!(waitable.str_field("verdict"), Ok("WAITABLE"), "{waitable:?}");
+    assert_eq!(waitable.bool_field("allowed"), Ok(false));
+    sim.rt.stopped = true;
+    assert!(matches!(personal::dispatch(&mut sim.rt, &call(terms.clone(), "SUBMIT")),
+        Err(EconError::Unsupported("STOP_EFFECTIVE"))));
+    sim.rt.stopped = false;
+    let expired = terms.clone().set("deadline_ns", Json::str("1"));
+    let stale = personal::dispatch(&mut sim.rt, &call(expired, "PREVIEW")).unwrap();
+    assert_eq!(stale.str_field("reason"), Ok("REQUEST_EXPIRED"));
+    assert!(sim.rt.core().personal_waiting().is_empty());
+    personal::dispatch(&mut sim.rt, &call(terms.clone(), "SUBMIT")).unwrap();
+    personal::advance(&mut sim.rt);
+    v06_ack_all(&mut sim);
+    personal::advance(&mut sim.rt);
+    assert_eq!(sim.rt.core().personal_waiting(), vec!["v06-preview"]);
+    assert_eq!(sim.rt.core().ledger().to_state_json(), before);
+    assert_eq!(sim.rt.core().orders().count(), 0);
+}

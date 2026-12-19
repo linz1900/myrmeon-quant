@@ -153,7 +153,7 @@ export function orderDraft(v:Values, id:string, zh=true):Contract {
     else Object.assign(order,{side:get("side"),order_type:"LIMIT",time_in_force:get("tif"),quantity:get("quantity")});
   }
   const expires_at=new Date(get("expires_at")).toISOString().replace(".000Z","Z");
-  return {schema:"myrmeon-manual-contract/1",execution,limits,validity:{expires_at},single_execution:{id,order}};
+  return {schema:"myrmeon-manual-contract/1",execution,limits,validity:{expires_at},single_execution:{id,order,...(v.tif==="GTC" && v.wait==="yes"?{wait_policy:"UNTIL_DEADLINE"}:{})}};
 }
 function extractMarket(raw:string):Contract {
   const market=JSON.parse(raw);
@@ -333,10 +333,10 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     if (ticket && ["base","quote","market","asset_id","lookupId"].includes(key)) {
       setOrderId(crypto.randomUUID());
       setForm(v=>({...v,side:"BUY",tif:"GTC",quantity:"",price:"",cost:"",total_pusd:"",
-        payment_cap:"",reduce_only:"no",expires_at:suggestedExpiry(),[key]:value,
+        payment_cap:"",wait:"no",reduce_only:"no",expires_at:suggestedExpiry(),[key]:value,
         ...(key==="market"||key==="lookupId"?{asset_id:"",quoteText:"",tick_size:"",fee_upper_bps:"",
           ...(key==="lookupId"?{market:""}:{lookupId:""})}:{})}));
-    } else if (ticket) setForm(v=>({...v,[key]:value,...(["side","tif"].includes(key)?{payment_cap:""}:{})}));
+    } else if (ticket) setForm(v=>({...v,[key]:value,...(key==="wait"?{}:{wait:"no"}),...(["side","tif"].includes(key)?{payment_cap:""}:{})}));
     else setExtra(v=>({...v,[key]:value}));
   }
   function field(key:string){
@@ -352,7 +352,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
   if (ticket&&pm&&form.market) {try{const m=extractMarket(form.market); outcomes=choices(m);question=String(m.question??m.slug??m.id??"");}catch{parseError=t("请提供包含结果名称与代币 ID 的完整市场 JSON","Market JSON needs outcome names and token IDs");}}
   async function lookup(id:string,token=""){
     setBusy(true);clear();setOrderId(crypto.randomUUID());
-    setForm(v=>({...v,side:"BUY",tif:"GTC",cost:"",expires_at:suggestedExpiry(),asset_id:"",quoteText:"",tick_size:"",fee_upper_bps:boundPolicy?(v.fee_upper_bps??""):"",price:"",quantity:"",total_pusd:""}));
+    setForm(v=>({...v,side:"BUY",tif:"GTC",wait:"no",cost:"",expires_at:suggestedExpiry(),asset_id:"",quoteText:"",tick_size:"",fee_upper_bps:boundPolicy?(v.fee_upper_bps??""):"",price:"",quantity:"",total_pusd:""}));
     try{
       const data=await ticketMarket(id.trim(),token);
       if(data.market.id!==id.trim()||token!==(data.asset_id??""))throw Error("Market mismatch");
@@ -541,6 +541,10 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
           </details>
         </>}
         {field("expires_at")}
+        {form.tif==="GTC" && <label className="wide">
+          <input type="checkbox" checked={form.wait==="yes"} onChange={e=>update("wait",e.target.checked?"yes":"no")}/>
+          {t("若账户或行情暂未就绪，允许在截止前自动提交本单","Allow automatic submission before expiry if account or market data is temporarily unavailable")}
+        </label>}
       </>:<>
         <label className="wide">{t("选择合同文件 (.json)","Choose contract (.json)")}<input type="file" accept=".json" onChange={async e=>{
           const file=e.target.files?.[0];if(!file)return;clear();setSource("");setText("");setExtra({});setBusy(true);

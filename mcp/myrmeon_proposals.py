@@ -80,8 +80,12 @@ def normalize_contract(value):
         intent.update(kind="CONTINUOUS", strategy=value["strategy"])
     else:
         single = value["single_execution"]
-        if not isinstance(single, dict) or set(single) != {"id", "order"}:
+        if not isinstance(single, dict) or set(single) - {"wait_policy"} != {"id", "order"}:
             raise ValueError("single_execution needs id and order")
+        if "wait_policy" in single:
+            if single["wait_policy"] != "UNTIL_DEADLINE":
+                raise ValueError("Unsupported waiting policy")
+            intent["wait_policy"] = single["wait_policy"]
         intent.update(kind="SINGLE_EXECUTION", execution_id=single["id"], order=single["order"])
     return intent, value.get("account")
 

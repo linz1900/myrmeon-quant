@@ -83,6 +83,22 @@ impl Record {
 }
 
 impl EconomicCore {
+    /// Only version 2 carries a deliberate choice. Older clients supplied a
+    /// constant policy even for immediate orders. Never infer consent from it.
+    pub fn personal_wait_allowed(terms: &Json) -> bool {
+        terms.str_field("schema") == Ok("myrmeon-order-request/2")
+            && terms.str_field("wait_policy") == Ok("UNTIL_DEADLINE")
+            && terms.get("order").is_some_and(Self::resting_personal_order)
+    }
+
+    fn resting_personal_order(order: &Json) -> bool {
+        match order.str_field("order_type") {
+            Ok("GTC") => order.get("time_in_force").is_none(),
+            Ok("LIMIT") => order.str_field("time_in_force") == Ok("GTC"),
+            _ => false,
+        }
+    }
+
     fn personal_deadline(&self, r: &Json) -> Result<i64> {
         r.config_fields(
             "request",
@@ -110,13 +126,15 @@ impl EconomicCore {
             || !id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
-            || r.str_field("schema")? != "myrmeon-order-request/1"
+            || !matches!((r.str_field("schema")?, r.str_field("wait_policy")?),
+                ("myrmeon-order-request/1", "UNTIL_DEADLINE")
+                | ("myrmeon-order-request/2", "NO_WAIT"))
+                && !Self::personal_wait_allowed(r)
             || r.str_field("origin")? != "PERSONAL"
             || r.str_field("book")? != "personal"
             || r.str_field("account_scope")? != d.account.as_str()
             || r.int_field("authorization_generation")? <= 0
             || r.int_field("policy_version")? <= 0
-            || r.str_field("wait_policy")? != "UNTIL_DEADLINE"
             || deadline <= 0
             || deadline.to_string() != r.str_field("deadline_ns")?
         {
@@ -814,11 +832,7 @@ impl EconomicCore {
         // Only resting, explicitly priced personal requests can outlive their
         // admission quote. A policy requiring a price still pins that quote.
         let limits = &self.config.limits;
-        let resting = match o.str_field("order_type")? {
-            "GTC" => true,
-            "LIMIT" => o.config_str("time_in_force")? == Some("GTC"),
-            _ => false,
-        };
+        let resting = Self::resting_personal_order(o);
         // Only spot buy exposure marks settled inventory at the current quote.
         // Prediction limits use FIFO cost; priced perpetuals use their limit.
         let needs_mark = self.config.descriptor.product == Product::Spot
@@ -830,9 +844,17 @@ impl EconomicCore {
         let expires = books.get(&instrument).filter(|_| !independent).map_or(rec.deadline, |book| {
             rec.deadline.min(book.cut_ref.original_deadline_ns)
         });
+        // A journal ACK does not restart an immediate order's send window.
+        let expires = if Self::personal_wait_allowed(&rec.request) {
+            expires
+        } else {
+            expires.min(rec.at.saturating_add(self.config.order_deadline_ns))
+        };
         let remaining = expires.saturating_sub(logical.ticks_ns).min(self.config.order_deadline_ns);
         if remaining <= 0 {
-            return Err(invalid());
+            let code = "SEND_WINDOW_EXPIRED";
+            self.reject_personal(&rec, code, code, logical, mono);
+            return Ok(None);
         }
         let deadline = mono.ticks_ns.checked_add(remaining).ok_or_else(invalid)?;
         let result = self.admit_economic(

@@ -480,6 +480,99 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         .set("observed_at_ns", Json::int(rt.authority.utc_now_ns())))
 }
 
+fn transient(reason: &str) -> bool {
+    matches!(reason,
+        "AWAITING_ACCOUNT_SYNC" | "AWAITING_ACCOUNT_READY" | "AWAITING_ACCOUNT_RECHECK"
+        | "AWAITING_MARKET" | "ACCOUNT_EVIDENCE_EXPIRED" | "ACCOUNT_RESOURCE_STALE"
+        | "ACCOUNT_RESOURCE_UNOBSERVED" | "EXECUTION_BOOK_SOURCE_PENDING"
+        | "EXECUTION_BOOK_SESSION_PENDING" | "EXECUTION_BOOK_CUT_PENDING"
+        | "EXECUTION_BOOK_BASIS_PENDING" | "EXECUTION_BOOK_STALE"
+        | "EXECUTION_BOOK_INCOMPLETE")
+}
+
+fn quote_reason(reason: &str) -> &'static str {
+    match reason {
+        "EXECUTION_BOOK_SOURCE_PENDING" => "EXECUTION_BOOK_SOURCE_PENDING",
+        "EXECUTION_BOOK_SESSION_PENDING" => "EXECUTION_BOOK_SESSION_PENDING",
+        "EXECUTION_BOOK_CUT_PENDING" => "EXECUTION_BOOK_CUT_PENDING",
+        "EXECUTION_BOOK_BASIS_PENDING" => "EXECUTION_BOOK_BASIS_PENDING",
+        "EXECUTION_BOOK_CLOSED" => "EXECUTION_BOOK_CLOSED",
+        "EXECUTION_BOOK_STALE" => "EXECUTION_BOOK_STALE",
+        "EXECUTION_BOOK_INCOMPLETE" => "EXECUTION_BOOK_INCOMPLETE",
+        _ => "EXECUTION_BOOK_UNAVAILABLE",
+    }
+}
+
+fn readiness_verdict(terms: &Json, reason: Option<&str>) -> &'static str {
+    match reason {
+        None => "READY",
+        Some("EXECUTION_BOOK_UNAVAILABLE") => "UNKNOWN",
+        Some(code) if transient(code) && EconomicCore::personal_wait_allowed(terms) => "WAITABLE",
+        Some(_) => "BLOCKED",
+    }
+}
+
+fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
+    -> Result<(Json, Option<&'static str>)>
+{
+    let owner = StrategyId::new("desk-tickets")?;
+    let order = terms.get("order").ok_or_else(denied)?;
+    let symbol = InstrumentId::new(order.str_field("instrument")?)?;
+    let (reference, market_reason) = match capital::personal_market::quote(rt, &symbol) {
+        Ok((price, _, _)) => (price, None),
+        Err(EconError::InvalidInput(code)) => (Price::ZERO, Some(quote_reason(&code))),
+        Err(e) => return Err(e),
+    };
+    let control = if at >= deadline {
+        Some("REQUEST_EXPIRED")
+    } else if terms.uint_field::<u64>("authorization_generation")? != rt.core().auth_generation()
+        || terms.int_field("policy_version")? != 1 {
+        Some("AUTHORIZATION_CHANGED")
+    } else if rt.stopped || rt.core().is_stopped() || rt.gateway.is_stopped() {
+        Some("STOP_EFFECTIVE")
+    } else if rt.gateway_disconnected || rt.journal_blocked || rt.backpressure {
+        Some("SERVICE_UNAVAILABLE")
+    } else if !matches!(rt.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
+        || rt.gateway.auth_generation() != rt.core().auth_generation() {
+        Some("AUTHORITY_INVALIDATED")
+    } else if !capital::personal_ready(rt) {
+        Some("AWAITING_ACCOUNT_READY")
+    } else {
+        None
+    };
+    let protection = rt.protection.personal_restriction(rt, &owner, false);
+    let resources = super::protection::personal_terms_resource_deny(rt, &owner, terms, reference);
+    let mut preview = Json::object();
+    let mut budget_reason = None;
+    if let Some((principal, fee, total)) = rt.core().personal_spot_buy_reserve(terms)? {
+        let free = rt.core().ledger().strategy(&owner)
+            .map(|book| book.assets.balance(&rt.core().config().quote).free);
+        let limits = &rt.core().config().limits;
+        preview = preview
+            .set("budget", Json::str(principal.to_canonical()))
+            .set("fee", Json::str(fee.to_canonical()))
+            .set("reserve", Json::str(total.to_canonical()))
+            .set("quote", Json::str(&rt.config.quote))
+            .set("available", free.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null));
+        budget_reason = if principal > limits.max_order_notional
+            || principal > limits.max_in_flight_notional || principal < limits.min_order_notional
+        {
+            Some("RISK_LIMIT")
+        } else if free.is_none() {
+            Some("PERSONAL_BOOK_UNAVAILABLE")
+        } else if free.is_some_and(|balance| balance < total) {
+            Some("INSUFFICIENT_FUNDS")
+        } else {
+            None
+        };
+    }
+    // A missing observation cannot turn a definite rejection into permission to queue.
+    let causes = [control, budget_reason, protection, resources, market_reason];
+    let reason = causes.into_iter().flatten().find(|code| !transient(code))
+        .or_else(|| causes.into_iter().flatten().next());
+    Ok((preview, reason))
+}
+
 pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
     if !rt.config.personal_order_owner()
         || msg.str_field("principal")? != "private-operator"
@@ -507,51 +600,14 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
         }
         op @ ("PREVIEW" | "SUBMIT") => {
             let terms = req.get("terms").ok_or_else(denied)?;
-            rt.core().validate_personal_terms(terms)?;
+            let deadline = rt.core().validate_personal_terms(terms)?;
             let digest = Digest::of_json(terms).hex();
             if terms.str_field("request_id")? != id {
                 return Err(denied());
             }
             if op == "PREVIEW" {
-                // PREVIEW must report the same action-level verdict the
-                // admission path will apply: whole-account lease, account
-                // conflict, inventory attribution, target/quote readiness and
-                // the per-order fee ceiling, not only the inventory guard.
-                let owner = StrategyId::new("desk-tickets")?;
-                let reference = terms
-                    .get("order")
-                    .and_then(|order| order.config_str("price").ok().flatten())
-                    .and_then(|text| Price::parse(text).ok())
-                    .unwrap_or(Price::ZERO);
-                let hold = rt.core().personal_spot_buy_reserve(terms)?;
-                let mut preview = Json::object();
-                let mut inventory_reason = super::protection::personal_terms_resource_deny(
-                    rt, &owner, terms, reference,
-                );
-                if let Some((principal, fee, total)) = hold {
-                    let free = rt.core().ledger().strategy(&owner)
-                        .map(|book| book.assets.balance(&rt.core().config().quote).free);
-                    let limits = &rt.core().config().limits;
-                    preview = preview
-                        .set("budget", Json::str(principal.to_canonical()))
-                        .set("fee", Json::str(fee.to_canonical()))
-                        .set("reserve", Json::str(total.to_canonical()))
-                        .set("quote", Json::str(&rt.config.quote))
-                        .set("available", free.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null));
-                    if inventory_reason.is_none() {
-                        inventory_reason = if principal > limits.max_order_notional
-                            || principal > limits.max_in_flight_notional || principal < limits.min_order_notional
-                        {
-                            Some("RISK_LIMIT")
-                        } else if free.is_none() {
-                            Some("PERSONAL_BOOK_UNAVAILABLE")
-                        } else if free.is_some_and(|balance| balance < total) {
-                            Some("INSUFFICIENT_FUNDS")
-                        } else {
-                            None
-                        };
-                    }
-                }
+                let (preview, inventory_reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let verdict = readiness_verdict(terms, inventory_reason);
                 // The order-level verdict includes quantity, fee and capacity.
                 // Keep component readiness distinct from that full PREVIEW.
                 let readiness = super::protection::action_readiness(rt, terms)
@@ -562,6 +618,10 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     .set("status", Json::str("OK"))
                     .set("request_id", Json::str(id))
                     .set("review_sha256", Json::str(digest))
+                    .set("verdict", Json::str(verdict))
+                    .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string()))
+                    .set("deadline_ns", Json::str(deadline.to_string()))
+                    .set("wait_policy", Json::str(terms.str_field("wait_policy")?))
                     .set("allowed", Json::Bool(inventory_reason.is_none()))
                     .set(
                         "reason",
@@ -592,6 +652,15 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             let new = rt.core().personal_terms(id).is_none();
             if new && rt.personal.pending.len() >= 1024 {
                 return Err(EconError::Unsupported("REQUEST_QUEUE_FULL"));
+            }
+            // Existing IDs must still reach the core's digest/idempotency check.
+            if new {
+                let (_, reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                if let Some(code) = reason {
+                    if readiness_verdict(terms, reason) != "WAITABLE" {
+                        return Err(EconError::Unsupported(code));
+                    }
+                }
             }
             let proof = Json::object()
                 .set("request_id", Json::str(id))
@@ -673,16 +742,7 @@ fn step(
     let (price, books, ticket) = match capital::personal_market::quote(rt, &symbol) {
         Ok(x) => x,
         Err(EconError::InvalidInput(s)) => {
-            return Ok(Some(match s.as_str() {
-                "EXECUTION_BOOK_SOURCE_PENDING" => "EXECUTION_BOOK_SOURCE_PENDING",
-                "EXECUTION_BOOK_SESSION_PENDING" => "EXECUTION_BOOK_SESSION_PENDING",
-                "EXECUTION_BOOK_CUT_PENDING" => "EXECUTION_BOOK_CUT_PENDING",
-                "EXECUTION_BOOK_BASIS_PENDING" => "EXECUTION_BOOK_BASIS_PENDING",
-                "EXECUTION_BOOK_CLOSED" => "EXECUTION_BOOK_CLOSED",
-                "EXECUTION_BOOK_STALE" => "EXECUTION_BOOK_STALE",
-                "EXECUTION_BOOK_INCOMPLETE" => "EXECUTION_BOOK_INCOMPLETE",
-                _ => "EXECUTION_BOOK_PENDING",
-            }))
+            return Ok(Some(quote_reason(&s)));
         }
         Err(e) => return Err(e),
     };
@@ -728,7 +788,17 @@ pub(super) fn advance(rt: &mut Runtime) {
         };
         let mono = rt.authority.now();
         let logical = rt.visible_time(&mono, None);
-        let result = step(rt, &id, &logical, &mono);
+        let result = step(rt, &id, &logical, &mono).and_then(|waiting| {
+            if let Some(code) = waiting {
+                if code != "AWAITING_JOURNAL"
+                    && (!transient(code) || !rt.core().personal_terms(&id)
+                        .is_some_and(EconomicCore::personal_wait_allowed))
+                {
+                    return Err(EconError::Unsupported(code));
+                }
+            }
+            Ok(waiting)
+        });
         flush_core_events(rt);
         match result {
             Ok(Some(reason)) => {
