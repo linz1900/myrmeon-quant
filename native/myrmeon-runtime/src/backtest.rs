@@ -2458,8 +2458,13 @@ fn run_plan_inner(
     }
     let strategy = StrategyId::new(config.strategy_id.clone())?;
     let callbacks = |core: &mut myrmeon_core::core::EconomicCore, engine: &mut ComponentPlanEngine| -> Result<()> {
+        #[cfg(test)]
+        let queued = core.pending_event_count();
+        // This replay owns the outbox. Reports use their own trace rows, so
+        // drain each batch even when there is no callback subscriber.
+        let events = core.drain_events();
         if let Some(spec) = config.program.custom().filter(|s| s.events) {
-            for e in core.drain_events() {
+            for e in events {
                 if e.strategy_instance.as_ref() != Some(&strategy) { continue; }
                 if let Some(row) = crate::python_worker::observation(&e) {
                     crate::python_worker::observe(spec,true,engine.callback_memory.as_mut()
@@ -2467,6 +2472,8 @@ fn run_plan_inner(
                 }
             }
         }
+        #[cfg(test)]
+        round9_final_trace_tests::record_queue(queued, core.pending_event_count());
         Ok(())
     };
     let economic_inputs = myrmeon_core::strategy::EconomicInputs::requested(&config.program.to_json());
@@ -3672,6 +3679,43 @@ pub fn observed_state(trades: Vec<myrmeon_core::simulation::VenueTrade>) -> Obse
 #[cfg(test)]
 mod round9_final_trace_tests {
     use super::*;
+
+    thread_local! {
+        static QUEUE: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0,0,0)) };
+    }
+    pub(super) fn record_queue(before: usize, after: usize) {
+        let (calls, peak, retained) = QUEUE.get();
+        QUEUE.set((calls + usize::from(before > 0), peak.max(before), retained.max(after)));
+    }
+
+    #[test]
+    fn callback_free_replay_drains_after_each_batch_and_preserves_digests() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/replay-paper/configs/replay-no-future-leak.json");
+        let mut config = BacktestConfig::load(&path).unwrap();
+        assert!(!config.program.custom().is_some_and(|s| s.events));
+        config.include_semantic_trace = false;
+        QUEUE.set((0, 0, 0));
+        let (off, _) = run_plan_config(&config, Capture::Discard, None).unwrap();
+        let (calls, peak, retained) = QUEUE.get();
+        assert!(calls > 1 && peak > 0 && retained == 0,
+            "queued batches {calls}, peak {peak}, retained {retained}");
+        let (report, _) = run_plan_config(&config, Capture::Resident, None).unwrap();
+        config.include_semantic_trace = true;
+        let (on, _) = run_plan_config(&config, Capture::Resident, None).unwrap();
+        assert!(off.get("economic_trace").is_none());
+        assert!(report.get("economic_trace").is_none());
+        assert_eq!(report.get("run_digests"), on.get("run_digests"));
+        // Discard omits the order and fill rows included in execution_digest.
+        let runs = |doc: &Json| doc.get("run_digests").unwrap().as_array().unwrap().to_vec();
+        assert_eq!(runs(&off).len(), config.runs as usize);
+        for (a, b) in runs(&off).iter().zip(runs(&report)) {
+            for key in ["ledger_digest", "intent_digest", "economic_semantic_digest", "component_digest"] {
+                assert_eq!(a.get(key).unwrap(), b.get(key).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn round9_final_trace_digest_matches_canonical_array_without_retaining_rows() {
         let mut rows = vec![Json::Null, Json::Bool(true), Json::int(-12), Json::str("comma,\nquote\"中文")];
