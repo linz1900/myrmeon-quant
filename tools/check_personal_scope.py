@@ -43,6 +43,7 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
   if(name==="personal_activity") return {
     account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
     complete:true,unverified:[],requests:[
+      {request_id:"r3",state:"AWAITING_JOURNAL",available_actions:[]},
       {request_id:"r1",state:"PARTIALLY_FILLED",write:"CONFIRMED",liability:"PARTIAL_AND_RESERVED"},
       {request_id:"r2",state:"CANCELED",write:"CONFIRMED",liability:"SETTLEMENT_PENDING"}],
     orders:[{id:"o1",_request_id:"r1",instrument:"ETHUSDT",qty:"1",filled_qty:"0.2",
@@ -169,6 +170,10 @@ def check(page):
     expect(page.get_by_text("old-review", exact=True)).to_be_visible()
     expect(label("Quantity")).to_have_value("")
     page.evaluate("activity()")
+    expect(page.get_by_text("Personal orders on this account")).to_be_visible()
+    expect(page.get_by_text("Strategy orders and other exchange orders are excluded",exact=False)).to_be_visible()
+    expect(page.get_by_text("awaiting journal")).to_be_visible()
+    expect(button("Withdraw request")).to_have_count(0)
     order = page.locator("button.order-line")
     expect(order).to_contain_text("0.2 / 1")
     expect(order).to_contain_text("Cancellation possibly sent")

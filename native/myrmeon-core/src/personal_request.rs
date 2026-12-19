@@ -541,6 +541,12 @@ impl EconomicCore {
     pub fn personal_terms(&self, id: &str) -> Option<&Json> {
         Some(&self.personal_requests.get(id)?.request)
     }
+    /// Borrow only keys and their last transition sequence. No terms, account
+    /// snapshot, orders or trade history are materialized for pagination.
+    pub fn personal_request_index(&self) -> impl ExactSizeIterator<Item = (&str, u64)> {
+        self.personal_requests.iter().map(|(id, record)| (id.as_str(), record.seq))
+    }
+
     pub fn personal_sequence(&self, id: &str) -> Option<u64> {
         Some(self.personal_requests.get(id)?.seq)
     }

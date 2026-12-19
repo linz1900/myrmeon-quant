@@ -352,10 +352,6 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
     reply("READY")
 }
 
-fn activity_request_id(row: &Json) -> Option<&str> {
-    row.get("terms").and_then(|terms| terms.str_field("request_id").ok())
-}
-
 /// Read-only account activity from the Core's personal request index and linked order
 /// views. It never reads desktop receipts, never dispatches work, and never calls restore
 /// (which can reject waiting requests). A page is bound to one economic revision.
@@ -373,7 +369,9 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         None => None,
         Some(value) => Some(value.as_str().ok_or_else(denied)?.to_owned()),
     };
-    let revision = rt.core().seq();
+    // A journal ACK can make a pending request actionable without a new
+    // economic event. Invalidate older pages at either boundary.
+    let revision = format!("{}-{}", rt.core().seq(), rt.journal.durable_prefix());
     let scope = Json::object()
         .set("account", Json::str(&rt.config.account))
         .set("environment", Json::str(rt.config.mode.as_str()))
@@ -383,12 +381,12 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         .set("risk_domain", Json::str(&rt.config.risk_domain))
         .set("mode", Json::str(rt.config.mode.as_str()))
         .set("writer_instance_id", Json::str(&rt.writer_instance_id));
-    let revision_json = Json::int(revision.min(i64::MAX as u64) as i64);
+    let revision_json = Json::str(&revision);
     let mut offset = 0usize;
     if let Some(cursor) = cursor {
         let (cursor_revision, cursor_offset) = cursor.split_once(':').ok_or_else(denied)?;
         offset = cursor_offset.parse::<usize>().map_err(|_| denied())?;
-        if cursor_revision != revision.to_string() || offset == usize::MAX {
+        if cursor_revision != revision || offset == usize::MAX {
             return Ok(Json::object()
                 .set("status", Json::str("OK"))
                 .set("request_id", Json::str(id))
@@ -400,52 +398,48 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
                 .set("complete", Json::Bool(false))
                 .set("reason", Json::str("REVISION_CHANGED"))
                 .set("next_cursor", Json::Null)
-                .set("observed_at_ns", Json::int(rt.authority.utc_now_ns())));
+                .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string())));
         }
     }
-    let snapshot = rt.core().semantic_snapshot();
-    let mut raw = snapshot.get("personal_requests_v1")
-        .and_then(Json::as_array).cloned().unwrap_or_default();
-    raw.sort_by(|a,b| {
-        let sequence=|row:&Json| row.int_field("sequence").unwrap_or(0);
-        sequence(b).cmp(&sequence(a)).then_with(|| {
-            activity_request_id(a).unwrap_or("").cmp(activity_request_id(b).unwrap_or(""))
-        })
-    });
-    let total = raw.len();
+    let mut keys: Vec<_> = rt.core().personal_request_index()
+        .map(|(id, seq)| (std::cmp::Reverse(seq), id)).collect();
+    let total = keys.len();
     if offset > total { return Err(denied()); }
-    let mut requests = Vec::new();
+    if offset > 0 && offset < total {
+        keys.select_nth_unstable(offset);
+    }
+    let tail = &mut keys[offset..];
+    if tail.len() > limit {
+        tail.select_nth_unstable(limit);
+    }
+    let shown = tail.len().min(limit);
+    let page = &mut tail[..shown];
+    page.sort_unstable();
+    let mut requests = Vec::with_capacity(shown);
     let mut orders = Vec::new();
     let mut unverified = Vec::new();
-    let page = raw.iter().skip(offset).take(limit);
-    let mut shown = 0usize;
-    for row in page {
-        shown += 1;
-        let Some(request_id) = activity_request_id(row).map(str::to_owned) else {
-            unverified.push(Json::str(format!("MALFORMED_REQUEST_AT_{}", offset+shown-1)));
-            continue;
-        };
-        match personal_gateway::status(rt, &request_id) {
+    for &(_, request_id) in page.iter() {
+        match status(rt, request_id) {
             Ok(status) => {
                 if status.str_field("phase").ok()==Some("RECONCILIATION")
                     || status.str_field("order").ok()==Some("UNKNOWN")
                     || status.str_field("state").ok()==Some("UNKNOWN")
                 {
-                    unverified.push(Json::str(&request_id));
+                    unverified.push(Json::str(request_id));
                 }
                 if let Some(rows)=status.get("orders").and_then(Json::as_array) {
                     orders.extend(rows.iter().cloned().map(|order|
-                        order.set("_request_id", Json::str(&request_id))));
+                        order.set("_request_id", Json::str(request_id))));
                 }
                 let actions=status.get("actions").cloned()
                     .unwrap_or_else(|| Json::array(Vec::new()));
                 requests.push(status.set("available_actions", actions));
             }
             Err(_) => {
-                unverified.push(Json::str(&request_id));
+                unverified.push(Json::str(request_id));
                 requests.push(Json::object()
-                    .set("request_id", Json::str(&request_id))
-                    .set("state", row.get("request").cloned().unwrap_or(Json::str("UNKNOWN")))
+                    .set("request_id", Json::str(request_id))
+                    .set("state", Json::str("UNKNOWN"))
                     .set("reason", Json::str("STATUS_UNAVAILABLE"))
                     .set("write", Json::str("UNKNOWN"))
                     .set("liability", Json::str("UNKNOWN"))
@@ -477,7 +471,7 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         .set("complete", Json::Bool(complete))
         .set("reason", reason)
         .set("next_cursor", next_cursor.map(Json::str).unwrap_or(Json::Null))
-        .set("observed_at_ns", Json::int(rt.authority.utc_now_ns())))
+        .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string())))
 }
 
 fn transient(reason: &str) -> bool {

@@ -6,6 +6,7 @@ import {faultMessage} from "../../personalAccounts";
 
 type Row = Record<string,unknown>;
 const names: Record<string,string> = {
+ AWAITING_JOURNAL:"等待日志确认",WAITING:"等待就绪",WITHDRAWN:"已撤回",NOT_STARTED:"尚未发送",
  INSTALLED:"等待发送", SENT:"等待交易所确认", ACKED:"已受理", PARTIALLY_FILLED:"部分成交", FILLED:"已成交",
  CANCELED:"已撤销", EXPIRED:"已过期", REJECTED:"已拒绝", PROVEN_NOT_SENT:"确认未发送", UNKNOWN:"结果待核对",
  ORDER_INSTALLED:"本地登记", WRITER_STARTED:"开始写入", HANDED_OFF:"已交付发送", ORDER_ACKNOWLEDGED:"收到回报",
@@ -257,20 +258,22 @@ export function AccountActivity({language,account,scope}:{language:Language;acco
  }
  if(!account)return <section className="panel"><p className="muted">{tr("先选择交易账户。","Choose a trading account first.")}</p></section>;
  return <section className="panel">
-   <div className="toolbar"><h3>{tr("当前账户订单","Orders on this account")}</h3>
+   <div className="toolbar"><h3>{tr("当前账户的个人订单","Personal orders on this account")}</h3>
      <button className="ghost" disabled={view.isFetching||busy} onClick={()=>void refresh()}>{tr("刷新","Refresh")}</button></div>
-   <p className="muted small">{tr("按所选账户找到原绑定及原请求。撤销只针对原请求或原订单，不会重发。","Uses the original binding and requests for this account. Withdrawal or cancellation targets the original request only; nothing is resent.")}</p>
+   <p className="muted small">{tr("仅列出当前服务记录的个人请求和关联订单。策略订单和交易所其他订单不在此列。撤销只针对原请求或原订单。","Includes personal requests and linked orders from this service. Strategy orders and other exchange orders are excluded. Each cancellation targets the original order.")}</p>
    {note&&<p role="alert">{note}</p>}
    {view.isPending?<p>{tr("正在核实…","Checking…")}</p>:view.error?<p role="alert">{tr("无法核实原账户记录，订单状态未知，不能视为无挂单。","Cannot verify this account's records. Order state is unknown; do not assume there are no working orders. ")+faultMessage(view.error)}</p>:view.data?<>
       {changed&&<p role="alert">{tr("账户订单已变化，请刷新以从第一页重新核对。","Orders changed. Refresh to restart from the first page.")}</p>}
       {last?.observed_at_ns!=null&&<p className="muted small">{tr("服务观察时间","Service observed")} {time(last.observed_at_ns)}</p>}
       {partial&&<p role="alert">{last?.reason==="ACCOUNT_RECONCILIATION_INCOMPLETE"?tr("原账户尚未完成恢复核对，以下不是完整列表，不能据此判断无挂单。","The account has not completed recovery review. This is not a complete list; do not assume there are no working orders."):tr("部分原请求或订单状态仍需核对，以下不是完整列表，不能据此判断无挂单。","Some original requests or order states still need review. This is not a complete list; do not assume there are no working orders.")} {unverified.size?`(${unverified.size})`:""}</p>}
       {requests.map(row=><div key={row.request_id} className="order-line">
-        <span><strong>{row.request_id}</strong><small>{unverified.has(row.request_id)?tr("结果未知，请勿重复提交","Outcome unknown. Do not resubmit."):row.state}</small></span>
-        <span>{row.reason??"—"}</span><span>{row.write} · {liabilityText(row.liability,zh)}</span>
+        <span><strong>{row.request_id}</strong><small>{unverified.has(row.request_id)?tr("结果未知，请勿重复提交","Outcome unknown. Do not resubmit."):label(row.state,language)}</small></span>
+        <span>{label(row.reason,language)}</span>
+        <span>{row.state==="AWAITING_JOURNAL"?tr("确认前请勿重复提交","Do not resubmit while confirmation is pending"):
+          <>{label(row.write,language)} · {liabilityText(row.liability,zh)}</>}</span>
         {!unverified.has(row.request_id)&&row.available_actions?.includes("WITHDRAW")&&<button className="ghost" disabled={busy} onClick={()=>void withdraw(row.request_id)}>{tr("撤回请求","Withdraw request")}</button>}
       </div>)}
-      {orders.length>0?<Orders rows={orders} language={language} account={account} onChanged={()=>void refresh()}/>:!partial&&last?.complete===true&&!hasMore&&requests.length===0?<p className="muted">{tr("此账户暂无本方订单。","No orders on this account.")}</p>:null}
+      {orders.length>0?<Orders rows={orders} language={language} account={account} onChanged={()=>void refresh()}/>:!partial&&last?.complete===true&&!hasMore&&requests.length===0?<p className="muted">{tr("当前服务未记录个人下单请求。","No personal requests recorded by this service.")}</p>:null}
       {hasMore&&<button className="ghost" disabled={view.isFetchingNextPage||busy} onClick={()=>void view.fetchNextPage()}>{view.isFetchingNextPage?tr("正在加载…","Loading…"):tr("加载更多","Load more")}</button>}
    </>:<p className="muted">{tr("无法判断订单状态。","Order state is unknown.")}</p>}
  </section>;

@@ -663,3 +663,60 @@ fn t08_missing_evidence_needs_explicit_consent_and_submit_rechecks() {
     assert_eq!(sim.rt.core().ledger().to_state_json(), before);
     assert_eq!(sim.rt.core().orders().count(), 0);
 }
+
+#[test]
+fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
+    let mut sim = v06_fixture();
+    v06_install_clean(&mut sim, &[], 0);
+    let base = v06_preview_message(&sim.rt);
+    let req = base.get("request").unwrap();
+    let account = sim.rt.config.account.clone();
+    let activity = |cursor: Option<&str>| {
+        let mut request = Json::object().set("operation", Json::str("ACCOUNT_ACTIVITY"))
+            .set("account_id", Json::str(&account)).set("request_id", Json::str("read"))
+            .set("limit", Json::int(2));
+        if let Some(key) = cursor { request = request.set("cursor", Json::str(key)); }
+        base.clone().set("request", request)
+    };
+    for id in ["z", "x", "a", "y", "b"] {
+        let terms = req.get("terms").unwrap().clone().set("request_id", Json::str(id))
+            .set("schema", Json::str("myrmeon-order-request/2"))
+            .set("deadline_ns", Json::str(i64::MAX.to_string()));
+        let submit = base.clone().set("request", req.clone().set("request_id", Json::str(id))
+            .set("operation", Json::str("SUBMIT"))
+            .set("review_sha256", Json::str(Digest::of_json(&terms).hex())).set("terms", terms));
+        personal::dispatch(&mut sim.rt, &submit).unwrap();
+    }
+    let single = base.clone().set("request", Json::object().set("operation", Json::str("STATUS"))
+        .set("request_id", Json::str("b")));
+    let pending = personal::dispatch(&mut sim.rt, &activity(None)).unwrap();
+    let row = &pending.get("requests").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.str_field("state"), Ok("AWAITING_JOURNAL"));
+    assert_eq!(row, &personal::dispatch(&mut sim.rt, &single).unwrap()
+        .set("available_actions", Json::array(vec![])));
+    let seq = sim.rt.core().seq();
+    v06_ack_all(&mut sim);
+    assert_eq!(sim.rt.core().seq(), seq);
+    let old = activity(Some(pending.str_field("next_cursor").unwrap()));
+    let changed = personal::dispatch(&mut sim.rt, &old).unwrap();
+    assert_eq!(changed.str_field("reason"), Ok("REVISION_CHANGED"));
+    assert!(changed.get("requests").unwrap().as_array().unwrap().is_empty());
+    personal::advance(&mut sim.rt);
+    let actual = personal::dispatch(&mut sim.rt, &single).unwrap();
+    let mut ids = Vec::new();
+    let mut page = personal::dispatch(&mut sim.rt, &activity(None)).unwrap();
+    assert_eq!(page.get("requests").unwrap().as_array().unwrap()[0],
+        actual.clone().set("available_actions", actual.get("actions").unwrap().clone()));
+    loop {
+        for row in page.get("requests").unwrap().as_array().unwrap() {
+            ids.push(row.str_field("request_id").unwrap().to_owned());
+        }
+        let Ok(cursor) = page.str_field("next_cursor") else { break; };
+        page = personal::dispatch(&mut sim.rt, &activity(Some(cursor))).unwrap();
+    }
+    assert_eq!(ids, ["b", "y", "a", "x", "z"]);
+    assert_eq!(page.bool_field("complete"), Ok(true));
+    assert!(personal::dispatch(&mut sim.rt, &activity(None)
+        .set("principal", Json::str("scoped-task"))).is_err());
+    assert_eq!(sim.rt.core().seq(), seq);
+}
