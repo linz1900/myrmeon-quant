@@ -7484,6 +7484,8 @@ mod tests {
         fixture_in(Mode::Paper, "sim")
     }
 
+    include!("order_lifecycle_probe.rs");
+
     fn fixture_in(mode: Mode, venue: &str) -> Fixture {
         fixture_for(mode, venue, Product::Spot)
     }
