@@ -345,19 +345,23 @@ export type AccountStatus = {
 
 export type AccountObservation = {
   identity: string | null;
+  last_matched_at_ns: string | number | null;
   identity_comparison: string | null;
   credential_revision: number | null;
   last_attempt_at_ns: string | number | null;
   last_error: string | null;
-  balances: { observed_at_ns: string | number | null; status: string | null; assets: { asset: string; free: string; locked: string }[]; count: number };
+  balances: { observed_at_ns: string | number | null; status: string | null; current: boolean;
+    account_type: string | null;
+    assets: { asset: string; free?: string; locked?: string; wallet?: string; available?: string;
+      cross_wallet?: string; cross_pnl?: string }[]; count: number };
   summary: {
     asset: string;
     cash: string;
-    locked: string;
-    available: string;
+    locked: string | null;
+    available: string | null;
     portfolio: string | null;
     positions_value: string | null;
-    portfolio_note: string;
+    portfolio_note?: string;
     locked_orders: number | null;
   } | null;
   open_orders: {
@@ -365,10 +369,12 @@ export type AccountObservation = {
     rows: { id: string | null; side: string | null; price: string | null; original_size: string | null; size_matched: string | null; outcome: string | null }[];
   } | null;
   collateral: {
+    current: boolean;
     asset: string; amount: string | null; raw: string | null; decimals: number;
     observed_at_ns: string | number | null; status: string | null; error: string | null;
   } | null;
   positions: {
+    complete: boolean;
     count: number; open: number; observed_at_ns: string | number | null; status: string | null; error: string | null;
     rows: {
       title: string | null; event_slug: string | null; outcome: string | null; size: string | null;

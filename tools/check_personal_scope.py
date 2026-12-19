@@ -12,7 +12,7 @@ BUILD = """
 const esbuild = require('node:module').createRequire(require.resolve('vite'))('esbuild');
 const bundle = esbuild.buildSync({
   stdin: { contents: require('fs').readFileSync(0,'utf8'), loader:'tsx', resolveDir:process.cwd() },
-  write:false, bundle:true, jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}
+  loader:{'.png':'empty','.svg':'empty'}, write:false, bundle:true, jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}
 });
 process.stdout.write(bundle.outputFiles[0].contents);
 """
@@ -20,6 +20,7 @@ ENTRY = """
 import {createRoot} from 'react-dom/client';
 import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
 import {AccountActivity} from './src/pages/lane/OrderActivity';
+import {SettingsPage} from './src/pages/Settings';
 import {ManualLive} from './src/pages/lane/ManualLive';
 import {selectPersonalAccount} from './src/personalAccounts';
 
@@ -40,6 +41,10 @@ window.rebind=patch=>{
   client.setQueryData(["personal-accounts"],{accounts:structuredClone(accounts)});
 };
 window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
+  if(name==="settings_snapshot")return {proxy:{value:"direct",source:"desktop"}};
+  if(name==="settings_preferences")return {preferences:{theme:"dark"}};
+  if(name==="accounts_status")return {accounts:[{account_id:"ETH",venue:"binance",product:"PERP",revision:1}]};
+  if(name==="accounts_observations")return {accounts:{ETH:window.reading}};
   if(name==="personal_activity") return {
     account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
     complete:true,unverified:[],requests:[
@@ -65,6 +70,18 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
 }};
 selectPersonalAccount("ETH");
 const root=createRoot(document.querySelector("#root"));
+window.reading={identity_comparison:"MATCH",credential_revision:1,last_matched_at_ns:"1790000000000000001",
+  summary:{asset:"USDT",cash:"123.456",available:"0",locked:null,portfolio:null},
+  balances:{current:true,assets:[{asset:"USDT",wallet:"123.456",available:"0"}]}};
+window.settings=()=>{
+  selectPersonalAccount("ETH");
+  root.render(<QueryClientProvider client={client}>
+    <SettingsPage language="en" onTheme={()=>{}}/></QueryClientProvider>);
+};
+window.changeObservation=(patch)=>{
+  window.reading={...window.reading,...patch};
+  client.setQueryData(["accounts","observations"],{accounts:{ETH:window.reading}});
+};
 window.activity=()=>root.render(<QueryClientProvider client={client}>
   <AccountActivity language="en" account="ETH" scope={["fixture"]}/></QueryClientProvider>);
 root.render(
@@ -184,6 +201,24 @@ def check(page):
     expect(page.locator(".order-detail")).to_contain_text("Do not resubmit")
     expect(button("Review cancellation")).to_have_count(0)
     print("PASS partial fill, unconfirmed cancellation, remaining hold and pending settlement")
+    page.evaluate("settings()")
+    button("Accounts").click()
+    detail = page.locator(".account-detail")
+    expect(detail).to_contain_text("Wallet balance")
+    expect(detail).to_contain_text("123.456")
+    expect(detail.locator("tbody tr").first.locator("td").last).to_have_text("0")
+    expect(detail).not_to_contain_text("null USDT")
+    page.evaluate("changeObservation({identity_comparison:'MISMATCH'})")
+    expect(detail).to_contain_text("Asset readings hidden")
+    expect(detail).not_to_contain_text("123.456")
+    page.evaluate("changeObservation({identity_comparison:'MATCH',credential_revision:2})")
+    expect(detail).to_contain_text("Asset readings hidden")
+    page.evaluate("""changeObservation({credential_revision:1,collateral:{current:true},
+      summary:{asset:'pUSD',portfolio:null,cash:'10'},positions:{complete:false,open:1,
+      observed_at_ns:'1790000000000000001',rows:[{title:'Partial evidence',current_value:'9'}]}})""")
+    expect(detail).to_contain_text("Portfolio total unavailable")
+    expect(detail).to_contain_text("Partial evidence")
+    print("PASS wallet vs available balance, hidden identity mismatch, partial position warning")
     assert not page.evaluate("window.unexpected") and not errors, errors
     print("PASS fixed-quantity cap, account switch, credential rotation, late reviews and new IDs")
 

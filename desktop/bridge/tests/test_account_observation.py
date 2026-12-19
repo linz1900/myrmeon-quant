@@ -1,0 +1,96 @@
+"""Synthetic native observation shapes. No catalogue, network or service access."""
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import workbench_bridge as bridge
+
+
+AT = 1_782_000_000_000_000_123
+
+
+def observed(data, **meta):
+    return dict(status="OBSERVED", observed_at_ns=AT, attempted_at_ns=AT,
+                value=dict(status="OBSERVED", data=data, **meta))
+
+
+def fixture(**segments):
+    return dict(identity_comparison="MATCH", credential_revision=3, last_attempt_at_ns=AT,
+                last_matched_at_ns=AT, segments=segments)
+
+
+def prediction():
+    return fixture(
+        polygon_collateral=observed(dict(collateral_base_units="12000000", decimals=6)),
+        positions=observed([dict(current_value="3.50")], coverage="COMPLETE_OPEN_POSITIONS"),
+        open_orders=observed([dict(side="BUY", price="0.5", original_size="5", size_matched="1")],
+                             coverage="COMPLETE_OPEN_ORDERS"))
+
+
+class ObservationTests(unittest.TestCase):
+    def test_missing_page_keeps_evidence_without_adding_it_to_cash(self):
+        record = prediction()
+        valid = bridge._project_observation(record)
+        self.assertEqual(valid["summary"]["portfolio"], "15.50")
+        self.assertEqual(valid["summary"]["available"], "10.0")
+        position = record["segments"]["positions"]
+        position.update(status="STALE", observed_at_ns=AT-1, error="MISSING_PAGE",
+                        partial_at_ns=AT, partial_value=dict(status="PARTIAL", data=[dict(current_value="9")]))
+        result = bridge._project_observation(record)
+        self.assertEqual(result["positions"]["rows"][0]["current_value"], "9")
+        self.assertEqual(result["positions"]["observed_at_ns"], AT)
+        self.assertFalse(result["positions"]["complete"])
+        self.assertIsNone(result["summary"]["portfolio"])
+        self.assertIsNone(result["summary"]["positions_value"])
+        record["segments"]["positions"] = observed([], coverage="COMPLETE_OPEN_POSITIONS")
+        recovered = bridge._project_observation(record)
+        self.assertTrue(recovered["positions"]["complete"])
+        self.assertEqual(recovered["summary"]["positions_value"], "0")
+        self.assertEqual(recovered["summary"]["portfolio"], "12.0")
+
+    def test_old_missing_or_invalid_positions_are_not_zero(self):
+        for part in (None, observed([]), dict(observed([],coverage="COMPLETE_OPEN_POSITIONS"),observed_at_ns=AT-1),
+                     observed([{}], coverage="COMPLETE_OPEN_POSITIONS")):
+            record = prediction()
+            record["segments"]["positions"] = part or {}
+            record["segments"].pop("open_orders")
+            result = bridge._project_observation(record)["summary"]
+            self.assertIsNone(result["portfolio"])
+            self.assertIsNone(result["available"])
+            self.assertIsNone(result["locked"])
+
+    def test_usdm_uses_wallet_and_available_without_deriving_locked(self):
+        for wallet, available in (("88.123456789", "96"), ("0", "0"), ("100", "45")):
+            row = dict(asset="USDT", balance=wallet, availableBalance=available,
+                       crossWalletBalance="22", crossUnPnl="-1.20")
+            record = fixture(account_type=observed("USD_M"), balances=observed([row]))
+            result = bridge._project_observation(record)
+            self.assertEqual(result["summary"]["cash"], wallet)
+            self.assertEqual(result["summary"]["available"], available)
+            self.assertIsNone(result["summary"]["locked"])
+            self.assertEqual(result["balances"]["assets"][0]["cross_pnl"], "-1.20")
+            del row["availableBalance"]
+            self.assertIsNone(bridge._project_observation(record)["summary"])
+
+    def test_observed_quote_zero_differs_from_missing_and_stale(self):
+        record = fixture(account_type=observed("SPOT"), balances=observed([dict(asset="USDT",free="0",locked="0")]))
+        self.assertEqual(bridge._project_observation(record)["summary"]["cash"], "0")
+        record["segments"]["balances"]["status"]="STALE"
+        self.assertIsNone(bridge._project_observation(record)["summary"])
+        record["segments"]["balances"]=observed([dict(asset="ETH", free="0.00000000012", locked="0")])
+        result = bridge._project_observation(record)
+        self.assertIsNone(result["summary"])
+        self.assertEqual(result["balances"]["assets"][0]["free"], "0.00000000012")
+
+    def test_mismatch_hides_foreign_readings_and_preserves_match_time(self):
+        for comparison in ("MISMATCH", "UNOBSERVED"):
+            record = dict(prediction(), identity_comparison=comparison, last_matched_at_ns=AT-1)
+            view = bridge._project_observation(record)
+            self.assertIsNone(view["summary"])
+            self.assertIsNone(view["positions"])
+            self.assertIsNone(view["collateral"])
+            self.assertEqual(view["last_matched_at_ns"], AT-1)
+            with patch.object(bridge, "_control", return_value=dict(account_id="a", identity_comparison=comparison)):
+                self.assertFalse(bridge.accounts_refresh(dict(account="a"))["ok"])

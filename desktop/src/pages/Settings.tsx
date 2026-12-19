@@ -103,6 +103,11 @@ function bytes(value: number | null | undefined): string {
   return "0 B";
 }
 
+function observationMatches(account: AccountStatus, observation?: AccountObservation) {
+  return observation?.identity_comparison === "MATCH" && account.revision != null
+    && observation.credential_revision === account.revision;
+}
+
 export function SettingsPage({ language, onTheme }: { language: Language; onTheme: (theme: string) => void }) {
   const [section, setSection] = useState<Section>("general");
   const [proxyDraft, setProxyDraft] = useState("");
@@ -397,9 +402,12 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                         <tbody>
                           {(accountStatus.data.accounts ?? []).map((account: AccountStatus) => {
                             const observation = accountObs.data?.accounts[account.account_id];
-                            const state = observation?.last_error ? ["bad", t(language, "readFailed")]
-                              : observation?.balances.status === "OBSERVED" ? ["ok", t(language, "connected")]
-                              : ["muted", t(language, "neverRead")];
+                            const state = !observation ? ["muted", t(language, "neverRead")]
+                              : !observationMatches(account, observation) ? ["bad", language==="zh"?"身份待核对":"Verify identity"]
+                              : observation.last_error ? ["bad", t(language, "readFailed")]
+                              : observation.balances.current || observation.collateral?.current
+                                ? ["ok", t(language, "connected")]
+                                : ["muted", language==="zh"?"读数不完整":"Incomplete reading"];
                             return (
                               <tr key={account.account_id} className={selectedAccount === account.account_id ? "selected" : ""}
                                   onClick={() => chooseAccount(account.account_id)}>
@@ -418,7 +426,12 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                   {(() => {
                     const account = (accountStatus.data?.accounts ?? []).find((row) => row.account_id === selectedAccount);
                     if (!account) return null;
-                    const observation = accountObs.data?.accounts[account.account_id] as AccountObservation | undefined;
+                    const latest = accountObs.data?.accounts[account.account_id];
+                    const observation = observationMatches(account, latest) ? latest : undefined;
+                    const verifiedAt = latest?.credential_revision === account.revision
+                      ? latest?.last_matched_at_ns ?? account.last_verified_at_ns : account.last_verified_at_ns;
+                    const futures = account.product === "PERP";
+                    const incomplete = !observation?.positions?.complete;
                     const live = personalByAccount.get(account.account_id);
                     return (
                       <section className="account-detail">
@@ -485,6 +498,10 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             {recoveryNotice && <p role={resume.isError ? "alert" : "status"} className={resume.isError ? "error" : "ok-text"}>{recoveryNotice}</p>}
                           </div>
                         </div>
+                        {latest && !observation && <p role="alert" className="warn-block">
+                          {language==="zh"?"账户身份或凭证版本未核实，已隐藏资产读数。":"Account identity or credential revision unverified. Asset readings hidden."}
+                          {latest.last_error ? " · "+latest.last_error : ""}
+                        </p>}
                         {observation?.last_error ? (
                           <p className="warn-block">{t(language, "retainedWarning")} · {observation.last_error}</p>
                         ) : null}
@@ -497,19 +514,23 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                               </div>
                             ) : null}
                             <div className="metric">
-                              <span>{t(language, "cashMetric")}</span>
+                              <span>{futures ? (language==="zh"?"钱包余额":"Wallet balance") : t(language, "cashMetric")}</span>
                               <strong>{observation.summary.cash} <em>{observation.summary.asset}</em></strong>
                             </div>
                           </div>
                         ) : (
-                          <p className="muted small">{observation ? t(language, "neverReadHint") : t(language, "neverReadHint")}</p>
+                          <p className="muted small">{latest ? (language==="zh"?"当前余额汇总不可用":"Current balance summary unavailable") : t(language, "neverReadHint")}</p>
                         )}
                         {observation?.collateral ? (
                           <>
                             <div className="section-head">
-                              <h4>{t(language, "currentPositions")}</h4>
-                              <span className="muted small">{`${observation.positions?.open ?? 0} ${t(language, "markets")}`}</span>
+                              <h4>{incomplete ? (language==="zh"?"已读取的持仓记录":"Available position records") : t(language, "currentPositions")}</h4>
+                              <span className="muted small">{`${observation.positions?.open ?? "—"} ${t(language, "markets")}`}</span>
                             </div>
+                            {incomplete && <p className="warn-block" role="status">
+                              {language==="zh"?"持仓缺页或读数已过期，无法计算总资产。":"Positions incomplete or stale. Portfolio total unavailable."}
+                              {observation.positions?.observed_at_ns ? " · "+utcText(observation.positions.observed_at_ns) : ""}
+                            </p>}
                             {observation.positions && observation.positions.rows.length ? (
                               <div className="table-wrap">
                                 <table>
@@ -541,19 +562,23 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                                   </tbody>
                                 </table>
                               </div>
-                            ) : <p className="muted small">{t(language, "noPositions")}</p>}
+                            ) : incomplete ? null : <p className="muted small">{t(language, "noPositions")}</p>}
                           </>
                         ) : observation && observation.balances.assets.length ? (
                           <>
                             <div className="section-head">
-                              <h4>{t(language, "currentHoldings")}</h4>
+                              <h4>{observation.balances.current ? t(language, "currentHoldings") :
+                                (language==="zh"?"历史余额":"Previous balances")}</h4>
+                              {observation.balances.observed_at_ns && <small>{utcText(observation.balances.observed_at_ns)}</small>}
                             </div>
                             <div className="table-wrap">
                               <table>
-                                <thead><tr><th scope="col">资产</th><th scope="col">{t(language, "free")}</th><th scope="col">{t(language, "locked")}</th></tr></thead>
+                                <thead><tr><th scope="col">{language==="zh"?"资产":"Asset"}</th>
+                                  <th scope="col">{futures ? (language==="zh"?"钱包余额":"Wallet balance") : t(language, "free")}</th>
+                                  <th scope="col">{futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "locked")}</th></tr></thead>
                                 <tbody>
                                   {observation.balances.assets.map((row) => (
-                                    <tr key={row.asset}><td>{row.asset}</td><td className="mono">{row.free}</td><td className="mono">{row.locked}</td></tr>
+                                    <tr key={row.asset}><td>{row.asset}</td><td className="mono">{(futures ? row.wallet : row.free) ?? "—"}</td><td className="mono">{(futures ? row.available : row.locked) ?? "—"}</td></tr>
                                   ))}
                                 </tbody>
                               </table>
@@ -564,11 +589,11 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                           <summary>{t(language, "accountDetails")}</summary>
                           {rows([
                             [t(language, "credentialState"), account.state === "CONFIGURED" ? t(language, "configuredShort") : String(account.state)],
-                            [t(language, "lastSuccess"), observation?.balances.observed_at_ns ? utcText(observation.balances.observed_at_ns) : t(language, "neverRead")],
-                            [t(language, "lockedByOrders"), observation?.summary ? `${observation.summary.locked} ${observation.summary.asset}` : "—"],
-                            [t(language, "availableToTrade"), observation?.summary ? `${observation.summary.available} ${observation.summary.asset}` : "—"],
+                            [language==="zh"?"上次核实身份":"Last identity match", verifiedAt ? utcText(verifiedAt) : t(language, "neverRead")],
+                            [t(language, "lockedByOrders"), observation?.summary?.locked != null ? `${observation.summary.locked} ${observation.summary.asset}` : "—"],
+                            [futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "availableToTrade"), observation?.summary?.available != null ? `${observation.summary.available} ${observation.summary.asset}` : "—"],
                           ])}
-                          <p className="muted small">{t(language, observation?.summary?.asset === "pUSD" ? "summaryNotePoly" : "summaryNoteSpot")}</p>
+                          <p className="muted small">{futures ? (language==="zh"?"钱包余额与可用余额均来自交易所，两者差额可能包含仓位保证金及未实现盈亏。":"Wallet and available balances come from the venue. Their difference may include margin and unrealized P&L.") : t(language, account.venue === "polymarket" ? "summaryNotePoly" : "summaryNoteSpot")}</p>
                         </details>
                       </section>
                     );

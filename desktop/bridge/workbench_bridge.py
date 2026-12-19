@@ -1936,73 +1936,99 @@ def _units(raw, decimals):
 def _decimal(value):
     from decimal import Decimal, InvalidOperation
     try:
-        return Decimal(str(value))
+        number = Decimal(str(value))
+        return number if number.is_finite() else None
     except (InvalidOperation, TypeError, ValueError):
         return None
 
 
 def _summary(collateral, positions, open_orders, balances):
-    """Portfolio, cash, locked and available in the account quote asset."""
+    """Compute only figures supported by complete, contemporaneous observations."""
     from decimal import Decimal
-    if collateral is not None and collateral.get("amount") is not None:
-        cash = _decimal(collateral["amount"]) or Decimal("0")
-        locked = Decimal("0")
-        orders = 0
-        for row in (open_orders or {}).get("rows", []):
-            if str(row.get("side", "")).upper() != "BUY":
-                continue
-            price = _decimal(row.get("price"))
-            original = _decimal(row.get("original_size"))
-            matched = _decimal(row.get("size_matched"))
-            if price is None or original is None:
-                continue
-            remaining = original - (matched or Decimal("0"))
-            if remaining <= 0:
-                continue
-            locked += price * remaining
-            orders += 1
-        positions_value = sum((_decimal(row.get("current_value")) or Decimal("0"))
-                              for row in (positions or {}).get("rows", []))
+    if collateral is not None:
+        cash = _decimal(collateral.get("amount"))
+        if cash is None or not collateral["current"]:
+            return None
+        positions_value = None
+        if positions and positions["complete"]:
+            values = [_decimal(row.get("current_value")) for row in positions["rows"]]
+            if None not in values:
+                positions_value = sum(values, Decimal("0"))
+        locked = None
+        orders = None
+        if open_orders and open_orders["complete"]:
+            locked, orders = Decimal("0"), 0
+            for row in open_orders["rows"]:
+                side = str(row.get("side", "")).upper()
+                if side == "SELL":
+                    continue
+                price, original, matched = (_decimal(row.get(k)) for k in ("price", "original_size", "size_matched"))
+                if (side != "BUY" or None in (price, original, matched)
+                        or price < 0 or not 0 <= matched <= original):
+                    locked, orders = None, None
+                    break
+                if original > matched:
+                    locked += price * (original - matched)
+                    orders += 1
         return {
-            "asset": "pUSD",
-            "cash": format(cash, "f"),
-            "locked": format(locked, "f"),
-            "available": format(max(cash - locked, Decimal("0")), "f"),
-            "portfolio": format(cash + positions_value, "f"),
-            "positions_value": format(positions_value, "f"),
+            "asset": "pUSD", "cash": format(cash, "f"),
+            "locked": format(locked, "f") if locked is not None else None,
+            "available": format(max(cash - locked, Decimal("0")), "f") if locked is not None else None,
+            "portfolio": format(cash + positions_value, "f") if positions_value is not None else None,
+            "positions_value": format(positions_value, "f") if positions_value is not None else None,
             "locked_orders": orders,
         }
-    if balances is not None:
-        quote_free = Decimal("0")
-        quote_locked = Decimal("0")
-        for row in balances.get("assets", []):
-            if row.get("asset") != "USDT":
-                continue
-            quote_free += _decimal(row.get("free")) or Decimal("0")
-            quote_locked += _decimal(row.get("locked")) or Decimal("0")
-        return {
-            "asset": "USDT",
-            "cash": format(quote_free + quote_locked, "f"),
-            "locked": format(quote_locked, "f"),
-            "available": format(quote_free, "f"),
-            "portfolio": None,
-            "positions_value": None,
-            "locked_orders": None,
-        }
+    if balances and balances["current"]:
+        quote = [row for row in balances["assets"] if row["asset"] == "USDT"]
+        if len(quote) != 1:
+            return None
+        row = quote[0]
+        if balances["account_type"] == "USD_M":
+            cash, available, locked = row["wallet"], row["available"], None
+        else:
+            available, locked = row["free"], row["locked"]
+            cash = format(_decimal(available) + _decimal(locked), "f")
+        return dict(asset="USDT", cash=cash, available=available, locked=locked,
+                    portfolio=None, positions_value=None, locked_orders=None)
     return None
 
 
 def _project_observation(record):
     if not isinstance(record, dict):
         return None
-    segments = record.get("segments") or {}
+    verified = record.get("identity_comparison") == "MATCH"
+    # Older stores may include the other wallet's rows after an identity mismatch.
+    segments = (record.get("segments") or {}) if verified else {}
+    attempted = record.get("last_attempt_at_ns")
+
+    def current(name):
+        part = segments.get(name) or {}
+        return (part.get("status") == "OBSERVED" and attempted is not None
+                and part.get("observed_at_ns") == attempted)
+
     raw_balances = (segments.get("balances") or {}).get("value") or {}
+    account_type = ((segments.get("account_type") or {}).get("value") or {}).get("data")
     assets = []
-    if isinstance(raw_balances, dict) and isinstance(raw_balances.get("data"), list):
+    rows_valid = isinstance(raw_balances, dict) and isinstance(raw_balances.get("data"), list)
+    if rows_valid:
         for row in raw_balances["data"]:
-            free, locked = str(row.get("free", "0")), str(row.get("locked", "0"))
-            if free.strip("0.") or locked.strip("0."):
-                assets.append({"asset": row.get("asset"), "free": free, "locked": locked})
+            if not isinstance(row, dict) or not row.get("asset"):
+                rows_valid = False
+                continue
+            fields = ({"wallet": "balance", "available": "availableBalance",
+                       "cross_wallet": "crossWalletBalance", "cross_pnl": "crossUnPnl"}
+                      if account_type == "USD_M" else {"free": "free", "locked": "locked"})
+            if any(_decimal(row.get(key)) is None for key in fields.values()):
+                rows_valid = False
+                continue
+            amounts = {key: str(row[field]) for key, field in fields.items()}
+            if row["asset"] == "USDT" or any(_decimal(value) for value in amounts.values()):
+                assets.append(dict(asset=row["asset"], **amounts))
+    balances = {"observed_at_ns": (segments.get("balances") or {}).get("observed_at_ns"),
+                "status": (segments.get("balances") or {}).get("status"),
+                "account_type": account_type, "assets": assets,
+                "current": rows_valid and current("balances") and current("account_type"),
+                "count": len(raw_balances.get("data") or []) if isinstance(raw_balances, dict) else 0}
 
     collateral = None
     raw_collateral = (segments.get("polygon_collateral") or {}).get("value")
@@ -2010,7 +2036,7 @@ def _project_observation(record):
         data = raw_collateral["data"]
         decimals = data.get("decimals", 6)
         collateral = {
-            "asset": "pUSD",
+            "asset": "pUSD", "current": current("polygon_collateral"),
             "amount": _units(data.get("collateral_base_units"), decimals),
             "raw": data.get("collateral_base_units"),
             "decimals": decimals,
@@ -2020,7 +2046,9 @@ def _project_observation(record):
         }
 
     positions = None
-    raw_positions = (segments.get("positions") or {}).get("value")
+    position_part = segments.get("positions") or {}
+    partial = position_part.get("partial_value")
+    raw_positions = partial or position_part.get("value")
     if isinstance(raw_positions, dict) and isinstance(raw_positions.get("data"), list):
         rows = []
         for row in raw_positions["data"]:
@@ -2041,8 +2069,10 @@ def _project_observation(record):
                 "archived": row.get("archived"),
             })
         positions = {"count": len(rows), "open": sum(1 for row in rows if not row.get("archived")),
-                     "rows": rows, "observed_at_ns": segments["positions"].get("observed_at_ns"),
-                     "status": segments["positions"].get("status"), "error": segments["positions"].get("error")}
+                     "rows": rows, "observed_at_ns": position_part.get("partial_at_ns" if partial else "observed_at_ns"),
+                     "complete": current("positions") and not partial
+                                 and raw_positions.get("coverage") == "COMPLETE_OPEN_POSITIONS",
+                     "status": "PARTIAL" if partial else position_part.get("status"), "error": position_part.get("error")}
 
     open_orders = None
     raw_orders = (segments.get("open_orders") or {}).get("value")
@@ -2061,23 +2091,21 @@ def _project_observation(record):
                 "order_type": row.get("order_type"),
             })
         open_orders = {"count": len(rows), "rows": rows,
+                       "complete": current("open_orders") and raw_orders.get("coverage") == "COMPLETE_OPEN_ORDERS",
                        "status": segments["open_orders"].get("status"),
                        "error": segments["open_orders"].get("error"),
                        "observed_at_ns": segments["open_orders"].get("observed_at_ns")}
 
     return {
-        "summary": _summary(collateral, positions, open_orders,
-                            {"assets": assets} if assets else None),
+        "summary": _summary(collateral, positions, open_orders, balances),
+        "last_matched_at_ns": record.get("last_matched_at_ns") or (attempted if verified else None),
         "open_orders": open_orders,
         "identity": (record.get("identity") or {}).get("data"),
         "identity_comparison": record.get("identity_comparison"),
         "credential_revision": record.get("credential_revision"),
         "last_attempt_at_ns": record.get("last_attempt_at_ns"),
         "last_error": record.get("last_error"),
-        "balances": {"observed_at_ns": (segments.get("balances") or {}).get("observed_at_ns"),
-                     "status": (segments.get("balances") or {}).get("status"),
-                     "assets": assets,
-                     "count": len(raw_balances.get("data") or []) if isinstance(raw_balances, dict) else 0},
+        "balances": balances,
         "collateral": collateral,
         "positions": positions,
         "segments": {name: {"status": part.get("status"), "observed_at_ns": part.get("observed_at_ns"),
@@ -2101,6 +2129,8 @@ def accounts_refresh(params):
     except BridgeFault as fault:
         # The native side already stored the failure beside the last success.
         return {"ok": False, "account": account, "error": fault.code, "detail": fault.detail}
+    if receipt.get("account_id") != account or receipt.get("identity_comparison") != "MATCH":
+        return {"ok": False, "account": account, "error": "ACCOUNT_IDENTITY_UNVERIFIED"}
     return {"ok": True, "account": account, "receipt": safe(receipt)}
 
 

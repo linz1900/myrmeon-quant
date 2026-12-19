@@ -66,8 +66,23 @@ pub fn record(
     let doc = read_document(path)?;
     let mut rows = accounts(&doc);
     let previous = rows.get(account).cloned().unwrap_or_else(Json::object);
-    let mut parts: BTreeMap<String, Json> = segments(&previous);
+    // Carry evidence across refreshes only within the same credential revision.
+    // Older records may contain unverified rows from before identity gating.
+    let same_revision = previous.int_field("credential_revision") == Ok(revision);
+    let verified_at = same_revision.then(|| {
+        previous.get("last_matched_at_ns").or_else(|| {
+            (previous.str_field("identity_comparison") == Ok("MATCH"))
+                .then(|| previous.get("last_attempt_at_ns")).flatten()
+        })
+    }).flatten().cloned();
+    let mut parts = if verified_at.is_some() { segments(&previous) } else { BTreeMap::new() };
     let attempted = now_ns();
+    let failure = failure.or(match comparison {
+        "MATCH" => None,
+        "MISMATCH" => Some("ACCOUNT_IDENTITY_MISMATCH"),
+        _ => Some("ACCOUNT_IDENTITY_UNOBSERVED"),
+    });
+    let readings = readings.filter(|_| failure.is_none());
     let mut segment_errors: Vec<String> = Vec::new();
     if let Some(readings) = readings {
         let sections = readings.as_object().cloned().unwrap_or_default();
@@ -85,7 +100,7 @@ pub fn record(
             } else {
                 let reason = value.get("reason").and_then(Json::as_str).unwrap_or("UNAVAILABLE");
                 // SPOT reports "positions" as an explanation, not a failure.
-                if name != "positions" {
+                if name != "positions" || reason != "SPOT_ASSET_HOLDINGS_REPORTED_AS_BALANCES" {
                     segment_errors.push(format!("{name}: {reason}"));
                 }
                 let previous = parts.get(&name).cloned().unwrap_or_else(Json::object);
@@ -98,6 +113,12 @@ pub fn record(
                 }
                 if let Some(at) = previous.get("observed_at_ns") {
                     next = next.set("observed_at_ns", at.clone());
+                }
+                // A partial page remains useful evidence, but cannot replace
+                // the last complete snapshot or inherit its timestamp.
+                if name == "positions" && venue_status == Some("PARTIAL") {
+                    next = next.set("partial_value", value.clone())
+                        .set("partial_at_ns", Json::int(attempted));
                 }
                 parts.insert(name, next);
             }
@@ -124,6 +145,9 @@ pub fn record(
                     next = next.set("observed_at_ns", at.clone());
                 }
             }
+            if let (Some(value), Some(at)) = (part.get("partial_value"), part.get("partial_at_ns")) {
+                next = next.set("partial_value", value.clone()).set("partial_at_ns", at.clone());
+            }
             updated.insert(name, next);
         }
         parts = updated;
@@ -134,6 +158,11 @@ pub fn record(
         .set("identity_comparison", Json::str(comparison))
         .set("last_attempt_at_ns", Json::int(attempted))
         .set("segments", Json::Object(parts));
+    if readings.is_some() {
+        record = record.set("last_matched_at_ns", Json::int(attempted));
+    } else if let Some(at) = verified_at {
+        record = record.set("last_matched_at_ns", at);
+    }
     if let Some(reason) = failure {
         record = record.set("last_error", Json::str(reason));
     } else if let Some(first) = segment_errors.first() {
@@ -216,6 +245,46 @@ mod tests {
         let parts = segments(&account);
         assert_eq!(parts.get("balance").unwrap().get("value").unwrap().as_str(), Some("2"));
         assert!(parts.get("positions").is_some(), "untouched segment keeps its previous observation");
+    }
+
+    #[test]
+    fn partial_positions_do_not_replace_the_last_complete_read_or_hide_real_zero() {
+        let dir = temp();
+        let complete = Json::object().set("positions", Json::object().set("status", Json::str("OBSERVED"))
+            .set("coverage", Json::str("COMPLETE_OPEN_POSITIONS")).set("data", Json::array(vec![])));
+        let partial = Json::object().set("positions", Json::object().set("status", Json::str("PARTIAL"))
+            .set("reason", Json::str("MISSING_PAGE")).set("data", Json::array(vec![Json::object()])));
+        let first = record(&dir, "a", &identity(), 1, "MATCH", Some(&complete), None).unwrap();
+        let next = record(&dir, "a", &identity(), 1, "MATCH", Some(&partial), None).unwrap();
+        let row = &accounts(&next)["a"];
+        let parts = segments(row);
+        let position = &parts["positions"];
+        assert_eq!(position.str_field("status"), Ok("STALE"));
+        assert_eq!(position.get("value"), complete.get("positions"));
+        assert_eq!(position.get("partial_value"), partial.get("positions"));
+        assert_eq!(position.get("partial_at_ns"), row.get("last_attempt_at_ns"));
+        assert_eq!(position.get("observed_at_ns"), accounts(&first)["a"].get("last_attempt_at_ns"));
+        let fresh = record(&dir, "a", &identity(), 1, "MATCH", Some(&complete), None).unwrap();
+        let parts = segments(&accounts(&fresh)["a"]);
+        assert_eq!(parts["positions"].str_field("status"), Ok("OBSERVED"));
+        assert!(parts["positions"].get("partial_value").is_none());
+    }
+
+    #[test]
+    fn mismatched_refresh_cannot_replace_or_relabel_a_verified_balance() {
+        let dir = temp();
+        let valid = Json::object().set("balance", Json::str("12"));
+        let wrong = Json::object().set("balance", Json::str("999"));
+        let first = record(&dir, "a", &identity(), 1, "MATCH", Some(&valid), None).unwrap();
+        let failed = record(&dir, "a", &identity(), 1, "MISMATCH", Some(&wrong), None).unwrap();
+        let row = &accounts(&failed)["a"];
+        assert_eq!(row.str_field("last_error"), Ok("ACCOUNT_IDENTITY_MISMATCH"));
+        assert_eq!(row.get("last_matched_at_ns"), accounts(&first)["a"].get("last_attempt_at_ns"));
+        assert_eq!(segments(row)["balance"].str_field("status"), Ok("STALE"));
+        assert_eq!(segments(row)["balance"].str_field("value"), Ok("12"));
+        let rotated = record(&dir, "a", &identity(), 2, "MISMATCH", Some(&wrong), None).unwrap();
+        assert!(segments(&accounts(&rotated)["a"]).is_empty());
+        assert!(accounts(&rotated)["a"].get("last_matched_at_ns").is_none());
     }
 
     #[test]
