@@ -67,6 +67,20 @@ impl EconomicCore {
     // Journal events must remain readable, including grants requiring review.
     fn validate_new_principal_limits(&self, command: &CapitalCommand) -> Result<()> {
         let grant = match &command.action {
+            CapitalAction::Split { source_allocation_id, allocations, .. } => {
+                let a = self.capital_allocation(source_allocation_id)?;
+                let total = allocations.iter().try_fold(Cash::ZERO, |sum, leg| sum.checked_add(leg.amount))?;
+                if total == a.principal && a.retained_profit.is_zero() {
+                    let (free, _) = self.capital_book_amounts(&a.strategy)?;
+                    if free == total {
+                        self.require_capital_book_clear(&a.strategy, true)?;
+                        if !self.verified_principal_cash(a)? {
+                            return Err(EconError::Conflict { what: "full split requires verified principal and settlement" });
+                        }
+                    }
+                }
+                return Ok(());
+            }
             CapitalAction::Authorize(grant) => grant,
             CapitalAction::Allocate { .. } | CapitalAction::AddPrincipal { .. } => {
                 self.capital_grant(command.grant_ref())?
@@ -1093,6 +1107,28 @@ impl EconomicCore {
             });
         }
         Ok(witnessed)
+    }
+
+    /// A zero balance alone is not evidence of a completed withdrawal.
+    /// Require an auditable principal path and no residual economic liability.
+    pub fn verified_split_cash_only(&self, owner: &StrategyId) -> Result<bool> {
+        let Some(a) = self.capital.allocation_for_strategy(owner) else { return Ok(false) };
+        if a.principal_sources.as_ref().is_none_or(|s| !s.split_out.is_positive()) {
+            return Ok(false);
+        }
+        self.require_capital_book_clear(owner, true)?;
+        self.verified_principal_cash(a)
+    }
+
+    fn verified_principal_cash(&self, a: &CapitalAllocation) -> Result<bool> {
+        let Some(s) = &a.principal_sources else { return Ok(false) };
+        if !a.retained_profit.is_zero()
+            || !a.reinvested_profit.is_zero()
+            || s.initial.checked_add(s.added)?.checked_add(s.split_in)?.checked_sub(s.split_out)? != a.principal {
+            return Ok(false);
+        }
+        let (free, deployed) = self.capital_book_amounts(&a.strategy)?;
+        Ok(deployed.is_zero() && free == a.principal && self.verified_capital_flat_net(a, free)?.is_zero())
     }
 
     pub fn capital_book_view(

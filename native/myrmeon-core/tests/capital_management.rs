@@ -1206,6 +1206,28 @@ fn scheduled_profit_cursor_survives_checkpoint_coalesces_missed_periods_and_expi
 }
 
 #[test]
+fn full_split_rejects_unpriced_cost_without_changing_book_or_receipt() {
+    let mut f = spot_core();
+    committed(&mut f, grant("500", true, None));
+    committed(&mut f, allocate("initial", "A", "80", "main-task"));
+    let split = command("all", "SPLIT").set("source_allocation_id", Json::str("A"))
+        .set("allocations", Json::array(vec![
+            spec(Json::object(), "B", "40"), spec(Json::object(), "C", "40"),
+        ]));
+    let cmd = CapitalCommand::from_json(&split).unwrap();
+    let owner = strategy("A");
+    f.core.ledger_mut().strategy_mut(&owner).unwrap().non_quote_fees.insert(asset("BNB"), cash("1"));
+    let before = f.core.to_state_json();
+    assert!(f.core.preflight_capital_command(&cmd, 100).is_err());
+    assert!(submit(&mut f, split.clone()).unwrap_err().to_string().contains("unvalued non-quote fee"));
+    assert_eq!(before, f.core.to_state_json());
+    f.core.ledger_mut().strategy_mut(&owner).unwrap().non_quote_fees.remove(&asset("BNB"));
+    let receipt = committed(&mut f, split.clone());
+    assert!(f.core.verified_split_cash_only(&owner).unwrap());
+    assert_eq!(submit(&mut f, split).unwrap(), CapitalSubmission::Durable(receipt));
+}
+
+#[test]
 fn split_moves_only_transferable_principal_and_keeps_confirmed_order_reserve() {
     let mut f = spot_core();
     let usdt = asset("USDT");

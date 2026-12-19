@@ -2443,32 +2443,43 @@ mod g06_inventory_tests;
 #[path = "v06_history_tests.rs"]
 mod v06_history_tests;
 
-#[test]
-fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
+fn cmd(name: &str) -> Json {
+    Json::object().set("command_id", Json::str(name))
+    .set("action", Json::str(name)).set("grant_id", Json::str("owner"))
+    .set("grant_generation", Json::int(1))
+}
+
+fn propose(rt: &mut Runtime, row: Json) {
     use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
-    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let now = jsonutil::now_ns() / 1_000_000;
+    let request = CapitalCommand::from_json(&row).unwrap();
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let result = rt.core_mut().propose_capital_command(&request, now as u64, &logical, &mono).unwrap();
+    assert!(matches!(result, CapitalSubmission::Pending(_)));
+    flush_core_events(rt);
+}
+
+fn sim_grant(sim: &mut Sim, additional: bool) -> Vec<DomainEvent> {
     let binding = Digest::of(b"test credential revision");
     sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, Some(binding), None));
     let now = jsonutil::now_ns() / 1_000_000;
-    let cmd = |name: &str| Json::object().set("command_id", Json::str(name))
-        .set("action", Json::str(name)).set("grant_id", Json::str("owner"))
-        .set("grant_generation", Json::int(1));
-    let propose = |rt: &mut Runtime, row: Json| {
-        let request = CapitalCommand::from_json(&row).unwrap();
-        let mono = rt.authority.now();
-        let logical = rt.visible_time(&mono, None);
-        let result = rt.core_mut().propose_capital_command(&request, now as u64, &logical, &mono).unwrap();
-        assert!(matches!(result, CapitalSubmission::Pending(_)));
-        flush_core_events(rt);
-    };
     propose(&mut sim.rt, cmd("AUTHORIZE")
         .set("principal", Json::str("private-operator")).set("credential_binding", Json::str(binding.hex()))
         .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
         .set("expires_at_ms", Json::int(now+60000)).set("principal_limit", Json::str("100"))
         .set("max_reinvest_bps", Json::int(0))
         .set("task_limits", Json::object().set("desktop", Json::object()
-            .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(false)))));
-    let mut log = sim.ack_events();
+            .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(additional)))));
+    sim.ack_events()
+}
+
+#[test]
+fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
+    use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let now = jsonutil::now_ns() / 1_000_000;
+    let mut log = sim_grant(&mut sim, false);
     let book = "desk-tickets";
     propose(&mut sim.rt, cmd("ALLOCATE").set("strategy_id", Json::str(book))
         .set("allocation_id", Json::str(book)).set("task_id", Json::str("desktop"))
@@ -2505,4 +2516,81 @@ fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
     restart.rt.core_mut().replay_events(&log).unwrap();
     assert!(restart.rt.core().capital().grant().unwrap().revoked);
     assert_eq!(restart.rt.core().capital_command_receipt(&revoke).unwrap(), receipt);
+}
+
+#[test]
+fn full_split_zero_source_does_not_stall_valuation_after_replay() {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let mut log = sim_grant(&mut sim, true);
+    let book = |id: &str, amount: &str| Json::object().set("allocation_id", Json::str(id))
+        .set("strategy_id", Json::str(id)).set("amount", Json::str(amount))
+        .set("allow_additional_principal", Json::Bool(true));
+    propose(&mut sim.rt, cmd("ALLOCATE").set("strategy_id", Json::str("A"))
+        .set("allocation_id", Json::str("A")).set("task_id", Json::str("desktop"))
+        .set("amount", Json::str("80")).set("allow_additional_principal", Json::Bool(true)));
+    log.extend(sim.ack_events());
+    let policies = Json::object().set("policies", Json::array(vec![Json::object()
+        .set("scope", Json::str("strategy:A")).set("daily_loss", Json::str("10"))]));
+    sim.rt.config.execution_risk = Some(policies.clone());
+    protection::init(&mut sim.rt, None).unwrap();
+    let a = StrategyId::new("A").unwrap();
+    assert!(!protection::loss::split_allowed(&sim.rt, &a));
+    log.extend(sim.ack_events());
+    protection::tick(&mut sim.rt);
+    assert!(protection::loss::split_allowed(&sim.rt, &a));
+    propose(&mut sim.rt, cmd("SPLIT").set("source_allocation_id", Json::str("A"))
+        .set("allocations", Json::array(vec![book("B", "40"), book("C", "40")])));
+    log.extend(sim.ack_events());
+    let check = |rt: &mut Runtime, equity: &str| {
+        let status = protection::loss::command(rt, "operator", None, &Json::object()
+            .set("action", Json::str("RISK_STATUS")).set("scope", Json::str("strategy:A"))).unwrap();
+        let policy = status.get("policy").unwrap();
+        assert_eq!(policy.bool_field("valuation_fresh"), Ok(true));
+        assert_eq!(policy.bool_field("loss_latched"), Ok(false));
+        assert_eq!(policy.get("valuation").unwrap().str_field("equity"), Ok(equity));
+        assert!(rt.core().risk_record("valuation-complete").unwrap().uint_field::<u64>("sequence").unwrap()
+            >= rt.core().pnl_cut());
+    };
+    check(&mut sim.rt, "0");
+    let definition = Json::object().set("instrument", Json::str("BTCUSDT"));
+    propose(&mut sim.rt, cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
+        .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B"))
+        .set("contract_id", Json::str("after-split")).set("generation", Json::int(1))
+        .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
+        .set("program_digest", Json::str(Digest::of(b"program").hex()))
+        .set("config_digest", Json::str(Digest::of_json(&definition).hex()))
+        .set("definition", definition).set("kind", Json::str("CONTINUOUS"))
+        .set("execution_id", Json::Null)
+        .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000))));
+    log.extend(sim.ack_events());
+    let mut buy = binance_limit(&sim.rt, 0, Side::Buy, "0.1", false);
+    buy.strategy_instance = StrategyId::new("B").unwrap();
+    buy.decision_key.strategy_id = buy.strategy_instance.clone();
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim.rt.core_mut().admit_at_trigger_deadline(&buy, &logical, &mono,
+        Some(Price::parse("100").unwrap()), deadline).unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+    let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+    apply_sale_report(&mut sim.rt, VenueReport {
+        kind: VenueReportKind::Filled, qty: Qty::parse("0.1").unwrap(),
+        native_trade_id: Some("482".into()),
+        gross_quote: receipt.order_refs[0].mode.requires_native_consideration(Product::Spot)
+            .then(|| Cash::parse("10").unwrap()), ..report
+    });
+    flush_core_events(&mut sim.rt);
+    log.extend(sim.ack_events());
+    check(&mut sim.rt, "0");
+    let mut restart = Sim::product_fixture(Product::Spot, false, None, false);
+    restart.rt.core_mut().replay_events(&log).unwrap();
+    assert_eq!(restart.rt.core().ledger().strategy(&buy.strategy_instance).unwrap().assets
+        .balance(&AssetId::new("USDT").unwrap()).free, Cash::parse("30").unwrap());
+    restart.rt.config.execution_risk = Some(policies);
+    protection::init(&mut restart.rt, None).unwrap();
+    check(&mut restart.rt, "0");
+    propose(&mut sim.rt, cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A"))
+        .set("amount", Json::str("20")));
+    sim.ack();
+    check(&mut sim.rt, "20");
 }

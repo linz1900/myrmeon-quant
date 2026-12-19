@@ -89,6 +89,8 @@ struct State {
     seed: Option<Policy>,
     explicitly_set: bool,
     basis: Option<Basis>,
+    // Last active unit basis remains intact across a verified full split.
+    dormant: bool,
     latched: Option<String>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +173,9 @@ impl State {
             .policy
             .json()
             .set("explicit", Json::Bool(self.explicitly_set));
+        if self.dormant {
+            r = r.set("dormant", Json::Bool(true));
+        }
         if let Some(seed) = &self.seed {
             r = r.set("seed", seed.json());
         }
@@ -225,7 +230,12 @@ impl State {
         } else {
             None
         };
+        let dormant = r.config_bool("dormant")?.unwrap_or(false);
+        if dormant && basis.as_ref().is_none_or(|b| !b.flow.is_positive()) {
+            return Err(invalid());
+        }
         Ok(Self {
+            dormant,
             movements: Arc::new(
                 r.config_object("noncash")?
                     .and_then(Json::as_object)
@@ -250,6 +260,25 @@ impl State {
             basis,
             latched: r.config_str("trigger")?.map(str::to_owned),
         })
+    }
+    fn observe_book(&mut self, equity: Cash, flow: Cash, at: i64, verified_cash: bool) -> Result<Reading> {
+        if self.dormant && (!verified_cash || equity != flow || flow.is_negative()) {
+            return Err(invalid());
+        }
+        if verified_cash && equity.is_zero() && flow.is_zero() {
+            // Take the final reading before the outflow. Only a fully reconciled
+            // zero-net book can use this path. Preserve units, peak and latch.
+            let prior = self.basis.as_ref().filter(|b| b.flow.is_positive()).ok_or_else(invalid)?.flow;
+            let mut last = self.observe(prior, prior, at)?;
+            self.dormant = true;
+            last.equity = Cash::ZERO;
+            return Ok(last);
+        }
+        // When funded again the normal flow adjustment scales units and day
+        // opening by the difference from the last active capital, preserving NAV.
+        let reading = self.observe(equity, flow, at)?;
+        self.dormant = false;
+        Ok(reading)
     }
     fn observe(&mut self, equity: Cash, flow: Cash, at: i64) -> Result<Reading> {
         if self.basis.is_none() && !equity.is_positive() {
@@ -391,6 +420,7 @@ impl Inventory {
 }
 #[derive(Default)]
 struct Exposure {
+    verified_split_cash: bool,
     amounts: BTreeMap<InstrumentId, Cash>,
     marks: BTreeMap<InstrumentId, (Cash, i64)>,
     expirations: BTreeSet<(i64, InstrumentId)>,
@@ -443,6 +473,9 @@ impl Exposure {
             if let Some(a) = core.capital().allocation_for_strategy(s) {
                 self.cash = self.cash.checked_add(a.retained_profit)?;
                 self.flow = a.principal;
+                if self.cash == self.flow && a.principal_sources.as_ref().is_some_and(|p| p.split_out.is_positive()) {
+                    self.verified_split_cash = core.verified_split_cash_only(s).unwrap_or(false);
+                }
             }
         }
         for (asset, q) in all {
@@ -596,7 +629,12 @@ impl Book {
         let mut next = self.state.clone();
         if let Some(b) = &mut next.basis {
             if day(at.wall) > day(b.last) {
-                if let Some(before) = prior.filter(|v| day(v.at) + 1 == day(at.wall)) {
+                if next.dormant && self.exposure.verified_split_cash {
+                    // No invested units crossed midnight. Retain the reference
+                    // flow until the next deposit is applied by observe_book.
+                    b.day_open = b.flow;
+                    b.last = at.wall;
+                } else if let Some(before) = prior.filter(|v| day(v.at) + 1 == day(at.wall)) {
                     b.day_open = before.equity;
                     b.last = at.wall;
                 } else if next.policy.daily.is_some() {
@@ -605,7 +643,8 @@ impl Book {
                 }
             }
         }
-        let reading = next.observe(equity, self.exposure.flow, at.wall)?;
+        let reading = next.observe_book(equity, self.exposure.flow, at.wall,
+            self.owner.is_some() && self.exposure.verified_split_cash)?;
         let changed = next != self.state || std::mem::take(&mut self.movement_changed);
         if changed {
             self.state = next
@@ -1113,6 +1152,22 @@ fn run(rt: &mut Runtime, change: Refresh, flush: bool) {
         flush_core_events(rt);
     }
 }
+pub(in crate::service) fn split_allowed(rt: &Runtime, source: &StrategyId) -> bool {
+    let p = &rt.protection;
+    let now = Cut::here(rt);
+    if p.blocked || (p.watch.is_some() && p.account_sync_reason(rt).is_some())
+        || p.fence.restriction(source, false, now.start, now.generation).is_some() {
+        return false;
+    }
+    let durable = rt.journal.durable_prefix();
+    [GLOBAL, &format!("strategy:{}", source.as_str())].iter().all(|k| {
+        p.limits.books.get(*k).is_none_or(|b| {
+            b.sequence <= durable && !b.gate(durable, now.start).0
+                && (!b.state.policy.enabled() || b.latest.is_some_and(|r| day(r.at) == day(now.wall)))
+        })
+    })
+}
+
 pub(in crate::service) fn price(rt: &mut Runtime, id: &InstrumentId) {
     if rt.protection.limits.on_symbol.contains_key(id) {
         run(rt, Refresh::Book(id), true);
@@ -1552,6 +1607,41 @@ mod tests {
     fn n(a: i64) -> Cash {
         Cash::from_raw(a as i128 * ONE)
     }
+    #[test]
+    fn full_split_carries_day_loss_peak_and_latch_through_refunding() {
+        let mut b = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };
+        b.state.policy.set("daily_loss", "5", false).unwrap();
+        let at = |wall| Cut { registered: 0, epoch: 1, generation: 1, sequence: 1, start: wall, wall };
+        b.exposure.cash = n(110);
+        b.exposure.flow = n(100);
+        b.observe(at(1)).unwrap();
+        b.exposure.cash = n(120);
+        b.observe(at(2)).unwrap();
+        b.exposure.cash = n(0);
+        b.exposure.flow = n(0);
+        assert!(b.observe(at(3)).is_err());
+        b.exposure.verified_split_cash = true;
+        b.observe(at(4)).unwrap();
+        let closed = b.latest.unwrap();
+        assert_eq!(closed.daily, n(10));
+        assert_eq!(b.state.latched.as_deref(), Some("DAILY_LOSS"));
+        b.state = State::from(&b.state.json()).unwrap();
+        b.exposure.cash = n(50);
+        b.exposure.flow = n(50);
+        b.observe(at(5)).unwrap();
+        let funded = b.latest.unwrap();
+        assert_eq!(funded.daily, closed.daily);
+        assert_eq!(funded.drawdown, closed.drawdown);
+        assert_eq!(b.state.latched.as_deref(), Some("DAILY_LOSS"));
+        b.exposure.cash = n(0);
+        b.exposure.flow = n(0);
+        b.observe(at(6)).unwrap();
+        b.latest = None;
+        b.observe(at(2*DAY)).unwrap();
+        assert_eq!(b.latest.unwrap().daily, n(0));
+        assert_eq!(b.state.latched.as_deref(), Some("DAILY_LOSS"));
+    }
+
     #[test]
     fn daily_limit_survives_rebound_replay_disable_and_rollover() {
         let mut s = State::default();

@@ -1235,6 +1235,13 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     if !rt.economic_restore_complete {
         return Err(invalid("CAPITAL_ECONOMIC_RESTORE_REQUIRED"));
     }
+    if let CapitalAction::Split { source_allocation_id, .. } = &request.action {
+        let source = rt.core().capital().allocation(source_allocation_id)
+            .ok_or_else(|| invalid("CAPITAL_SPLIT_SOURCE_REQUIRED"))?;
+        if !super::protection::loss::split_allowed(rt, &source.strategy) {
+            return Err(invalid("CAPITAL_SPLIT_RISK_REVIEW_REQUIRED"));
+        }
+    }
     if matches!(request.action, CapitalAction::SettleProfit { .. }) && !settlement_funding_ready(rt, now_ms()) {
         return Err(invalid("CAPITAL_USDM_FUNDING_CUT_UNVERIFIED"));
     }
