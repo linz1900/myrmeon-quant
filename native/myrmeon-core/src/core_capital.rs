@@ -1100,6 +1100,28 @@ impl EconomicCore {
         strategy: &StrategyId,
         marks: &BTreeMap<InstrumentId, Price>,
     ) -> Result<Json> {
+        self.capital_book_projection(strategy, marks, marks)
+    }
+
+    /// Display only. An exit sells long inventory at the bid and buys back
+    /// short exposure at the ask. Never feed these estimates to risk or settlement.
+    pub fn capital_book_exit_view(
+        &self,
+        strategy: &StrategyId,
+        bids: &BTreeMap<InstrumentId, Price>,
+        asks: &BTreeMap<InstrumentId, Price>,
+    ) -> Result<Json> {
+        Ok(self.capital_book_projection(strategy, bids, asks)?
+            .set("unrealized_basis", Json::str("EXIT_BEST_BID_LONG_BEST_ASK_SHORT"))
+            .set("exit_fees_included", Json::Bool(false)))
+    }
+
+    fn capital_book_projection(
+        &self,
+        strategy: &StrategyId,
+        marks: &BTreeMap<InstrumentId, Price>,
+        short_marks: &BTreeMap<InstrumentId, Price>,
+    ) -> Result<Json> {
         let allocation =
             self.capital
                 .allocation_for_strategy(strategy)
@@ -1116,7 +1138,7 @@ impl EconomicCore {
             self.require_capital_book_clear(strategy, true)
                 .and_then(|()| self.verified_capital_flat_net(allocation, free))
         };
-        let unrealized = self.capital_unrealized(allocation, marks);
+        let unrealized = self.capital_unrealized(allocation, marks, short_marks);
         let mut row = allocation
             .to_json()
             .set("free_cash", cash_json(free))
@@ -1161,6 +1183,7 @@ impl EconomicCore {
         &self,
         allocation: &CapitalAllocation,
         marks: &BTreeMap<InstrumentId, Price>,
+        short_marks: &BTreeMap<InstrumentId, Price>,
     ) -> Result<Cash> {
         let owner = &allocation.strategy;
         let no_mark = EconError::NotFound {
@@ -1172,7 +1195,8 @@ impl EconomicCore {
                 .open_positions()
                 .filter(|(strategy, _)| *strategy == owner)
                 .try_fold(Cash::ZERO, |sum, (_, position)| {
-                    let price = marks
+                    let side_marks = if position.is_short() { short_marks } else { marks };
+                    let price = side_marks
                         .get(&position.instrument)
                         .copied()
                         .filter(|price| price.is_positive())

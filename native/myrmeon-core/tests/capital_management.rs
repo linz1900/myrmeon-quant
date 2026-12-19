@@ -1675,3 +1675,30 @@ fn blocked_two_second_book_returns_to_rotation_with_one_second_sibling() {
     replay.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(replay.to_state_json(), f.core.to_state_json());
 }
+
+#[test]
+fn exit_estimate_uses_bid_for_long_and_ask_for_short_without_changing_risk_marks() {
+    for (side, expected) in [(Side::Buy, "-2"), (Side::Sell, "-3")] {
+        let mut f = perp_core();
+        committed(&mut f, grant("500", true, None));
+        committed(&mut f, allocate("margin", "A", "50", "main-task"));
+        committed(&mut f, activate("perp-contract", "A", 1, None));
+        let entry = order(&mut f, "A", 1, side, "100", "1");
+        post(&mut f, &entry, "100", "1", "0.5", "entry");
+        let before = f.core.to_state_json();
+        let prices = |price| BTreeMap::from([(entry.instrument.clone(), Price::parse(price).unwrap())]);
+        let owner = strategy("A");
+        let view = f.core.capital_book_exit_view(&owner, &prices("98"), &prices("103")).unwrap();
+        assert_eq!(view.str_field("unrealized_profit"), Ok(expected));
+        assert_eq!(view.str_field("unrealized_basis"), Ok("EXIT_BEST_BID_LONG_BEST_ASK_SHORT"));
+        assert_eq!(view.bool_field("exit_fees_included"), Ok(false));
+        let no_side = match side {
+            Side::Buy => f.core.capital_book_exit_view(&owner, &BTreeMap::new(), &prices("103")),
+            Side::Sell => f.core.capital_book_exit_view(&owner, &prices("98"), &BTreeMap::new()),
+        }.unwrap();
+        assert_eq!(no_side.get("unrealized_profit"), Some(&Json::Null));
+        assert_eq!(f.core.capital_book_view(&owner, &prices("100")).unwrap()
+            .str_field("unrealized_profit"), Ok("0"));
+        assert_eq!(f.core.to_state_json(), before);
+    }
+}

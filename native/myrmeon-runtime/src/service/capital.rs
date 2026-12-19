@@ -1042,7 +1042,7 @@ fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capa
         }
         return result("NOT_FOUND").set("execution_id", Json::str(execution));
     }
-    let marks = inventory_marks(rt);
+    let (bids, asks) = inventory_exit_quotes(rt);
     let books = Json::array(
         capital
             .allocations()
@@ -1050,7 +1050,7 @@ fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capa
                 capability.is_none_or(|cap| scoped_allocation(rt, cap, &book.allocation_id))
             })
             .map(
-                |book| match rt.core().capital_book_view(&book.strategy, &marks) {
+                |book| match rt.core().capital_book_exit_view(&book.strategy, &bids, &asks) {
                     Ok(view) => view,
                     Err(error) => book.to_json().set(
                         "financial_view_unavailable_reason",
@@ -2041,24 +2041,23 @@ fn schedule_profit_settlement(rt: &mut Runtime) {
     }
 }
 
-pub(super) fn inventory_marks(rt: &Runtime) -> BTreeMap<InstrumentId, Price> {
+fn inventory_exit_quotes(rt: &Runtime) -> (BTreeMap<InstrumentId, Price>, BTreeMap<InstrumentId, Price>) {
     let now = Instant::now();
-    rt.execution_books
-        .iter()
-        .filter_map(|(instrument, book)| {
-            let (session, deadline) = rt.execution_book_sources.get(instrument)?;
-            if now >= *deadline
-                || !rt
-                    .sessions
-                    .get(session)
-                    .is_some_and(|reader| reader.role == PeerRole::Reader)
-                || book.asks.is_empty()
-            {
-                return None;
-            }
-            book.bids.first().map(|bid| (instrument.clone(), bid.price))
-        })
-        .collect()
+    let mono = rt.authority.now().ticks_ns;
+    rt.execution_books.iter().filter_map(|(instrument, book)| {
+        let (session, deadline) = rt.execution_book_sources.get(instrument)?;
+        let reader = rt.sessions.get(session)?;
+        let bid = book.bids.first()?.price;
+        let ask = book.asks.first()?.price;
+        if now >= *deadline || reader.role != PeerRole::Reader
+            || !bid.is_positive() || bid >= ask || rt.risk_time(&book.cut_ref, mono).is_none()
+        {
+            return None;
+        }
+        #[cfg(feature="interval")]
+        if reader.reader_closed.load(Ordering::Acquire) { return None; }
+        Some(((instrument.clone(), bid), (instrument.clone(), ask)))
+    }).unzip()
 }
 
 pub(super) fn install_allowed(
