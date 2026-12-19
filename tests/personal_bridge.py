@@ -70,10 +70,11 @@ with tempfile.TemporaryDirectory() as tmp:
         return svc
     small = wallet_for("6", {})
     large = wallet_for("50", {})
-    assert small["limits"] == large["limits"] and small["limits"]["max_open_orders"] == 2
+    assert small["limits"] == large["limits"] and small["limits"]["max_open_orders"] == c.PERSONAL_OPEN_UNBOUNDED
     assert small["allocations"] == large["allocations"]
     assert c.decimal_cash(small["allocations"][0]["amount"]) == 100
     single = wallet_for("6", {"max_open_orders": 1})
+    assert single["account_policy"]["sources"]["max_open_orders"] == "EXPLICIT"
     assert single["limits"]["max_open_orders"] == 1
     assert wallet_for("50", {}, single)["limits"]["max_open_orders"] == 1
     print("PASS personal wallet independent of first ticket, explicit single slot retained")
@@ -155,6 +156,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for registered in (account,dict(account,service_config=None)):
             assert c.personal_connect(SimpleNamespace(start=True),lane.parent.parent.parent,lane,{},registered,1)=="original"
         assert old.call_count==2
+    # A legacy marker alone is not evidence of an approved static grant.
+    with patch.object(c, "desktop_binding", return_value=(lane, None)):
+        try:
+            c.personal_connect(SimpleNamespace(start=True), lane.parents[2], lane, {}, account, 1)
+        except ValueError as exc:
+            assert "Original account identity" in str(exc)
+        else:
+            raise AssertionError("unapproved legacy owner accepted")
     print('PASS preserve existing legacy owner with and without registered path')
 
 from copy import deepcopy
@@ -169,5 +178,6 @@ for product in ("SPOT","PERP","PREDICTION_CLAIM"):
         c.personal_wallet(new,old,original=initial)
         assert new["limits"]==dict(old["limits"],price_band_bps=expected)
         assert new["account_policy"]["sources"]["price_band_bps"]==source
+        assert new["account_policy"]["sources"]["max_open_orders"] == "UNKNOWN"
         assert new["capital"]["cap"]=="77" and new["allocations"][0]["amount"]=="77"
 print("PASS three products, explicit/default/unknown, independent amount caps")
