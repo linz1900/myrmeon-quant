@@ -506,6 +506,14 @@ fn readiness_verdict(terms: &Json, reason: Option<&str>) -> &'static str {
     }
 }
 
+fn personal_risk_reason(rt: &Runtime, owner: &StrategyId, terms: &Json) -> Option<&'static str> {
+    let reduction = rt.core().personal_reduction_available(owner, terms, None).unwrap_or(false);
+    rt.protection.personal_restriction(rt, owner, reduction).or_else(|| {
+        (!reduction && terms.get("order").is_some_and(|o| o.bool_field("reduce_only") == Ok(true)))
+            .then_some("REDUCTION_NOT_PROVEN")
+    })
+}
+
 fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     -> Result<(Json, Option<&'static str>)>
 {
@@ -534,7 +542,7 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     } else {
         None
     };
-    let protection = rt.protection.personal_restriction(rt, &owner, false);
+    let protection = personal_risk_reason(rt, &owner, terms);
     let resources = super::protection::personal_terms_resource_deny(rt, &owner, terms, reference);
     let mut preview = Json::object();
     let mut budget_reason = None;
@@ -727,7 +735,7 @@ fn step(
     {
         return Ok(Some("AWAITING_JOURNAL"));
     }
-    if let Some(reason) = rt.protection.personal_restriction(rt, &book, false) {
+    if let Some(reason) = personal_risk_reason(rt, &book, &terms) {
         if reason.starts_with("AWAITING_") || reason == "ACCOUNT_EVIDENCE_EXPIRED" {
             return Ok(Some(reason));
         }

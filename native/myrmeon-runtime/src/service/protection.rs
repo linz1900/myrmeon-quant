@@ -2297,7 +2297,8 @@ pub(super) fn inventory_terms_deny(rt: &Runtime, terms: &Json) -> Option<&'stati
     // conflict checks admission already performs must be part of its verdict.
     if rt.config.personal_order_owner() {
         let owner = StrategyId::new("desk-tickets").ok()?;
-        if let Some(reason) = rt.protection.personal_restriction(rt, &owner, false) {
+        let reduction = rt.core().personal_reduction_available(&owner, terms, None).unwrap_or(false);
+        if let Some(reason) = rt.protection.personal_restriction(rt, &owner, reduction) {
             return Some(reason);
         }
     }
@@ -2782,6 +2783,9 @@ impl Protection {
         }
         if let Some(reason) = self.account_sync_reason(rt) {
             return Some(reason);
+        }
+        if reduction && self.reducing(owner) && !super::operator::durable_reduction_only(rt, owner) {
+            return Some("REDUCTION_NOT_RELEASED");
         }
         self.fence.restriction(owner, reduction, rt.authority.now().ticks_ns,
                                rt.core().auth_generation())

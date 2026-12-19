@@ -565,6 +565,43 @@ impl EconomicCore {
             .collect()
     }
 
+    // Read only. Admission still reserves atomically. After journal ACK the
+    // same proof counts the installed order exactly once, not as a new request.
+    pub fn personal_reduction_available(&self, owner: &StrategyId, terms: &Json, installed: Option<&OrderEntry>) -> Result<bool> {
+        let Action::PlaceNative { product, instrument, venue, side, qty, reduce_only, .. } =
+            Self::personal_action(terms.get("order").ok_or_else(invalid)?, None)? else { return Ok(false) };
+        let amount = Cash::from(qty);
+        if !amount.is_positive() || self.config.descriptor.product != product || self.config.descriptor.venue != venue
+            || installed.is_some_and(|o| &o.strategy != owner || o.instrument != instrument
+                || o.product != product || o.side != side || o.qty != amount || !o.filled_qty.is_zero()
+                || o.venue != venue || o.state != OrderState::Installed || o.writer_started) {
+            return Ok(false);
+        }
+        if product != Product::Perpetual {
+            let Some(base) = self.instrument_base(&instrument) else { return Ok(false) };
+            let Some(book) = self.ledger.strategy(owner) else { return Ok(false) };
+            let balance = book.assets.balance(base);
+            return Ok(side == Side::Sell && match installed {
+                None => balance.free >= amount,
+                Some(o) => o.reserved_qty >= amount && balance.reserved >= o.reserved_qty,
+            });
+        }
+        if !reduce_only || self.perp_hedge_mode || installed.is_some_and(|o| !o.reduce_only) {
+            return Ok(false);
+        }
+        let Some(position) = self.perp.position(owner, &instrument) else { return Ok(false) };
+        if !(position.qty.is_positive() && side == Side::Sell || position.qty.is_negative() && side == Side::Buy) {
+            return Ok(false);
+        }
+        let mut claimed = amount;
+        for order in self.orders.obligations().filter(|o| &o.strategy == owner && o.instrument == instrument
+            && o.side == side && installed.is_none_or(|current| o.id != current.id)) {
+            if order.close_authority_ref.is_some() { return Ok(false); }
+            claimed = claimed.checked_add(order.outstanding_qty()?)?;
+        }
+        Ok(claimed <= position.qty.abs()?)
+    }
+
     fn personal_action(o: &Json, reference: Option<Price>) -> Result<Action> {
         let venue = VenueId::new(o.str_field("venue")?)?;
         let product = Product::parse(o.str_field("product")?)?;

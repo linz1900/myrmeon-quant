@@ -1782,6 +1782,21 @@ fn operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction() 
             );
         }
         assert_eq!(sim.status().int_field("attempts"), Ok(0));
+        let terms = |side: Side, qty: &str| {
+            let mut row = Json::object().set("venue", Json::str("binance"))
+                .set("instrument", Json::str("BTCUSDT")).set("product", Json::str(product.as_str()))
+                .set("order_type", Json::str("LIMIT")).set("time_in_force", Json::str("GTC"))
+                .set("price", Json::str("100")).set("quantity_kind", Json::str("BASE"))
+                .set("quantity", Json::str(qty)).set("side", Json::str(side.as_str()));
+            if perp { row = row.set("reduce_only", Json::Bool(true)); }
+            Json::object().set("order", row)
+        };
+        let owner = strategy_of(&sim.rt.config);
+        let close_terms = terms(closing, "1");
+        let core = sim.rt.core();
+        assert!(core.personal_reduction_available(&owner, &close_terms, None).unwrap());
+        assert!(!core.personal_reduction_available(&owner, &terms(opening, "1"), None).unwrap());
+        assert!(!core.personal_reduction_available(&owner, &terms(closing, "1.00000001"), None).unwrap());
         let exit = binance_limit(&sim.rt, 5, closing, "1", perp);
         let admitted = admit_exit(&mut sim.rt, &exit);
         assert_eq!(
@@ -1793,6 +1808,9 @@ fn operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction() 
         let order = &admitted.submission_refs()[0];
         assert_eq!(order.perp_options.reduce_only, perp);
         assert_eq!(order.side, closing);
+        let installed = sim.rt.core().order(&order.logical_order_id).unwrap();
+        assert!(sim.rt.core().personal_reduction_available(&owner, &close_terms, Some(installed)).unwrap());
+        assert!(!sim.rt.core().personal_reduction_available(&owner, &close_terms, None).unwrap());
         assert!(operator::defer_exit(
             &mut sim.rt,
             order,
@@ -2645,4 +2663,59 @@ fn offline_close_recovery_installs_activation_before_trade_once_across_restart()
         assert_eq!(core.ledger().strategy(&strategy).unwrap().fees_paid, trade.fee);
         core = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
     }
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn protected_personal_sale_requires_available_inventory_and_durable_reduction() {
+    let held = Cash::parse("6").unwrap();
+    let mut sim = Sim::fixture(false, Some((held, held)), true);
+    let rt = &mut sim.rt;
+    rt.config.allocations[0].0 = "desk-tickets".into();
+    rt.config.inventory[0].0 = "desk-tickets".into();
+    rt.config.execution_authorizations.clear();
+    rt.config.execution_risk = Some(Json::object()
+        .set("manual_operator", Json::str("personal-order-v1"))
+        .set("account_watch", Json::Bool(true)));
+    rt.config.recovery = Some(Json::object());
+    rt.config.capital_fixture = Some((Digest::of(b"personal-reduction"), sim._scratch.0.clone()));
+    let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
+    rt.domains = domains;
+    rt.risk_domain = lanes.pop().unwrap();
+    rt.gateway.authorize_strategy("desk-tickets");
+    observe_with_cut(rt, "10000", held);
+    await_match(rt);
+    let owner = strategy_of(&rt.config);
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let id = "personal-reduction";
+    let request = Json::parse(r#"{"schema":"myrmeon-order-request/1","request_id":"personal-reduction","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"UNTIL_DEADLINE","order":{"venue":"polymarket","product":"PREDICTION_CLAIM","instrument":"synthetic-outcome","side":"SELL","order_type":"GTC","quantity_kind":"SHARES","quantity":"6","price":"0.5","fee_upper_bps":1000}}"#).unwrap()
+        .set("deadline_ns", Json::str((logical.ticks_ns+30_000_000_000).to_string()));
+    rt.protection.restrict_to_reductions(&rt.gateway, owner.clone());
+    let row = Json::object().set("state", Json::str("REDUCING")).set("strategy", Json::str(owner.as_str()));
+    rt.core_mut().change_risk("manual-reducing", 0, "local-operator", "REDUCE_ONLY", None, row, &logical, &mono).unwrap();
+    flush_core_events(rt);
+    assert_eq!(protection::inventory_terms_deny(rt, &request), Some("REDUCTION_NOT_RELEASED"));
+    sim.ack();
+    let rt = &mut sim.rt;
+    assert_eq!(protection::inventory_terms_deny(rt, &request), None);
+    for (key, value) in [("quantity", "7"), ("side", "BUY")] {
+        let other = request.clone().set("order", request.get("order").unwrap().clone().set(key, Json::str(value)));
+        assert_eq!(protection::inventory_terms_deny(rt, &other), Some("REDUCE_ONLY"));
+    }
+    let confirmation = Json::object().set("request_id", Json::str(id))
+        .set("terms_sha256", Json::str(Digest::of_json(&request).hex()));
+    rt.core_mut().submit_personal_request(&request, &confirmation, &logical, &mono).unwrap();
+    let order = rt.core_mut().admit_personal_request(id, &owner, 1, Price::parse("0.5").unwrap(),
+        &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
+    assert_eq!(protection::inventory_terms_deny(rt, &request), Some("REDUCE_ONLY"));
+    personal_gateway::enqueue(rt, id, order.clone(), None).unwrap();
+    flush_core_events(rt);
+    personal_gateway::release_confirmed(rt);
+    assert_eq!(rt.gateway.attempted_count(), 0);
+    sim.ack();
+    assert_eq!(sim.cancels.recv_timeout(Duration::from_secs(3)).unwrap(), "simulated-placement");
+    personal_gateway::release_confirmed(&mut sim.rt);
+    assert!(personal_gateway::enqueue(&mut sim.rt, id, order, None).is_err());
+    assert_eq!(sim.rt.gateway.attempted_count(), 1);
 }

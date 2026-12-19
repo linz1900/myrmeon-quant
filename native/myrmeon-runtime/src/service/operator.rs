@@ -395,6 +395,13 @@ pub(super) fn attempt(
     Ok(true)
 }
 
+pub(super) fn durable_reduction_only(rt: &Runtime, owner: &StrategyId) -> bool {
+    rt.core().risk_record(&book_key(rt.core(), owner, SCOPE)).is_some_and(|row| {
+        row.uint_field::<u64>("sequence").is_ok_and(|seq| seq > 0 && seq <= rt.journal.durable_prefix())
+            && row.get("value").is_some_and(|v| v.str_field("state") == Ok("REDUCING"))
+    })
+}
+
 fn draining(rt: &Runtime,owner:&StrategyId) -> bool {
     rt.core()
         .risk_record(&book_key(rt.core(),owner,SCOPE))

@@ -90,10 +90,17 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
             Some("SERVICE_UNAVAILABLE")
         } else if rt.protection.uncertain(rt) {
             Some(rt.protection.wait_reason(rt))
-        } else if rt.protection.reducing(owner) || rt.core().capital_domain_uncertain() {
+        } else if rt.core().capital_domain_uncertain() {
             Some("RISK_RESTRICTED")
         } else {
-            None
+            let reduction = bound(rt, &id).zip(rt.core().personal_terms(&id)).is_some_and(|(entry, terms)| {
+                rt.core().personal_reduction_available(owner, terms, Some(entry)).unwrap_or(false)
+            });
+            if order.perp_options.reduce_only && !reduction {
+                Some("REDUCTION_NOT_PROVEN")
+            } else {
+                rt.protection.personal_restriction(rt, owner, reduction)
+            }
         };
         if let Some(reason) = reason {
             // Removed exactly once, never handed to the writer. Seal before releasing.
