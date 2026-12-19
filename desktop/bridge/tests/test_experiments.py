@@ -1,5 +1,6 @@
 """Desktop contract checks using a temporary report root."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -37,6 +38,29 @@ class ResearchBridge(unittest.TestCase):
                 bridge.research_report_md({"id": path.name, "sha256": pin})
             with self.assertRaises(bridge.BridgeFault):
                 bridge.research_report_md({"id": "../study.md"})
+
+    def test_save_as_preserves_utf8_bytes_through_json_bridge(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, MYRMEON_DATA_ROOT=temp):
+            root = Path(temp) / "research-reports"
+            root.mkdir()
+            path = root / "study.md"
+            for ending in ("\n", "\r\n"):
+                body = "# 研究结果 🧪" + ending + "price = 1.23" + ending
+                source = (ending.join(["---", "title: 研究", "---", body])).encode("utf-8")
+                path.write_bytes(source)
+                digest = hashlib.sha256(source).hexdigest()
+                request = dict(id=1, method="research.report_document", params=dict(id=path.name))
+                reply = json.loads(json.dumps(bridge.handle(json.dumps(request)), ensure_ascii=False))
+                self.assertTrue(reply["ok"], reply)
+                copy = reply["result"]["markdown"].encode("utf-8")
+                self.assertEqual(reply["result"]["bytes"], len(source))
+                self.assertEqual(copy, source)
+                self.assertEqual(hashlib.sha256(copy).hexdigest(), digest)
+                self.assertEqual(bridge.research_report_md(dict(id=path.name, sha256=digest))["markdown"], body)
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            path.write_bytes(b"\xff")
+            with self.assertRaisesRegex(bridge.BridgeFault, "REPORT_UNREADABLE"):
+                bridge.research_report_document(dict(id=path.name))
 
     def test_order_context_preserves_identity_and_limits(self):
         ns = 1780000000000000123

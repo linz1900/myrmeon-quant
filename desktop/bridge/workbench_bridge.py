@@ -778,7 +778,8 @@ def research_reports(_params):
     return {"root": root.as_posix(), "reports": rows[:400]}
 
 
-def research_report_md(params):
+def research_report_document(params):
+    """Read the full UTF-8 source without text-mode newline translation."""
     report_id = params.get("id")
     if not isinstance(report_id, str) or not report_id.endswith(".md") or len(report_id) > 300:
         raise BridgeFault("REPORT_ID_INVALID")
@@ -800,32 +801,18 @@ def research_report_md(params):
     expected = params.get("sha256")
     if expected and hashlib.sha256(raw).hexdigest() != expected:
         raise BridgeFault("REPORT_HASH_MISMATCH")
-    # Front matter is metadata for the list, not report prose.
-    markdown = document
+    return {"id": report_id, "markdown": document, "bytes": len(raw)}
+
+
+def research_report_md(params):
+    result = research_report_document(params)
+    document = result["markdown"]
+    # Front matter is excluded only from the preview and clipboard.
     if document.startswith("---"):
         parts = document.split("---", 2)
         if len(parts) == 3:
-            markdown = parts[2].lstrip("\n")
-    return {"id": report_id, "markdown": markdown, "bytes": len(document.encode("utf-8"))}
-
-
-def research_report_document(params):
-    """Original report bytes (front matter included) for a user-chosen save-as."""
-    report_id = params.get("id")
-    if not isinstance(report_id, str) or not report_id.endswith(".md") or len(report_id) > 300:
-        raise BridgeFault("REPORT_ID_INVALID")
-    if ".." in report_id.split("/") or report_id.startswith("/") or "\\" in report_id:
-        raise BridgeFault("REPORT_PATH_INVALID")
-    root = _reports_root()
-    target = (root / report_id).resolve()
-    if target != root and root not in target.parents:
-        raise BridgeFault("REPORT_PATH_INVALID")
-    if target.is_symlink() or not target.is_file():
-        raise BridgeFault("REPORT_NOT_FOUND")
-    if target.stat().st_size > 262_144:
-        raise BridgeFault("REPORT_TOO_LARGE")
-    document = target.read_text(encoding="utf-8")
-    return {"id": report_id, "markdown": document, "bytes": len(document.encode("utf-8"))}
+            result["markdown"] = parts[2].lstrip("\r\n")
+    return result
 
 
 # --- Read-only lane / run records (Paper and Live) --------------------------
