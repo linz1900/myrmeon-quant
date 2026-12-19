@@ -95,6 +95,10 @@ pub trait RecoveryKernel {
     fn prior_risk_cut(&self) -> Result<Json> { Ok(Json::Null) }
     /// Select the new writer generation only after the old prefix was verified and replayed.
     fn begin_recovery_epoch(&mut self, _epoch: u64) {}
+    fn reconcile_close_activation(&mut self, _report: &myrmeon_core::event::VenueReport,
+                                  _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
+        Err(EconError::Unsupported("native close activation"))
+    }
     fn reconcile_terminal(&mut self, _record: &VenueTerminalWitness, _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
         Err(EconError::Unsupported("terminal order witness"))
     }
@@ -197,6 +201,29 @@ impl RecoveryKernel for EconomicCore {
 
     fn reconcile_account(&mut self, witness: &Json, logical: &LogicalTime, mono: &MonoTime) -> Result<Vec<String>> {
         self.reconcile_account_witness(witness, logical, mono)
+    }
+
+    fn reconcile_close_activation(&mut self, report: &myrmeon_core::event::VenueReport,
+                                  logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
+        let order = self.order_by_client_id(&report.client_order_id)
+            .ok_or(EconError::NotFound { what: "close activation parent" })?;
+        if report.kind != VenueReportKind::Accepted || report.provenance != "binance:close-child"
+            || report.venue != self.config().descriptor.venue || report.account != self.config().descriptor.account
+            || report.time.timeline_id != logical.timeline_id || report.venue != order.venue
+            || order.instrument != report.instrument || order.product != myrmeon_core::ids::Product::Perpetual
+            || order.close_authority_ref.as_deref().is_none_or(|id| id.trim().is_empty())
+            || order.native_order.as_ref().is_none_or(|terms| terms.close_position != Some(true))
+            || order.venue_order_id.as_ref().is_some_and(|id| *id != report.venue_order_id)
+            || !report.venue_order_id.starts_with("algo:") || !report.qty.is_positive()
+            || !report.fee.is_zero() || report.native_trade_id.is_some() || report.gross_quote.is_some()
+            || report.price != Price::ZERO || order.filled_qty > Cash::from(report.qty) {
+            return Err(EconError::Conflict { what: "close activation authority or parent mismatch" });
+        }
+        if let Some(qty) = order.close_activation_qty {
+            return if qty == Cash::from(report.qty) { Ok(()) }
+                else { Err(EconError::Conflict { what: "close activation quantity changed" }) };
+        }
+        self.apply_report(report, logical, mono)
     }
 
     fn reconcile_terminal(&mut self, record: &VenueTerminalWitness, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
@@ -1383,6 +1410,7 @@ fn restore_prefix<K: RecoveryKernel>(
 pub(crate) struct NativeRecoveryEvidence {
     pub trades: Vec<VenueTrade>,
     pub terminals: Vec<VenueTerminalWitness>,
+    pub close_activations: Vec<myrmeon_core::event::VenueReport>,
     pub account: Option<Json>,
 }
 
@@ -1621,9 +1649,17 @@ fn reconcile_restored<K: RecoveryKernel>(
     let trade_horizon = observed_trades.iter().flatten().map(|trade| trade.at_ns).max().unwrap_or(0);
     let terminal_horizon = terminals.iter().filter(|r| r.report.time.timeline_id == timeline)
         .map(|r| r.report.time.ticks_ns).max().unwrap_or(0);
-    let logical_ns = prior_horizon.max(observed_utc_ns).max(trade_horizon).max(terminal_horizon);
+    let activations = native_report.as_ref().map(|report| report.evidence.close_activations.as_slice())
+        .unwrap_or_default();
+    let activation_horizon = activations.iter().filter(|r| r.time.timeline_id == timeline)
+        .map(|r| r.time.ticks_ns).max().unwrap_or(0);
+    let logical_ns = prior_horizon.max(observed_utc_ns).max(trade_horizon).max(terminal_horizon).max(activation_horizon);
     let logical = LogicalTime::new(timeline.clone(), logical_ns);
-    // 4. Independent venue reconciliation.
+    // 4. Install witnessed whole-side child quantities before their fills.
+    // Missing or conflicting authority blocks recovery without applying this tape.
+    for report in activations {
+        kernel.reconcile_close_activation(report, &logical, &mono)?;
+    }
     let mut reconciliation = match observed_trades {
         Some(trades) => reconcile_observed_raw(
             kernel,

@@ -2594,3 +2594,55 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
     sim.ack();
     check(&mut sim.rt, "20");
 }
+
+#[test]
+fn offline_close_recovery_installs_activation_before_trade_once_across_restart() {
+    use crate::recovery::{RecoveryKernel, reconcile_observed_evidence};
+    use myrmeon_core::perp::PositionSide;
+    use myrmeon_core::perp_execution::PerpExecutionPolicy;
+    use myrmeon_core::simulation::VenueTrade;
+    let mut sim = Sim::product_fixture(Product::Perpetual, false, None, true);
+    let strategy = strategy_of(&sim.rt.config);
+    let instrument = InstrumentId::new("BTCUSDT").unwrap();
+    sim.rt.core_mut().install_perp_execution_policies(vec![PerpExecutionPolicy {
+        strategy: strategy.clone(), instrument: instrument.clone(), authority_ref: "sim-long-only".into(),
+        estimate_opening: false, close_sides: vec![PositionSide::Long],
+    }]).unwrap();
+    let opening = binance_limit(&sim.rt, 0, Side::Buy, "1", false);
+    let entry = admit_exit(&mut sim.rt, &opening);
+    binance_fill(&mut sim, &entry.submission_refs()[0], "120");
+    let mut stop = binance_limit(&sim.rt, 1, Side::Sell, "1", false);
+    let Action::PlaceNative { qty, native_order, .. } = &mut stop.actions[0] else { unreachable!() };
+    *qty = Qty::ZERO;
+    *native_order = NativeOrder { order_type: "STOP_MARKET".into(), close_position: Some(true),
+        trigger_price: Some(Price::parse("97").unwrap()), ..Default::default() };
+    let admitted = admit_exit(&mut sim.rt, &stop);
+    assert_eq!(admitted.receipt.disposition, Disposition::Accepted, "{:?}", admitted.receipt);
+    let parent = accept_identified(&mut sim.rt, &admitted.submission_refs()[0], "algo:88");
+    let image = sim.rt.core().to_state_json();
+    let mut core = EconomicCore::from_state_json(&image).unwrap();
+    let qty = Qty::parse("1").unwrap();
+    let child = VenueReport { qty, price: Price::ZERO, provenance: "binance:close-child".into(), ..parent.clone() };
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let mut wrong = child.clone();
+    wrong.venue_order_id = "algo:89".into();
+    assert!(core.reconcile_close_activation(&wrong, &logical, &mono).is_err());
+    assert_eq!(core.to_state_json(), image);
+    let trade = VenueTrade {
+        gross_quote: None, instrument: Some(instrument.clone()), fee_asset: Some(child.fee_asset.clone()),
+        venue_order_id: child.venue_order_id.clone(), client_order_id: child.client_order_id.clone(),
+        native_trade_id: "121".into(), side: Side::Sell, qty, price: Price::parse("96").unwrap(),
+        fee: Cash::parse("0.07").unwrap(), at_ns: logical.ticks_ns,
+    };
+    for expected in [1, 0] {
+        core.reconcile_close_activation(&child, &logical, &mono).unwrap();
+        let outcome = reconcile_observed_evidence(&mut core, std::slice::from_ref(&trade), &[],
+            &logical.timeline_id, &mono.boot_namespace, logical.ticks_ns, mono.ticks_ns).unwrap();
+        assert_eq!(outcome.installed_fills.len(), expected);
+        assert!(outcome.unresolved_fills.is_empty());
+        assert!(core.perp().position(&strategy, &instrument).unwrap().is_flat());
+        assert_eq!(core.ledger().strategy(&strategy).unwrap().fees_paid, trade.fee);
+        core = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+    }
+}

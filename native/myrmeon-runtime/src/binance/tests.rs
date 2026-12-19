@@ -437,8 +437,9 @@ fn recovered_spot_trades(
         1,
     );
     order.native_order = Some(core_native);
-    let (trades, terminal) =
+    let (trades, terminal, activation) =
         super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
+    assert!(activation.is_none());
     let witness = terminal.unwrap();
     assert_eq!(witness.cumulative_qty, Qty::parse(qty).unwrap());
     assert_eq!(witness.report.kind, Kind::Filled);
@@ -494,8 +495,9 @@ fn recovery_order_evidence_reads_usdm_user_trades_without_reclassifying_them() {
         1,
     );
     order.native_order = Some(core_native);
-    let (trades, terminal) =
+    let (trades, terminal, activation) =
         super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
+    assert!(activation.is_none());
     assert_eq!(trades.len(), 1);
     assert_eq!(trades[0].venue_order_id, "29");
     assert_eq!(trades[0].native_trade_id, "103");
@@ -1617,6 +1619,44 @@ const CLOSE_CHILD: &str = r#"{"symbol":"BTCUSDT","clientOrderId":"venue-close-ch
 
 fn triggered_close() -> String {
     CLOSE_PARENT.replace("NEW", "TRIGGERED").replace("\"actualOrderId\":\"\"", "\"actualOrderId\":\"53\"")
+}
+
+#[test]
+fn offline_close_recovery_keeps_verified_child_quantity_separate_from_parent_and_trades() {
+    let approved = approved_close_usdm();
+    let mut order = myrmeon_core::oms::OrderEntry::install(
+        LogicalOrderId(Digest::of(b"recovery-close")), ClientOrderId::new("fixture", 1).unwrap(),
+        StrategyId::new("fixture").unwrap(), approved.venue.clone(), approved.instrument.clone(),
+        Product::Perpetual, Side::Sell, approved.price, Cash::parse("1").unwrap(),
+        Cash::ZERO, Cash::ZERO, 1, i64::MAX, 1,
+    );
+    order.native_order = approved.native_order;
+    order.close_authority_ref = approved.close_authority_ref;
+    order.venue_order_id = Some("algo:88".into());
+    let read = |order: &myrmeon_core::oms::OrderEntry| {
+        let (addr, peer) = scripted_order_peer(vec![
+            ("GET", ALGO_PATH, vec![("clientAlgoId", "fixture-1")], triggered_close()),
+            ("GET", "/fapi/v1/order", vec![("symbol", "BTCUSDT"), ("orderId", "53")], CLOSE_CHILD.into()),
+            ("GET", "/fapi/v1/userTrades", vec![("symbol", "BTCUSDT"), ("orderId", "53"), ("fromId", "0"), ("limit", "1000")],
+                r#"[{"symbol":"BTCUSDT","orderId":53,"id":203,"price":"96","qty":"1.1","commission":"0.07","commissionAsset":"USDT","time":2009,"side":"SELL","positionSide":"BOTH"}]"#.into()),
+        ]);
+        let transport = native_client_with_scope(addr, scope(Product::Perpetual), Arc::new(|_| true));
+        let result = super::recovery::recovery_order_evidence(&transport.client, order);
+        peer.join().unwrap();
+        result
+    };
+    let (trades, terminal, activation) = read(&order).unwrap();
+    let child = activation.unwrap();
+    assert_eq!(child.venue_order_id, "algo:88");
+    assert_eq!(child.qty, Qty::parse("1.4").unwrap());
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].qty, Qty::parse("1.1").unwrap());
+    assert_eq!(terminal.unwrap().cumulative_qty, trades[0].qty);
+    order.close_activation_qty = Some(Cash::parse("1.3").unwrap());
+    assert!(read(&order).is_err());
+    order.close_activation_qty = None;
+    order.close_authority_ref = None;
+    assert!(read(&order).is_err());
 }
 
 #[test]

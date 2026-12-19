@@ -1,4 +1,5 @@
 use super::*;
+use myrmeon_core::event::VenueReport;
 use myrmeon_core::core::EconomicCore;
 use myrmeon_core::simulation::VenueTrade;
 use myrmeon_core::time::AuthorityClockHandle;
@@ -49,12 +50,14 @@ pub(crate) fn collect_recovery_evidence(
     )?;
     let mut trades = BTreeMap::<(InstrumentId, String), VenueTrade>::new();
     let mut terminals = Vec::new();
+    let mut close_activations = Vec::new();
     let mut terminal_ids = BTreeSet::new();
     for (_, order) in core
         .orders()
         .filter(|(_, order)| order.is_open() || !order.terminal_fills_complete())
     {
-        let (order_trades, terminal) = recovery_order_evidence(&client, order)?;
+        let (order_trades, terminal, activation) = recovery_order_evidence(&client, order)?;
+        close_activations.extend(activation);
         for trade in order_trades {
             let instrument = trade
                 .instrument
@@ -105,6 +108,7 @@ pub(crate) fn collect_recovery_evidence(
     Ok(crate::recovery::NativeRecoveryEvidence {
         trades: ordered_trades(trades.into_values()),
         terminals,
+        close_activations,
         account,
     })
 }
@@ -112,7 +116,7 @@ pub(crate) fn collect_recovery_evidence(
 pub(super) fn recovery_order_evidence(
     client: &Client,
     order: &myrmeon_core::oms::OrderEntry,
-) -> Result<(Vec<VenueTrade>, Option<crate::venue::VenueTerminalWitness>)> {
+) -> Result<(Vec<VenueTrade>, Option<crate::venue::VenueTerminalWitness>, Option<VenueReport>)> {
     // Same defaulting as resume_observations: legacy/native-IOC orders without
     // an explicit native_order are the LIMIT/IOC terms the Core approved for
     // them. A real terms mismatch is still rejected by Tracker's order checks.
@@ -215,5 +219,20 @@ pub(super) fn recovery_order_evidence(
     if order_trades.is_empty() && !witness.cumulative_qty.is_zero() {
         return Err(invalid("Binance recovery history is missing executed fills"));
     }
-    Ok((order_trades, Some(witness)))
+    // A trigger is distinct from both the parent ACK and the cumulative
+    // terminal quantity. Preserve only the verified signed child's origQty.
+    let activation = reports.iter().find(|r| r.kind == Kind::Accepted
+        && r.provenance == "binance:close-child").cloned();
+    if let Some(child) = &activation {
+        if order.close_authority_ref.as_deref().is_none_or(|id| id.trim().is_empty())
+            || child.venue_order_id != witness.report.venue_order_id
+            || child.client_order_id != witness.report.client_order_id
+            || !child.qty.is_positive() || child.qty < cumulative
+            || order.close_activation_qty.is_some_and(|qty| qty != Cash::from(child.qty)) {
+            return Err(invalid("unverified or conflicting Binance close activation"));
+        }
+    } else if order.close_authority_ref.is_some() && !cumulative.is_zero() {
+        return Err(invalid("missing Binance close activation"));
+    }
+    Ok((order_trades, Some(witness), activation))
 }

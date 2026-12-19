@@ -1450,7 +1450,7 @@ impl Client {
         // alone cannot prove complete history and stays `None` (fail closed).
         Ok(crate::recovery::NativeRecoveryReport {
             evidence: crate::recovery::NativeRecoveryEvidence {
-                trades: trades.into_values().collect(), terminals, account: None,
+                trades: trades.into_values().collect(), terminals, close_activations: Vec::new(), account: None,
             },
             orders,
             issues: Vec::new(),
