@@ -119,6 +119,8 @@ pub fn record(
                 if name == "positions" && venue_status == Some("PARTIAL") {
                     next = next.set("partial_value", value.clone())
                         .set("partial_at_ns", Json::int(attempted));
+                } else if let (Some(partial), Some(at)) = (previous.get("partial_value"), previous.get("partial_at_ns")) {
+                    next = next.set("partial_value", partial.clone()).set("partial_at_ns", at.clone());
                 }
                 parts.insert(name, next);
             }
@@ -264,6 +266,12 @@ mod tests {
         assert_eq!(position.get("partial_value"), partial.get("positions"));
         assert_eq!(position.get("partial_at_ns"), row.get("last_attempt_at_ns"));
         assert_eq!(position.get("observed_at_ns"), accounts(&first)["a"].get("last_attempt_at_ns"));
+        let unavailable = Json::object().set("positions", Json::object().set("status", Json::str("UNAVAILABLE")));
+        let failed = record(&dir, "a", &identity(), 1, "MATCH", Some(&unavailable), None).unwrap();
+        let saved = segments(&accounts(&failed)["a"]);
+        for key in ["partial_value", "partial_at_ns", "value", "observed_at_ns"] {
+            assert_eq!(saved["positions"].get(key), position.get(key));
+        }
         let fresh = record(&dir, "a", &identity(), 1, "MATCH", Some(&complete), None).unwrap();
         let parts = segments(&accounts(&fresh)["a"]);
         assert_eq!(parts["positions"].str_field("status"), Ok("OBSERVED"));

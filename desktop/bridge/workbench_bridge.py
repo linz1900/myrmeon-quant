@@ -2048,7 +2048,11 @@ def _project_observation(record):
     positions = None
     position_part = segments.get("positions") or {}
     partial = position_part.get("partial_value")
-    raw_positions = partial or position_part.get("value")
+    saved = position_part.get("value")
+    last_complete = (position_part.get("observed_at_ns") if isinstance(saved, dict)
+                     and isinstance(saved.get("data"), list)
+                     and saved.get("coverage") == "COMPLETE_OPEN_POSITIONS" else None)
+    raw_positions = partial or saved
     if isinstance(raw_positions, dict) and isinstance(raw_positions.get("data"), list):
         rows = []
         for row in raw_positions["data"]:
@@ -2075,6 +2079,7 @@ def _project_observation(record):
             })
         positions = {"count": len(rows), "open": sum(1 for row in rows if not row.get("archived")),
                      "rows": rows, "observed_at_ns": position_part.get("partial_at_ns" if partial else "observed_at_ns"),
+                     "last_complete_at_ns": last_complete,
                      "complete": current("positions") and not partial
                                  and (account_type == "USD_M" or raw_positions.get("coverage") == "COMPLETE_OPEN_POSITIONS"),
                      "status": "PARTIAL" if partial else position_part.get("status"), "error": position_part.get("error")}

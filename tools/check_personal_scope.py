@@ -236,10 +236,12 @@ def check(page):
     expect(detail).to_contain_text("Asset readings hidden")
     page.evaluate("changeAccountProduct('PREDICTION_CLAIM','polymarket')")
     page.evaluate("""changeObservation({credential_revision:1,collateral:{current:true},
-      summary:{asset:'pUSD',portfolio:null,cash:'10'},positions:{complete:false,open:1,
+      summary:{asset:'pUSD',portfolio:null,cash:'10'},positions:{complete:false,open:1,status:'PARTIAL',last_complete_at_ns:'1700000000000000000',
       observed_at_ns:'1790000000000000001',rows:[{title:'Partial evidence',current_value:'9'}]}})""")
     expect(detail).to_contain_text("Portfolio total unavailable")
     expect(detail).to_contain_text("Partial evidence")
+    expect(detail).to_contain_text("Partial read 2026")
+    expect(detail).to_contain_text("Last complete read 2023-11-14 22:13:20 UTC")
     print("PASS wallet vs available balance, hidden identity mismatch, partial position warning")
     assert not page.evaluate("window.unexpected") and not errors, errors
     print("PASS fixed-quantity cap, account switch, credential rotation, late reviews and new IDs")

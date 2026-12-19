@@ -529,7 +529,10 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             </div>
                             {incomplete && <p className="warn-block" role="status">
                               {language==="zh"?"持仓缺页或读数已过期，无法计算总资产。":"Positions incomplete or stale. Portfolio total unavailable."}
-                              {observation.positions?.observed_at_ns ? " · "+utcText(observation.positions.observed_at_ns) : ""}
+                              {observation.positions?.status === "PARTIAL" && observation.positions.observed_at_ns
+                                ? (language==="zh" ? " · 部分读取 " : " · Partial read ") + utcText(observation.positions.observed_at_ns) : ""}
+                              {language==="zh" ? " · 上次完整读取 " : " · Last complete read "}
+                              {utcText(observation.positions?.last_complete_at_ns)}
                             </p>}
                             {observation.positions && observation.positions.rows.length ? (
                               <div className="table-wrap">
