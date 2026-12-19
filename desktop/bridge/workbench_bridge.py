@@ -1560,7 +1560,8 @@ def effective_proxy():
 def proxy_valid(value):
     if value == "direct":
         return True
-    return bool(re.fullmatch(r"http://[A-Za-z0-9.-]{1,253}:[0-9]{1,5}", value))
+    return (bool(re.fullmatch(r"http://[A-Za-z0-9.-]{1,253}:[0-9]{1,5}", value))
+            and 1 <= int(value.rsplit(":", 1)[1]) <= 65535)
 
 
 def settings_proxy_set(params):
@@ -1778,22 +1779,43 @@ def settings_preferences(_params):
 
 
 def settings_probe(_params):
-    """Public market reachability only; never an account or permission check."""
-    import urllib.request
+    """Public market reachability only. Never change process-wide proxy settings."""
+    from http.client import HTTPSConnection
+    from urllib.parse import urlsplit
+    from urllib.request import proxy_bypass
+
+    host = "api.binance.com"
     proxy, _ = effective_proxy()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if proxy == "direct" else None
-    request = urllib.request.Request("https://api.binance.com/api/v3/ticker/bookTicker?symbol=BTCUSDT",
-                                     headers={"User-Agent": "myrmeon-desktop"})
+    if not proxy_valid(proxy):
+        return {"reachable": False, "route": "none", "error": "PROXY_INVALID"}
+    bypassed = proxy != "direct" and proxy_bypass(host)
+    route = "direct" if bypassed else proxy
+    result = {"route": route, "bypassed": bypassed}
+    connection = None
     try:
-        with (opener.open(request, timeout=8) if opener else urllib.request.urlopen(request, timeout=8)) as reply:
+        if route == "direct":
+            connection = HTTPSConnection(host, timeout=8)
+        else:
+            # Explicit first hop. HTTPS_PROXY cannot silently replace the saved route.
+            endpoint = urlsplit(route)
+            connection = HTTPSConnection(endpoint.hostname, endpoint.port, timeout=8)
+            connection.set_tunnel(host, 443)
+        connection.request("GET", "/api/v3/ticker/bookTicker?symbol=BTCUSDT",
+                           headers={"User-Agent": "myrmeon-desktop"})
+        with connection.getresponse() as reply:
+            if reply.status != 200:
+                return dict(result, reachable=False, error=f"HTTP_{reply.status}")
             payload = json.loads(reply.read(4096).decode("utf-8"))
-        return {"reachable": True, "route": proxy, "symbol": payload.get("symbol"),
-                "bid": payload.get("bidPrice"), "ask": payload.get("askPrice")}
+        if (not isinstance(payload, dict) or payload.get("symbol") != "BTCUSDT"
+                or not payload.get("bidPrice") or not payload.get("askPrice")):
+            return dict(result, reachable=False, error="INVALID_BOOK_TICKER")
+        return dict(result, reachable=True, symbol=payload["symbol"],
+                    bid=payload["bidPrice"], ask=payload["askPrice"])
     except Exception as error:
-        return {"reachable": False, "route": proxy, "error": type(error).__name__,
-                "detail": str(error)[:200]}
-
-
+        return dict(result, reachable=False, error=type(error).__name__, detail=str(error)[:200])
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 # --- Accounts: native observation, no second ledger -------------------------

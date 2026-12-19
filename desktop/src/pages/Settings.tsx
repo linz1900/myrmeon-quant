@@ -52,7 +52,7 @@ type StorageCategory = { kind: string; root: string | null; bytes: number | stri
 type Storage = { available: boolean; error?: string; detail?: string; usage?: Record<string, unknown>;
   categories?: StorageCategory[];
   config_path: string | null; config_present: boolean; config: StorageConfig | null };
-type Probe = { reachable: boolean; route: string; symbol?: string; bid?: string; ask?: string; error?: string; detail?: string };
+type Probe = { reachable: boolean; route: string; bypassed?: boolean; symbol?: string; bid?: string; ask?: string; error?: string; detail?: string };
 
 function call<T>(method: string, args?: Record<string, unknown>): Promise<T> {
   return invoke(method, args) as Promise<T>;
@@ -137,7 +137,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
   const storageAuto = useAutoQuery(section === "storage");
   const storage = useQuery({ queryKey: ["settings", "storage"], queryFn: () => call<Storage>("settings_storage"), enabled: section === "storage", retry: false, ...storageAuto });
   // Network probe stays an explicit action: it is never part of automatic refresh.
-  const probe = useQuery({ queryKey: ["settings", "probe"], queryFn: () => call<Probe>("settings_probe"), enabled: false, retry: false });
+  const probe = useQuery({ queryKey: ["settings", "probe", snapshot.data?.proxy.value], queryFn: () => call<Probe>("settings_probe"), enabled: false, retry: false });
 
   // Entering a section refreshes what that section shows.
   useEffect(() => {
@@ -595,6 +595,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
               <p className="muted small">{t(language, "proxyHint")}</p>
               {probe.data ? (
                 <p className={probe.data.reachable ? "ok-text" : "error"} role="status">
+                  {language === "zh" ? "本次行情测试路径" : "Public test route"} · {probe.data.route}
+                  {probe.data.bypassed && (language === "zh" ? "（匹配代理例外）" : " (proxy exception)")} ·{" "}
                   {probe.data.reachable
                     ? `${t(language, "publicReachable")} · ${probe.data.symbol} ${probe.data.bid} / ${probe.data.ask}`
                     : `${t(language, "publicUnreachable")} · ${probe.data.error ?? ""} ${probe.data.detail ?? ""}`}
