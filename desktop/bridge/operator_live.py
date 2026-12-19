@@ -383,7 +383,7 @@ class Operator:
                 or pinned != recorded["review"]):
             raise ValueError("Existing operator configuration changed. Verify the original receipt")
         service = cli.document(lane / "service.json")
-        grant, = service["execution_authorizations"]
+        grant = cli.static_operator_grant(service)
         contract = service["execution_risk"]["manual_operator"]
         if book:
             contract=book["contract"]

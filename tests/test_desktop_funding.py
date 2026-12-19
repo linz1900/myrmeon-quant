@@ -60,6 +60,21 @@ class FundingReviewTests(unittest.TestCase):
         self.intent["capital"] = "800"
         return grant
 
+    def test_static_owner_must_be_unambiguous_before_additional_review(self):
+        grant = dict(authorization_ref="operator-a", strategy_id="single-order",
+                     single_execution=dict(id="original"))
+        self.svc["execution_risk"] = dict(manual_operator="operator-a", account_watch=True)
+        self.svc["execution_authorizations"] = [grant]
+        self.assertTrue(cli.is_ticket_owner(self.svc))
+        for grants in (None, [], [None], [{}], [grant, grant], [dict(grant, authorization_ref="operator-b")]):
+            self.svc["execution_authorizations"] = grants
+            self.assertFalse(cli.is_ticket_owner(self.svc))
+            (self.lane / "service.json").unlink(missing_ok=True)
+            cli.write(self.lane / "service.json", self.svc)
+            with self.assertRaisesRegex(ValueError, "original execution grant|operator binding"):
+                cli.additional_contract(None, self.lane, self.intent, {}, self.expires)
+        self.assertFalse(self.writes)
+
     def test_first_grant_is_finite_and_bound_to_review(self):
         preview = self.book()
         self.assertEqual(self.writes, [])

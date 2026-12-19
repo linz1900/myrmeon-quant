@@ -387,6 +387,30 @@ impl ServiceConfig {
         }
     }
 
+    fn sole_execution_grant(&self) -> Option<&myrmeon_core::strategy::ExecutionAuthorization> {
+        match self.execution_authorizations.as_slice() {
+            [grant] => Some(grant),
+            _ => None,
+        }
+    }
+
+    // Legacy single-order accounts protect their static strategy but assign
+    // the main symbol to the ticket book. Never infer either from list order.
+    fn original_book_owner(&self) -> Result<&str> {
+        if self.personal_order_owner() {
+            return Ok("desk-tickets");
+        }
+        self.sole_execution_grant()
+            .filter(|_| self.personal_books())
+            .map(|grant| grant.strategy_id.as_str())
+            .ok_or(EconError::Unsupported("PERSONAL_OWNER_BINDING_MISMATCH"))
+    }
+
+    fn primary_symbol_owner(&self) -> Result<&str> {
+        let original = self.original_book_owner()?;
+        Ok(if self.manual_ticket_owner() { "desk-tickets" } else { original })
+    }
+
     pub(crate) fn personal_books(&self) -> bool {
         if self.personal_order_owner() { return true; }
         let enabled = self.mode == Mode::Live;
@@ -394,9 +418,8 @@ impl ServiceConfig {
         let enabled = enabled || self.capital_fixture.is_some();
         enabled && !self.capital_management && self.recovery.is_some()
             && (self.product != Product::Perpetual || (!self.spot_instruments.is_empty() || self.manual_ticket_owner() || self.fixed_usdm_books && self.execution_risk.as_ref().is_some_and(|r|r.bool_field("account_watch")==Ok(true))) && !self.perp_hedge_mode)
-            && self.execution_authorizations.len() == 1
-            && self.execution_risk.as_ref().is_some_and(|risk| {
-                risk.str_field("manual_operator").ok() == Some(self.execution_authorizations[0].authorization_ref.as_str())
+            && self.sole_execution_grant().zip(self.execution_risk.as_ref()).is_some_and(|(grant, risk)| {
+                risk.str_field("manual_operator").ok() == Some(grant.authorization_ref.as_str())
                     && (risk.get("manual_exit").is_none() || risk.bool_field("account_watch") == Ok(true))
             })
     }
@@ -627,9 +650,9 @@ impl ServiceConfig {
         worker_history_limits(value.config_object("strategy_management")?)?;
         if allocations.is_empty() && !perp_execution_policies.is_empty()
             && !(single_contract.as_ref().is_some_and(|c| c.strategy.as_str()=="single-order")
-                && execution_authorizations.len()==1
-                && value.get("execution_risk").is_some_and(|r| r.bool_field("account_watch")==Ok(true)
-                    && r.str_field("manual_operator")==Ok(execution_authorizations[0].authorization_ref.as_str()))) {
+                && matches!(execution_authorizations.as_slice(), [grant]
+                    if value.get("execution_risk").is_some_and(|r| r.bool_field("account_watch")==Ok(true)
+                        && r.str_field("manual_operator")==Ok(grant.authorization_ref.as_str())))) {
             return Err(EconError::Unsupported("unbound personal perpetual book"));
         }
         let capital_management = value.config_bool("capital_management")?.unwrap_or(false);
@@ -8760,7 +8783,7 @@ pub(crate) fn configured_core(config: &ServiceConfig, timeline: &TimelineId) -> 
             return Err(EconError::Unsupported("perpetual books require a monitored owner"));
         }
         let mut bindings=vec![(InstrumentId::new(&config.instrument)?,AssetId::new(&config.base)?,
-            if config.manual_ticket_owner() || config.personal_order_owner() { StrategyId::new("desk-tickets")? } else { config.execution_authorizations[0].strategy_id.clone() })];
+            StrategyId::new(config.primary_symbol_owner()?)?)];
         for (symbol,(base,owners)) in &config.spot_instruments {
             if owners.len()!=1 { return Err(EconError::Unsupported("one owner required per perpetual instrument")); }
             bindings.push((InstrumentId::new(symbol)?,AssetId::new(base)?,StrategyId::new(owners.first().unwrap())?));

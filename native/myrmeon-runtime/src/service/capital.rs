@@ -759,7 +759,7 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     }
     let symbol=doc.get("personal_symbol_v1");
     if let Some(row)=symbol {
-        let primary=if config.manual_ticket_owner() || config.personal_order_owner(){"desk-tickets"}else{config.execution_authorizations[0].strategy_id.as_str()};
+        let primary = config.primary_symbol_owner()?;
         if !config.personal_books() || config.binance.is_none() || claim.is_some()
             || !super::protection::watching(config)? || row.str_field("primary_owner")?!=primary
             || row.str_field("owner")?!=contract.strategy.as_str() || row.str_field("quote")?!=config.quote
@@ -1184,7 +1184,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         return Err(invalid("PERSONAL_SYMBOL_REQUIRES_DESKTOP"));
     }
     if rt.config.personal_books() {
-        let original = &if rt.config.personal_order_owner() { StrategyId::new("desk-tickets")? } else {rt.config.execution_authorizations[0].strategy_id.clone()};
+        let original = &StrategyId::new(rt.config.original_book_owner()?)?;
         match &request.action {
             CapitalAction::Allocate { allocation, .. } if &allocation.strategy != original => {}
             CapitalAction::ActivateContract { contract, .. } if &contract.strategy != original => {}

@@ -659,15 +659,16 @@ def prepare(args):
                 reference = grant.get("authorization_ref")
                 if (mode == "LIVE" or single_id is not None) and reference in (None, "", "replace-with-approved-reference"):
                     reference = "live-preparation-" + uuid4().hex
-                service["execution_authorizations"] = [{"schema": "myrmeon-strategy-execution-authorization/1",
+                prepared_grant = {"schema": "myrmeon-strategy-execution-authorization/1",
                     "strategy_id": result["strategy_id"], "strategy_version": result["strategy_version"],
                     "manifest_digest": result["manifest_digest"], "program_digest": result["program_digest"],
                     "authorization_ref": reference, "auth_generation": grant.get("auth_generation", 1),
-                    "max_order_deadline_ns": max_deadline}]
+                    "max_order_deadline_ns": max_deadline}
+                service["execution_authorizations"] = [prepared_grant]
                 if "expires_at_ns" in grant:
-                    service["execution_authorizations"][0]["expires_at_ns"] = grant["expires_at_ns"]
+                    prepared_grant["expires_at_ns"] = grant["expires_at_ns"]
                 if single_id is not None:
-                    service["execution_authorizations"][0]["single_execution"] = {"id": single_id, "principal": principal}
+                    prepared_grant["single_execution"] = {"id": single_id, "principal": principal}
                 if (max_deadline < result["order_deadline_ns"]
                         or (mode == "LIVE" and max_deadline > service["order_deadline_ns"])):
                     raise ValueError("The Worker validity window and reviewed grant must fit the configured lane maximum")
@@ -737,7 +738,7 @@ def prepare(args):
     if mode == "LIVE" and not capital_management and not personal:
         output["strategy_version"] = result["strategy_version"]
         output["sending_limits"]["strategy_order_deadline_ns"] = result["order_deadline_ns"]
-        grant_expiry = service["execution_authorizations"][0].get("expires_at_ns")
+        grant_expiry = prepared_grant.get("expires_at_ns")
         if grant_expiry is not None:
             output["sending_limits"]["strategy_authorization_expires_at_ns"] = grant_expiry
     if single_id is not None:
@@ -1707,11 +1708,34 @@ def apply_personal_limits(service,intent):
     limits.update(max_order_notional=inflight,max_in_flight_notional=inflight)
 
 
+def sole_execution_grant(svc):
+    grants = svc.get("execution_authorizations")
+    if not isinstance(grants, list) or len(grants) != 1 or not isinstance(grants[0], dict):
+        raise ValueError("Expected exactly one original execution grant")
+    grant, = grants
+    if not all(isinstance(grant.get(k), str) and grant[k] for k in ("authorization_ref", "strategy_id")):
+        raise ValueError("Incomplete original execution grant")
+    return grant
+
+
+def static_operator_grant(svc):
+    grant = sole_execution_grant(svc)
+    risk = svc.get("execution_risk")
+    if (not isinstance(risk, dict) or risk.get("manual_operator") != grant["authorization_ref"]
+            or not grant["authorization_ref"].startswith("operator-")):
+        raise ValueError("Original operator binding changed")
+    return grant
+
+
 def is_ticket_owner(svc):
+    try:
+        grant = static_operator_grant(svc)
+    except ValueError:
+        return False
     return (not svc.get("allocations") and not svc.get("inventory")
-            and (svc.get("execution_authorizations") or [{}])[0].get("strategy_id")=="single-order"
-            and svc["execution_authorizations"][0].get("single_execution") is not None
-            and svc.get("execution_risk",{}).get("manual_operator"))
+            and grant["strategy_id"] == "single-order"
+            and grant.get("single_execution") is not None
+            and svc["execution_risk"].get("account_watch") is True)
 
 
 def personal_margin_policy(domain):
@@ -2010,7 +2034,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         payload["wind_down"]=intent["wind_down"]
     if new_symbol:
         payload["personal_symbol_v1"]=dict(base=symbol[:-len(svc["quote"])],quote=svc["quote"],
-            primary_owner="desk-tickets" if is_ticket_owner(svc) else svc["execution_authorizations"][0]["strategy_id"],
+            primary_owner="desk-tickets" if is_ticket_owner(svc) else static_operator_grant(svc)["strategy_id"],
             owner=strategy,fee_upper_bps=svc["fee_bps"])
     if new_claim:
         if intent['order']['side']=='SELL' and not previous:
@@ -2100,9 +2124,11 @@ def ticket_risk_summary(service,zh):
 def additional_contract(args, lane, intent, account, expires):
     """Reuse only the identified launched account binding."""
     svc = document(lane/"service.json")
-    static = svc.get("execution_risk",{}).get("manual_operator")
-    if (not static or not svc.get("execution_authorizations") or svc["execution_authorizations"][0]["authorization_ref"]!=static
-            or svc["mode"]!="LIVE" or svc["domain"]["account"]!=account["account_id"]
+    try:
+        original_grant = static_operator_grant(svc)
+    except ValueError as exc:
+        raise ValueError(f"Original account identity could not be confirmed. {exc}") from exc
+    if (svc["mode"]!="LIVE" or svc["domain"]["account"]!=account["account_id"]
             or svc["venue"]["credential_revision"]!=account["revision"]
             or document(lane/"control.json")["principal"]!="private-operator"):
         raise ValueError("Original account identity or credential revision differs")
@@ -2175,7 +2201,7 @@ def additional_contract(args, lane, intent, account, expires):
                    for key in ("max_order_notional","max_in_flight_notional","max_position_notional"))):
         raise ValueError("市场、费率或限额与原账户不一致。 / Market, fees or limits differ from the running service. Keep the original risk settings"
                          +ticket_risk_summary(svc,args.language=="zh")+f" · {svc['fee_bps']} bps")
-    if intent.get('execution_id')==svc['execution_authorizations'][0].get('single_execution',{}).get('id') and intent.get('execution_id'):
+    if intent.get('execution_id')==(original_grant.get('single_execution') or {}).get('id') and intent.get('execution_id'):
         raise ValueError("This execution ID already belongs to the original order")
     if svc["domain"]["venue"]=="binance" and not new_symbol:
         parsed={"reader_bindings":[]}
@@ -3034,6 +3060,8 @@ def resume_owner(lane):
         expected={"journal","reader","service",*routes}
         original = document(lane/"service.json")
         personal = original.get("execution_risk",{}).get("manual_operator")=="personal-order-v1"
+        if personal and original.get("execution_authorizations", []) != []:
+            raise ValueError("Personal account has unexpected static grants")
         if not personal and not is_ticket_owner(original):
             expected.add("worker")
         if set(cfg["components"])!=expected or Path(cfg["work_dir"])!=lane:
@@ -3046,8 +3074,10 @@ def resume_owner(lane):
         # Worker cannot prove a clean cross-service checkpoint. Keep its
         # original files intact for separate, verified strategy recovery.
         service = document(lane/"service.json")
+        if service != original:
+            raise ValueError("Original service changed during recovery")
         risk = service.get("execution_risk",{})
-        account_only = personal or bool((service.get("execution_authorizations") or [{}])[0].get("single_execution")) or (
+        account_only = personal or bool(sole_execution_grant(service).get("single_execution")) or (
             risk.get("manual_operator") and service.get("recovery") and
             (service["domain"]["product"] != "PERP" or service["domain"].get("spot_instruments")
              or service["domain"].get("margin_policy") == "FIXED_USDM_BOOKS_V1"))

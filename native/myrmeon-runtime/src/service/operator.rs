@@ -20,9 +20,7 @@ fn binding(config: &ServiceConfig) -> Result<(&StrategyId, &str)> {
         .as_ref()
         .ok_or_else(denied)?
         .str_field("manual_operator")?;
-    let [grant] = config.execution_authorizations.as_slice() else {
-        return Err(denied());
-    };
+    let grant = config.sole_execution_grant().ok_or_else(denied)?;
     let native = match (config.product, config.venue_name.as_str()) {
         (Product::PredictionClaim, _) => config.polymarket.is_some() && config.binance.is_none(),
         (Product::Spot, "binance" | "binance-spot")
@@ -136,14 +134,20 @@ pub(super) fn cancellation_allowed(rt: &Runtime, owner: &StrategyId, personal: b
             && rt.core().capital().contract(owner).is_none()))
 }
 
+fn static_cancel_window(config: &ServiceConfig) -> Result<i64> {
+    let grant = config.sole_execution_grant().ok_or_else(denied)?;
+    Ok(grant.max_order_deadline_ns.min(config.order_deadline_ns))
+}
+
 fn allows_exit(c: &ServiceConfig) -> bool {
+    let Some(grant) = c.sole_execution_grant() else { return false; };
     c.single_contract.is_none()
         // A single strategy input must describe the entire position it can close.
         && (c.binance.is_none() || !c.perp_hedge_mode)
         && (c.spot_instruments.is_empty() || c.personal_books()
             && c.spot_instruments.values().all(|(_, members)| members.is_empty()
                 || c.product == Product::Perpetual && members.len()==1
-                && !members.contains(c.execution_authorizations[0].strategy_id.as_str())))
+                && !members.contains(grant.strategy_id.as_str())))
         && c.execution_risk.as_ref().is_some_and(|v| {
             v.get("manual_exit").is_some_and(|p| limits(p).is_ok())
                 && v.bool_field("account_watch") == Ok(true)
@@ -563,9 +567,7 @@ fn retire_working(rt: &mut Runtime, owner: &StrategyId, contract: &str) -> Resul
     ]));
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
-    let window = rt.config.execution_authorizations[0]
-        .max_order_deadline_ns
-        .min(rt.config.order_deadline_ns)
+    let window = static_cancel_window(&rt.config)?
         .min(ttl - now.saturating_sub(start));
     let deadline = mono.ticks_ns.checked_add(window).ok_or_else(denied)?;
     let (seq, intent) = rt.core_mut().operator_cancel(
@@ -1173,9 +1175,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 return Err(EconError::Unsupported("CANCEL_GATE_OR_ORDER_UNAVAILABLE"));
             }
             let fingerprint = Digest::parse_hex(req.str_field("order_revision")?)?;
-            let window = rt.config.execution_authorizations[0]
-                .max_order_deadline_ns
-                .min(rt.config.order_deadline_ns);
+            let window = static_cancel_window(&rt.config)?;
             let deadline = mono.ticks_ns.checked_add(window).ok_or_else(denied)?;
             let (seq, intent) = rt.core_mut().operator_cancel(
                 &owner,

@@ -1095,6 +1095,24 @@ fn personal_cancel_after_entry_expiry_only_targets_existing_order() {
 }
 
 #[test]
+fn operator_rejects_absent_or_ambiguous_static_owner_before_any_effect() {
+    let mut sim = Sim::new(false);
+    let cancel = command(2, resting_order(&mut sim));
+    let rt = &mut sim.rt;
+    let grant = rt.config.sole_execution_grant().unwrap().clone();
+    let before = rt.core().ledger().to_state_json();
+    for grants in [vec![], vec![grant.clone(), grant.clone()]] {
+        rt.config.execution_authorizations = grants;
+        assert!(rt.config.primary_symbol_owner().is_err());
+        assert!(rt.config.original_book_owner().is_err());
+        assert!(matches!(operator::dispatch(rt, &cancel),
+            Err(EconError::Unsupported("MANUAL_CONTRACT_SCOPE_MISMATCH"))));
+        assert!(rt.operator_cancel.is_none());
+        assert_eq!(rt.core().ledger().to_state_json(), before);
+    }
+}
+
+#[test]
 fn operator_cancel_checks_revision_then_dispatches_once_after_ack() {
     let mut sim = Sim::new(false);
     let request = resting_order(&mut sim);
