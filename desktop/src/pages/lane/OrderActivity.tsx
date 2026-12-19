@@ -197,19 +197,19 @@ function activitySnapshot(pages:Awaited<ReturnType<typeof personalActivity>>[], 
  return {changed,requests,orders,unverified,partial,last:valid[valid.length-1]};
 }
 
-export function AccountActivity({language,account}:{language:Language;account:string|null}){
+export function AccountActivity({language,account,scope}:{language:Language;account:string|null;scope:(string|null)[]}){
  const zh=language==="zh",tr=(a:string,b:string)=>zh?a:b;
  const queryClient=useQueryClient();
  const [busy,setBusy]=useState(false);
  const [note,setNote]=useState("");
- const view=useInfiniteQuery({queryKey:["personal-activity",account],
+ const view=useInfiniteQuery({queryKey:["personal-activity",account,...scope],
    queryFn:({pageParam})=>personalActivity(account as string,pageParam as string|null),
    initialPageParam:null as string|null,getNextPageParam:last=>last.next_cursor??undefined,
    enabled:!!account,retry:false,staleTime:3000});
  const {changed,requests,orders,unverified,partial,last}=activitySnapshot(view.data?.pages??[],account);
  const hasMore=!changed && view.hasNextPage===true;
  async function refresh(){
-   await queryClient.resetQueries({queryKey:["personal-activity",account],exact:true});
+   await queryClient.resetQueries({queryKey:["personal-activity",account,...scope],exact:true});
  }
   async function withdraw(requestId:string){
     if(busy)return;

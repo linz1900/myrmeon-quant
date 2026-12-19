@@ -65,7 +65,7 @@ console.log('Spot / USD-M / prediction tickets and missing input rejection passe
 async function ticketFlow() {
   const slots=[], calls=[];
   let index=0;
-  const hooks={useEffect(){},useQueryClient(){return {invalidateQueries(){}}},
+  const hooks={useLayoutEffect(){},useEffect(){},useQueryClient(){return {invalidateQueries(){}}},
     useState(initial) {
       const i=index++;
       if(i>=slots.length) slots.push(typeof initial==='function'?initial():initial);
@@ -79,7 +79,7 @@ async function ticketFlow() {
     async importStrategyFile(language,digest){calls.push('stage');assert.equal(language,'RUST_PROCESS');return {imported:true,digest}}
   };
   const ui={}, jsx=(type,props)=>({type,props});
-  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{usePersonalAccounts:()=>({data:{accounts:[]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
+  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{accountStatusLabel:()=>"ready",accountStatusTone:()=>"ok",usePersonalAccounts:()=>({data:{accounts:[{account_id:"synthetic",allowed_actions:[]}]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
   function render(language='zh'){
     index=0;
     const elements=[];
@@ -87,7 +87,8 @@ async function ticketFlow() {
       if(Array.isArray(item)) return item.forEach(walk);
       if(item?.props){elements.push(item);walk(item.props.children)}
     }
-    walk(ui.ManualLive({language}));
+    const page=ui.ManualLive({language});
+    walk(page.type(page.props));
     return elements;
   }
   const button=(label,lang)=>render(lang).find(e=>e.type==='button' && String(e.props.children).startsWith(label));

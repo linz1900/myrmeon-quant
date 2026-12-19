@@ -1,0 +1,152 @@
+"""Offline component test using installed Chrome, Playwright, Node and desktop dependencies.
+
+All IPC ends in the synthetic invoke handler. No app profile, local API or Tauri process.
+"""
+from pathlib import Path
+import subprocess
+
+from playwright.sync_api import sync_playwright, expect
+
+DESKTOP = Path(__file__).resolve().parents[1] / "desktop"
+BUILD = """
+const esbuild = require('node:module').createRequire(require.resolve('vite'))('esbuild');
+const bundle = esbuild.buildSync({
+  stdin: { contents: require('fs').readFileSync(0,'utf8'), loader:'tsx', resolveDir:process.cwd() },
+  write:false, bundle:true, jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}
+});
+process.stdout.write(bundle.outputFiles[0].contents);
+"""
+ENTRY = """
+import {createRoot} from 'react-dom/client';
+import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
+import {ManualLive} from './src/pages/lane/ManualLive';
+import {selectPersonalAccount} from './src/personalAccounts';
+
+const client=new QueryClient();
+const unlimited="999999999999999999.99999999";
+const accounts=["ETH","BTC"].map((base,i)=>({
+  account_id:base, alias:base, venue:"binance", product:"SPOT", environment:"LIVE",
+  credential_revision:1, service_status:"available", allowed_actions:[],
+  ticket_defaults:{venue:"binance",product:"SPOT",base,quote:"USDT",instrument:base+"USDT",
+    capital:unlimited,max_order:unlimited,max_position_notional:"500",fee_upper_bps:10,
+    claims:[],sources:{max_position_notional:"EXPLICIT"}}
+}));
+window.accountsForTest=()=>accounts[0].ticket_defaults;
+window.requests=[];
+window.choose=selectPersonalAccount;
+window.rebind=patch=>{
+  Object.assign(accounts[0],patch);
+  client.setQueryData(["personal-accounts"],{accounts:structuredClone(accounts)});
+};
+window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
+  if(name==="personal_accounts") return {accounts:structuredClone(accounts)};
+  if(name==="manual_live_confirm"){
+    return new Promise(resolve=>window.completeSubmit=()=>resolve({status:"ACCEPTED",execution_id:"submitted-on-eth"}));
+  }
+  if(name==="manual_live_review"){
+    window.requests.push(args);
+    return new Promise(resolve=>window.completeReview=()=>resolve({
+      id:"old-review",review_sha256:"synthetic",summary:"Old account review"}));
+  }
+  window.unexpected=name;
+  throw Error(name);
+}};
+selectPersonalAccount("ETH");
+createRoot(document.querySelector("#root")).render(
+  <QueryClientProvider client={client}><ManualLive language="en"/></QueryClientProvider>);
+"""
+
+
+def check(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_default_timeout(4000)
+    page.route("**/*", lambda route: route.fulfill(
+        content_type="text/html", body='<div id="root"></div>') if route.request.is_navigation_request()
+        else route.abort())
+    page.goto("https://fixture.invalid/")
+    bundle = subprocess.check_output(["node", "-e", BUILD], cwd=DESKTOP, input=ENTRY.encode())
+    page.add_script_tag(content=bundle.decode())
+    label = lambda name: page.get_by_label(name, exact=True)
+    button = lambda name: page.get_by_role("button", name=name, exact=True)
+    account = page.locator(".personal-account-bar select")
+    expect(account).to_have_value("ETH")
+    expect(page.get_by_text("ETH / USDT", exact=True).first).to_be_visible()
+    order_type = page.locator("label").filter(has_text="Order type").locator("select")
+    side = page.locator("label").filter(has_text="Side").locator("select")
+    order_type.select_option("MARKET")
+    label("Quantity").fill("0.02")
+    cap = label("Payment cap excluding fees")
+    expect(cap).to_have_value("")
+    button("Review order").click()
+    expect(page.get_by_role("alert")).to_contain_text("Payment cap")
+    assert not page.evaluate("requests.length")
+    cap.fill("50")
+    button("Review order").click()
+    page.wait_for_function("requests.length===1")
+    first = page.evaluate("requests[0]")
+    assert first["account"] == "ETH" and first["intent"]["limits"]["max_order"] == "50"
+    assert first["intent"]["single_execution"]["order"]["quantity"] == "0.02"
+    page.evaluate("completeReview()")
+    button("Edit").click()
+    side.select_option("SELL")
+    label("Quantity").fill("1")
+    button("Review order").click()
+    page.wait_for_function("requests.length===2")
+    page.evaluate("choose('BTC')")
+    expect(account).to_have_value("BTC")
+    page.evaluate("completeReview()")
+    expect(label("Quantity")).to_have_value("")
+    expect(side).to_have_value("BUY")
+    expect(order_type).to_have_value("GTC")
+    expect(button("Confirm and submit")).to_have_count(0)
+    expect(button("Review order")).to_be_enabled()
+    account.select_option("ETH")
+    order_type.select_option("MARKET")
+    expect(cap).to_have_value("")
+    cap.fill("48")
+    label("Quantity").fill("0.02")
+    button("Review order").click()
+    page.wait_for_function("requests.length===3")
+    assert page.evaluate("requests[2].intent.single_execution.id") != first["intent"]["single_execution"]["id"]
+    page.evaluate("rebind({credential_revision:2})")
+    expect(order_type).to_have_value("GTC")
+    page.evaluate("completeReview()")
+    expect(button("Review order")).to_be_enabled()
+    expect(button("Confirm and submit")).to_have_count(0)
+    label("Quantity").fill("2")
+    page.evaluate("rebind({environment:'PAPER'})")
+    expect(label("Quantity")).to_have_value("")
+    side.select_option("SELL")
+    label("Quantity").fill("3")
+    page.evaluate("rebind({ticket_defaults:{...accountsForTest(),base:'SOL',instrument:'SOLUSDT'}})")
+    expect(label("Quantity")).to_have_value("")
+    expect(side).to_have_value("BUY")
+    expect(page.get_by_text("SOL / USDT", exact=True).first).to_be_visible()
+    order_type.select_option("MARKET")
+    cap.fill("42")
+    label("Quantity").fill("0.01")
+    button("Review order").click()
+    page.wait_for_function("requests.length===4")
+    page.evaluate("completeReview()")
+    button("Confirm and submit").click()
+    page.wait_for_function("typeof completeSubmit==='function'")
+    page.evaluate("choose('BTC')")
+    expect(account).to_have_value("BTC")
+    page.evaluate("completeSubmit()")
+    expect(page.get_by_text("old-review", exact=True)).to_have_count(0)
+    expect(button("Review order")).to_be_enabled()
+    account.select_option("ETH")
+    expect(page.get_by_text("old-review", exact=True)).to_be_visible()
+    expect(label("Quantity")).to_have_value("")
+    assert not page.evaluate("window.unexpected") and not errors, errors
+    print("PASS fixed-quantity cap, account switch, credential rotation, late reviews and new IDs")
+
+
+if __name__ == "__main__":
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome", headless=True)
+        try:
+            check(browser.new_page())
+        finally:
+            browser.close()
