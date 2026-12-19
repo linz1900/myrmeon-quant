@@ -614,14 +614,22 @@ impl Book {
         self.last_seen = at.wall;
         Ok(changed)
     }
-    fn view(&self, durable: u64) -> Json {
+    fn valuation_fresh(&self, now: i64) -> Json {
+        if !self.state.policy.enabled() {
+            return Json::Null;
+        }
+        Json::Bool(self.valid && self.latest.is_some() && self.exposure.value(now).is_ok())
+    }
+    fn view(&self, durable: u64, now: i64) -> Json {
         Json::object()
             .set("state", self.state.json())
+            .set("loss_latched", Json::Bool(self.state.latched.is_some()))
+            .set("valuation_fresh", self.valuation_fresh(now))
             .set(
                 "valuation",
                 self.latest.map(Reading::json).unwrap_or(Json::Null),
             )
-            .set("restricted", Json::Bool(self.blocked(durable)))
+            .set("restricted", Json::Bool(self.gate(durable, now).0))
             .set("revision", Json::int(self.sequence as i64))
             .set("durable", Json::Bool(self.sequence <= durable))
     }
@@ -669,11 +677,31 @@ impl Limits {
     pub(super) fn active(&self) -> bool {
         !self.books.is_empty()
     }
+    fn risk_status(&self, fence: &Fence, target: Option<&StrategyId>, durable: u64, now: Cut,
+                   sync: Option<&'static str>) -> Json {
+        let global = self.books.get(GLOBAL);
+        let account = sync.or_else(|| fence.scope_restriction(None, false, now.start, now.generation))
+            .or_else(|| global.filter(|b| b.gate(durable, now.start).0).map(|_| "ACCOUNT_LOSS_PROTECTION"));
+        let reason = account.or_else(|| target.and_then(|s| {
+            fence.restriction(s, false, now.start, now.generation).or_else(|| {
+                self.books.get(&format!("strategy:{}", s.as_str()))
+                    .filter(|b| b.gate(durable, now.start).0).map(|_| "STRATEGY_LOSS_PROTECTION")
+            })
+        }));
+        // This read never grants authority or exposes the account's policy to a delegate.
+        response("OK")
+            .set("account_restricted", Json::Bool(account.is_some()))
+            .set("account_loss_latched", Json::Bool(global.is_some_and(|b| b.state.latched.is_some())))
+            .set("account_valuation_fresh", global.map_or(Json::Null, |b| b.valuation_fresh(now.start)))
+            .set("risk_increase", Json::str(if reason.is_some() { "BLOCKED" } else { "REQUIRES_ORDER_CHECKS" }))
+            .set("risk_increase_reason", reason.map_or(Json::Null, Json::str))
+    }
     pub(super) fn view(&self, rt: &Runtime) -> Json {
+        let now = rt.authority.now().ticks_ns;
         Json::Object(
             self.books
                 .iter()
-                .map(|(k, b)| (k.clone(), b.view(rt.journal.durable_prefix())))
+                .map(|(k, b)| (k.clone(), b.view(rt.journal.durable_prefix(), now)))
                 .collect(),
         )
     }
@@ -1175,7 +1203,10 @@ fn control(
     }
     let durable = rt.journal.durable_prefix();
     if action == "RISK_STATUS" {
-        let mut out = response("OK")
+        let sync = if p.watch.is_some() || p.blocked || rt.config.personal_order_owner() {
+            p.account_sync_reason(rt)
+        } else { None };
+        let mut out = p.limits.risk_status(&p.fence, target.as_ref(), durable, now, sync)
             .set(
                 "responsibilities",
                 responsibility::view_with(rt, target.as_ref(), None, p),
@@ -1186,22 +1217,13 @@ fn control(
                 p.limits
                     .books
                     .get(scope)
-                    .map(|b| b.view(durable))
+                    .map(|b| b.view(durable, now.start))
                     .unwrap_or(Json::Null),
             )
             .set("revision", Json::int(revision(rt, &key) as i64))
             .set(
                 "delegation_revision",
                 Json::int(revision(rt, &grant_key) as i64),
-            )
-            .set(
-                "account_restricted",
-                Json::Bool(
-                    p.fence.conflict
-                        || p.fence.loss
-                        || p.fence.mark_until.is_some_and(|e| now.start >= e)
-                        || p.fence.stale(now.generation, now.start),
-                ),
             );
         if cap.is_none() {
             out = out
@@ -1611,6 +1633,35 @@ mod tests {
         assert!(!b.blocked(0));
         assert_eq!(b.gate(0, 4), (false, Some(5)));
         assert_eq!(b.gate(0, 5), (true, None));
+        let expired = b.view(0, 5);
+        assert_eq!(expired.bool_field("loss_latched"), Ok(false));
+        assert_eq!(expired.bool_field("valuation_fresh"), Ok(false));
+        assert_eq!(expired.bool_field("restricted"), Ok(true));
+        assert_eq!(b.view(0, 4).bool_field("valuation_fresh"), Ok(true));
+        let mut limits = Limits::default();
+        let strategy = StrategyId::new("A").unwrap();
+        let mut fence = Fence::default();
+        fence.mark_until = Some(5);
+        limits.books.insert(GLOBAL.into(), b);
+        let status = limits.risk_status(&fence, Some(&strategy), 0, Cut { start: 5, ..t }, None);
+        assert_eq!(status.bool_field("account_restricted"), Ok(true));
+        assert_eq!(status.bool_field("account_loss_latched"), Ok(false));
+        assert_eq!(status.bool_field("account_valuation_fresh"), Ok(false));
+        assert_eq!(status.str_field("risk_increase_reason"), Ok("ACCOUNT_MARK_EXPIRED"));
+        assert_eq!(status.str_field("risk_increase"), Ok("BLOCKED"));
+        let fresh = limits.risk_status(&fence, Some(&strategy), 0, t, None);
+        assert_eq!(fresh.str_field("risk_increase"), Ok("REQUIRES_ORDER_CHECKS"));
+        fence.strategy_expiry.insert(strategy.clone(), 1);
+        let scoped = limits.risk_status(&fence, Some(&strategy), 0, t, None);
+        assert_eq!(scoped.bool_field("account_restricted"), Ok(false));
+        assert_eq!(scoped.str_field("risk_increase_reason"), Ok("STRATEGY_MARK_EXPIRED"));
+        limits.books.get_mut(GLOBAL).unwrap().state.latched = Some("DAILY_LOSS".into());
+        let locked = limits.risk_status(&fence, Some(&strategy), 0, t, None);
+        assert_eq!(locked.bool_field("account_loss_latched"), Ok(true));
+        assert_eq!(locked.bool_field("account_valuation_fresh"), Ok(true));
+        assert_eq!(locked.str_field("risk_increase_reason"), Ok("ACCOUNT_LOSS_PROTECTION"));
+        let mut b = limits.books.remove(GLOBAL).unwrap();
+        b.state.latched = None;
         assert!(b.observe(Cut { start: 5, ..t }).is_err());
         assert!(b.blocked(0));
     }

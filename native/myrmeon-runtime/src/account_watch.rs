@@ -222,6 +222,10 @@ impl Fence {
         Some(assets)
     }
     pub(crate) fn restriction(&self, strategy: &StrategyId, reduction: bool, now: i64, generation: u64) -> Option<&'static str> {
+        self.scope_restriction(Some(strategy), reduction, now, generation)
+    }
+    // None asks for account-wide restrictions only, without inventing a strategy.
+    pub(crate) fn scope_restriction(&self, strategy: Option<&StrategyId>, reduction: bool, now: i64, generation: u64) -> Option<&'static str> {
         if self.conflict { return Some("ACCOUNT_CONFLICT"); }
         if let Some(resource) = &self.resources {
             if resource.conflict.is_some() { return Some("ACCOUNT_RESOURCE_CONFLICT"); }
@@ -236,13 +240,13 @@ impl Fence {
             }
         }
         if reduction { return None; }
-        if self.manual_reducing.as_ref() == Some(strategy) || self.reducing_books.contains(strategy) {
+        if strategy.is_some_and(|s| self.manual_reducing.as_ref() == Some(s) || self.reducing_books.contains(s)) {
             return Some("REDUCE_ONLY");
         }
         if self.loss { return Some("ACCOUNT_LOSS_PROTECTION"); }
-        if self.strategies.contains(strategy) { return Some("STRATEGY_LOSS_PROTECTION"); }
+        if strategy.is_some_and(|s| self.strategies.contains(s)) { return Some("STRATEGY_LOSS_PROTECTION"); }
         if self.mark_until.is_some_and(|t| now >= t) { return Some("ACCOUNT_MARK_EXPIRED"); }
-        if self.strategy_expiry.get(strategy).is_some_and(|t| now >= *t) { return Some("STRATEGY_MARK_EXPIRED"); }
+        if strategy.and_then(|s| self.strategy_expiry.get(s)).is_some_and(|t| now >= *t) { return Some("STRATEGY_MARK_EXPIRED"); }
         if self.proof_generation.is_some_and(|g| g != generation) { return Some("ACCOUNT_GENERATION_CHANGED"); }
         if self.valid_until == Some(0) { return Some("ACCOUNT_SYNC_REQUIRED"); }
         self.stale(generation, now).then_some("ACCOUNT_EVIDENCE_EXPIRED")
