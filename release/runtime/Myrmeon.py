@@ -2676,7 +2676,9 @@ def connect_live(args):
     lane = base / ("owner-" + owner) / proposal
     sys.path.insert(0, str(PROGRAM / "mcp"))
     from myrmeon_mcp_ledger import file_lock
-    with file_lock(base / f"{owner}.lock", wait=False):
+    with file_lock(base / f"{owner}.lock", wait=False) as acquired:
+        if not acquired:
+            raise ValueError("ACCOUNT_BUSY: 账户正在处理另一项操作。 / Another account operation is in progress.")
         if getattr(args,"personal_desktop",False) and intent["kind"]=="SINGLE_EXECUTION":
             return personal_connect(args,root,lane,intent,account,expiry)
         if account['live_enabled'] and getattr(args,'manual_operator',False) and args.start and not (lane/'launch.json').exists():
@@ -2906,7 +2908,9 @@ def connect_locked(args, root, lane, intent, account, expiry):
 def resume_owner(lane):
     """Reattach to a healthy owner or restart its exact journal. Never re-arm an order."""
     from myrmeon_mcp_ledger import file_lock
-    with file_lock(lane.parent.parent/(lane.parent.name[6:]+".lock"),wait=False):
+    with file_lock(lane.parent.parent/(lane.parent.name[6:]+".lock"),wait=False) as acquired:
+        if not acquired:
+            raise ValueError("ACCOUNT_BUSY: 账户正在处理另一项操作。 / Another account operation is in progress.")
         ctl = str(lane/"control.json")
         try:
             native("myrmeon-control","--config",ctl,"--action","status",timeout=3)
