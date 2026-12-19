@@ -1702,6 +1702,29 @@ fn binance_fill(sim: &mut Sim, order: &ApprovedOrderRef, trade: &str) {
 }
 
 #[test]
+fn supplemental_watch_keeps_retirements_and_only_collects_prediction_order_ids() {
+    let retired = BTreeSet::from(["old-instrument".to_string()]);
+    let mut prediction = Sim::new(false);
+    resting_order(&mut prediction);
+    let pm = crate::account_watch::watch_input(prediction.rt.core(), retired.clone());
+    assert_eq!(pm.retired, retired);
+    assert!(pm.managed_pm.contains(&(CLAIM.to_string(), "sim-gtc".to_string())));
+    for product in [Product::Spot, Product::Perpetual] {
+        let mut sim = Sim::product_fixture(product, true, None, true);
+        await_match(&mut sim.rt);
+        let proposal = binance_limit(&sim.rt, 0, Side::Buy, "1", false);
+        let admission = admit_exit(&mut sim.rt, &proposal);
+        binance_fill(&mut sim, &admission.submission_refs()[0], "entry");
+        let view = crate::account_watch::watch_input(sim.rt.core(), retired.clone());
+        assert_eq!(view.retired, retired);
+        assert!(view.fills.is_empty() && view.managed_pm.is_empty());
+        assert_eq!(sim.rt.core().orders().count(), 1);
+        assert_eq!(sim.status().get("positions").unwrap().as_array().unwrap()[0]
+            .str_field("quantity"), Ok("1"));
+    }
+}
+
+#[test]
 fn operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction() {
     for (product, opening, closing, holding) in [
         (Product::Spot, Side::Buy, Side::Sell, "1"),

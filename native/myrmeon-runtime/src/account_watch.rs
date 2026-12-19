@@ -2072,7 +2072,11 @@ pub(crate) fn account_assets(c: &crate::service::ServiceConfig) -> BTreeSet<Stri
 /// The observation cannot assign orders to Core or release a reservation.
 pub(crate) fn watch_input(core: &EconomicCore, retired: BTreeSet<String>) -> WatchInput {
     let mut input = WatchInput { retired, ..Default::default() };
-    append_watch(&mut input, core.orders().map(|(_, order)| order));
+    // Only prediction markets use the supplementary venue-ID and fill
+    // lookup. Keep retirement exclusions and the separate account checks.
+    if core.config().descriptor.product == Product::PredictionClaim {
+        append_watch(&mut input, core.orders().map(|(_, order)| order));
+    }
     input
 }
 fn append_watch<'a>(input: &mut WatchInput, orders: impl Iterator<Item=&'a myrmeon_core::oms::OrderEntry>) {
