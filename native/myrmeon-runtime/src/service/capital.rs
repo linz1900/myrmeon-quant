@@ -5,7 +5,7 @@ use crate::credentials::capital_access::Capability;
 use lifecycle::{OfflineWorker, RecoveryPhase};
 use myrmeon_core::capital::{
     CapitalAction, CapitalCommand, CapitalContract, CapitalContractKind, CapitalReceipt,
-    CapitalSubmission,
+    CapitalSettlementCursor, CapitalSubmission,
 };
 use myrmeon_core::multidomain::StrategyDomainAuthorization;
 use myrmeon_core::strategy::{
@@ -42,7 +42,7 @@ pub(super) struct Owner {
     usdm_funding_in_flight: bool,
     usdm_funding_available: bool,
     next_usdm_funding_poll: Instant,
-    settlement_after: Option<(u64, String)>,
+    settlement_cursor: CapitalSettlementCursor,
     settlement_refusals: BTreeMap<String, (Digest, u64)>,
     risk_blocked: bool,
     workers: BTreeMap<StrategyId, Worker>,
@@ -152,7 +152,7 @@ impl Owner {
             usdm_funding_in_flight: false,
             usdm_funding_available: false,
             next_usdm_funding_poll: Instant::now(),
-            settlement_after: None,
+            settlement_cursor: CapitalSettlementCursor::default(),
             settlement_refusals: BTreeMap::new(),
             workers: BTreeMap::new(),
             offline: BTreeMap::new(),
@@ -1987,24 +1987,18 @@ fn schedule_profit_settlement(rt: &mut Runtime) {
     let bound = rt.core().capital().grant().is_some_and(|grant| {
         grant.contains_time(now) && owner.credential_binding == Some(grant.credential_binding)
     });
-    let next = bound
-        .then(|| {
-            rt.core().due_capital_settlement_after(
-                now,
-                owner
-                    .settlement_after
-                    .as_ref()
-                    .map(|(due, allocation)| (*due, allocation.as_str())),
-            )
-        })
-        .flatten();
-    let revision = rt.core().financial_revision();
+    // Borrow the domain and volatile cursor separately. Never advance the
+    // economic due time before the normal management command is confirmed.
+    let core = rt.domains.core(&rt.risk_domain).expect("installed economic lane");
+    let revision = core.financial_revision();
     let owner = rt.capital_owner.as_mut().expect("enabled owner");
     owner.next_settlement_poll = Instant::now() + Duration::from_secs(1);
-    let Some(command) = next else {
-        owner.settlement_after = None;
+    if !bound {
+        owner.settlement_cursor = CapitalSettlementCursor::default();
         return;
-    };
+    }
+    let next = owner.settlement_cursor.next_due(core, now);
+    let Some(command) = next else { return; };
     let CapitalAction::SettleProfit {
         allocation_id,
         due_at_ms: Some(due),
@@ -2013,7 +2007,6 @@ fn schedule_profit_settlement(rt: &mut Runtime) {
     else {
         return;
     };
-    owner.settlement_after = Some((*due, allocation_id.clone()));
     let digest = Digest::of_json(&command.to_json());
     if owner.settlement_refusals.get(allocation_id) == Some(&(digest, revision)) {
         return;

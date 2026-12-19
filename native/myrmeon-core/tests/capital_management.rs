@@ -1588,3 +1588,90 @@ fn distinct_account_grant_task_and_draw_limits_survive_renewal() {
     replay.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(replay.to_state_json(), f.core.to_state_json());
 }
+
+#[test]
+fn renewed_reinvestment_cap_blocks_old_policy_without_resetting_high_water() {
+    let mut f = spot_core();
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant("500", true, None));
+    committed(&mut f, allocate("allocate", "A", "200", "main-task"));
+    committed(&mut f, activate("active", "A", 1, None));
+    committed(&mut f, policy("initial-policy", "A", 8000));
+    for (slot, price) in [(1, "80"), (3, "40")] {
+        let buy = order(&mut f, "A", slot, Side::Buy, "20", "1");
+        post(&mut f, &buy, "20", "1", "0", &format!("buy-{slot}"));
+        let sell = order(&mut f, "A", slot + 1, Side::Sell, price, "1");
+        post(&mut f, &sell, price, "1", "0", &format!("sell-{slot}"));
+        if slot == 1 {
+            let receipt = committed(&mut f, settle("first", "A"));
+            assert_eq!(receipt.effect.str_field("increment"), Ok("60"));
+        }
+    }
+    committed(&mut f, grant("500", true, None)
+        .set("command_id", Json::str("renew-lower"))
+        .set("grant_generation", Json::int(2)).set("max_reinvest_bps", Json::int(3000)));
+    assert!(f.core.capital().confirmed_contract(&strategy("A")).is_none());
+    let generation_two = |row: Json| row.set("grant_generation", Json::int(2));
+    let prior = f.core.to_state_json();
+    for attempt in [settle("above-policy", "A"), policy("above-limit", "A", 3001)] {
+        assert!(matches!(submit(&mut f, generation_two(attempt)),
+            Err(myrmeon_core::EconError::Conflict { what: "profit reinvestment exceeds grant policy" })));
+    }
+    assert_eq!(f.core.to_state_json(), prior);
+    committed(&mut f, generation_two(policy("new-policy", "A", 3000)));
+    assert_eq!(f.core.capital().allocation("A").unwrap().profit_high_water, cash("60"));
+    let receipt = committed(&mut f, generation_two(settle("second", "A")));
+    for (key, value) in [("net_realized","80"), ("increment","20"), ("reinvested","6"), ("retained","14")] {
+        assert_eq!(receipt.effect.str_field(key), Ok(value));
+    }
+    assert_eq!(f.core.capital().allocation("A").unwrap().profit_high_water, cash("80"));
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
+}
+
+#[test]
+fn blocked_two_second_book_returns_to_rotation_with_one_second_sibling() {
+    let mut f = spot_core();
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant("500", true, None).set("expires_at_ms", Json::int(60_000)));
+    for (id, period) in [("A", 2000), ("B", 1000)] {
+        committed(&mut f, allocate(&format!("book-{id}"), id, "100", "main-task"));
+        committed(&mut f, policy(&format!("policy-{id}"), id, 3000)
+            .set("period_ms", Json::int(period)));
+    }
+    committed(&mut f, activate("active", "A", 1, None));
+    let buy = order(&mut f, "A", 1, Side::Buy, "20", "1");
+    post(&mut f, &buy, "20", "1", "0", "buy");
+    let sell = order(&mut f, "A", 2, Side::Sell, "40", "1");
+    let mut cursor = myrmeon_core::capital::CapitalSettlementCursor::default();
+    let mut settled = Vec::new();
+    let mut refused = false;
+    for now in (2100..=12100).step_by(1000) {
+        let Some(cmd) = cursor.next_due(&f.core, now) else { continue; };
+        let row = cmd.to_json();
+        let id = row.str_field("allocation_id").unwrap();
+        let due = row.int_field("due_at_ms").unwrap() as u64;
+        let result = f.core.propose_capital_command(&cmd, now, &f.logical, &f.mono);
+        if id == "A" && !refused {
+            assert!(result.is_err());
+            refused = true;
+            post(&mut f, &sell, "40", "1", "0", "sell");
+            continue;
+        }
+        let CapitalSubmission::Pending(receipt) = result.unwrap() else { panic!("not new"); };
+        ack(&mut f, &receipt);
+        assert_eq!(f.core.propose_capital_command(&cmd, now, &f.logical, &f.mono).unwrap(),
+            CapitalSubmission::Durable(receipt));
+        assert!(!settled.contains(&(id.to_owned(), due)));
+        settled.push((id.to_owned(), due));
+    }
+    assert!(refused);
+    assert!(settled.contains(&("A".to_owned(), 2100)), "{settled:?}");
+    assert!(settled.iter().filter(|(id,_)| id=="A").count() >= 2);
+    assert!(settled.iter().filter(|(id,_)| id=="B").count() >= 2);
+    assert_eq!(f.core.capital().allocation("A").unwrap().reinvested_profit, cash("6"));
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
+}

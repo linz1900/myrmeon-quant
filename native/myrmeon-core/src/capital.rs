@@ -5,6 +5,35 @@ use std::{
     ops::Deref,
 };
 
+/// Volatile scan state only. The durable schedule, authorization checks and
+/// idempotency key always come from the current Core. Bound a scan by the time
+/// of its first poll so that a fast sibling cannot extend the round forever.
+#[derive(Default)]
+pub struct CapitalSettlementCursor {
+    through_ms: u64,
+    after: Option<(u64, String)>,
+}
+
+impl CapitalSettlementCursor {
+    pub fn next_due(&mut self, core: &crate::core::EconomicCore, now_ms: u64) -> Option<CapitalCommand> {
+        let within_round = self.after.as_ref().and_then(|(due, id)| {
+            core.due_capital_settlement_after(now_ms, Some((*due, id.as_str())))
+                .filter(|command| matches!(&command.action,
+                    CapitalAction::SettleProfit { due_at_ms: Some(at), .. } if *at <= self.through_ms))
+        });
+        let next = within_round.or_else(|| {
+            self.through_ms = now_ms;
+            core.due_capital_settlement(now_ms)
+        });
+        self.after = next.as_ref().and_then(|command| match &command.action {
+            CapitalAction::SettleProfit { allocation_id, due_at_ms: Some(at), .. } =>
+                Some((*at, allocation_id.clone())),
+            _ => None,
+        });
+        next
+    }
+}
+
 pub(crate) fn cash(value: &Json, key: &str) -> Result<Cash> {
     Cash::parse(value.str_field(key)?)
 }
