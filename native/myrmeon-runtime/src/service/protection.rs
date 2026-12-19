@@ -2658,7 +2658,14 @@ pub(super) fn personal_terms_resource_deny(
         Err(_) => return Some("RESOURCE_TERMS_INVALID"),
     };
     let (asset, worst) = if side == Side::Buy {
-        if product == Product::PredictionClaim
+        if product == Product::Spot && kind == "MARKET" {
+            // A BASE market buy holds the entire approved cap, not the current
+            // mark times quantity. PREVIEW may have no reference price yet.
+            let Ok(Some((_, _, total))) = rt.core().personal_spot_buy_reserve(terms) else {
+                return Some("PERSONAL_PAYMENT_CAP_REQUIRED");
+            };
+            (quote, total)
+        } else if product == Product::PredictionClaim
             && quantity_kind == "TOTAL_PUSD"
             && matches!(kind, "FAK" | "FOK")
         {

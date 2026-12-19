@@ -523,16 +523,42 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     .and_then(|order| order.config_str("price").ok().flatten())
                     .and_then(|text| Price::parse(text).ok())
                     .unwrap_or(Price::ZERO);
-                let inventory_reason = super::protection::personal_terms_resource_deny(
+                let hold = rt.core().personal_spot_buy_reserve(terms)?;
+                let mut preview = Json::object();
+                let mut inventory_reason = super::protection::personal_terms_resource_deny(
                     rt, &owner, terms, reference,
                 );
+                if let Some((principal, fee, total)) = hold {
+                    let free = rt.core().ledger().strategy(&owner)
+                        .map(|book| book.assets.balance(&rt.core().config().quote).free);
+                    let limits = &rt.core().config().limits;
+                    preview = preview
+                        .set("budget", Json::str(principal.to_canonical()))
+                        .set("fee", Json::str(fee.to_canonical()))
+                        .set("reserve", Json::str(total.to_canonical()))
+                        .set("quote", Json::str(&rt.config.quote))
+                        .set("available", free.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null));
+                    if inventory_reason.is_none() {
+                        inventory_reason = if principal > limits.max_order_notional
+                            || principal > limits.max_in_flight_notional || principal < limits.min_order_notional
+                        {
+                            Some("RISK_LIMIT")
+                        } else if free.is_none() {
+                            Some("PERSONAL_BOOK_UNAVAILABLE")
+                        } else if free.is_some_and(|balance| balance < total) {
+                            Some("INSUFFICIENT_FUNDS")
+                        } else {
+                            None
+                        };
+                    }
+                }
                 // The order-level verdict includes quantity, fee and capacity.
                 // Keep component readiness distinct from that full PREVIEW.
                 let readiness = super::protection::action_readiness(rt, terms)
                     .set("action_ready", Json::Bool(inventory_reason.is_none()))
                     .set("action_reason", inventory_reason.map(Json::str).unwrap_or(Json::Null));
                 let observation = super::protection::resource_observation_stamp(rt);
-                return Ok(Json::object()
+                return Ok(preview
                     .set("status", Json::str("OK"))
                     .set("request_id", Json::str(id))
                     .set("review_sha256", Json::str(digest))

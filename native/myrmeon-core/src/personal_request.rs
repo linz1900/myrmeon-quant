@@ -405,6 +405,7 @@ impl EconomicCore {
             }
             return Ok(self.personal_request(id).unwrap());
         }
+        self.personal_spot_buy_reserve(request)?;
         let generation = request.uint_field("authorization_generation")?;
         if generation != self.auth_generation {
             return Err(EconError::StaleGeneration {
@@ -483,8 +484,37 @@ impl EconomicCore {
 }
 impl EconomicCore {
     pub fn validate_personal_terms(&self, r: &Json) -> Result<i64> {
-        self.personal_deadline(r)
+        let deadline = self.personal_deadline(r)?;
+        self.personal_spot_buy_reserve(r)?;
+        Ok(deadline)
     }
+
+    /// Principal, quote-denominated fee and total hold for a fixed BASE market buy.
+    /// Keep decoding historical records separate from admission of new tickets.
+    pub fn personal_spot_buy_reserve(&self, request: &Json) -> Result<Option<(Cash, Cash, Cash)>> {
+        let o = request.get("order").ok_or_else(invalid)?;
+        if o.str_field("venue")? != "binance" || o.str_field("product")? != "SPOT"
+            || o.str_field("side")? != "BUY" || o.str_field("order_type")? != "MARKET"
+            || o.str_field("quantity_kind")? != "BASE"
+        {
+            return Ok(None);
+        }
+        let cap = o.config_str("max_order")?.map(Cash::parse).transpose()?
+            .filter(|amount| amount.is_positive() && amount.raw() < 10_i128.pow(26) - 1)
+            .ok_or(EconError::Unsupported("PERSONAL_PAYMENT_CAP_REQUIRED"))?;
+        let instrument = InstrumentId::new(o.str_field("instrument")?)?;
+        let rate = match self.personal_markets.get(&instrument) {
+            Some(row) => Bps::new(row.int_field("fee_upper_bps")?)?,
+            None => self.config.fee_bps,
+        };
+        let fee = if self.config.descriptor.spot_fees == SpotFeePolicy::Quote {
+            cap.fee_ceil(rate)?
+        } else {
+            Cash::ZERO
+        };
+        Ok(Some((cap, fee, cap.checked_add(fee)?)))
+    }
+
     pub fn personal_terms(&self, id: &str) -> Option<&Json> {
         Some(&self.personal_requests.get(id)?.request)
     }
@@ -727,6 +757,11 @@ impl EconomicCore {
         }
         let o = rec.request.get("order").ok_or_else(invalid)?;
         let action = Self::personal_action(o, Some(reference))?;
+        if self.personal_spot_buy_reserve(&rec.request).is_err() {
+            let code = "PERSONAL_PAYMENT_CAP_REQUIRED";
+            self.reject_personal(&rec, code, code, logical, mono);
+            return Ok(None);
+        }
         let instrument = InstrumentId::new(o.str_field("instrument")?)?;
         let fee = match self.personal_markets.get(&instrument) {
             Some(m) => m.int_field("fee_upper_bps")?,

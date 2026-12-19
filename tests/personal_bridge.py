@@ -68,6 +68,22 @@ with tempfile.TemporaryDirectory() as tmp:
         svc = spec["service"]
         c.personal_wallet(svc, prior, intent=intent)
         return svc
+    spot_market = dict(venue="binance", product="SPOT", base="ETH", quote="USDT", instrument="ETHUSDT")
+    spot_domain = dict(spot_market, account="mock")
+    spot_buy = dict(kind="SINGLE_EXECUTION", execution_id="spot-quantity", execution=spot_market,
+                    capital=c.PERSONAL_UNBOUNDED, max_order="50", max_position_notional="500",
+                    fee_upper_bps=10, order=dict(side="BUY", order_type="MARKET", quantity="0.02"))
+    for cap in (None, "0", c.PERSONAL_UNBOUNDED, "50.000000001"):
+        try:
+            c.personal_terms(dict(spot_buy, max_order=cap), spot_domain, 10, 1)
+        except ValueError as exc:
+            assert "payment cap" in str(exc)
+        else:
+            raise AssertionError("missing payment cap accepted")
+    terms = c.personal_terms(spot_buy, spot_domain, 10, 1)
+    assert terms["order"]["quantity"] == "0.02" and terms["order"]["max_order"] == "50"
+    assert terms["order"]["quantity_kind"] == "BASE"
+    print("PASS spot quantity and payment cap independent of wallet defaults")
     small = wallet_for("6", {})
     large = wallet_for("50", {})
     assert small["limits"] == large["limits"] and small["limits"]["max_open_orders"] == c.PERSONAL_OPEN_UNBOUNDED

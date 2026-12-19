@@ -82,6 +82,7 @@ type Values = Record<string, string>;
 const labels: Record<string, [string,string]> = {
   base:["基础资产","Base asset"], quote:["计价资产","Quote asset"], price:["限价","Limit price"],
   quantity:["数量","Quantity"],cost:["分配库存的总成本","Assigned cost basis"],
+  payment_cap:["本单最高支付金额（不含手续费）","Payment cap excluding fees"],
   capital:["本次预算","Ticket budget"], max_order:["本单上限","Ticket cap"],
   max_position_notional:["持仓金额上限","Position cap"], fee_upper_bps:["费率上限 (bps)","Fee cap (bps)"],
   initial_margin_bps:["初始保证金 (bps)","Initial margin (bps)"], maintenance_margin_bps:["维持保证金 (bps)","Maintenance margin (bps)"],
@@ -104,6 +105,11 @@ function choices(market: Contract) {
   return ids.map((id,i)=>({id,name:names[i]}));
 }
 
+const unbounded="999999999999999999.99999999";
+function needsPaymentCap(v:Values) {
+  return v.product==="SPOT" && v.side==="BUY" && v.tif==="MARKET";
+}
+
 export function orderDraft(v:Values, id:string, zh=true):Contract {
   const get = (key:string) => {
     const value=v[key]?.trim();
@@ -117,7 +123,12 @@ export function orderDraft(v:Values, id:string, zh=true):Contract {
   };
   const product=get("product"), pm=product==="PREDICTION_CLAIM";
   const execution: Contract={product,venue:pm?"polymarket":"binance"};
-  const limits:Contract={capital:get("capital"),max_order:get("max_order"),fee_upper_bps:bps("fee_upper_bps")};
+  const cap=needsPaymentCap(v)?get("payment_cap"):get("max_order");
+  if(needsPaymentCap(v) && (!/^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$/.test(cap)
+      || !/[1-9]/.test(cap) || cap===unbounded)) {
+    throw Error(zh?"请填写本单最高支付金额，最多 8 位小数":"Enter a positive payment cap with up to 8 decimal places");
+  }
+  const limits:Contract={capital:get("capital"),max_order:cap,fee_upper_bps:bps("fee_upper_bps")};
   const settings:Contract={};
   for(const k of ["min_order_notional","max_open_orders","max_in_flight_notional","price_band_bps"]){
     if(v[k]?.trim()) settings[k]=k==="max_open_orders"||k==="price_band_bps"?bps(k):get(k);
@@ -295,7 +306,7 @@ export function ManualLive({ language, initialPage }: { language: Language; init
   }
   function update(key:string,value:string){
     clear();
-    if (ticket) setForm(v=>({...v,[key]:value,...(key==="market"?{asset_id:"",lookupId:"",quoteText:"",tick_size:"",fee_upper_bps:""}:{})}));
+    if (ticket) setForm(v=>({...v,[key]:value,...(["base","quote","side","tif"].includes(key)?{payment_cap:""}:{}),...(key==="market"?{asset_id:"",lookupId:"",quoteText:"",tick_size:"",fee_upper_bps:""}:{})}));
     else setExtra(v=>({...v,[key]:value}));
   }
   function field(key:string){
@@ -397,7 +408,7 @@ export function ManualLive({ language, initialPage }: { language: Language; init
   const info=ticket?[
     [t("标的","Instrument"),asset],[t("方向","Side"),form.side==="BUY"?t("买入","Buy"):t("卖出","Sell")],
     [t("限价","Price"),form.tif==="MARKET"?t("市价","Market"):form.price],[budget?t("含费预算","Budget"):t("数量","Quantity"),budget?form.total_pusd:form.quantity],
-    [t("有效方式","Time in force"),form.tif],[t("本次预算","Ticket budget"),form.capital]
+    [t("有效方式","Time in force"),form.tif],needsPaymentCap(form)?[t("最高支付（不含手续费）","Payment cap excluding fees"),form.payment_cap]:[t("本次预算","Ticket budget"),form.capital]
   ]:[
     [t("类型","Type"),rawOrder?t("单次订单","Single order"):strategy?kind:""],
     [t("标的","Instrument"),binding?.instrument??binding?.outcome??parsed?.outcome],
@@ -405,7 +416,6 @@ export function ManualLive({ language, initialPage }: { language: Language; init
     [t("单笔上限","Order cap"),(parsed?.limits as Contract)?.max_order??parsed?.max_order??extra.max_order],
     [t("截止","Expiry"),(parsed?.validity as Contract)?.expires_at??parsed?.expires_at??extra.expires_at]
   ];
-  const unbounded="999999999999999999.99999999";
   const sourceName=(source:string|null|undefined)=>source==="EXPLICIT"?t("你明确设置","Set explicitly")
     :source==="TICKET"?t("历史订单带入","Carried from an earlier ticket")
     :source==="DEFAULT"?t("账户默认","Account default")
@@ -459,7 +469,7 @@ export function ManualLive({ language, initialPage }: { language: Language; init
       {confirmedTicket?<button onClick={()=>setPage("history")}>{t("查看原请求","Check original request")}</button>:<button onClick={()=>setPage("manage")}>{t("核查合同状态","Inspect contract")}</button>}
       {confirmedTicket && ticket && <button disabled={busy} onClick={()=>{
         clear();setAttempted(false);setConfirmedTicket(false);setOrderId(crypto.randomUUID());
-        setForm(v=>({...v,price:"",quantity:"",total_pusd:"",cost:""}));
+        setForm(v=>({...v,price:"",quantity:"",total_pusd:"",cost:"",payment_cap:""}));
       }}>{t("同一账户再下一单","New order on this account")}</button>}
       <button className="ghost" disabled={busy} onClick={newDraft}>{t("新建草稿","New draft")}</button></section>:
     <div className="deal-grid">
@@ -477,6 +487,7 @@ export function ManualLive({ language, initialPage }: { language: Language; init
         <label>{t("交易方式","Order type")}<select value={form.tif} onChange={e=>update("tif",e.target.value)}>{(pm?["FAK","FOK","GTC"]:["MARKET","GTC","IOC","FOK"]).map(k=><option key={k} value={k}>{k==="MARKET"?t("市价","Market"):k==="GTC"?t("限价挂单","Resting limit"):t("立即成交","Immediate")} · {k}</option>)}</select></label>
         <small className="wide">{form.tif==="MARKET"?t("按市场流动性成交，不指定限价，可能有滑点。","No limit price. Slippage possible."):form.tif==="GTC"?t("可立即成交，余量持续挂单，授权到期不会自动撤单。","May fill immediately. Remainder stays open beyond authorization expiry."):form.tif==="FOK"?t("按限价或更优价格全部成交，否则取消。","Fill in full at limit or better, otherwise cancel."):t("按限价或更优价格立即成交，未成交部分取消。","Fill immediately at limit or better. Cancel remainder.")}</small>
         {form.tif!=="MARKET"&&field("price")}{field(budget?"total_pusd":"quantity")}
+        {needsPaymentCap(form)&&<>{field("payment_cap")}<small>{t("按指定数量买入。最高支付金额以计价资产填写，手续费另计。","Buy the specified quantity. Enter the maximum spend in quote currency. Fees are reserved separately.")} {form.quote?.toUpperCase()}</small></>}
         {form.product==="PERP"&&<label>{t("仓位控制","Exposure")}<select value={form.reduce_only??"no"} onChange={e=>update("reduce_only",e.target.value)}><option value="no">{t("允许开仓","Allow opening")}</option><option value="yes">{t("只减仓","Reduce only")}</option></select></label>}
         {form.product==="SPOT"&&form.side==="SELL"&&<>{field("cost")}<small>{t("首次导入库存需填写成本。卖出后续订单分账中的持仓请留空。","Enter cost for initial inventory only. Leave blank to sell from the existing ticket book.")}</small></>}
         <h3 className="wide">{boundPolicy?t("本账户限额（只读）","This account's limits (read-only)"):t("资金与限额","Funding and limits")}</h3>
@@ -484,7 +495,7 @@ export function ManualLive({ language, initialPage }: { language: Language; init
           <dl className="rows wide">{policyRows.map(([k,v,s])=><div key={k}><dt>{k}</dt><dd><strong>{v}</strong><br/><small className="muted">{s}</small></dd></div>)}</dl>
           <p className="wide muted small">{t("普通订单沿用以上已保存的账户设置，不需要重复填写，也不会因这一单改变。显式限额原样保留；价格带留空即关闭。交易所规则仍生效。","Ordinary orders reuse the saved account settings above. They are not asked again and are not changed by this order. Explicit limits stay exactly as recorded; an empty price band is off. Venue rules still apply.")}</p>
         </>:<>
-          {field("capital")}{field("max_order")}{!pm&&field("max_position_notional")}{field("fee_upper_bps")}
+          {field("capital")}{!needsPaymentCap(form)&&field("max_order")}{!pm&&field("max_position_notional")}{field("fee_upper_bps")}
           {form.product==="PERP"&&margins.map(field)}
           <details className="wide"><summary>{t("首次启用时的可选限额","Optional limits for first activation")}</summary>
             <small>{t("只有你在首次启用个人账户时明确填写，才设置本机最低金额、活动单、在途或价格带；留空表示不额外设置，不会填入零、无穷或猜测的费率。价格带留空就是关闭，不存在默认 500 bps。交易所规则仍生效。","Only values you explicitly enter during first activation set local minimums, open-order, in-flight or price-band limits. Blank means no extra local setting; no zero, infinity or guessed fee is substituted. A blank price band is off, not a default 500 bps. Venue rules still apply.")}</small>

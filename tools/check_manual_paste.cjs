@@ -42,6 +42,16 @@ assert.equal(api.orderDraft({...spot,side:'SELL',cost:'2'},'fixture').execution.
 assert.equal(api.orderDraft({...spot,side:'SELL'},'fixture').execution.inventory,undefined);
 assert.throws(()=>api.orderDraft({...spot,fee_upper_bps:''},'fixture'));
 assert.equal(api.orderDraft({...spot,product:'PERP',initial_margin_bps:'2000',maintenance_margin_bps:'500'},'fixture').execution.initial_margin_bps,2000);
+const sentinel='999999999999999999.99999999';
+const marketBuy={...spot,base:'ETH',quote:'USDT',tif:'MARKET',quantity:'0.02',capital:sentinel,max_order:sentinel};
+for (const payment_cap of ['', '0', '0.00000000', '-1', '1e2', '0.000000001', sentinel]) {
+  assert.throws(()=>api.orderDraft({...marketBuy,payment_cap},'fixture'));
+}
+const capped=api.orderDraft({...marketBuy,payment_cap:'50'},'fixture');
+assert.equal(capped.limits.max_order,'50');
+assert.equal(capped.single_execution.order.quantity,'0.02');
+assert.equal(capped.limits.capital,sentinel);
+assert.equal(api.orderDraft({...marketBuy,side:'SELL'},'fixture').limits.max_order,sentinel);
 const prediction=JSON.parse(fs.readFileSync(path.join(root,'examples/manual-live/polymarket-single.synthetic.json')));
 const pm={...common,product:'PREDICTION_CLAIM',market:JSON.stringify(prediction.execution.market),asset_id:'512',tick_size:'0.01',price:'0.50',tif:'FAK',total_pusd:prediction.single_execution.order.total_pusd};
 const order=api.orderDraft(pm,'fixture');

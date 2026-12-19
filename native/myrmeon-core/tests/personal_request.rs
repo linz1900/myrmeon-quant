@@ -283,3 +283,85 @@ fn personal_admission_is_once_and_partial_cancel_replays_after_unknown() {
     assert_eq!(book.assets.balance(&asset("fixture-yes")).free, cash("4"));
     assert!(admit(&mut replay, "next").is_none());
 }
+
+
+fn spot_ticket(funds: &str) -> (common::Fixture, Json) {
+    use myrmeon_core::Cash;
+    let mut cfg = config(Product::Spot, "ETHUSDT");
+    cfg.descriptor.mode = myrmeon_core::Mode::Live;
+    cfg.descriptor.venue = VenueId::new("binance").unwrap();
+    cfg.descriptor.account = AccountId::new("fixture-wallet").unwrap();
+    cfg.base = asset("ETH");
+    cfg.descriptor.settlement_assets = vec![cfg.base.clone(), cfg.quote.clone()];
+    let timeline = TimelineId::new("spot-test").unwrap();
+    let mut core = EconomicCore::new(cfg, timeline.clone()).unwrap();
+    let strategy = common::strategy("desk-tickets");
+    let q = asset("USDT");
+    core.install_balance(&q, Cash::parse(funds).unwrap()).unwrap();
+    core.allocate(&strategy, &q, Cash::parse(funds).unwrap()).unwrap();
+    let terms = request().set("order", Json::parse(r#"{
+        "venue":"binance","product":"SPOT","instrument":"ETHUSDT",
+        "side":"BUY","order_type":"MARKET","quantity_kind":"BASE",
+        "quantity":"0.02","max_order":"50","fee_upper_bps":10
+    }"#).unwrap());
+    (common::Fixture { core, strategy, logical: LogicalTime::new(timeline.clone(), 1),
+        mono: MonoTime::new("boot", 1), timeline }, terms)
+}
+
+#[test]
+fn spot_quantity_market_buy_needs_a_real_payment_cap() {
+    let (mut f, terms) = spot_ticket("100");
+    for cap in ["0", "999999999999999999.99999999", "1000000000000000000"] {
+        let order = terms.get("order").unwrap().clone().set("max_order", Json::str(cap));
+        let bad = terms.clone().set("order", order);
+        assert!(f.core.validate_personal_terms(&bad).is_err(), "{cap}");
+        assert!(f.core.submit_personal_request(&bad, &confirmation(&bad), &f.logical, &f.mono).is_err());
+        assert_eq!(f.core.pending_event_count(), 0);
+    }
+}
+
+#[test]
+fn spot_quantity_market_buy_reserves_cap_plus_fee_then_releases_only_remainder() {
+    use myrmeon_core::{Cash, Price, Qty};
+    use myrmeon_core::event::VenueReportKind;
+    let cash = |s: &str| Cash::parse(s).unwrap();
+    for funds in ["50.04999999", "50.05"] {
+        let (mut f, terms) = spot_ticket(funds);
+        let id = terms.str_field("request_id").unwrap();
+        let mut replay = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        f.core.submit_personal_request(&terms, &confirmation(&terms), &f.logical, &f.mono).unwrap();
+        assert_eq!(f.core.personal_spot_buy_reserve(&terms).unwrap(),
+            Some((cash("50"), cash("0.05"), cash("50.05"))));
+        let result = f.core.admit_personal_request(id, &f.strategy, 1, Price::parse("2000").unwrap(),
+            &Default::default(), &f.logical, &f.mono).unwrap();
+        if funds == "50.04999999" {
+            assert!(result.is_none());
+            assert_eq!(f.core.personal_request(id).unwrap().str_field("reason").unwrap(), "INSUFFICIENT_FUNDS");
+            continue;
+        }
+        let approved = result.unwrap();
+        assert_eq!(approved.reserved_cash, cash("50.05"));
+        assert_eq!(approved.qty, Qty::parse("0.02").unwrap());
+        assert!(approved.buy_budget.is_none());
+        assert_eq!(approved.native_order.as_ref().unwrap().quote_notional_limit, Some(cash("50")));
+        let start = common::transport_start(&f, &approved, "writer", 1);
+        f.core.install_transport_fact(&start, &f.logical, &f.mono).unwrap();
+        let mut report = common::fill_report(&f, &approved, VenueReportKind::PartiallyFilled,
+            "0.01", "2000", "0.02", "17", "ETHUSDT");
+        report.account = AccountId::new("fixture-wallet").unwrap();
+        report.venue = approved.venue.clone();
+        report.gross_quote = Some(cash("20"));
+        f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+        let balance = |c: &EconomicCore| c.ledger().strategy(&f.strategy).unwrap().assets.balance(&asset("USDT"));
+        assert_eq!(balance(&f.core).reserved, cash("30.03"));
+        report.kind = VenueReportKind::Canceled;
+        report.native_trade_id = None;
+        report.gross_quote = None;
+        report.fee = Cash::ZERO;
+        f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+        assert_eq!(balance(&f.core).reserved, Cash::ZERO);
+        assert_eq!(balance(&f.core).free, cash("30.03"));
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
+    }
+}

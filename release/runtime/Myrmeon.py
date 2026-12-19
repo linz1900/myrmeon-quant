@@ -1347,7 +1347,22 @@ def check_ticket_value(order, minimum, limit, quote):
             raise ValueError("Order exceeds its cap")
 
 
+def check_personal_payment_cap(intent):
+    market = intent.get("execution") or {}
+    order = intent.get("order") or {}
+    if (market.get("venue") == "binance" and market.get("product") == "SPOT"
+            and order.get("side") == "BUY" and order.get("order_type") == "MARKET"):
+        try:
+            if 0 < decimal_cash(intent.get("max_order")) < decimal_cash(PERSONAL_UNBOUNDED):
+                return
+        except ValueError:
+            pass
+        raise ValueError("请填写本单最高支付金额（不含手续费）。 / Enter a finite payment cap for this order, excluding fees.")
+
+
 def binance_connection(intent, account, expires, reuse=False, *, personal=False):
+    if personal:
+        check_personal_payment_cap(intent)
     binding_spec = intent["execution"]
     product = binding_spec["product"]
     perp = product == "PERP"
@@ -2405,6 +2420,7 @@ def personal_control(lane, operation, request_id, **fields):
 
 
 def personal_terms(intent, domain, expiry, generation):
+    check_personal_payment_cap(intent)
     def amount(raw):
         number = decimal_cash(raw)
         return format(number.normalize(), "f")
@@ -2524,6 +2540,7 @@ def personal_account(args, lane, intent, account, expiry, replacement=None):
 
 
 def personal_connect(args, root, lane, intent, account, expiry):
+    check_personal_payment_cap(intent)
     if not account["live_enabled"]:
         if account.get("service_config") or account.get("approved_lane_sha256"):
             raise ValueError("Review the disabled account registration before activation")
@@ -2583,6 +2600,15 @@ def personal_connect(args, root, lane, intent, account, expiry):
         display += "\n" + json.dumps(dict(market=intent["market"]["id"],asset_id=intent["asset_id"],tick_size=intent["tick_size"]))
     display += "\n" + json.dumps({k:v for k,v in terms["order"].items() if k!="market_spec"},ensure_ascii=True)
     display += "\n" + ("当前账户政策 " if zh else "Active account policy ") + wallet_summary(service,("capital","limits","perp"),zh)
+    if "budget" in response and "reserve" in response and "fee" in response:
+        quote = response.get("quote", "")
+        names = ("本单最高支付", "预计计价币手续费", "预计合计预留", "手动可用") if zh else (
+            "Payment cap", "Estimated quote fee", "Estimated total hold", "Manual available")
+        for label, key in zip(names, ("budget", "fee", "reserve", "available")):
+            if response.get(key) is not None:
+                display += f"\n{label} {response[key]} {quote}"
+        if response.get("allowed") is False:
+            raise ValueError(display + "\n" + str(response.get("reason") or "BLOCKED"))
     display += "\n" + json.dumps({k:response[k] for k in ("request","reason","budget","reserve","fee","summary") if k in response},ensure_ascii=True)
     result = dict(lane=str(lane),review_sha256=review,strategy="personal-order",summary=display,
                   personal=dict(terms=terms,digest=digest),execution_id=token)
