@@ -811,6 +811,10 @@ class ManagementFacade:
         self, tool: str, receipt: dict[str, Any], *, replay: bool, recovered: bool
     ) -> CallToolResult:
         task = self.ledger.get_task(receipt.get("task_id") or "")
+        if receipt.get("effect_kind") == EFFECT_BACKTEST_CANCEL and task and (
+            task.get("principal") != PRINCIPAL or task.get("task_type") != "BACKTEST"
+        ):
+            task = None
         structured: dict[str, Any] = {
             "ok": bool(receipt.get("ok")),
             "command_id": receipt.get("command_id"),
@@ -2335,23 +2339,29 @@ class ManagementFacade:
                 "cancellation; it will not be executed twice - retry later",
                 {"retryable": True},
             )
-        error, detail = None, ""
-        if task.get("cancel_request"):
-            error, detail = "CANCELLATION_ALREADY_REQUESTED", "this task already has a cancellation request"
-        elif task["state"] in BACKTEST_TERMINAL_STATES:
-            error, detail = "BACKTEST_ALREADY_FINISHED", "this task already has a terminal outcome"
-        elif not task.get("backtest_service_owned"):
-            error, detail = "BACKTEST_CANCELLATION_UNAVAILABLE", "this earlier task was not started by the local backtest service"
-        else:
-            request = {"command_id": command_id, "reason": arguments.get("reason"),
-                       "requested_at_ns": time.time_ns()}
-            fields = {"updated_at_ns": request["requested_at_ns"], "cancel_request": request}
-            if task["state"] == TASK_QUEUED:
-                fields.update(_backtest_end(TASK_CANCELLED, "USER_CANCELLED", "cancelled before Replay started"))
-            task = self.ledger.update_task(task_id, **fields)
-        receipt = self.ledger.commit(tool, command_id, digest, effect_kind=EFFECT_BACKTEST_CANCEL,
-                                     effect_state="CANCELLATION_REQUESTED" if error is None else "REJECTED",
-                                     ok=error is None, task_id=task_id, error=error, detail=detail)
+        # Serialize the decision and receipt with supervisor claim and completion.
+        # The pre-claim lookup is only an access check.
+        with self.ledger.transaction():
+            task = self.ledger.get_task(task_id)
+            error, detail = None, ""
+            if not task or task.get("principal") != PRINCIPAL or task.get("task_type") != "BACKTEST":
+                error, detail = "TASK_NOT_FOUND", f"no backtest task {task_id}"
+            elif task.get("cancel_request"):
+                error, detail = "CANCELLATION_ALREADY_REQUESTED", "this task already has a cancellation request"
+            elif task["state"] in BACKTEST_TERMINAL_STATES:
+                error, detail = "BACKTEST_ALREADY_FINISHED", "this task already has a terminal outcome"
+            elif task.get("backtest_service_owned") is not True or task["state"] not in (TASK_QUEUED, TASK_RUNNING):
+                error, detail = "BACKTEST_CANCELLATION_UNAVAILABLE", "this earlier task was not started by the local backtest service"
+            else:
+                request = {"command_id": command_id, "reason": arguments.get("reason"),
+                           "requested_at_ns": time.time_ns()}
+                fields = {"updated_at_ns": request["requested_at_ns"], "cancel_request": request}
+                if task["state"] == TASK_QUEUED:
+                    fields.update(_backtest_end(TASK_CANCELLED, "USER_CANCELLED", "cancelled before Replay started"))
+                task = self.ledger.update_task(task_id, **fields)
+            receipt = self.ledger.commit(tool, command_id, digest, effect_kind=EFFECT_BACKTEST_CANCEL,
+                                         effect_state="CANCELLATION_REQUESTED" if error is None else "REJECTED",
+                                         ok=error is None, task_id=task_id, error=error, detail=detail)
         _audit({"event": "backtest_cancellation", "task_id": task_id, "command_id": command_id,
                 "principal": PRINCIPAL, "error": error, "reason": arguments.get("reason"),
                 "ts_ns": time.time_ns()})
