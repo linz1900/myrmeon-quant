@@ -1277,15 +1277,29 @@ def initial_collateral(account):
 def binance_opening(account, perp):
     data = initial_readings(account)
     def observed(key):
-        if data.get(key, {}).get("status") != "OBSERVED":
+        segment = data.get(key, {})
+        if segment.get("status") != "OBSERVED":
+            errors = segment.get("errors") or []
+            if key == "balances" and errors:
+                item = errors[0]
+                raise ValueError(f"开账余额行不完整 / Incomplete balance row {item.get('row_index')} "
+                                 f"{item.get('field')} {item.get('reason')}")
             raise ValueError(f"Binance {key} observation incomplete")
-        return data[key]["data"]
+        return segment["data"]
 
-    def amount(text):
-        if not isinstance(text,str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?",text):
-            raise ValueError("Expected nonnegative Binance balance")
-        whole, _, frac = text.partition(".")
-        return decimal_cash((whole.lstrip("0") or "0") + (("." + frac.rstrip("0")) if frac.rstrip("0") else ""))
+    def amount(row, field):
+        text = row.get(field)
+        label = f"Binance {row['asset']} {field}={text!r}"
+        if not isinstance(text, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", text):
+            raise ValueError(f"{label} · 开账需要非负十进制金额 / Expected a nonnegative decimal")
+        whole, _, fraction = text.partition(".")
+        whole, fraction = whole.lstrip("0") or "0", fraction.rstrip("0")
+        if len(fraction) > 8:
+            raise ValueError(f"{label} · 开账最多支持 8 位小数，未舍入 / "
+                             f"Cannot open with {len(fraction)} fractional digits. Maximum 8. No rounding applied")
+        if len(whole) > 18:
+            raise ValueError(f"{label} · 超过开账金额范围 / Opening amount exceeds 18 integer digits")
+        return decimal_cash(whole + ("." + fraction if fraction else ""))
 
     if not observed("private_authentication") or not observed("identity"):
         raise ValueError("Missing Binance account evidence")
@@ -1296,17 +1310,19 @@ def binance_opening(account, perp):
     elif observed("account_type") != "SPOT" or observed("venue_can_trade") is not True:
         raise ValueError("Binance Spot account not available")
     balances = {}
-    for row in observed("balances"):
-        asset = row["asset"]
-        if asset in balances or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",asset):
-            raise ValueError("Invalid Binance balance identity")
-        free = amount(row["balance" if perp else "free"])
+    for index, row in enumerate(observed("balances")):
+        asset = row.get("asset")
+        if not isinstance(asset, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", asset):
+            raise ValueError(f"开账资产标识不受支持 / Unsupported Binance asset {asset!r} at row {index}")
+        if asset in balances:
+            raise ValueError(f"开账资产重复 / Duplicate Binance asset {asset} at row {index}")
+        free = amount(row, "balance" if perp else "free")
         if perp:
-            if (amount(row["availableBalance"]) != free or amount(row["crossWalletBalance"]) != free
-                    or not re.fullmatch(r"-?0+(?:[.]0+)?",row["crossUnPnl"])):
-                raise ValueError("Existing USD-M margin exposure requires reconciliation")
-        elif amount(row["locked"]) != 0:
-            raise ValueError("Existing Spot locks require reconciliation")
+            if (amount(row, "availableBalance") != free or amount(row, "crossWalletBalance") != free
+                    or not re.fullmatch(r"-?0+(?:[.]0+)?", row["crossUnPnl"])):
+                raise ValueError(f"{asset} · Existing USD-M margin exposure requires reconciliation")
+        elif amount(row, "locked") != 0:
+            raise ValueError(f"{asset} · Existing Spot locks require reconciliation")
         balances[asset] = format(free,"f")
     return {k:v for k,v in balances.items() if decimal_cash(v)}
 
