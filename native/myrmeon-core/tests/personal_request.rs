@@ -365,3 +365,84 @@ fn spot_quantity_market_buy_reserves_cap_plus_fee_then_releases_only_remainder()
         assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
     }
 }
+
+#[test]
+fn partial_spot_cancel_unknown_keeps_reserve_until_late_fill_and_settlement() {
+    use myrmeon_core::event::{TransportKind, VenueReportKind};
+    use myrmeon_core::{Cash, Price, Qty};
+    let cash = |s: &str| Cash::parse(s).unwrap();
+    for fills_all in [false, true] {
+        let (mut f, ticket) = spot_ticket("100.1");
+        let terms = ticket.clone().set("order", ticket.get("order").unwrap().clone()
+            .set("order_type", Json::str("LIMIT")).set("price", Json::str("100"))
+            .set("quantity", Json::str("1")).set("max_order", Json::str("100"))
+            .set("time_in_force", Json::str("GTC")));
+        let id = terms.str_field("request_id").unwrap();
+        let mut replay = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        let (t, m) = (&f.logical, &f.mono);
+        f.core.submit_personal_request(&terms, &confirmation(&terms), t, m).unwrap();
+        let approved = f.core.admit_personal_request(id, &f.strategy, 1, Price::parse("100").unwrap(),
+            &Default::default(), t, m).unwrap().unwrap();
+        let target = approved.logical_order_id;
+        let mut fact = common::transport_start(&f, &approved, "writer", 1);
+        f.core.install_transport_fact(&fact, t, m).unwrap();
+        let mut fill = common::fill_report(&f, &approved, VenueReportKind::PartiallyFilled,
+            "0.2", "100", "0.02", "17", "ETHUSDT");
+        fill.account = AccountId::new("fixture-wallet").unwrap();
+        fill.venue = approved.venue.clone();
+        fill.venue_order_id = "123".into();
+        fill.gross_quote = Some(cash("20"));
+        f.core.apply_report(&fill, t, m).unwrap();
+        let fingerprint = |c: &EconomicCore| Digest::of_json(&c.order(&target).unwrap().to_state_json());
+        let req = Digest::of(b"cancel remainder");
+        let deadline = m.ticks_ns + 100;
+        let (_, cancel) = f.core.operator_cancel(&f.strategy, target, 1, fingerprint(&f.core),
+            "cancel-1", req, deadline, t, m).unwrap();
+        fact.attempt_id = cancel.unwrap().attempt();
+        for kind in [TransportKind::CancelWriterStarted, TransportKind::CancelPossiblySent] {
+            fact.kind = kind;
+            fact.writer_sequence += 1;
+            f.core.install_transport_fact(&fact, t, m).unwrap();
+        }
+        assert!(f.core.operator_cancel(&f.strategy, target, 1, fingerprint(&f.core),
+            "cancel-2", req, deadline, t, m).is_err());
+        let partial = f.core.order(&target).unwrap();
+        assert_eq!(partial.filled_qty, cash("0.2"));
+        assert_eq!(partial.reserved_cash, cash("80.08"));
+        assert_eq!(f.core.order_liability(partial), "PARTIAL_AND_RESERVED");
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
+        if fills_all {
+            fill.kind = VenueReportKind::Filled;
+            fill.qty = Qty::parse("0.8").unwrap();
+            fill.gross_quote = Some(cash("80"));
+            fill.fee = cash("0.08");
+        } else {
+            // Cancellation is known before the missing 0.1 fill arrives.
+            let mut canceled = fill.clone();
+            canceled.kind = VenueReportKind::Canceled;
+            canceled.native_trade_id = None;
+            canceled.gross_quote = None;
+            canceled.fee = Cash::ZERO;
+            canceled.qty = Qty::parse("0.3").unwrap();
+            f.core.apply_report(&canceled, t, m).unwrap();
+            let pending = f.core.order(&target).unwrap();
+            assert_eq!(f.core.order_liability(pending), "SETTLEMENT_PENDING");
+            assert_eq!(pending.reserved_cash, cash("80.08"));
+            fill.qty = Qty::parse("0.1").unwrap();
+            fill.gross_quote = Some(cash("10"));
+            fill.fee = cash("0.01");
+        }
+        fill.native_trade_id = Some("18".into());
+        f.core.apply_report(&fill, t, m).unwrap();
+        f.core.apply_report(&fill, t, m).unwrap();
+        let end = f.core.order(&target).unwrap();
+        assert_eq!(end.state.as_str(), if fills_all { "FILLED" } else { "CANCELED" });
+        assert_eq!(f.core.order_liability(end), "NONE");
+        assert_eq!(end.reserved_cash, Cash::ZERO);
+        assert_eq!(end.released, if fills_all { Cash::ZERO } else { cash("70.07") });
+        assert_eq!(end.fills.len(), 2);
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
+    }
+}

@@ -135,7 +135,7 @@ pub(super) fn orders(rt: &Runtime, id: &str) -> Json {
     Json::array(
         bound(rt, id)
             .map(|o| {
-                operator::order_view(o, rt.core().auth_generation(), can_cancel(rt, o))
+                operator::order_view(rt.core(), o, can_cancel(rt, o))
                     .set("client_order_id", Json::str(o.client_order_id.as_str()))
                     .set(
                         "venue_order_id",
@@ -189,7 +189,7 @@ pub(super) fn status(rt: &Runtime, id: &str) -> Result<Json> {
         } else {
             "ORDER"
         };
-        reserved = o.reserved_cash.is_positive() || o.reserved_qty.is_positive();
+        reserved = o.reserved_cash.is_positive() || o.reserved_qty.is_positive() || o.reserved_fee.is_positive();
         row = row
             .set("order", Json::str(state))
             .set("order_id", Json::str(o.id.hex()))

@@ -40,6 +40,27 @@ export function label(key:unknown,lang:Language){
  return lang==="zh"?names[value]??value:value.replaceAll("_"," ").toLowerCase();
 }
 
+function liabilityText(value:unknown,zh:boolean){
+  switch(value){
+    case "NONE":return zh?"无未结责任":"No outstanding liability";
+    case "SETTLEMENT_PENDING":return zh?"待结算，仍需核对":"Settlement pending";
+    case "PARTIAL_AND_RESERVED":return zh?"部分成交，仍有预留":"Partial fill, funds still reserved";
+    case "RESERVED":return zh?"资金仍预留":"Funds reserved";
+    default:return zh?"结算状态待核对":"Settlement unverified";
+  }
+}
+
+function cancelText(value:string,zh:boolean){
+  switch(value){
+    case "PENDING":case "CANCEL_REQUESTED":return zh?"撤单已申请":"Cancellation requested";
+    case "CANCEL_WRITER_STARTED":return zh?"正在发送撤单":"Sending cancellation";
+    case "CANCEL_HANDED_OFF":return zh?"撤单已交付发送":"Cancellation handed off";
+    case "CANCEL_POSSIBLY_SENT":return zh?"撤单可能已发送，结果待核对":"Cancellation possibly sent, outcome unknown";
+    case "CANCEL_PROVEN_NOT_SENT":return zh?"撤单确认未发送":"Cancellation confirmed unsent";
+    default:return zh?"撤单状态待核对":"Cancellation unverified";
+  }
+}
+
 function Cancel({id,order,zh,onChanged,account,requestId,revision,nativeRow}: {
   id?:string; order:string; zh:boolean; onChanged?:()=>void;
   account?:string; requestId?:string; revision?:string; nativeRow?:Row;
@@ -112,10 +133,14 @@ export function Orders({rows,language,contract,onChanged,account}:{rows:Row[];la
  const failure=o.failure as Row|undefined;
  const budget=(o.buy_budget as Row)?.total_pusd??(o.quote_budget as Row)?.total;
  const terms=o.native_order as Row|undefined;
- const resting=["ACKED","PARTIALLY_FILLED"].includes(state) && !!o.venue_order_id && !o.cancel_attempt &&
+ const cancel=String(o.cancel_state??o.cancel_transport??(o.cancel_attempt?"PENDING":""));
+ const unresolvedCancel=!!cancel && cancel!=="CANCEL_PROVEN_NOT_SENT";
+ const terminal=["FILLED","CANCELED","EXPIRED","PROVEN_NOT_SENT","REJECTED"].includes(state);
+ const progress=cancel?(terminal?tr("撤单记录 · ","Cancellation history · "):"")+cancelText(cancel,zh):"";
+ const resting=state==="ACKED" && !!o.venue_order_id && !unresolvedCancel &&
    ["GTC","GTD"].includes(String(terms?.time_in_force??terms?.order_type)) &&
    ["LIMIT","LIMIT_MAKER","GTC","GTD"].includes(String(terms?.order_type)) &&
-   Number(o.qty)>Number(o.filled_qty);
+   String(o.filled_qty)==="0";
  const failed=["REJECTED","PROVEN_NOT_SENT"].includes(state);
  const events=(Array.isArray(o.timeline)?o.timeline:[]) as Row[];
  const source=failure?.source==="local"||state==="PROVEN_NOT_SENT"?tr("本地","Local"):txt(failure?.source??o.venue);
@@ -124,15 +149,21 @@ export function Orders({rows,language,contract,onChanged,account}:{rows:Row[];la
  <span><strong>{txt(o.instrument)}</strong><small>{time(o.created_logical_ns)} UTC</small></span>
  <span>{label(o.side,language)} @ {txt(o.price)}<small>{tr("费用","Fees")} {txt(o.fees)}</small></span>
  <span>{tr("已成交","Filled")} {txt(o.filled_qty)}{budget==null?" / "+txt(o.qty):""}<small>{budget!=null?tr("预算 ","Budget ")+txt(budget):tr("委托数量 ","Ordered ")+txt(o.qty)}</small></span>
- <span data-state={state}>{resting?tr("挂单中","Working"):label(state,language)}{failed&&<small>{source} · {!!failure?.category&&failure.category!=="UNKNOWN"?label(failure.category,language):tr("原因未确认","Unspecified")}</small>}</span>
+ <span data-state={state}>{resting?tr("挂单中","Working"):label(state,language)}
+ {progress&&<small>{progress}</small>}
+ {o.liability!=null&&<small>{liabilityText(o.liability,zh)}</small>}
+ {failed&&<small>{source} · {!!failure?.category&&failure.category!=="UNKNOWN"?label(failure.category,language):tr("原因未确认","Unspecified")}</small>}</span>
  <span>{open===k?"−":"+"}</span></button>
  {open===k&&<div className="order-detail">
  <p>{tr("订单","Order")} · {id||"—"} {!!failure?.code&&failure.code!=="NONE"?" · "+(failure.source==="polymarket"?"HTTP ":"")+txt(failure.code):""}</p>
- <p>{tr("预留资金 / 数量","Reserved cash / quantity")} · {txt(o.reserved_cash)} / {txt(o.reserved_qty)} · {tr("已释放","Released")} {txt(o.released)}</p>
+ {progress&&<p>{progress}{!terminal&&unresolvedCancel&&tr("。撤单期间仍可能成交，请勿重复提交。",". Fills can still arrive. Do not resubmit.")}</p>}
+ <p>{liabilityText(o.liability,zh)}</p>
+ <p>{tr("预留资金 / 数量","Reserved cash / quantity")} · {txt(o.reserved_cash)} / {txt(o.reserved_qty)} · {tr("单独预留手续费","Separate fee hold")} {txt(o.reserved_fee)} · {tr("已释放","Released")} {txt(o.released)}</p>
  {events.length===0?<p>{tr("此记录没有逐笔时间线","Timeline unavailable for this record")}</p>:events.map((e,j)=><div key={j}>
  {j===1&&Number(o.omitted_events)>0&&<p>… {txt(o.omitted_events)} {tr("条中间事件已折叠","intermediate events omitted")}</p>}
  <time>{time(e.time_ns)} UTC</time> · {label(e.stage,language)} {e.report_kind?label(e.report_kind,language):""} {e.qty?txt(e.qty)+" @ "+txt(e.price)+" · "+txt(e.fee)+" "+txt(e.fee_asset):""}</div>)}
  {(()=>{
+   if(terminal||unresolvedCancel||state==="UNKNOWN")return null;
    const receipt=typeof o._receipt_id==="string"?o._receipt_id:contract;
    const requestId=typeof o._request_id==="string"?o._request_id:undefined;
    if(account && requestId && o.cancelable===true && typeof o.revision==="string" && o.revision)
@@ -190,9 +221,13 @@ function activitySnapshot(pages:Awaited<ReturnType<typeof personalActivity>>[], 
  for(const row of requests){
    if(row.state==="UNKNOWN" || row.phase==="RECONCILIATION")unverified.add(row.request_id);
  }
- const orders=valid.flatMap(page=>page.orders).map(row=>
-   typeof row._request_id==="string" && unverified.has(row._request_id)
-     ? {...row,state:"UNKNOWN",cancelable:false} : row);
+ const liabilities=new Map(requests.map(row=>[row.request_id,row.liability]));
+ const orders=valid.flatMap(page=>page.orders).map(row=>{
+   const requestId=typeof row._request_id==="string"?row._request_id:"";
+   const liability=row.liability??liabilities.get(requestId);
+   return unverified.has(requestId)
+     ? {...row,state:"UNKNOWN",liability,cancelable:false} : {...row,liability};
+ });
  const partial=unverified.size>0 || valid.some(page=>!page.complete && page.reason!=="MORE_REQUESTS");
  return {changed,requests,orders,unverified,partial,last:valid[valid.length-1]};
 }
@@ -232,7 +267,7 @@ export function AccountActivity({language,account,scope}:{language:Language;acco
       {partial&&<p role="alert">{last?.reason==="ACCOUNT_RECONCILIATION_INCOMPLETE"?tr("原账户尚未完成恢复核对，以下不是完整列表，不能据此判断无挂单。","The account has not completed recovery review. This is not a complete list; do not assume there are no working orders."):tr("部分原请求或订单状态仍需核对，以下不是完整列表，不能据此判断无挂单。","Some original requests or order states still need review. This is not a complete list; do not assume there are no working orders.")} {unverified.size?`(${unverified.size})`:""}</p>}
       {requests.map(row=><div key={row.request_id} className="order-line">
         <span><strong>{row.request_id}</strong><small>{unverified.has(row.request_id)?tr("结果未知，请勿重复提交","Outcome unknown. Do not resubmit."):row.state}</small></span>
-        <span>{row.reason??"—"}</span><span>{row.write}{row.liability==="RESERVED"&&tr(" · 资金仍预留"," · Funds reserved")}</span>
+        <span>{row.reason??"—"}</span><span>{row.write} · {liabilityText(row.liability,zh)}</span>
         {!unverified.has(row.request_id)&&row.available_actions?.includes("WITHDRAW")&&<button className="ghost" disabled={busy} onClick={()=>void withdraw(row.request_id)}>{tr("撤回请求","Withdraw request")}</button>}
       </div>)}
       {orders.length>0?<Orders rows={orders} language={language} account={account} onChanged={()=>void refresh()}/>:!partial&&last?.complete===true&&!hasMore&&requests.length===0?<p className="muted">{tr("此账户暂无本方订单。","No orders on this account.")}</p>:null}

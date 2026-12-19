@@ -19,6 +19,7 @@ process.stdout.write(bundle.outputFiles[0].contents);
 ENTRY = """
 import {createRoot} from 'react-dom/client';
 import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
+import {AccountActivity} from './src/pages/lane/OrderActivity';
 import {ManualLive} from './src/pages/lane/ManualLive';
 import {selectPersonalAccount} from './src/personalAccounts';
 
@@ -39,6 +40,16 @@ window.rebind=patch=>{
   client.setQueryData(["personal-accounts"],{accounts:structuredClone(accounts)});
 };
 window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
+  if(name==="personal_activity") return {
+    account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
+    complete:true,unverified:[],requests:[
+      {request_id:"r1",state:"PARTIALLY_FILLED",write:"CONFIRMED",liability:"PARTIAL_AND_RESERVED"},
+      {request_id:"r2",state:"CANCELED",write:"CONFIRMED",liability:"SETTLEMENT_PENDING"}],
+    orders:[{id:"o1",_request_id:"r1",instrument:"ETHUSDT",qty:"1",filled_qty:"0.2",
+      state:"PARTIALLY_FILLED",venue_order_id:"1",cancel_state:"CANCEL_POSSIBLY_SENT",
+      cancelable:true,revision:"old",reserved_cash:"80.08",reserved_qty:"0",released:"0",
+      native_order:{order_type:"LIMIT",time_in_force:"GTC"}}]
+  };
   if(name==="personal_accounts") return {accounts:structuredClone(accounts)};
   if(name==="manual_live_confirm"){
     return new Promise(resolve=>window.completeSubmit=()=>resolve({status:"ACCEPTED",execution_id:"submitted-on-eth"}));
@@ -52,7 +63,10 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
   throw Error(name);
 }};
 selectPersonalAccount("ETH");
-createRoot(document.querySelector("#root")).render(
+const root=createRoot(document.querySelector("#root"));
+window.activity=()=>root.render(<QueryClientProvider client={client}>
+  <AccountActivity language="en" account="ETH" scope={["fixture"]}/></QueryClientProvider>);
+root.render(
   <QueryClientProvider client={client}><ManualLive language="en"/></QueryClientProvider>);
 """
 
@@ -139,6 +153,17 @@ def check(page):
     account.select_option("ETH")
     expect(page.get_by_text("old-review", exact=True)).to_be_visible()
     expect(label("Quantity")).to_have_value("")
+    page.evaluate("activity()")
+    order = page.locator("button.order-line")
+    expect(order).to_contain_text("0.2 / 1")
+    expect(order).to_contain_text("Cancellation possibly sent")
+    expect(order).to_contain_text("Partial fill, funds still reserved")
+    expect(page.get_by_text("Settlement pending", exact=False)).to_be_visible()
+    order.click()
+    expect(page.locator(".order-detail")).to_contain_text("80.08")
+    expect(page.locator(".order-detail")).to_contain_text("Do not resubmit")
+    expect(button("Review cancellation")).to_have_count(0)
+    print("PASS partial fill, unconfirmed cancellation, remaining hold and pending settlement")
     assert not page.evaluate("window.unexpected") and not errors, errors
     print("PASS fixed-quantity cap, account switch, credential rotation, late reviews and new IDs")
 

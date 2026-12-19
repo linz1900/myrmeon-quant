@@ -329,6 +329,19 @@ impl EconomicCore {
         Ok(status)
     }
 
+    /// The original order can be terminal while a fill still needs settlement.
+    pub fn order_liability(&self, order: &OrderEntry) -> &'static str {
+        if !self.order_obligation_open(order) {
+            "NONE"
+        } else if order.state.is_terminal() {
+            "SETTLEMENT_PENDING"
+        } else if order.filled_qty.is_positive() {
+            "PARTIAL_AND_RESERVED"
+        } else {
+            "RESERVED"
+        }
+    }
+
     pub fn personal_request(&self, id: &str) -> Option<Json> {
         let rec = self.personal_requests.get(id)?;
         let mut row = rec.status();
@@ -350,15 +363,7 @@ impl EconomicCore {
                         }
                         _ => "CONFIRMED",
                     };
-                    let liability = if !self.order_obligation_open(o) {
-                        "NONE"
-                    } else if o.state.is_terminal() {
-                        "SETTLEMENT_PENDING"
-                    } else if o.filled_qty.is_positive() {
-                        "PARTIAL_AND_RESERVED"
-                    } else {
-                        "RESERVED"
-                    };
+                    let liability = self.order_liability(o);
                     (
                         o.state.as_str(),
                         write,

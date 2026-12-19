@@ -1969,7 +1969,14 @@ fn w3_personal_placement_and_bound_cancel() {
     .is_err());
     let cmd = command(2, req);
     let held = rt.core().ledger().to_state_json();
-    personal_gateway::cancel(rt, &cmd).unwrap();
+    let pending = personal_gateway::cancel(rt, &cmd).unwrap();
+    let original = &pending.get("orders").unwrap().as_array().unwrap()[0];
+    assert_eq!(original.str_field("state"), Ok("PARTIALLY_FILLED"));
+    assert_eq!(original.str_field("cancel_state"), Ok("PENDING"));
+    assert_eq!(original.bool_field("cancelable"), Ok(false));
+    assert_eq!(original.str_field("liability"), Ok("PARTIAL_AND_RESERVED"));
+    assert_eq!(original.get("reserved_cash"), row.get("reserved_cash"));
+    assert!(Cash::parse(original.str_field("reserved_cash").unwrap()).unwrap().is_positive());
     assert!(sim.cancels.try_recv().is_err());
     sim.ack();
     assert_eq!(
@@ -1993,6 +2000,12 @@ fn w3_personal_placement_and_bound_cancel() {
         personal_gateway::status(rt, id).unwrap().str_field("state"),
         Ok("FILLED")
     );
+    let finished = personal_gateway::status(rt, id).unwrap();
+    let final_row = &finished.get("orders").unwrap().as_array().unwrap()[0];
+    assert_eq!(final_row.str_field("liability"), Ok("NONE"));
+    assert_eq!(final_row.str_field("reserved_cash"), Ok("0"));
+    assert_eq!(final_row.str_field("filled"), Ok("10"));
+    assert_eq!(final_row.bool_field("cancelable"), Ok(false));
     assert_eq!(
         personal_gateway::cancel(rt, &cmd)
             .unwrap()

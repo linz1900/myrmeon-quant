@@ -720,7 +720,7 @@ pub(super) fn cancellable(o: &OrderEntry, generation: u64) -> bool {
     })
 }
 
-pub(super) fn order_view(o: &OrderEntry, generation: u64, can_cancel: bool) -> Json {
+pub(super) fn order_view(core: &EconomicCore, o: &OrderEntry, can_cancel: bool) -> Json {
     Json::object()
         .set("id", Json::str(o.id.hex()))
         .set(
@@ -754,6 +754,12 @@ pub(super) fn order_view(o: &OrderEntry, generation: u64, can_cancel: bool) -> J
         )
         .set("state", Json::str(o.state.as_str()))
         .set("price", Json::str(o.price.to_canonical()))
+        .set("liability", Json::str(core.order_liability(o)))
+        .set("reserved_cash", Json::str(o.reserved_cash.to_canonical()))
+        .set("reserved_qty", Json::str(o.reserved_qty.to_canonical()))
+        .set("reserved_fee", Json::str(o.reserved_fee.to_canonical()))
+        .set("released", Json::str(o.released.to_canonical()))
+        .set("fees", Json::str(o.fees.to_canonical()))
         .set("filled", Json::str(o.filled_qty.to_canonical()))
         .set(
             "quantity",
@@ -765,7 +771,7 @@ pub(super) fn order_view(o: &OrderEntry, generation: u64, can_cancel: bool) -> J
         )
         .set(
             "cancelable",
-            Json::Bool(can_cancel && cancellable(o, generation)),
+            Json::Bool(can_cancel && cancellable(o, core.auth_generation())),
         )
         .set(
             "cancel_state",
@@ -826,7 +832,7 @@ fn view(
     if ready {
         if let Some(key) = selected.or(single).filter(belongs) {
             if let Some(o) = c.order(&key).filter(|o| &o.strategy == owner) {
-                rows.push(order_view(o, generation, can_cancel));
+                rows.push(order_view(c, o, can_cancel));
             }
         }
         for o in c
@@ -837,7 +843,7 @@ fn view(
                 truncated = true;
                 break;
             }
-            rows.push(order_view(o, generation, can_cancel));
+            rows.push(order_view(c, o, can_cancel));
         }
     }
     let reducing = rt.protection.reducing(owner);
