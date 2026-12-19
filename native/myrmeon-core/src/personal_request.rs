@@ -505,7 +505,7 @@ impl EconomicCore {
             return Ok(None);
         }
         let cap = o.config_str("max_order")?.map(Cash::parse).transpose()?
-            .filter(|amount| amount.is_positive() && amount.raw() < 10_i128.pow(26) - 1)
+            .filter(|amount| amount.is_positive() && amount.raw() < ACCOUNT_LIMIT_PLACEHOLDER_RAW)
             .ok_or(EconError::Unsupported("PERSONAL_PAYMENT_CAP_REQUIRED"))?;
         let instrument = InstrumentId::new(o.str_field("instrument")?)?;
         let rate = match self.personal_markets.get(&instrument) {

@@ -46,6 +46,10 @@ use crate::ids::{
 };
 use crate::json::Json;
 use crate::ledger::{cash_to_qty, DomainLedger, FillSettlement};
+/// The desktop's 18-digit account-policy placeholder, with eight fractional
+/// digits, is never an order payment cap or a grant of spending authority.
+const ACCOUNT_LIMIT_PLACEHOLDER_RAW: i128 = 10_i128.pow(26) - 1;
+
 use crate::oms::{OrderEntry, OrderState};
 use crate::perp::{PerpLedger, PerpMarginParams, PerpOrderOptions, PerpSettlement, PositionSide};
 use crate::risk::{CapitalAuthorization, RiskLimits, RiskView};

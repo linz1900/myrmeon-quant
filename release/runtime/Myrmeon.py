@@ -1843,6 +1843,65 @@ def ticket_claim(intent):
                 fee_upper_bps=intent["fee_upper_bps"])
 
 
+def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
+    """Bind a legacy unallocated-cash request to the exact scope shown for review."""
+    amount = intent["capital"]
+    value = decimal_cash(amount)
+    ceiling = decimal_cash(svc["capital"]["cap"])
+    if not 0 < value <= ceiling or value >= decimal_cash(PERSONAL_UNBOUNDED):
+        raise ValueError("Enter a finite allocation within the account ceiling")
+    domain = svc["domain"]
+    plan = dict(account=domain["account"], product=domain["product"], venue=domain["venue"],
+                credential_revision=svc["venue"]["credential_revision"], asset=svc["quote"],
+                source="UNALLOCATED", strategy=strategy, task_id="desktop",
+                allocation="0" if reuse else amount, allocation_top_up=False)
+    grant = state.get("grant")
+    if grant is None:
+        if reuse or state.get("allocations") or state.get("contracts") or state.get("task_committed"):
+            raise ValueError("Missing original grant. Reconcile the existing books")
+        # A proposed first grant is no larger than this explicitly reviewed draw.
+        return dict(plan, action="AUTHORIZE", principal_limit=amount, max_reinvest_bps=0,
+                    expires_at_ms=authorization_expiry_ns(intent["expires_at"])//1_000_000,
+                    instruments=sorted(desk_routes(svc)),
+                    task=dict(max_principal=amount, allow_additional_principal=False))
+    if grant.get("revoked") is not False or grant["expires_at_ms"] <= time.time_ns()//1_000_000:
+        raise ValueError("账户授权已过期或被撤销，请单独审核授权。 / Review the expired or revoked grant separately")
+    task = grant.get("task_limits", {}).get("desktop")
+    if not isinstance(task, dict) or type(task.get("allow_additional_principal")) is not bool:
+        raise ValueError("The existing grant does not cover the desktop task")
+    total = decimal_cash(grant.get("principal_limit"))
+    task_cap = decimal_cash(task.get("max_principal"))
+    if not 0 < task_cap <= total <= ceiling or total >= decimal_cash(PERSONAL_UNBOUNDED):
+        raise ValueError("Review the original grant and task ceilings separately")
+    if not reuse:
+        committed = state.get("task_committed")
+        if not isinstance(committed, dict):
+            raise ValueError("Task history unavailable")
+        used = decimal_cash(committed.get("desktop", "0"))
+        if used > 0 and not task["allow_additional_principal"]:
+            raise ValueError("Task does not allow additional principal")
+        remaining = decimal_cash(state.get("remaining_principal"))
+        if value > min(remaining, total, task_cap - used):
+            raise ValueError("Insufficient unallocated principal or task allowance")
+    return dict(plan, action="REUSE", principal_limit=grant["principal_limit"],
+                expires_at_ms=grant["expires_at_ms"], instruments=sorted(grant["instruments"]),
+                max_reinvest_bps=grant["max_reinvest_bps"], task=task)
+
+
+def desktop_funding_summary(plan, zh):
+    unit = plan["asset"]
+    amount = plan["allocation"]
+    total = plan["principal_limit"]
+    task = plan["task"]["max_principal"]
+    rate = plan["max_reinvest_bps"]
+    additional = plan["task"]["allow_additional_principal"]
+    if zh:
+        return (f"\n从未分配现金拨入 {amount} {unit} · 授权总额 {total} · 桌面任务上限 {task}"
+                f"\n最高复投 {rate} 基点 · 任务后续拨款{'允许' if additional else '禁止'} · 本次不追加已有分账")
+    return (f"\nDraw {amount} {unit} from unallocated cash · Grant limit {total} · Desktop task limit {task}"
+            f"\nReinvestment ceiling {rate} bps · Further task draws {'allowed' if additional else 'disabled'} · No top-up")
+
+
 def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
     """Use only the owner's authenticated control path, never a second ledger."""
     mode = svc['mode']
@@ -1926,14 +1985,13 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
     if book and (book['allocation_id']!=key or (decimal_cash(book['principal'])!=decimal_cash(amount)
             and not (single and is_ticket_owner(svc) and decimal_cash(amount)<decimal_cash(book['principal'])))):
         raise ValueError('This book already has a different principal. No top-up was made')
-    if not book and decimal_cash(state.get('remaining_principal',cap)) < decimal_cash(amount):
-        raise ValueError('Insufficient unallocated principal')
+    if book and book.get("task_id") != "desktop":
+        raise ValueError("Existing book belongs to another task")
+    funding = desktop_funding_plan(svc, intent, strategy, state, reuse=bool(book))
     generation = previous['generation']+1 if previous else 1
     expiry_ms = expires//1_000_000
     grant_number = grant['grant_generation'] if grant else 1
-    renew = not grant or grant['expires_at_ms'] <= time.time_ns()//1_000_000
-    if renew and grant:
-        grant_number+=1
+    renew = funding["action"] == "AUTHORIZE"
     if not renew and (svc['domain']['instrument'] if new_claim or new_symbol else scope['instrument']) not in grant.get('instruments',[]):
         raise ValueError('Instrument outside the existing reviewed account window')
     if not renew and grant['expires_at_ms'] < expiry_ms:
@@ -1963,7 +2021,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         payload["personal_ticket_floor_v1"]=floor
     capital_contract(payload,mode)
     preview = dict(contract=ref, strategy=strategy, generation=generation, grant=grant_number,
-                   allocate=not book, renew=renew, previous=previous and previous['contract_id'])
+                   allocate=not book, renew=renew, funding=funding, previous=previous and previous['contract_id'])
     if expiry_ms!=expires//1_000_000:
         preview["effective_expiry_ms"]=expiry_ms
     if new_symbol:
@@ -1980,11 +2038,12 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         asset=svc['quote']
         member=dict(lane=str(lane),account_id=svc['domain']['account'],credential_revision=svc['venue']['credential_revision'],
                     asset=asset,principal=desk,**dict(scope,instrument=svc['domain']['instrument']),request=dict(command_id='grant-'+ref,grant_generation=grant_number,
-                    instruments=sorted(routes),principal_limit=cap,expires_at=intent['expires_at'],max_reinvest_bps=0,
-                    task_limits={'desktop':dict(max_principal=cap,allow_additional_principal=True)}))
+                    instruments=funding["instruments"],principal_limit=funding["principal_limit"],
+                    expires_at=intent["expires_at"],max_reinvest_bps=funding["max_reinvest_bps"],
+                    task_limits={funding["task_id"]:funding["task"]}))
         if scope['product']=='PERP':
             member['request']['account_liability']='FULL_USD_M_WALLET'
-        receipt=call('grant',dict(batch_id=pool,asset_limits={asset:cap},lanes=[member]))
+        receipt=call('grant',dict(batch_id=pool,asset_limits={asset:funding["principal_limit"]},lanes=[member]))
         if receipt.get('status')!='OK' or receipt['members'][0]['reply']['status']!='DURABLE':
             raise ValueError('Account grant not durably confirmed. Check original receipt')
     def checked(action,doc,expected='DURABLE'):
@@ -1994,7 +2053,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         return result
     if not book:
         checked('allocate',dict(**context,command_id='alloc-'+ref,allocation_id=key,strategy_id=strategy,
-                    amount=amount,allow_additional_principal=False,task_id='desktop',
+                    amount=funding['allocation'],allow_additional_principal=funding['allocation_top_up'],task_id=funding['task_id'],
                     **({'pending_symbol':scope['instrument']} if new_symbol and scope['product']=='PERP' else {})))
     pre=checked('preflight',payload,'PREFLIGHTED')
     activated=checked('submit-single-contract' if single else 'activate',pre['activation_arguments'])
@@ -2154,14 +2213,9 @@ def additional_contract(args, lane, intent, account, expires):
         display += ("\n费率上限 " if args.language=="zh" else "\nFee ceiling ") + str(intent["fee_upper_bps"])+" bps"
         if claims:
             display += fee_scope_summary(svc,args.language=="zh")
-        if args.language=="zh":
-            display += "\n复用账户服务。"+("从未分配余额独立分账。" if preview["allocate"] else "沿用原分账，不重复划拨。")
-            if preview["renew"]:
-                display += f'\n新增分账总额度 {svc["capital"]["cap"]} {svc["quote"]}，截止 {intent["expires_at"]}。每份合同仍需确认。'
-        else:
-            display += "\nExisting service. "+("Allocate from unassigned funds." if preview["allocate"] else "Reuse the existing book.")
-            if preview["renew"]:
-                display += f'\nAdditional books ceiling {svc["capital"]["cap"]} {svc["quote"]} through {intent["expires_at"]}. Each contract requires confirmation.'
+        display += desktop_funding_summary(preview["funding"], args.language=="zh")
+        if preview["renew"]:
+            display += ("\n首次授权截止 " if args.language=="zh" else "\nNew grant expires ") + intent["expires_at"]
         if "wind_down" in intent:
             display += ("\n按本合同退场 " if args.language=="zh" else "\nContract wind-down ") + json.dumps(intent["wind_down"],sort_keys=True)
         if svc['domain']['product']=='PERP':
@@ -2801,7 +2855,8 @@ def connect_locked(args, root, lane, intent, account, expiry):
             raise ValueError("Personal ticket requires the original desktop")
         _,ticket=connection_plan(intent,account,expiry,reuse=service["domain"]["instrument"])
         first=dict(contract="desk-"+review[:32],strategy=ticket["manifest"]["strategy_id"],
-                   generation=1,grant=1,allocate=True,renew=True,previous=None)
+                   generation=1,grant=1,allocate=True,renew=True,previous=None,
+                   funding=desktop_funding_plan(service,intent,ticket["manifest"]["strategy_id"],{}))
         if len(desk_routes(service))>1:
             first.update(instrument=service["domain"]["instrument"],instruments=sorted(desk_routes(service)))
         first["request_sha256"]=sha256(json.dumps(ticket,sort_keys=True).encode()).hexdigest()
@@ -2882,6 +2937,7 @@ def connect_locked(args, root, lane, intent, account, expiry):
               "limits": service["limits"], "fee_upper_bps": intent["fee_upper_bps"]}
     if first:
         result.update(book=first,strategy=first["strategy"])
+        result["summary"] += desktop_funding_summary(first["funding"],zh)
         result["summary"] += ("\n普通订单共用持仓分账 " if zh else "\nShared manual ticket book ") + first["strategy"]
         if service["domain"]["product"]=="PERP" and "additional_markets" not in intent:
             result["summary"] += margin_review(service,zh)

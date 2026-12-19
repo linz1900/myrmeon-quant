@@ -1548,3 +1548,43 @@ fn managed_inventory_basis_tracks_partial_fifo_use_and_rebuilds_from_checkpoint(
         view
     );
 }
+
+#[test]
+fn distinct_account_grant_task_and_draw_limits_survive_renewal() {
+    let mut f = spot_core();
+    let opening = f.core.to_state_json();
+    for bad in [grant("999999999999999999.99999999", false, None),
+                grant("100001", false, None),
+                grant("3001", false, None).set("principal_limit", Json::str("3000"))] {
+        let bad = bad.set("instruments", Json::array(vec![Json::str("BTCUSDT")]));
+        let cmd = CapitalCommand::from_json(&bad).unwrap();
+        assert!(f.core.preflight_capital_command(&cmd, 100).is_err());
+        assert!(submit(&mut f, bad).is_err());
+        assert_eq!(opening, f.core.to_state_json());
+    }
+    let terms = grant("2000", true, None)
+        .set("principal_limit", Json::str("3000"))
+        .set("max_reinvest_bps", Json::int(3000));
+    committed(&mut f, terms.clone());
+    let first = allocate("first-800", "A", "800", "main-task");
+    let receipt = committed(&mut f, first.clone());
+    assert_eq!(submit(&mut f, first).unwrap(), CapitalSubmission::Durable(receipt));
+    let quote = asset("USDT");
+    assert_eq!(f.core.ledger().available_unallocated(&quote).unwrap(), cash("9200"));
+    assert_eq!(f.core.capital().remaining_principal(), cash("2200"));
+    let excess = allocate("too-much", "B", "1200.00000001", "main-task");
+    assert!(submit(&mut f, excess).is_err());
+    committed(&mut f, terms.set("command_id", Json::str("renew-same-terms"))
+        .set("grant_generation", Json::int(2)).set("expires_at_ms", Json::int(2000)));
+    let renewed = f.core.capital().grant().unwrap();
+    assert_eq!(renewed.principal_limit, cash("3000"));
+    assert_eq!(renewed.max_reinvest_bps, 3000);
+    assert_eq!(renewed.task_limits["main-task"].max_principal, cash("2000"));
+    assert_eq!(f.core.capital().remaining_principal(), cash("2200"));
+    committed(&mut f, allocate("remaining-1200", "B", "1200", "main-task")
+        .set("grant_generation", Json::int(2)));
+    assert_eq!(f.core.capital().remaining_principal(), cash("1000"));
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
+}

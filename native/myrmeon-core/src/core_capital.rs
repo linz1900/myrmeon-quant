@@ -63,6 +63,25 @@ impl EconomicCore {
         }))
     }
 
+    // Apply current approval policy only to new commands. Old receipts and
+    // Journal events must remain readable, including grants requiring review.
+    fn validate_new_principal_limits(&self, command: &CapitalCommand) -> Result<()> {
+        let grant = match &command.action {
+            CapitalAction::Authorize(grant) => grant,
+            CapitalAction::Allocate { .. } | CapitalAction::AddPrincipal { .. } => {
+                self.capital_grant(command.grant_ref())?
+            }
+            _ => return Ok(()),
+        };
+        if grant.principal_limit.raw() >= crate::core::ACCOUNT_LIMIT_PLACEHOLDER_RAW
+            || grant.principal_limit > self.config.capital.cap
+            || grant.task_limits.values().any(|task| task.max_principal > grant.principal_limit)
+        {
+            return Err(EconError::Conflict { what: "finite grant and task limits within account policy required" });
+        }
+        Ok(())
+    }
+
     pub fn preflight_capital_command(&self, command: &CapitalCommand, now_ms: u64) -> Result<()> {
         if CapitalCommand::from_json(&command.to_json())? != *command || now_ms > i64::MAX as u64 {
             return Err(EconError::InvalidInput(
@@ -72,6 +91,7 @@ impl EconomicCore {
         if self.capital_command_receipt(command)?.is_some() {
             return Ok(());
         }
+        self.validate_new_principal_limits(command)?;
         if self.capital.pending.is_some() {
             return Err(EconError::Conflict {
                 what: "capital command awaiting durable Journal acknowledgment",
@@ -109,6 +129,7 @@ impl EconomicCore {
                 "capital command clock outside the owning domain".into(),
             ));
         }
+        self.validate_new_principal_limits(command)?;
         if self.capital.pending.is_some() {
             return Err(EconError::Conflict {
                 what: "capital command awaiting durable Journal acknowledgment",
