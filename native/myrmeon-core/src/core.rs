@@ -4395,6 +4395,16 @@ impl EconomicCore {
                 return Ok(());
             }
         }
+        self.finish_report(order, report, prepared_release, folded_terminal, logical, mono)
+    }
+
+    fn finish_report(
+        &mut self, order: &mut OrderEntry, report: &VenueReport,
+        prepared_release: Option<Cash>, folded_terminal: bool,
+        logical: &LogicalTime, mono: &MonoTime,
+    ) -> Result<()> {
+        let order_id = order.id;
+        let is_fill = matches!(report.kind, VenueReportKind::PartiallyFilled | VenueReportKind::Filled);
         self.index_report_order(&report, order_id);
         // Terminal accounting: release only when all fills are accounted for.
         if order.state.is_terminal() && order.terminal_fills_complete()
@@ -4441,6 +4451,51 @@ impl EconomicCore {
             self.emit(event);
         }
         self.installed_reports.insert(report.report_digest());
+        Ok(())
+    }
+
+    /// A signed terminal witness may repeat the last execution already installed
+    /// by reconciliation. Only the terminal event and reserve release are new.
+    pub fn complete_recovered_quote_buy(
+        &mut self, report: &VenueReport, cumulative: Qty, logical: &LogicalTime, mono: &MonoTime,
+    ) -> Result<()> {
+        let order = self.order_by_client_id(&report.client_order_id)
+            .ok_or(EconError::NotFound { what: "recovered quote buy" })?;
+        self.verify_quote_completion(order, report, Cash::from(cumulative))?;
+        if order.state == OrderState::Filled {
+            return Ok(());
+        }
+        let id = order.id;
+        let mut order = self.orders.remove(&id).ok_or(EconError::UnknownOrder { id: id.hex() })?;
+        let result = order.transition(OrderState::Filled).and_then(|()| {
+            order.terminal_cumulative_qty = Some(order.filled_qty);
+            self.finish_report(&mut order, report, None, false, logical, mono)
+        });
+        self.orders.insert(id, order);
+        self.update_local_position_claims(id);
+        result
+    }
+
+    fn verify_quote_completion(&self, order: &OrderEntry, report: &VenueReport, cumulative: Cash) -> Result<()> {
+        self.validate_report_scope(report)?;
+        if order.product != Product::Spot || order.side != Side::Buy || order.buy_budget.is_none()
+            || report.kind != VenueReportKind::Filled || order.instrument != report.instrument
+            || order.venue != report.venue || report.venue_order_id.is_empty()
+            || order.venue_order_id.as_ref() != Some(&report.venue_order_id)
+            || order.filled_qty != cumulative || !cumulative.is_positive()
+            || order.terminal_cumulative_qty.is_some_and(|qty| qty != cumulative)
+            || !matches!(order.state, OrderState::PartiallyFilled | OrderState::Filled)
+            || self.pending_fills.values().any(|(id, _, _)| *id == order.id)
+            || self.fill_index.get(&Self::fill_key(report)?) != Some(&order.id)
+            || report.gross_quote.is_none()
+            || self.match_settled_fill(order, report).is_none()
+            || order.fills.last().is_none_or(|last| {
+                Some(&last.native_trade_id) != report.native_trade_id.as_ref()
+                    || last.fee_asset != report.fee_asset
+            })
+        {
+            return Err(EconError::Conflict { what: "quote buy terminal differs from settled execution" });
+        }
         Ok(())
     }
 
@@ -7150,7 +7205,16 @@ impl EconomicCore {
                         what: "folded terminal order state mismatch",
                     });
                 }
-                let new_report = self.apply_non_fill_report(&mut order, &report)?;
+                let new_report = if state == OrderState::Filled && report.kind == VenueReportKind::Filled
+                    && order.buy_budget.is_some() && order.product == Product::Spot
+                {
+                    self.verify_quote_completion(&order, &report, filled_qty)?;
+                    order.transition(OrderState::Filled)?;
+                    order.terminal_cumulative_qty = Some(filled_qty);
+                    true
+                } else {
+                    self.apply_non_fill_report(&mut order, &report)?
+                };
                 if !new_report || order.state != state {
                     return Err(EconError::Conflict {
                         what: "replayed terminal report state mismatch",

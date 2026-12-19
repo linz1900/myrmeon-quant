@@ -222,6 +222,13 @@ impl RecoveryKernel for EconomicCore {
             VenueReportKind::Rejected => myrmeon_core::oms::OrderState::Rejected,
             _ => return Err(EconError::Unsupported("witness lacks a terminal order state")),
         };
+        if report.kind == VenueReportKind::Filled && order.product == myrmeon_core::ids::Product::Spot
+            && order.buy_budget.is_some()
+        {
+            let mut terminal = report.clone();
+            terminal.provenance = format!("recovery-terminal:{}", report.provenance);
+            return self.complete_recovered_quote_buy(&terminal, record.cumulative_qty, logical, mono);
+        }
         if order.state == expected && order.terminal_fills_complete() { return Ok(()); }
         let mut terminal = report.clone();
         if matches!(terminal.kind, VenueReportKind::Canceled | VenueReportKind::Expired) {
@@ -3215,12 +3222,16 @@ mod tests {
     }
 
     fn core_fixture() -> CoreFixture {
+        core_fixture_for(Mode::Paper, "sim")
+    }
+
+    fn core_fixture_for(mode: Mode, venue: &str) -> CoreFixture {
         let timeline = TimelineId::new("tl-core-recovery").unwrap();
         let descriptor = myrmeon_core::core::descriptor_for(
             "dom-sim",
             "risk-sim",
-            Mode::Paper,
-            "sim",
+            mode,
+            venue,
             "acct-sim",
             "BTCUSDT",
             Product::Spot,
@@ -3283,10 +3294,12 @@ mod tests {
         price: &str,
         qty: &str,
     ) -> myrmeon_core::event::DecisionProposal {
+        let descriptor = &fixture.core.config().descriptor;
+        let scope = format!("{}-BTCUSDT", descriptor.venue);
         let trigger = TriggerKey {
-            mode: Mode::Paper,
+            mode: descriptor.mode,
             logical_run: LogicalRunId::new("run-1").unwrap(),
-            scope: ScopeId::new("sim-BTCUSDT").unwrap(),
+            scope: ScopeId::new(&scope).unwrap(),
             schedule_digest: Digest::of(b"schedule"),
             channel: myrmeon_core::ids::ChannelId::new("trade").unwrap(),
             canonical_occurrence_key: format!("trade:{slot}"),
@@ -3298,7 +3311,7 @@ mod tests {
             predecessor_revision: 0,
             decision_slot: DecisionSlot(slot),
         };
-        let cut = myrmeon_core::core::cut_ref("sim-BTCUSDT", slot as u64 + 1, &fixture.timeline)
+        let cut = myrmeon_core::core::cut_ref(&scope, slot as u64 + 1, &fixture.timeline)
             .unwrap();
         myrmeon_core::core::proposal_for(
             decision_key,
@@ -3309,7 +3322,7 @@ mod tests {
             1,
             0,
             vec![Action::PlaceIoc {
-                venue: VenueId::new("sim").unwrap(),
+                venue: descriptor.venue.clone(),
                 instrument: InstrumentId::new("BTCUSDT").unwrap(),
                 product: Product::Spot,
                 side,
@@ -3344,6 +3357,86 @@ mod tests {
             time: fixture.logical.clone(),
             provenance: "sim".into(),
         }
+    }
+
+    #[test]
+    fn quote_buy_recovery_completes_without_rebooking_last_fill() {
+        use myrmeon_core::event::{TransportFact, TransportKind};
+        use myrmeon_core::ids::SendAttemptId;
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let price = Price::parse("100").unwrap();
+        let mut proposal = core_proposal(&f, 0, Side::Buy, "100", "1");
+        proposal.actions = vec![Action::PlaceNative {
+            venue: VenueId::new("binance").unwrap(),
+            instrument: InstrumentId::new("BTCUSDT").unwrap(),
+            product: Product::Spot, side: Side::Buy, price, qty: Qty::ZERO,
+            total_pusd: None, reduce_only: false,
+            native_order: myrmeon_core::native_order::NativeOrder {
+                order_type: "MARKET".into(),
+                quote_order_qty: Some(Cash::parse("101.12345678").unwrap()),
+                ..Default::default()
+            },
+        }];
+        let receipt = f.core.admit(&proposal, &f.logical, &f.mono, Some(price)).unwrap();
+        let order = &receipt.order_refs[0];
+        let id = order.logical_order_id;
+        let start = TransportFact {
+            writer_id: "gw1".into(), writer_sequence: 1,
+            attempt_id: SendAttemptId::derive(id, 1, 0), logical_order_id: id,
+            kind: TransportKind::WriterStarted, wire_digest: Digest::of(b"wire"),
+            clock: f.mono.clone(), causal_ref: None,
+        };
+        f.core.install_transport_fact(&start, &f.logical, &f.mono).unwrap();
+        let mut restored = EconomicCore::from_state_json(&opening).unwrap();
+        let mut events = f.core.drain_events();
+        restored.replay_events(&events).unwrap();
+        let mut fill = core_fill_report(&f, order, "99", VenueReportKind::Filled, "2.02", "50", "0.101");
+        fill.venue = order.venue.clone();
+        fill.gross_quote = Some(Cash::parse("101").unwrap());
+        let page = ObservedVenueState {
+            open_client_order_ids: vec![],
+            trades: vec![VenueTrade {
+                gross_quote: fill.gross_quote, instrument: Some(fill.instrument.clone()),
+                fee_asset: Some(fill.fee_asset.clone()), venue_order_id: fill.venue_order_id.clone(),
+                client_order_id: fill.client_order_id.clone(), native_trade_id: "99".into(),
+                side: Side::Buy, qty: fill.qty, price: fill.price, fee: fill.fee,
+                at_ns: fill.time.ticks_ns,
+            }],
+        };
+        restored.reconcile(&page, &f.logical, &f.mono).unwrap();
+        let witness = VenueTerminalWitness { cumulative_qty: fill.qty, product: Product::Spot, report: fill };
+        let partial = restored.to_state_json();
+        for mismatch in 0..8 {
+            let mut bad = witness.clone();
+            match mismatch {
+                0 => bad.cumulative_qty = Qty::parse("2").unwrap(),
+                1 => bad.report.venue_order_id = "another".into(),
+                2 => bad.report.native_trade_id = Some("100".into()),
+                3 => bad.report.gross_quote = None,
+                4 => bad.report.gross_quote = Some(Cash::parse("100").unwrap()),
+                5 => bad.report.fee = Cash::ZERO,
+                6 => bad.report.price = Price::parse("51").unwrap(),
+                _ => bad.report.fee_asset = AssetId::new("BTC").unwrap(),
+            }
+            assert!(restored.reconcile_terminal(&bad, &f.logical, &f.mono).is_err());
+            assert_eq!(restored.to_state_json(), partial);
+        }
+        restored.reconcile_terminal(&witness, &f.logical, &f.mono).unwrap();
+        let completed = restored.to_state_json();
+        restored.reconcile_terminal(&witness, &f.logical, &f.mono).unwrap();
+        assert_eq!(restored.to_state_json(), completed);
+        let settled = restored.order(&id).unwrap();
+        assert_eq!(settled.state, myrmeon_core::oms::OrderState::Filled);
+        assert_eq!(settled.spent_principal, Cash::parse("101").unwrap());
+        assert_eq!(settled.fees, Cash::parse("0.101").unwrap());
+        assert_eq!(settled.fills.len(), 1);
+        assert!(settled.reserved_cash.is_zero());
+        events.extend(restored.drain_events());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&events).unwrap();
+        assert_eq!(replay.to_state_json(), restored.to_state_json());
     }
 
     /// Build a live core session that produces a durable event set: order A is fully
