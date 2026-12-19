@@ -377,6 +377,7 @@ export type AccountObservation = {
     complete: boolean;
     count: number; open: number; observed_at_ns: string | number | null; status: string | null; error: string | null;
     rows: {
+      symbol?: string; side?: string; entry_price?: string; mark_price?: string;
       title: string | null; event_slug: string | null; outcome: string | null; size: string | null;
       current_value: string | null; entry_cost: string | null; avg_price: string | null;
       current_price: string | null; realized_pnl: string | null; unrealized_pnl: string | null;

@@ -74,6 +74,20 @@ class ObservationTests(unittest.TestCase):
             del row["availableBalance"]
             self.assertIsNone(bridge._project_observation(record)["summary"])
 
+    def test_usdm_signed_quantity_and_wallet_are_independent_of_margin(self):
+        record = fixture(account_type=observed("USD_M"),
+                         balances=observed([dict(asset="USDT", balance="3000", availableBalance="2400",
+                                                 crossWalletBalance="3000", crossUnPnl="-1.25")]),
+                         positions=observed([dict(symbol="BTCUSDT", positionSide="BOTH", positionAmt="-0.01",
+                                                  entryPrice="50000", markPrice="50125", unRealizedProfit="-1.25")]))
+        result = bridge._project_observation(record)
+        self.assertEqual(result["summary"]["cash"], "3000")
+        self.assertEqual(result["summary"]["available"], "2400")
+        self.assertIsNone(result["summary"]["locked"])
+        self.assertTrue(result["positions"]["complete"])
+        self.assertEqual(result["positions"]["rows"][0]["size"], "-0.01")
+        self.assertEqual(result["positions"]["rows"][0]["unrealized_pnl"], "-1.25")
+
     def test_observed_quote_zero_differs_from_missing_and_stale(self):
         record = fixture(account_type=observed("SPOT"), balances=observed([dict(asset="USDT",free="0",locked="0")]))
         self.assertEqual(bridge._project_observation(record)["summary"]["cash"], "0")

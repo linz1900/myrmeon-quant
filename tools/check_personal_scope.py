@@ -78,6 +78,8 @@ window.settings=()=>{
   root.render(<QueryClientProvider client={client}>
     <SettingsPage language="en" onTheme={()=>{}}/></QueryClientProvider>);
 };
+window.changeAccountProduct=(product,venue)=>client.setQueryData(["accounts","status"],
+  {accounts:[{account_id:"ETH",venue,product,revision:1}]});
 window.changeObservation=(patch)=>{
   window.reading={...window.reading,...patch};
   client.setQueryData(["accounts","observations"],{accounts:{ETH:window.reading}});
@@ -221,11 +223,18 @@ def check(page):
     expect(detail).to_contain_text("123.456")
     expect(detail.locator("tbody tr").first.locator("td").last).to_have_text("0")
     expect(detail).not_to_contain_text("null USDT")
+    page.evaluate("""changeObservation({balances:{current:true,assets:[{asset:'USDT',wallet:'3000',available:'2400'}]},
+      summary:{asset:'USDT',cash:'3000',available:'2400',locked:null,portfolio:null},
+      positions:{complete:true,rows:[{symbol:'BTCUSDT',side:'BOTH',size:'-0.01',unrealized_pnl:'-1.25'}]}})""")
+    for amount in ["3000","2400","-0.01","-1.25"]:
+        expect(detail).to_contain_text(amount)
+    expect(detail).not_to_contain_text("600 USDT")
     page.evaluate("changeObservation({identity_comparison:'MISMATCH'})")
     expect(detail).to_contain_text("Asset readings hidden")
-    expect(detail).not_to_contain_text("123.456")
+    expect(detail).not_to_contain_text("3000")
     page.evaluate("changeObservation({identity_comparison:'MATCH',credential_revision:2})")
     expect(detail).to_contain_text("Asset readings hidden")
+    page.evaluate("changeAccountProduct('PREDICTION_CLAIM','polymarket')")
     page.evaluate("""changeObservation({credential_revision:1,collateral:{current:true},
       summary:{asset:'pUSD',portfolio:null,cash:'10'},positions:{complete:false,open:1,
       observed_at_ns:'1790000000000000001',rows:[{title:'Partial evidence',current_value:'9'}]}})""")

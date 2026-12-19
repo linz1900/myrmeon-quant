@@ -2052,6 +2052,11 @@ def _project_observation(record):
     if isinstance(raw_positions, dict) and isinstance(raw_positions.get("data"), list):
         rows = []
         for row in raw_positions["data"]:
+            if account_type == "USD_M":
+                rows.append({"symbol": row.get("symbol"), "side": row.get("positionSide"),
+                             "size": row.get("positionAmt"), "entry_price": row.get("entryPrice"),
+                             "mark_price": row.get("markPrice"), "unrealized_pnl": row.get("unRealizedProfit")})
+                continue
             rows.append({
                 "title": row.get("title") or row.get("event_title") or row.get("slug"),
                 "event_slug": row.get("event_slug"),
@@ -2071,7 +2076,7 @@ def _project_observation(record):
         positions = {"count": len(rows), "open": sum(1 for row in rows if not row.get("archived")),
                      "rows": rows, "observed_at_ns": position_part.get("partial_at_ns" if partial else "observed_at_ns"),
                      "complete": current("positions") and not partial
-                                 and raw_positions.get("coverage") == "COMPLETE_OPEN_POSITIONS",
+                                 and (account_type == "USD_M" or raw_positions.get("coverage") == "COMPLETE_OPEN_POSITIONS"),
                      "status": "PARTIAL" if partial else position_part.get("status"), "error": position_part.get("error")}
 
     open_orders = None

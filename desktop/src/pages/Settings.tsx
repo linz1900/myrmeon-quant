@@ -585,6 +585,20 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             </div>
                           </>
                         ) : null}
+                        {futures && observation?.positions && <div className="table-wrap">
+                          <h4>{observation.positions.complete ? t(language, "currentPositions")
+                            : (language==="zh"?"持仓记录不完整":"Incomplete position records")}</h4>
+                          {observation.positions.observed_at_ns && <small>{utcText(observation.positions.observed_at_ns)}</small>}
+                          {observation.positions.rows.length > 0 ? <table>
+                            <thead><tr>{(language==="zh"?["合约","持仓方向","持仓量","入场价","标记价","未实现盈亏"]:
+                              ["Contract","Position side","Position amount","Entry price","Mark price","Unrealized P&L"])
+                              .map(name=><th key={name} scope="col">{name}</th>)}</tr></thead>
+                            <tbody>{observation.positions.rows.map((row,index)=><tr key={index}>
+                              <td>{row.symbol ?? "—"}</td><td>{row.side ?? "—"}</td><td>{row.size ?? "—"}</td>
+                              <td>{row.entry_price ?? "—"}</td><td>{row.mark_price ?? "—"}</td><td>{row.unrealized_pnl ?? "—"}</td>
+                            </tr>)}</tbody>
+                          </table> : observation.positions.complete ? <p>{t(language, "noPositions")}</p> : null}
+                        </div>}
                         <details className="account-details">
                           <summary>{t(language, "accountDetails")}</summary>
                           {rows([
