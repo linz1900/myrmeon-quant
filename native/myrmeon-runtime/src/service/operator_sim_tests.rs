@@ -285,6 +285,10 @@ impl Sim {
 
     // Acknowledge only the batch actually handed to the mock Journal transport.
     fn ack(&mut self) {
+        self.ack_events();
+    }
+
+    fn ack_events(&mut self) -> Vec<DomainEvent> {
         let JournalWire::Append(frame) = self.wire.try_recv().unwrap() else {
             panic!("missing Journal append");
         };
@@ -300,6 +304,7 @@ impl Sim {
         });
         handle_journal_ack_frame(&mut self.rt, &frame);
         assert_eq!(self.rt.journal.durable_prefix(), last.sequence);
+        events
     }
 
     fn status(&mut self) -> Json {
@@ -2437,3 +2442,67 @@ mod g06_inventory_tests;
 #[cfg(test)]
 #[path = "v06_history_tests.rs"]
 mod v06_history_tests;
+
+#[test]
+fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
+    use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let binding = Digest::of(b"test credential revision");
+    sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, Some(binding), None));
+    let now = jsonutil::now_ns() / 1_000_000;
+    let cmd = |name: &str| Json::object().set("command_id", Json::str(name))
+        .set("action", Json::str(name)).set("grant_id", Json::str("owner"))
+        .set("grant_generation", Json::int(1));
+    let propose = |rt: &mut Runtime, row: Json| {
+        let request = CapitalCommand::from_json(&row).unwrap();
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let result = rt.core_mut().propose_capital_command(&request, now as u64, &logical, &mono).unwrap();
+        assert!(matches!(result, CapitalSubmission::Pending(_)));
+        flush_core_events(rt);
+    };
+    propose(&mut sim.rt, cmd("AUTHORIZE")
+        .set("principal", Json::str("private-operator")).set("credential_binding", Json::str(binding.hex()))
+        .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
+        .set("expires_at_ms", Json::int(now+60000)).set("principal_limit", Json::str("100"))
+        .set("max_reinvest_bps", Json::int(0))
+        .set("task_limits", Json::object().set("desktop", Json::object()
+            .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(false)))));
+    let mut log = sim.ack_events();
+    let book = "desk-tickets";
+    propose(&mut sim.rt, cmd("ALLOCATE").set("strategy_id", Json::str(book))
+        .set("allocation_id", Json::str(book)).set("task_id", Json::str("desktop"))
+        .set("amount", Json::str("100")).set("allow_additional_principal", Json::Bool(false)));
+    log.extend(sim.ack_events());
+    let definition = Json::object().set("instrument", Json::str("ETHUSDT"))
+        .set("personal_symbol_v1", Json::object().set("base", Json::str("ETH"))
+            .set("quote", Json::str("USDT")).set("owner", Json::str(book))
+            .set("primary_owner", Json::str("strategy-operator")).set("fee_upper_bps", Json::int(10)));
+    propose(&mut sim.rt, cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
+        .set("strategy_id", Json::str(book)).set("allocation_id", Json::str(book))
+        .set("contract_id", Json::str("ticket")).set("generation", Json::int(1))
+        .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
+        .set("program_digest", Json::str(Digest::of(b"program").hex()))
+        .set("config_digest", Json::str(Digest::of_json(&definition).hex()))
+        .set("definition", definition).set("kind", Json::str("SINGLE_EXECUTION"))
+        .set("execution_id", Json::str("once")).set("expires_at_ms", Json::int(now+30000))));
+    let revoke = CapitalCommand::from_json(&cmd("REVOKE")).unwrap();
+    capital::simulate_revoke_during_activation(&mut sim.rt, StrategyId::new(book).unwrap(), revoke.clone());
+    // Sim has no Binance transport. Publishing the new symbol must fail.
+    let activation = sim.ack_events();
+    assert!(sim.rt.backpressure);
+    assert!(matches!(sim.rt.core().capital_command_receipt(&revoke).unwrap(), Some(CapitalSubmission::Pending(_))));
+    capital::acknowledged(&mut sim.rt, &activation);
+    log.extend(activation);
+    let revoked = sim.ack_events();
+    capital::acknowledged(&mut sim.rt, &revoked);
+    log.extend(revoked);
+    assert!(sim.rt.backpressure && sim.rt.core().capital().grant().unwrap().revoked);
+    assert!(sim.wire.try_recv().is_err());
+    let receipt = sim.rt.core().capital_command_receipt(&revoke).unwrap();
+    assert!(matches!(receipt, Some(CapitalSubmission::Durable(_))));
+    let mut restart = Sim::product_fixture(Product::Spot, false, None, false);
+    restart.rt.core_mut().replay_events(&log).unwrap();
+    assert!(restart.rt.core().capital().grant().unwrap().revoked);
+    assert_eq!(restart.rt.core().capital_command_receipt(&revoke).unwrap(), receipt);
+}

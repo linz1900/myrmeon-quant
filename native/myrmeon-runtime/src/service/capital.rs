@@ -1159,6 +1159,10 @@ pub(super) fn worker_status(rt: &Runtime) -> Json {
 
 pub(super) fn verified(rt: &mut Runtime, verified: Verified) {
     rt.capital_owner.as_mut().expect("enabled owner").verifying = false;
+    dispatch_verified(rt, verified);
+}
+
+fn dispatch_verified(rt: &mut Runtime, verified: Verified) {
     let sid = verified.session;
     match apply(rt, verified) {
         Ok(Some(reply)) => {
@@ -1398,6 +1402,18 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     Ok(Some(submission_json(&submission)))
 }
 
+#[cfg(test)]
+pub(super) fn simulate_revoke_during_activation(rt: &mut Runtime, strategy: StrategyId, request: CapitalCommand) {
+    rt.capital_owner.as_mut().unwrap().pending_activation = Some((strategy, true));
+    let grant = rt.core().capital().grant().unwrap();
+    let verified = Verified {
+        session: 42, principal: grant.principal.clone(), request, preflight: false,
+        binding: Ok(grant.credential_binding), capability: None,
+    };
+    assert!(apply(rt, verified).unwrap().is_none());
+    assert!(rt.capital_owner.as_ref().unwrap().deferred_revoke.is_some());
+}
+
 fn submission_json(submission: &CapitalSubmission) -> Json {
     match submission {
         CapitalSubmission::Pending(receipt) => {
@@ -1443,18 +1459,17 @@ pub(super) fn acknowledged(rt: &mut Runtime, released: &[DomainEvent]) {
                             rt.diagnostics.append(rt.config.status_file.with_extension("install-errors.log"),
                                 &protocol::error_message("TICKET_REGISTRATION_FAILED", &error.to_string()));
                             if let Some(sid) = session { send_error(rt, sid, error); }
+                            // Route installation and revocation are distinct operations. The
+                            // activation is already durable. Journal the waiting revoke while
+                            // keeping backpressure and the gateway fence in force.
+                            if let Some(revoke) = deferred_revoke {
+                                dispatch_verified(rt, revoke);
+                            }
                             return;
                         }
                     }
                     if let Some(revoke) = deferred_revoke {
-                        let sid = revoke.session;
-                        match apply(rt, revoke) {
-                            Err(error) => send_error(rt, sid, error),
-                            Ok(Some(reply)) => {
-                                send_to_id(&rt.sessions, sid, &reply);
-                            }
-                            Ok(None) => {}
-                        }
+                        dispatch_verified(rt, revoke);
                     } else if let Some((id, released)) = activated {
                         if let Some(contract) =
                             rt.core().capital().active_contract(&id, now_ms()).cloned()
