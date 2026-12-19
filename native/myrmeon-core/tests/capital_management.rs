@@ -597,6 +597,26 @@ fn retained_profit_uses_net_fees_and_high_water_for_each_ratio() {
 }
 
 #[test]
+fn round_trip_turnover_survives_grant_renewal_and_restart() {
+    let mut f = spot_core();
+    let terms = grant("500", true, Some("50"));
+    committed(&mut f, terms.clone());
+    committed(&mut f, allocate("fund", "A", "60", "main-task"));
+    committed(&mut f, activate("first", "A", 1, None));
+    for (slot, side, trade) in [(1, Side::Buy, "buy"), (2, Side::Sell, "sell")] {
+        let entry = order(&mut f, "A", slot, side, "20", "1");
+        post(&mut f, &entry, "20", "1", "0", trade);
+    }
+    committed(&mut f, terms.set("command_id", Json::str("renew"))
+        .set("grant_generation", Json::int(2)).set("expires_at_ms", Json::int(2000)));
+    committed(&mut f, activate("second", "A", 2, None).set("grant_generation", Json::int(2)));
+    f.core = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    assert_eq!(admit(&mut f, "A", 3, Side::Buy, "10.00000001", "1").disposition.code(),
+        Some("CAPITAL_AUTHORIZATION"));
+    let _exact_remaining = order(&mut f, "A", 4, Side::Buy, "10", "1");
+}
+
+#[test]
 fn task_turnover_spans_sibling_books_without_blocking_other_tasks() {
     let mut f = spot_core();
     committed(&mut f, grant("500", true, Some("50")));
@@ -1417,10 +1437,17 @@ fn capital_view_requires_fresh_marks_and_refuses_unexplained_book_cash() {
         .reconcile_account_witness(&evidence, &f.logical, &f.mono)
         .unwrap()
         .is_empty());
-    assert!(submit(&mut f, settle("unattributed-account-fee", "A"))
-        .unwrap_err()
-        .to_string()
-        .contains("account fee lacks verified capital book attribution"));
+    for id in ["unattributed-account-fee", "unattributed-after-restart"] {
+        let state = f.core.to_state_json();
+        assert!(submit(&mut f, settle(id, "A"))
+            .unwrap_err()
+            .to_string()
+            .contains("account fee lacks verified capital book attribution"));
+        assert_eq!(state, f.core.to_state_json());
+        if id == "unattributed-account-fee" {
+            f.core = EconomicCore::from_state_json(&state).unwrap();
+        }
+    }
 }
 
 #[test]

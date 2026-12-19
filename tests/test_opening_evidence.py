@@ -40,6 +40,19 @@ class OpeningEvidence(unittest.TestCase):
         self.assertEqual(self.opening([cash, dict(asset="DUST", free="0.000000010000", locked="0")]),
                          {"DUST": "0.00000001", "USDT": "12"})
 
+    def test_external_locks_or_unconfirmed_open_orders_require_reconciliation(self):
+        with self.assertRaisesRegex(ValueError, "Existing Spot locks"):
+            self.opening([dict(asset="USDT", free="12", locked="0.00000001")])
+        data = dict(private_authentication=dict(status="OBSERVED"),
+                    balances=dict(status="OBSERVED", data=dict(decimals=6, collateral_base_units="12340000")))
+        with patch.object(cli, "initial_readings", return_value=data):
+            for coverage, orders in [("PARTIAL", []), ("COMPLETE_OPEN_ORDERS", [{"id": "external"}])]:
+                data["open_orders"] = dict(status="OBSERVED", coverage=coverage, data=orders)
+                with self.assertRaisesRegex(ValueError, "Reconcile open orders"):
+                    cli.initial_collateral({})
+            data["open_orders"]["data"] = []
+            self.assertEqual(cli.initial_collateral({}), "12.340000")
+
     def test_inconsistent_binding_never_reaches_balance_parsing(self):
         with self.assertRaisesRegex(ValueError, "account identity"):
             self.opening([{}], comparison="MISMATCH")
