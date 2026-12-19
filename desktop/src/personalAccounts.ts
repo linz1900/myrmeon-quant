@@ -51,13 +51,7 @@ export function usePersonalAccountSelection(accounts: { account_id: string }[] |
   useEffect(() => {
     if (!accounts) return;
     if (selected && accounts.some((row) => row.account_id === selected)) return;
-    if (accounts.length === 1) {
-      selectPersonalAccount(accounts[0].account_id);
-    } else if (accounts.length === 0 && selected) {
-      selectPersonalAccount(null);
-    } else if (selected) {
-      selectPersonalAccount(null);
-    }
+    if (selected) selectPersonalAccount(null);
   }, [accounts, selected]);
   return [selected, selectPersonalAccount] as const;
 }

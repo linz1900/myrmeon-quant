@@ -15,6 +15,25 @@ from myrmeon_mcp_ledger import file_lock
 
 
 class OwnerLockTests(unittest.TestCase):
+    def test_unconfirmed_control_reply_cannot_enter_restart_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp) / "live" / "owner-demo" / ("1" * 24)
+            lane.mkdir(parents=True)
+            for error in (subprocess.TimeoutExpired("status", 3), TimeoutError(),
+                          ValueError("socket timed out"), ValueError("os error 10060"),
+                          json.JSONDecodeError("bad reply", "", 0)):
+                with patch.object(cli, "native", side_effect=error) as query, \
+                        patch.object(cli, "document") as read, patch.object(cli.subprocess, "Popen") as launch:
+                    with self.assertRaises(cli.RecoveryFault) as raised:
+                        cli.resume_owner(lane)
+                    self.assertEqual(raised.exception.code, "CONTROL_QUERY_UNVERIFIED" if
+                                     isinstance(error, json.JSONDecodeError) else "CONTROL_QUERY_TIMEOUT")
+                    self.assertFalse(raised.exception.context["submitted"])
+                    query.assert_called_once()
+                    read.assert_not_called()
+                    launch.assert_not_called()
+                    self.assertEqual(list(lane.iterdir()), [])
+
     def test_connect_and_resume_reject_busy_owner_then_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

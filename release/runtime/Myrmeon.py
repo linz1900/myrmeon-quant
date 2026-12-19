@@ -2429,6 +2429,17 @@ def _start_timeout(lane, pid, process_alive):
     )
 
 
+def control_query_fault(error):
+    timed_out = isinstance(error, (subprocess.TimeoutExpired, TimeoutError)) or re.search(
+        r"timeout|timed out|time[ _-]?out|os error (?:10060|110)\b|超时", str(error), re.I)
+    return RecoveryFault(
+        "CONTROL_QUERY_TIMEOUT" if timed_out else "CONTROL_QUERY_UNVERIFIED",
+        "无法确认账户状态，未提交新订单。请在交易账户栏点击「重试查询」。 / "
+        "Account status unconfirmed. No new order submitted. Use Retry query in the trading account bar.",
+        phase="account", component="service", retryable=True, submitted=False,
+    )
+
+
 def resume_personal_account(lane):
     """Explicit private workbench recovery. Never create or repeat an order."""
     resume_owner(lane)
@@ -2674,10 +2685,10 @@ def personal_connect(args, root, lane, intent, account, expiry):
     try:
         state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise ValueError("账户未连接。打开「我的合同 → 查看已提交合同 → 恢复账户」。Account offline. My contracts → View submissions → Restore account.") from exc
+        raise control_query_fault(exc) from exc
     if state.get("stopped") or not state.get("economic_restore_complete") or state.get("send_control")!="AUTHORIZED":
-        raise ValueError("账户暂停，未提交。请在「我的合同 → 查看已提交合同」点击该账户旁的「恢复账户」。"
-                         " Account paused. My contracts → View submissions → Restore account.")
+        raise ValueError("账户尚未就绪，未提交。请核对交易账户栏的状态，仅在显示「连接 / 恢复账户」时使用该操作。"
+                         " Account not ready. No order submitted. Check the trading account bar and use Connect / restore account only when available.")
     terms = personal_terms(intent,scope,expiry,state["auth_generation"])
     token = terms["request_id"]
     response = personal_control(lane,"PREVIEW",token,terms=terms)
@@ -3047,8 +3058,14 @@ def resume_owner(lane):
         try:
             native("myrmeon-control","--config",ctl,"--action","status",timeout=3)
             return
-        except ValueError:
-            pass
+        except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
+            raise control_query_fault(exc) from exc
+        except ValueError as exc:
+            # A native control client may report a socket timeout on stderr.
+            # Neither a timed-out status request nor an invalid reply proves exit.
+            fault = control_query_fault(exc)
+            if fault.code == "CONTROL_QUERY_TIMEOUT":
+                raise fault from exc
         report = document(lane/"supervisor-report.json")
         if not report.get("launch_id") or not (lane/"launch.json").is_file():
             raise ValueError("Missing original supervisor evidence")

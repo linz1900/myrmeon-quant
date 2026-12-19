@@ -202,7 +202,7 @@ function useTicketSelection(){
   const accountRows=accountsQuery.data?.accounts ?? [];
   const [accountId,chooseAccount]=usePersonalAccountSelection(accountsQuery.data?.accounts);
   const selectedAccount=accountRows.find(row=>row.account_id===accountId);
-  const activeAccount=selectedAccount??(accountRows.length===1?accountRows[0]:undefined);
+  const activeAccount=selectedAccount;
   const ticketDefaults=activeAccount?.ticket_defaults;
   return {accountsQuery,accountRows,accountId,chooseAccount,selectedAccount,activeAccount,ticketDefaults};
 }
@@ -276,8 +276,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     const venue=product==="PREDICTION_CLAIM"?"polymarket":"binance";
     const nativeProduct=product==="PREDICTION_CLAIM"?"PREDICTION_CLAIM":product;
     if(selectedAccount?.venue!==venue || selectedAccount.product!==nativeProduct){
-      const matching=accountRows.filter(row=>row.venue===venue && row.product===nativeProduct);
-      chooseAccount(matching.length===1?matching[0].account_id:null);
+      chooseAccount(null);
     }
   }
   function draftWithDefaults(v:Values):Values{
@@ -369,12 +368,16 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
   async function prepare(){
     setBusy(true);clear();
     try {
+      const chosen=activeAccount?.account_id;
+      if(!chosen)throw Error(accountRows.length
+        ?t("请先在页面上方的「交易账户」中按别名选择账户。","Choose an account by alias in Trading account at the top of this page.")
+        :t("尚未找到可选账户，请先核对账户列表。","No account available. Check the account list first."));
+      if(activeAccount?.service_status==="control_unavailable")throw Error(
+        t("账户状态未确认，请先在上方点击「重试查询」。","Account status unconfirmed. Select Retry query above."));
       if (!ticket&&!parsed) throw Error(parseError||t("请先选择或粘贴合同","Select or paste a contract first"));
       const params={...extra};
       if (params.expires_at) params.expires_at=new Date(params.expires_at).toISOString().replace(".000Z","Z");
       const intent=ticket?orderDraft(form,orderId,zh):complete(parsed!,params);
-      const chosen=activeAccount?.account_id;
-      if(!chosen)throw Error(t("请先选择交易账户；没有账户时请到“设置 → 交易账户”添加。","Choose a trading account first. Add one in Settings → Accounts."));
       setReview(await manualLiveReview(intent,chosen,language));
     } catch(e){setMessage(String(e));} finally{setBusy(false);}
   }
@@ -473,7 +476,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     <section className="panel personal-account-bar" aria-label={t("当前交易账户","Current trading account")}>
       {accountsQuery.error?<p role="alert" className="error">{faultMessage(accountsQuery.error)}</p>:!accountsQuery.data?<p className="muted small">{t("正在核对交易账户…","Checking trading accounts…")}</p>:accountRows.length===0?
         <p className="muted small">{t("尚未添加交易账户。请到“设置 → 交易账户”添加。","No trading account yet. Add one in Settings → Accounts.")}</p>:<>
-        {accountRows.length>1?<label>{t("交易账户","Trading account")}<select value={accountId??""} disabled={busy||recovering||(attempted&&!confirmedTicket)} onChange={e=>chooseAccount(e.target.value||null)}>
+        {accountRows.length>0?<label>{t("交易账户","Trading account")}<select value={accountId??""} disabled={busy||recovering||(attempted&&!confirmedTicket)} onChange={e=>chooseAccount(e.target.value||null)}>
           <option value="">{t("按别名选择账户","Choose an account by alias")}</option>
           {accountRows.map(row=><option key={row.account_id} value={row.account_id}>{row.alias} · {row.venue==="binance"?"Binance":"Polymarket"} · {row.product}</option>)}
         </select></label>:null}
@@ -483,7 +486,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
           <strong>{accountStatusLabel(activeAccount,language)}</strong>
           {activeAccount.allowed_actions.includes("resume")?<button disabled={recovering||busy} onClick={()=>void recoverAccount()}>{recovering?t("正在恢复…","Connecting…"):t("连接 / 恢复账户","Connect / restore account")}</button>:null}
           {activeAccount.service_status==="control_unavailable"?<button className="ghost" disabled={accountsQuery.isFetching||busy} onClick={()=>void accountsQuery.refetch()}>{t("重试查询","Retry query")}</button>:null}
-        </div>:accountRows.length>1?<p className="muted small">{t("请选择本次交易使用的账户。","Choose the account for this trade.")}</p>:null}
+        </div>:accountRows.length>0?<p className="muted small">{t("请在上方「交易账户」中按别名选择本次交易账户。","Choose an account by alias in Trading account above.")}</p>:null}
         {activeAccount?.service_status==="control_unavailable"?<p role="alert" className="muted small">{t("无法确认原账户服务状态，未据此启动任何写入者或恢复。","The original account service state could not be confirmed. No writer or recovery was started from that result.")}</p>:null}
         {activeAccount?.service_status==="emergency_stopped"?<p role="alert" className="muted small">{t("用户紧急停止仍然生效，普通恢复不会解除。","Your emergency stop remains active. Ordinary recovery does not clear it.")}</p>:null}
         {activeAccount?.service_status==="needs_review"?<p role="alert" className="muted small">{t("需先核对成交或库存；此前不会接受新单。","Reconcile venue history before placing an order.")} {missingEvidenceLabel(activeAccount.missing_evidence,language)}</p>:null}
