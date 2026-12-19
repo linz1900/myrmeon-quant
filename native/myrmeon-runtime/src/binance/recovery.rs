@@ -11,6 +11,24 @@ const MAX_RECOVERY_POLL_ROUNDS: usize = 100_000;
 /// visited before deciding that an unfilled child is genuinely still open.
 const MAX_IDLE_POLL_ROUNDS: usize = 8;
 
+/// Keep identity-based deduplication independent of FIFO order. Binance trade
+/// numbers are scoped to a symbol and SOR allocation IDs have their own sequence.
+fn ordered_trades(rows: impl Iterator<Item = VenueTrade>) -> Vec<VenueTrade> {
+    let mut trades: Vec<_> = rows.collect();
+    trades.sort_by(|a, b| {
+        a.instrument.cmp(&b.instrument)
+            .then_with(|| a.at_ns.cmp(&b.at_ns))
+            .then_with(|| {
+                fn sequence(id: &str) -> (bool, usize, &str) {
+                    let digits = id.strip_prefix("sor:").unwrap_or(id);
+                    (digits != id, digits.len(), digits)
+                }
+                sequence(&a.native_trade_id).cmp(&sequence(&b.native_trade_id))
+            })
+    });
+    trades
+}
+
 /// Collect read-only venue evidence after durable replay and before the one
 /// recovery reconciliation. It never sends an order or cancel, never touches
 /// the live scheduler and never invents missing coverage.
@@ -85,7 +103,7 @@ pub(crate) fn collect_recovery_evidence(
         None
     };
     Ok(crate::recovery::NativeRecoveryEvidence {
-        trades: trades.into_values().collect(),
+        trades: ordered_trades(trades.into_values()),
         terminals,
         account,
     })
@@ -186,7 +204,7 @@ pub(super) fn recovery_order_evidence(
         }
         order_trades.insert(native_trade_id, trade);
     }
-    let order_trades: Vec<_> = order_trades.into_values().collect();
+    let order_trades = ordered_trades(order_trades.into_values());
     let mut cumulative = Qty::ZERO;
     for trade in &order_trades {
         cumulative = cumulative.checked_add(trade.qty)?;

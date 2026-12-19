@@ -356,6 +356,50 @@ fn recovery_order_evidence_rebuilds_trade_and_terminal_from_signed_get_pages() {
     };
     let order_row = r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"1","status":"FILLED","transactTime":2000,"fills":[{"tradeId":15,"price":"99","qty":"1","commission":"0.01","commissionAsset":"BNB"}]}"#.to_string();
     let trade_row = r#"[{"id":15,"orderId":29,"symbol":"BTCUSDT","isBuyer":true,"time":1997,"price":"99","qty":"1","commission":"0.01","commissionAsset":"BNB"}]"#.to_string();
+    let trades = recovered_spot_trades(scope, core_native, order_row, trade_row, "100", "1");
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].client_order_id, "fixture-1");
+    assert_eq!(trades[0].venue_order_id, "29");
+    assert_eq!(trades[0].native_trade_id, "15");
+    assert_eq!(trades[0].side, Side::Buy);
+    assert_eq!(trades[0].qty, Qty::parse("1").unwrap());
+    assert_eq!(trades[0].price, Price::parse("99").unwrap());
+    assert_eq!(trades[0].fee, Cash::parse("0.01").unwrap());
+    assert_eq!(trades[0].fee_asset.as_ref().map(AssetId::as_str), Some("BNB"));
+    assert_eq!(trades[0].at_ns, 1_997_000_000);
+}
+
+#[test]
+fn recovery_order_evidence_preserves_numeric_fill_sequence() {
+    for (first, time) in [(98, 1998), (99, 1998), (99, 1997)] {
+        let second = first + 1;
+        let terms = myrmeon_core::native_order::NativeOrder {
+            order_type: "LIMIT".into(),
+            time_in_force: Some("IOC".into()),
+            ..Default::default()
+        };
+        let order = r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"110","origQty":"2","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"2","status":"FILLED","transactTime":2000}"#;
+        let page = format!(r#"[
+            {{"id":{first},"orderId":29,"symbol":"BTCUSDT","isBuyer":true,"time":1997,"price":"100","qty":"1","commission":"0","commissionAsset":"BTC"}},
+            {{"id":{second},"orderId":29,"symbol":"BTCUSDT","isBuyer":true,"time":{time},"price":"110","qty":"1","commission":"0","commissionAsset":"BTC"}}
+        ]"#);
+        let trades = recovered_spot_trades(scope(Product::Spot), terms, order.into(), page, "110", "2");
+        assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].native_trade_id, first.to_string());
+        assert_eq!(trades[1].native_trade_id, second.to_string());
+        assert_eq!(trades[0].price, Price::parse("100").unwrap());
+        assert_eq!(trades[1].price, Price::parse("110").unwrap());
+    }
+}
+
+fn recovered_spot_trades(
+    scope: Scope,
+    core_native: myrmeon_core::native_order::NativeOrder,
+    order_row: String,
+    trade_row: String,
+    limit: &str,
+    qty: &str,
+) -> Vec<myrmeon_core::simulation::VenueTrade> {
     let (addr, peer) = scripted_order_peer(vec![
         (
             "GET",
@@ -384,9 +428,9 @@ fn recovery_order_evidence_rebuilds_trade_and_terminal_from_signed_get_pages() {
         InstrumentId::new("BTCUSDT").unwrap(),
         Product::Spot,
         Side::Buy,
-        Price::parse("100").unwrap(),
-        Cash::parse("1").unwrap(),
-        Cash::parse("100").unwrap(),
+        Price::parse(limit).unwrap(),
+        Cash::parse(qty).unwrap(),
+        Cash::parse(if qty == "1" { "100" } else { "220" }).unwrap(),
         Cash::ZERO,
         1,
         i64::MAX,
@@ -395,21 +439,12 @@ fn recovery_order_evidence_rebuilds_trade_and_terminal_from_signed_get_pages() {
     order.native_order = Some(core_native);
     let (trades, terminal) =
         super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
-    assert_eq!(trades.len(), 1);
-    assert_eq!(trades[0].client_order_id, "fixture-1");
-    assert_eq!(trades[0].venue_order_id, "29");
-    assert_eq!(trades[0].native_trade_id, "15");
-    assert_eq!(trades[0].side, Side::Buy);
-    assert_eq!(trades[0].qty, Qty::parse("1").unwrap());
-    assert_eq!(trades[0].price, Price::parse("99").unwrap());
-    assert_eq!(trades[0].fee, Cash::parse("0.01").unwrap());
-    assert_eq!(trades[0].fee_asset.as_ref().map(AssetId::as_str), Some("BNB"));
-    assert_eq!(trades[0].at_ns, 1_997_000_000);
     let witness = terminal.unwrap();
-    assert_eq!(witness.cumulative_qty, Qty::parse("1").unwrap());
+    assert_eq!(witness.cumulative_qty, Qty::parse(qty).unwrap());
     assert_eq!(witness.report.kind, Kind::Filled);
     assert_eq!(witness.report.venue_order_id, "29");
     peer.join().unwrap();
+    trades
 }
 
 #[test]

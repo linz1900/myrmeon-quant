@@ -7425,6 +7425,10 @@ mod tests {
     }
 
     fn fixture_for(mode: Mode, venue: &str, product: Product) -> Fixture {
+        fixture_with_inventory(mode, venue, product, product == Product::Spot)
+    }
+
+    fn fixture_with_inventory(mode: Mode, venue: &str, product: Product, inventory: bool) -> Fixture {
         let timeline = TimelineId::new("tl-test").unwrap();
         let descriptor = descriptor_for(
             "dom-sim",
@@ -7466,7 +7470,7 @@ mod tests {
         let strategy = StrategyId::new("s1").unwrap();
         core.allocate(&strategy, &AssetId::new("USDT").unwrap(), Cash::parse("6000").unwrap())
             .unwrap();
-        if product == Product::Spot {
+        if inventory {
             core.allocate_inventory(
                 &strategy,
                 &AssetId::new("BTC").unwrap(),
@@ -8277,6 +8281,56 @@ mod tests {
         assert_eq!(order.state, OrderState::Canceled);
         let book = fixture.core.ledger().strategy(&fixture.strategy).unwrap();
         assert_eq!(book.assets.balance(&AssetId::new("BTC").unwrap()).free, Cash::parse("2").unwrap());
+    }
+
+    #[test]
+    fn recovered_spot_fifo_matches_continuous_and_replays_duplicate_pages_once() {
+        for first in [98, 99] {
+            for recover in [false, true] {
+                let mut f = fixture_with_inventory(Mode::LiveControlled, "binance", Product::Spot, false);
+                let opening = f.core.to_state_json();
+                f.core.drain_events();
+                let buy = make_proposal(&f, 0, Side::Buy, "110", "2");
+                let admitted = f.core.admit(&buy, &f.logical, &f.mono, None).unwrap();
+                let order = &admitted.order_refs[0];
+                f.core.install_transport_fact(&transport_start(&f, order, 1), &f.logical, &f.mono).unwrap();
+                let mut page = ObservedVenueState { trades: vec![], open_client_order_ids: vec![] };
+                for (id, price, kind) in [(first, "100", VenueReportKind::PartiallyFilled),
+                                          (first + 1, "110", VenueReportKind::Filled)] {
+                    let mut fill = fill_report(&f, order, kind, "1", price, "0", &id.to_string());
+                    fill.venue = order.venue.clone();
+                    fill.venue_order_id = "29".into();
+                    if !recover {
+                        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+                    }
+                    page.trades.push(VenueTrade {
+                        gross_quote: None, instrument: Some(fill.instrument), fee_asset: Some(fill.fee_asset),
+                        venue_order_id: fill.venue_order_id, client_order_id: fill.client_order_id,
+                        native_trade_id: id.to_string(), side: Side::Buy, qty: fill.qty,
+                        price: fill.price, fee: fill.fee, at_ns: 1000,
+                    });
+                }
+                if recover {
+                    let report = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+                    assert_eq!(report.installed_fills.len(), 2);
+                    let duplicate = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+                    assert!(duplicate.installed_fills.is_empty() && duplicate.unresolved_fills.is_empty());
+                }
+                let sell = make_proposal(&f, 1, Side::Sell, "105", "1");
+                let admitted = f.core.admit(&sell, &f.logical, &f.mono, None).unwrap();
+                let order = &admitted.order_refs[0];
+                f.core.install_transport_fact(&transport_start(&f, order, 2), &f.logical, &f.mono).unwrap();
+                let mut fill = fill_report(&f, order, VenueReportKind::Filled, "1", "105", "0", "101");
+                fill.venue = order.venue.clone();
+                f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+                let book = f.core.ledger().strategy(&f.strategy).unwrap();
+                assert_eq!(book.realized_pnl, Cash::parse("5").unwrap());
+                assert_eq!(book.lot_cost(&AssetId::new("BTC").unwrap()).unwrap(), Cash::parse("110").unwrap());
+                let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+                replay.replay_events(&f.core.drain_events()).unwrap();
+                assert_eq!(replay.to_state_json(), f.core.to_state_json());
+            }
+        }
     }
 
     #[test]
