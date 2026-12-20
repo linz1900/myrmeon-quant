@@ -85,6 +85,10 @@ impl DeskPrincipal {
             )
     }
 
+    pub fn matches_account(&self, mode: Mode, account: &str, quote: &str) -> bool {
+        self.mode == mode && self.account.as_str() == account && self.quote.as_str() == quote
+    }
+
     pub(crate) fn allows(&self, task: &str, owner: &StrategyId) -> bool {
         self.by_task
             .get(task)

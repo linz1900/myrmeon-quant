@@ -224,6 +224,9 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                 svc['limits']['price_band_bps']=None
                 svc['limits']['max_position_notional']='0'
             svc.update(allocations=[dict(strategy='desk-tickets',asset='USDT',amount='2000')],execution_authorizations=[])
+            if getattr(args, "full_desk", False):
+                assert product == "SPOT" and svc["mode"] == "LIVE_CONTROLLED"
+                svc["capital"]["cap"] = svc["allocations"][0]["amount"] = svc["balances"]["USDT"]
             svc['execution_risk']=dict(manual_operator="personal-order-v1",account_watch=True,refresh_ms=5000,valid_ms=20000)
             if not getattr(args, 'supervised_reader', False):
                 components.pop('reader')

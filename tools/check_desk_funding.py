@@ -1,0 +1,124 @@
+"""Exercise actual controlled capital control, ledger, Journal and private operator on loopback."""
+import argparse
+from pathlib import Path
+import tempfile
+import time
+import uuid
+
+from check_owner_reuse import Peer
+from check_supervised_execution import cli, database, read, save, supervised
+from check_supervised_retirement import Retirement, wait_for
+
+
+def exercise(out, peer, proc, control):
+    svc = read(out / "service.json")
+    assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
+    assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
+    assert svc["allocations"] == [dict(strategy="desk-tickets", asset="USDT", amount="10000")]
+    assert not svc["execution_authorizations"] and not peer.submitted
+    domain = svc["domain"]
+    private = "private-operator"
+    member = dict(service_config=str(out / "service.json"), control_config=str(out / "control.json"),
+                  principal=private, account_id=domain["account"], credential_revision=svc["venue"]["credential_revision"],
+                  product=domain["product"], venue=domain["venue"], instrument=domain["instrument"], asset=svc["quote"])
+
+    def call(request, principal=private):
+        path = out / "probe.json"
+        save(path, request)
+        return control("--config", member["control_config"], "--action", "capital",
+                       "--principal", principal, "--request", str(path), "--command-id", uuid.uuid4().hex)
+
+    def status():
+        return call(dict(action="STATUS"))
+
+    def approve(plan):
+        request = plan["request"]
+        bundle = dict(batch_id=request["grant_id"], asset_limits={"USDT": request["principal_limit"]},
+                      lanes=[dict(member, request=request)])
+        result = control("capital", "grant", data=bundle)
+        assert result["status"] == "OK", result
+        return result["members"][0]["reply"]["receipt"]
+
+    def state():
+        row = status()
+        assert row["status"] == "OK" and not row["workers"], row.get("status")
+        assert row["capital"]["projection"] == "DURABLE" and not row["capital"]["contracts"]
+        return row["capital"]
+
+    def check(used):
+        # A new durable event can invalidate the last matching observation.
+        # Wait on a read, never on repeated attempts to move money.
+        row = wait_for(state, lambda item: item["source_balance"]["funding_evidence_ready"], seconds=16)
+        source = row["source_balance"]
+        assert source["book"] == "desk-tickets" and source["asset"] == "USDT"
+        assert source["free"] == str(10000 - used) and source["reserved"] == "0", source
+        assert row["allocated_principal"] == str(used)
+        assert row["remaining_principal"] == str(3000 - used)
+        assert row["task_remaining"] == {"trend": str(2000 - used)}
+        assert sum(int(b["free_cash"]) for b in row["allocations"]) == used
+        assert not peer.submitted
+        return row
+
+    grant_id = "desk-test"
+    now = time.time_ns() // 1_000_000
+    first = cli["desk_authorization_plan"](svc, status(), command_id="first-grant",
+        expires_at_ms=now + 600_000, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
+            max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
+                max_principal="2000", allow_rotation=True, allow_additional_principal=True, strategies=["A", "B"]))))
+    grant_receipt = approve(first)
+    assert grant_receipt == approve(first)
+    empty = check(0)
+    assert empty["grant"]["credential_binding"] == first["service_sha256"]
+    print("PASS native approval and exact duplicate, no cash moved", flush=True)
+    base = dict(grant_id=grant_id, grant_generation=1)
+    draw = dict(base, action="ALLOCATE", command_id="draw-a", allocation_id="a", strategy_id="A",
+                amount="800", allow_additional_principal=True, task_id="trend")
+    posted = call(draw)
+    assert posted["status"] == "DURABLE", posted
+    assert call(draw) == posted
+    check(800)
+    for bad in (dict(draw, amount="801"), dict(draw, command_id="oversize", amount="1300", allocation_id="b", strategy_id="B"),
+                dict(draw, command_id="unknown", allocation_id="c", strategy_id="C"),
+                dict(draw, command_id="owner", allocation_id="manual", strategy_id="desk-tickets")):
+        refusal = call(bad)
+        assert refusal["status"] == "BLOCKED" and "EVIDENCE_REQUIRED" not in refusal["reason"], refusal
+        check(800)
+    assert call(dict(action="STATUS"), "other")["status"] == "BLOCKED"
+    print("PASS 10000 / 3000 / 2000 / 800, manual 9200, grant 2200, task 1200; unauthorized requests blocked", flush=True)
+    top = dict(base, action="ADD_PRINCIPAL", command_id="top-a", allocation_id="a", amount="400")
+    assert call(top)["status"] == "DURABLE"
+    check(1200)
+    returned = dict(base, action="RETURN_PRINCIPAL", command_id="return-a", allocation_id="a",
+                    amount="1200", other_cash="0")
+    reply = call(returned)
+    assert reply["status"] == "DURABLE", reply
+    assert call(returned) == reply
+    check(0)
+    second = dict(draw, command_id="draw-b", allocation_id="b", strategy_id="B", amount="2000")
+    assert call(second)["status"] == "DURABLE"
+    check(2000)
+    renewal = cli["desk_authorization_plan"](svc, status(), command_id="renew",
+                                             expires_at_ms=now + 900_000, now_ms=now)
+    approve(renewal)
+    renewed = check(2000)
+    assert renewed["grant"] == dict(empty["grant"], grant_generation=2, expires_at_ms=now + 900_000)
+    assert call(dict(top, command_id="old-generation"))["status"] == "BLOCKED"
+    assert check(2000) == renewed
+    print("PASS top-up, durable full return, redeployment and renewal without activation", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bin_dir", type=Path)
+    parser.add_argument("pg_bin", type=Path)
+    parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
+                        second_spot=False, supervised_reader=True, full_desk=True)
+    args = parser.parse_args()
+    args.bin_dir = args.bin_dir.resolve()
+    retirement = Retirement("flat")
+    retirement.peer = Peer
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        with database(root, args.pg_bin):
+            with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
+                exercise(out, peer, proc, control)

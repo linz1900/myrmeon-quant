@@ -308,7 +308,15 @@ fn verified_binding(
     config: &ServiceConfig,
     request: &CapitalCommand,
     raw: &Json,
+    desk: bool,
 ) -> Result<Digest> {
+    // Desk grants and revocations always need the operator's exact review.
+    // The alternate witness files belong to old controlled pool tests.
+    if desk && request.is_operator_command() {
+        return crate::credentials::verify_capital_operator(
+            config, raw.str_field("action")?, &request.command_id, raw,
+        );
+    }
     #[cfg(feature = "capital-controlled-fixtures")]
     if config.mode == Mode::LiveControlled {
         let (digest, witness_dir) = config
@@ -390,6 +398,12 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
     };
     let action = raw.str_field("action");
     if action.as_ref().is_ok_and(|s|s.starts_with("RISK_")){
+        if rt.config.personal_order_owner()
+            && (!operator || capability.is_some() || !matches!(principal, "local-operator" | "private-operator"))
+        {
+            send_error(rt, sid, invalid("PERSONAL_OWNER_REQUIRED"));
+            return true;
+        }
         let reply=super::protection::loss::command(rt,principal,capability.as_ref(),raw)
             .unwrap_or_else(|err|result("BLOCKED").set("code",Json::str("RISK_CONTROL_REFUSED")).set("reason",Json::str(err.to_string())));
         return send_to_id(&rt.sessions,sid,&reply);
@@ -418,14 +432,6 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         send_error(rt, sid, invalid("CAPITAL_COMMAND_REQUIRED"));
         return true;
     };
-    // The desk-funded prototype has no runtime approval, protection or migration path yet.
-    if raw.get("principal_source").is_some()
-        || raw.str_field("action") == Ok("RETURN_PRINCIPAL")
-        || rt.core().capital().grant().is_some_and(|g| g.desk_source.is_some())
-    {
-        send_error(rt, sid, invalid("DESK_CAPITAL_NOT_ENABLED"));
-        return true;
-    }
     let request = match CapitalCommand::from_json(raw) {
         Ok(request)
             if !preflight || matches!(&request.action, CapitalAction::ActivateContract { .. }) =>
@@ -436,6 +442,15 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
             send_error(rt, sid, invalid("CAPITAL_PREFLIGHT_CONTRACT_REQUIRED"));
             return true;
         }
+        Err(error) => {
+            send_error(rt, sid, error);
+            return true;
+        }
+    };
+    // Verify the source before launching asynchronous work, including any
+    // contract-specific registration. Recheck it when the owner applies it.
+    let desk = match desk_operation(rt, &request) {
+        Ok(desk) => desk,
         Err(error) => {
             send_error(rt, sid, error);
             return true;
@@ -464,7 +479,7 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
     let principal = principal.to_owned();
     let raw = raw.clone();
     thread::spawn(move || {
-        let binding = verified_binding(&config, &request, &raw).and_then(|binding| {
+        let binding = verified_binding(&config, &request, &raw, desk).and_then(|binding| {
             if let CapitalAction::ActivateContract { contract, .. } = &request.action {
                 check_definition(&config, contract)?;
                 if let Some(row)=contract.definition.get("personal_symbol_v1") {
@@ -1149,15 +1164,29 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
             .set("capital", projection)
             .set("workers", Json::array(workers));
     }
-    result("OK")
-        .set(
-            "capital",
-            capital
-                .to_json()
-                .set("allocations", books)
-                .set("projection", Json::str(projection_status)),
-        )
-        .set("workers", worker_status(rt))
+    let mut projection = capital.to_json().set("allocations", books)
+        .set("projection", Json::str(projection_status));
+    // Private projection only. Source cash is neither the account total nor
+    // unused authority. No pending credit is part of the free balance.
+    if let Some(grant) = capital.grant().filter(|g| g.desk_source.is_some()) {
+        let desk = StrategyId::new("desk-tickets").expect("fixed desk id");
+        let Some(book) = rt.core().ledger().strategy(&desk) else {
+            return result("BLOCKED").set("reason", Json::str("DESK_CAPITAL_BOOK_UNAVAILABLE"));
+        };
+        let balance = book.assets.balance(&rt.core().config().quote);
+        let ready = rt.config.accepts_desk_grant(grant)
+            && grant.contains_time(now_ms()) && desk_funding_ready(rt, &desk)
+            && rt.core().pending_capital_receipt().is_none() && !journal_admission_blocked(rt)
+            && rt.core().desk_evidence_clear();
+        projection = projection.set("source_balance", Json::object()
+            .set("book", Json::str(desk.as_str()))
+            .set("asset", Json::str(&rt.config.quote))
+            .set("free", Json::str(balance.free.to_canonical()))
+            .set("reserved", Json::str(balance.reserved.to_canonical()))
+            .set("settlement_due", Json::str(balance.settlement_due.to_canonical()))
+            .set("funding_evidence_ready", Json::Bool(ready)));
+    }
+    result("OK").set("capital", projection).set("workers", worker_status(rt))
 }
 
 pub(super) fn worker_status(rt: &Runtime) -> Json {
@@ -1211,6 +1240,50 @@ fn dispatch_verified(rt: &mut Runtime, verified: Verified) {
     }
 }
 
+fn desk_funding_ready(rt: &Runtime, desk: &StrategyId) -> bool {
+    sends_open(rt) && !rt.gateway.is_stopped()
+        && rt.gateway.auth_generation() == rt.core().auth_generation()
+        && rt.protection.restart_matched(rt)
+        && rt.capital_owner.as_ref().is_some_and(|owner| owner.venue_funding_verified)
+        && rt.protection.personal_restriction(rt, desk, false).is_none()
+}
+
+fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
+    let current = rt.core().capital().grant();
+    let authority = match &request.action {
+        CapitalAction::Authorize(next) => {
+            if current.is_some_and(|old| old.desk_source != next.desk_source) {
+                return Err(invalid("CAPITAL_FUNDING_SOURCE_CHANGED"));
+            }
+            // A new personal account has no authority over unallocated cash.
+            // Existing grants retain their original, independently approved source.
+            if current.is_none() && rt.config.opening_book == Some(OpeningBook::DeskTickets)
+                && next.desk_source.is_none()
+            {
+                return Err(invalid("DESK_CAPITAL_SOURCE_REQUIRED"));
+            }
+            Some(next)
+        }
+        _ => current,
+    };
+    let Some(grant) = authority.filter(|g| g.desk_source.is_some()) else {
+        return if matches!(request.action, CapitalAction::ReturnPrincipal { .. }) {
+            Err(invalid("DESK_CAPITAL_NOT_ENABLED"))
+        } else {
+            Ok(false)
+        };
+    };
+    if !rt.config.accepts_desk_grant(grant) {
+        return Err(invalid("DESK_CAPITAL_NOT_ENABLED"));
+    }
+    match &request.action {
+        CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
+        | CapitalAction::AddPrincipal { .. } | CapitalAction::ReturnPrincipal { .. } => Ok(true),
+        CapitalAction::Allocate { allocation, .. } if allocation.pending_symbol.is_none() => Ok(true),
+        _ => Err(invalid("DESK_CAPITAL_ACTION_NOT_ENABLED")),
+    }
+}
+
 fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     let Verified {
         session,
@@ -1221,6 +1294,10 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         capability,
     } = verified;
     let binding = binding?;
+    let desk = desk_operation(rt, &request)?;
+    if desk && (principal != "private-operator" || capability.is_some()) {
+        return Err(invalid("PERSONAL_OWNER_REQUIRED"));
+    }
     if matches!(&request.action, CapitalAction::Allocate { allocation, .. } if allocation.pending_symbol.is_some())
         && !rt.config.personal_books() {
         return Err(invalid("PERSONAL_SYMBOL_REQUIRES_DESKTOP"));
@@ -1231,6 +1308,10 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             CapitalAction::Allocate { allocation, .. } if &allocation.strategy != original => {}
             CapitalAction::ActivateContract { contract, .. } if &contract.strategy != original => {}
             CapitalAction::Authorize(_) | CapitalAction::Revoke(_) => {}
+            CapitalAction::AddPrincipal { allocation_id, .. }
+            | CapitalAction::ReturnPrincipal { allocation_id, .. }
+                if desk && rt.core().capital().allocation(allocation_id)
+                    .is_some_and(|book| book.strategy != *original && book.revolving.is_some()) => {}
             _ => return Err(invalid("PERSONAL_ORIGINAL_BOOK_PROTECTED")),
         }
     }
@@ -1267,6 +1348,11 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     }
     if !rt.economic_restore_complete {
         return Err(invalid("CAPITAL_ECONOMIC_RESTORE_REQUIRED"));
+    }
+    if desk && !matches!(request.action, CapitalAction::Revoke(_))
+        && !desk_funding_ready(rt, &StrategyId::new("desk-tickets")?)
+    {
+        return Err(invalid("DESK_CAPITAL_ACCOUNT_EVIDENCE_REQUIRED"));
     }
     if let CapitalAction::Split { source_allocation_id, .. } = &request.action {
         let source = rt.core().capital().allocation(source_allocation_id)

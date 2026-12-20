@@ -100,6 +100,19 @@ impl EconomicCore {
         Ok(())
     }
 
+    /// Shared by the owner projection and the final Core posting check.
+    /// This is a prerequisite, not permission to dispatch a command.
+    pub fn desk_evidence_clear(&self) -> bool {
+        !self.stopped
+            && self.risk_states().next().is_none()
+            && self.held_historical_input().is_none()
+            && self.account_observations.unattributed_cost_count() == 0
+            && self.pending_installs.is_empty()
+            && self.ledger.suspense(&self.config.quote) == Cash::ZERO
+            && !self.capital_domain_uncertain()
+            && !self.has_unresolved_settlement()
+    }
+
     pub(super) fn check_desk_command(&self, command: &CapitalCommand) -> Result<()> {
         let grant = match &command.action {
             CapitalAction::Authorize(g) => g,
@@ -110,14 +123,7 @@ impl EconomicCore {
             self.check_desk_history()?;
         }
         // Protection integration is intentionally unavailable on this prototype.
-        if !matches!(command.action, CapitalAction::Revoke(_))
-            && (self.risk_states().next().is_some()
-                || self.stopped
-                || self.held_historical_input().is_some()
-                || self.account_observations.unattributed_cost_count() != 0
-                || !self.pending_installs.is_empty()
-                || self.ledger.suspense(&self.config.quote) != Cash::ZERO)
-        {
+        if !matches!(command.action, CapitalAction::Revoke(_)) && !self.desk_evidence_clear() {
             return Err(EconError::Conflict {
                 what: "desk funding requires explicit risk and cost clearance",
             });

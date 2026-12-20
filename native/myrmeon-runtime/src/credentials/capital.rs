@@ -251,6 +251,9 @@ fn member(store: &Store, entry: &Json, revoke: bool) -> Result<Member> {
     }
     let command = CapitalCommand::from_json(&request)?;
     if let CapitalAction::Authorize(grant) = &command.action {
+        if grant.desk_source.is_some() && !lane.accepts_desk_grant(grant) {
+            return Err(error("DESK_CAPITAL_NOT_ENABLED"));
+        }
         match (lane.product, grant.account_liability) {
             (Product::Perpetual, CapitalAccountLiability::AllocatedCapital) => {
                 return Err(error("CAPITAL_USDM_FULL_WALLET_APPROVAL_REQUIRED"));

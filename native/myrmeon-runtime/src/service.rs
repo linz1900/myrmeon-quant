@@ -368,6 +368,20 @@ impl ServiceConfig {
                 && r.bool_field("account_watch")==Ok(true) && r.get("manual_exit").is_none())
     }
 
+    // A desk grant cannot select a different account, product or source. Only
+    // personal_order_owner can recognize a controlled, authenticated fixture.
+    pub(crate) fn accepts_desk_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
+        self.mode == Mode::LiveControlled
+            && self.opening_book == Some(OpeningBook::DeskTickets)
+            && self.personal_order_owner()
+            && self.binance.is_some() && self.venue_name == "binance"
+            && self.product == Product::Spot
+            && self.spot_fees == myrmeon_core::event::SpotFeePolicy::Quote
+            && grant.principal == "private-operator"
+            && grant.desk_source.as_ref().is_some_and(|source|
+                source.matches_account(self.mode, &self.account, &self.quote))
+    }
+
     // Watch and recovery must select the same narrow resource policy. This is
     // evaluated at initialization, never on the order-writing hot path.
     fn managed_personal_resource_scope(&self) -> bool {
