@@ -9,6 +9,7 @@
   <p>
     <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">Download Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">Release notes</a> ·
+    <a href="DEVLOG.md">Development log</a> · <a href="defect.md">Defects</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#personal-trading-and-strategy-permissions">Trading Permissions</a> ·
     <a href="#architecture">Architecture</a> ·

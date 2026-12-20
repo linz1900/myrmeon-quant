@@ -10,6 +10,7 @@
   <p>
     <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">下载 Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">发行说明</a> ·
+    <a href="DEVLOG.md">开发日志</a> · <a href="defect.md">缺陷记录</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#个人交易与策略授权">交易授权</a> ·
     <a href="#系统架构">系统架构</a> ·

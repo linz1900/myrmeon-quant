@@ -1,5 +1,6 @@
 # Myrmeon 2.3.1 for Windows x64 (unreleased local candidate)
 
+- Controlled Spot accounts can return or split all eligible principal with statistics or untriggered loss limits enabled. Valuation refreshes after journal confirmation. Missing evidence or a latched breach still blocks funding. See [G01](defect.md) and the [development log](DEVLOG.md).
 - Spot FIFO accounting now handles a complete earlier purchase received after a later one. Replays preserve the corrected lot order. Where an intervening sale prevents a safe reconstruction, reconcile the conflict before resuming.
 - Personal orders expire at the deadline, including at the final send check. Registering a new market requires matching market evidence. USD-M margin tiers must cover the authorized range.
 - Personal trades and strategies share an account ledger with separate accounting and permissions. Strategy budgets still require explicit review. Controlled allocation tests confer no Live authority.
