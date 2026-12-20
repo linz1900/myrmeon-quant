@@ -176,6 +176,9 @@ impl State {
             .set("explicit", Json::Bool(self.explicitly_set));
         if let Some(flow) = self.closed_flow {
             r = r.set("dormant", Json::Bool(true));
+            if self.basis.as_ref().is_some_and(|b| b.flow == flow) {
+                r = r.set("total_loss", Json::Bool(true));
+            }
             if !flow.is_zero() {
                 r = r.set("closed_flow", amount(flow));
             }
@@ -241,10 +244,14 @@ impl State {
             (false, Some(_)) => return Err(invalid()),
             (false, None) => None,
         };
+        let total_loss = r.config_bool("total_loss")?.unwrap_or(false);
         if let Some(flow) = closed_flow {
-            if !basis.as_ref().ok_or_else(invalid)?.flow.checked_sub(flow)?.is_positive() {
+            let withdrawn = basis.as_ref().ok_or_else(invalid)?.flow.checked_sub(flow)?;
+            if withdrawn.is_negative() || withdrawn.is_zero() != total_loss {
                 return Err(invalid());
             }
+        } else if total_loss {
+            return Err(invalid());
         }
         Ok(Self {
             closed_flow,
@@ -278,13 +285,24 @@ impl State {
             if !verified_cash || equity.is_negative() || equity != flow.checked_sub(closed)? {
                 return Err(invalid());
             }
+            let b = self.basis.as_mut().ok_or_else(invalid)?;
+            if b.flow == closed && equity.is_positive() {
+                // No units survived a total loss. Only a verified new deposit
+                // starts a segment at unit NAV 1. Retain the historical peak,
+                // the day's loss and any latched breach.
+                if at < b.last { return Err(invalid()); }
+                b.day_open = b.day_open.checked_add(equity)?;
+                b.flow = flow;
+                b.units = equity;
+                b.last = at;
+            }
         }
         if verified_cash && equity.is_zero() {
-            // The last positive equity is the amount actually withdrawn.
-            // Using the prior principal here would erase any realized loss.
+            // Before a withdrawal, equity is the amount actually withdrawn.
+            // With no outflow, value the full loss at zero and run both limits.
             let prior = self.basis.as_ref().ok_or_else(invalid)?.flow;
             let withdrawn = prior.checked_sub(flow)?;
-            if !withdrawn.is_positive() {
+            if withdrawn.is_negative() {
                 return Err(invalid());
             }
             let mut last = self.observe(withdrawn, prior, at)?;
@@ -1649,6 +1667,46 @@ mod tests {
     fn n(a: i64) -> Cash {
         Cash::from_raw(a as i128 * ONE)
     }
+    #[test]
+    fn total_loss_is_a_real_breach_and_verified_deposits_cannot_reset_it() {
+        let mut book = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };
+        let at = |wall| Cut { registered: 0, epoch: 1, generation: 1, sequence: 1, start: wall, wall };
+        book.state.policy.set("daily_loss", "10", false).unwrap();
+        book.exposure.cash = n(100);
+        book.exposure.flow = n(100);
+        book.observe(at(1)).unwrap();
+        book.exposure.cash = n(120);
+        book.observe(at(2)).unwrap();
+        let peak = book.state.basis.as_ref().unwrap().peak;
+        book.exposure.cash = n(0);
+        book.exposure.verified_exit_cash = true;
+        book.observe(at(3)).unwrap();
+        let closed = book.state.json();
+        assert_eq!(closed.bool_field("total_loss"), Ok(true));
+        for day in [0, 2 * DAY] {
+            book.state = State::from(&closed).unwrap();
+            book.exposure.cash = n(0);
+            book.exposure.flow = n(100);
+            book.observe(at(day + 4)).unwrap();
+            let expected = if day == 0 { n(100) } else { n(0) };
+            assert_eq!(book.latest.unwrap().daily, expected);
+            assert_eq!(book.latest.unwrap().drawdown, 10000);
+            assert_eq!(book.latest.unwrap().nav, n(0));
+            assert_eq!(book.state.latched.as_deref(), Some("DAILY_LOSS"));
+            book.exposure.cash = n(50);
+            book.exposure.flow = n(150);
+            book.exposure.verified_exit_cash = false;
+            assert!(book.observe(at(day + 5)).is_err());
+            book.exposure.verified_exit_cash = true;
+            book.observe(at(day + 6)).unwrap();
+            assert_eq!(book.latest.unwrap().daily, expected);
+            assert_eq!(book.latest.unwrap().nav, n(1));
+            assert_eq!(book.state.basis.as_ref().unwrap().peak, peak);
+            assert_eq!(book.state.latched.as_deref(), Some("DAILY_LOSS"));
+            assert!(book.state.closed_flow.is_none());
+        }
+    }
+
     #[test]
     fn verified_exit_retains_loss_and_requires_matching_net_inflow_after_restart() {
         let mut book = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };
