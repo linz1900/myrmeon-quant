@@ -2723,22 +2723,25 @@ fn settle_protected_desk(sim: &mut Sim, log: &mut Vec<DomainEvent>) {
 }
 
 fn replay_protected_desk(previous: &Sim, opening: &EconomicCore, log: &[DomainEvent]) -> Sim {
+    let mut replay = opening.clone();
+    replay.replay_events(log).unwrap();
+    assert_eq!(replay.semantic_digest(), previous.rt.core().semantic_digest());
+    assert_eq!(replay.desk_evidence_clear(), previous.rt.core().desk_evidence_clear());
+    restart_protected_desk(previous, &replay, log.last().unwrap())
+}
+
+fn restart_protected_desk(previous: &Sim, replay: &EconomicCore, last: &DomainEvent) -> Sim {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim.rt.config.allocations = previous.rt.config.allocations.clone();
     sim.rt.config.execution_authorizations.clear();
     sim.rt.config.execution_risk = previous.rt.config.execution_risk.clone();
     sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None,
         Some(Digest::of(b"test credential revision")), None));
-    *sim.rt.core_mut() = opening.clone();
-    sim.rt.core_mut().replay_events(log).unwrap();
-    assert_eq!(sim.rt.core().semantic_digest(), previous.rt.core().semantic_digest());
-    // Restore the serialized replay result too, so derived evidence is rebuilt
-    // from current journal rows, not in-memory counters from the first run.
-    let restored = EconomicCore::from_state_json(&sim.rt.core().to_state_json()).unwrap();
-    assert_eq!(restored.semantic_digest(), previous.rt.core().semantic_digest());
-    assert_eq!(restored.desk_evidence_clear(), previous.rt.core().desk_evidence_clear());
+    // Rebuild derived evidence from persisted rows on cold start.
+    let restored = EconomicCore::from_state_json(&replay.to_state_json()).unwrap();
+    assert_eq!(restored.semantic_digest(), replay.semantic_digest());
+    assert_eq!(restored.desk_evidence_clear(), replay.desk_evidence_clear());
     *sim.rt.core_mut() = restored;
-    let last = log.last().unwrap();
     sim.rt.journal.resume_from_durable(last.sequence, last.event_id).unwrap();
     install_desk_bid(&mut sim.rt);
     protection::init(&mut sim.rt, None).unwrap();
@@ -2860,6 +2863,17 @@ fn exercise_protected_exit(split: bool, trigger: Option<&str>) {
     assert!(marker > sim.rt.journal.durable_prefix());
     let b = StrategyId::new("B").unwrap();
     assert!(!protection::loss::funding_allowed(&sim.rt, &b));
+    // Crash after only the capital event made it to disk. A fresh price
+    // on restart cannot replace the missing pre-crash valuation.
+    let mut prefix = opening.clone();
+    prefix.replay_events(&log).unwrap();
+    assert!(!prefix.desk_evidence_clear());
+    let mut crashed = restart_protected_desk(&sim, &prefix, log.last().unwrap());
+    settle_protected_desk(&mut crashed, &mut log.clone());
+    assert!(!crashed.rt.core().desk_evidence_clear());
+    assert!(!protection::loss::funding_allowed(&crashed.rt, &b));
+    let lost = crashed.rt.core().risk_record("loss/strategy:A").unwrap().get("value").unwrap();
+    assert_eq!(lost.str_field("trigger"), Ok("INCOMPLETE_RISK_PREFIX"));
     settle_protected_desk(&mut sim, &mut log);
     assert!(marker <= sim.rt.journal.durable_prefix());
     assert!(protection::loss::funding_allowed(&sim.rt, &b));
@@ -2871,15 +2885,36 @@ fn exercise_protected_exit(split: bool, trigger: Option<&str>) {
             .set("allow_additional_principal", Json::Bool(true)));
         settle_protected_desk(&mut sim, &mut log);
     }
+    // Add B through the normal operator command, including its durable receipt.
+    let set_b = Json::object().set("action", Json::str("RISK_SET"))
+        .set("command_id", Json::str("protect-b")).set("scope", Json::str("strategy:B"))
+        .set("expected_revision", Json::int(0)).set("reason", Json::str("rotation"))
+        .set("metric", Json::str("daily_loss")).set("value", Json::str("1"));
+    protection::loss::command(&mut sim.rt, "operator", None, &set_b).unwrap();
+    settle_protected_desk(&mut sim, &mut log);
+    let verify_b = |rt: &mut Runtime| {
+        let status = protected_desk_status(rt, "strategy:B");
+        let policy = status.get("policy").unwrap();
+        assert_eq!(policy.bool_field("valuation_fresh"), Ok(true));
+        assert_eq!(policy.bool_field("restricted"), Ok(false));
+        let mark = policy.get("valuation").unwrap();
+        assert_eq!(mark.str_field("equity"), Ok(if split { "39.996" } else { "40" }));
+        assert_eq!(mark.str_field("net_daily_loss"), Ok("0"));
+    };
+    verify_b(&mut sim.rt);
     propose(&mut sim.rt, b_activation("after-exit"));
     settle_protected_desk(&mut sim, &mut log);
     let before_fill = sim.rt.core().pnl_cut();
     log.extend(fill_b(&mut sim, 2, Side::Buy, "703"));
     settle_protected_desk(&mut sim, &mut log);
     assert!(sim.rt.core().pnl_cut() > before_fill);
+    verify_b(&mut sim.rt);
     check_desk_loss(&mut sim.rt, "0", false);
     let mut restart = replay_protected_desk(&sim, &opening, &log);
     check_desk_loss(&mut restart.rt, "0", false);
+    verify_b(&mut restart.rt);
+    let retry = protection::loss::command(&mut restart.rt, "operator", None, &set_b).unwrap();
+    assert_eq!(retry.str_field("status"), Ok("DURABLE"));
     assert_eq!(restart.rt.core().ledger().strategy(&StrategyId::new("B").unwrap()).unwrap()
         .assets.balance(&AssetId::new("USDT").unwrap()).free,
         Cash::parse(if split { "29.996" } else { "30" }).unwrap());
@@ -2889,6 +2924,7 @@ fn exercise_protected_exit(split: bool, trigger: Option<&str>) {
     check_desk_loss(&mut restart.rt, "19.998", false);
     let mut again = replay_protected_desk(&restart, &opening, &log);
     check_desk_loss(&mut again.rt, "19.998", false);
+    verify_b(&mut again.rt);
 }
 
 #[test]
@@ -2919,6 +2955,31 @@ fn desk_exit_stays_available_with_statistics_only_and_no_unsettled_inventory() {
         assert_eq!(reading.str_field("net_daily_loss"), Ok("0"));
         assert!(again.rt.core().verified_revolving_cash(&StrategyId::new("A").unwrap()).unwrap());
     }
+}
+
+#[test]
+fn desk_exit_after_enabling_protection_over_statistics_uses_existing_basis() {
+    let (mut sim, opening, mut log) = funded_desk();
+    sim.rt.config.execution_risk = Some(Json::object().set("statistics", Json::Bool(true)));
+    protection::init(&mut sim.rt, None).unwrap();
+    settle_protected_desk(&mut sim, &mut log);
+    let prior = sim.rt.core().risk_record("loss/account").unwrap().get("value").unwrap().clone();
+    sim.rt.config.execution_risk = Some(Json::object().set("policies", Json::array(vec![
+        Json::object().set("scope", Json::str("account")).set("daily_loss", Json::str("1"))
+    ])));
+    let mut restart = replay_protected_desk(&sim, &opening, &log);
+    settle_protected_desk(&mut restart, &mut log);
+    let current = restart.rt.core().risk_record("loss/account").unwrap().get("value").unwrap();
+    for key in ["start_ns", "flow", "high_water", "units", "day_open", "time_ns"] {
+        assert_eq!(current.get(key), prior.get(key));
+    }
+    assert_eq!(current.str_field("daily_loss"), Ok("1"));
+    assert!(current.get("reading").is_some());
+    assert!(restart.rt.core().desk_evidence_clear());
+    propose(&mut restart.rt, desk_exit_request(false, "80", "40"));
+    settle_protected_desk(&mut restart, &mut log);
+    let again = replay_protected_desk(&restart, &opening, &log);
+    assert!(again.rt.core().verified_revolving_cash(&StrategyId::new("A").unwrap()).unwrap());
 }
 
 #[test]

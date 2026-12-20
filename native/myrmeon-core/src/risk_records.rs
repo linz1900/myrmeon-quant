@@ -45,10 +45,69 @@ fn desk_cancel_binding(
     (expected.record() == *after).then_some((id, expected.attempt()))
 }
 
+// Only persisted evidence belongs here. Live marks, policy evaluation and
+// journal durability remain with the existing protection owner. Rebuild these
+// counts from the current rows on restore, never from historical receipt count.
+#[derive(Clone, Debug, Default)]
+struct DeskEvidence {
+    cancels: usize,
+    policies: usize,
+    blocked: usize,
+    invalid_binding: bool,
+}
+
+fn loss_scope(scope: &str) -> bool {
+    scope == "loss/account" || scope.strip_prefix("loss/strategy:")
+        .is_some_and(|id| StrategyId::new(id).is_ok())
+}
+
+// Initial policy seeds have no reading. Only a later valued record can
+// replace them. A latched breach survives a healthy subsequent reading.
+fn valued_loss(value: &Json) -> Option<bool> {
+    let reading = value.get("reading")?;
+    let daily = value.config_str("daily_loss").ok()?.map(Cash::parse).transpose().ok()?;
+    let drawdown = value.config_integer_in("drawdown_bps", 1, 10000).ok()?;
+    if value.get("trigger").is_some() || reading.bool_field("currently_over") != Ok(false)
+        || daily.is_some_and(|d| !d.is_positive())
+        || value.bool_field("explicit").is_err()
+        || value.int_field("start_ns").ok()? > value.int_field("time_ns").ok()?
+        || value.int_field("time_ns").ok()? > reading.int_field("at_ns").ok()?
+    {
+        return None;
+    }
+    let amount = |row: &Json, key: &str| Cash::parse(row.str_field(key).ok()?).ok();
+    amount(value, "day_open")?;
+    amount(value, "flow")?;
+    amount(reading, "equity")?;
+    amount(reading, "unit_nav")?;
+    if !amount(value, "units")?.is_positive() || !amount(value, "high_water")?.is_positive()
+        || amount(reading, "net_daily_loss")?.is_negative() || reading.int_field("drawdown_bps").ok()? < 0
+    {
+        return None;
+    }
+    Some(daily.is_some() || drawdown.is_some())
+}
+
+impl DeskEvidence {
+    fn update(&mut self, scope: &str, value: &Json, add: bool) {
+        let counter = if scope.starts_with(CANCEL_SCOPE) {
+            &mut self.cancels
+        } else if scope == "valuation-complete" {
+            return;
+        } else {
+            match loss_scope(scope).then(|| valued_loss(value)).flatten() {
+                Some(true) => &mut self.policies,
+                Some(false) => return,
+                None => &mut self.blocked,
+            }
+        };
+        if add { *counter += 1; } else { *counter -= 1; }
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub(super) struct Records {
-    // Derived only. Any protection or unverified record keeps desk funding closed.
-    blocks_desk: bool,
+    desk: DeskEvidence,
     pub(super) pnl_cut: u64,
     values: BTreeMap<String, Json>,
     receipts: BTreeMap<String, Json>,
@@ -79,7 +138,7 @@ impl Records {
             ));
         }
         let mut state = Self {
-            blocks_desk: false,
+            desk: DeskEvidence::default(),
             pnl_cut,
             values: read("values")?,
             receipts: read("receipts")?,
@@ -90,31 +149,42 @@ impl Records {
                 return Err(EconError::InvalidJson("invalid risk cursor".into()));
             }
         }
-        state.blocks_desk = state.only_bound_desk_cancels(core) != Some(true);
+        for (scope, row) in &state.values {
+            state.desk.update(scope, row.get("value").unwrap_or(&Json::Null), true);
+        }
+        state.desk.invalid_binding = state.bound_desk_receipts(core) != Some(true);
         Ok(state)
     }
 
     // Cold restore only. A proven-not-sent attempt may have been superseded,
     // but each current scope needs exactly one matching receipt and OMS attempt.
-    fn only_bound_desk_cancels(&self, core: &EconomicCore) -> Option<bool> {
+    fn bound_desk_receipts(&self, core: &EconomicCore) -> Option<bool> {
         let mut matched = std::collections::BTreeSet::new();
         for (command, receipt) in &self.receipts {
             let scope = receipt.str_field("scope").ok()?;
             let after = receipt.get("after")?;
-            let (id, attempt) = desk_cancel_binding(core, command, receipt)?;
             let current = self.values.get(scope)?;
             let seq = receipt.uint_field::<u64>("sequence").ok()?;
             let latest = current.uint_field::<u64>("sequence").ok()?;
             if receipt.as_object()?.len() != 4 || current.as_object()?.len() != 2 || seq > latest {
                 return None;
             }
+            if loss_scope(scope) {
+                // Risk control commands have their own durable receipts. They
+                // cannot stand in for an OMS cancellation, even on retry.
+                if command.is_empty() || Digest::parse_hex(receipt.str_field("request").ok()?).is_err()
+                    || after.as_object().is_none() || seq == latest && current.get("value")? != after
+                { return None; }
+                continue;
+            }
+            let (id, attempt) = desk_cancel_binding(core, command, receipt)?;
             if seq == latest && (current.get("value")? != after
                 || core.order(&id)?.cancel_attempt != Some(attempt) || !matched.insert(scope))
             {
                 return None;
             }
         }
-        Some(matched.len() == self.values.len())
+        Some(matched.len() == self.desk.cancels)
     }
 
     fn install(&mut self, row: &Json, seq: u64, desk_cancel: bool) -> Result<()> {
@@ -150,7 +220,15 @@ impl Records {
                     .set("after", after.clone()),
             );
         }
-        self.blocks_desk |= !desk_cancel;
+        if scope.starts_with(CANCEL_SCOPE) && !desk_cancel
+            || scope == "valuation-complete" && row.get("command_id").is_some()
+        {
+            self.desk.invalid_binding = true;
+        }
+        if let Some(old) = self.values.get(scope) {
+            self.desk.update(scope, old.get("value").unwrap_or(&Json::Null), false);
+        }
+        self.desk.update(scope, after, true);
         self.values.insert(
             scope.into(),
             Json::object()
@@ -199,9 +277,21 @@ impl EconomicCore {
     pub(super) fn desk_risk_clear(&self) -> bool {
         let index = &self.orders.changes;
         let attempts = index.desk_cancel_attempts;
-        attempts == index.desk_cancel_settled && self.risk_records.as_ref().map_or(
-            attempts == 0, |r| !r.blocks_desk && r.values.len() == attempts,
-        )
+        if attempts != index.desk_cancel_settled { return false; }
+        let Some(r) = &self.risk_records else { return attempts == 0; };
+        if r.desk.invalid_binding || r.desk.cancels != attempts || r.desk.blocked != 0 {
+            return false;
+        }
+        // Statistics alone do not publish completion markers. An enabled
+        // policy needs a complete valuation of the latest economic event.
+        let Some(marker) = r.values.get("valuation-complete") else {
+            return r.desk.policies == 0 || r.pnl_cut == 0;
+        };
+        let Some(value) = marker.get("value") else { return false; };
+        if value.as_object().is_none_or(|row| row.len() != 1) { return false; }
+        let Ok(cut) = value.uint_field::<u64>("cut") else { return false; };
+        cut > 0 && cut <= r.pnl_cut && marker.uint_field::<u64>("sequence").is_ok_and(|seq| seq > cut)
+            && (r.desk.policies == 0 || cut == r.pnl_cut)
     }
     pub fn risk_record(&self, scope: &str) -> Option<&Json> {
         self.risk_records.as_ref()?.values.get(scope)

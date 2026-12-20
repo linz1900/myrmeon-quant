@@ -621,7 +621,7 @@ struct Book {
     sequence: u64,
     exposure: Exposure,
     valid: bool,
-    movement_changed: bool,
+    persist_on_observe: bool,
     latest: Option<Reading>,
     armed_at: u64,
     last_seen: i64,
@@ -687,7 +687,7 @@ impl Book {
         }
         let reading = next.observe_book(equity, self.exposure.flow, at.wall,
             self.owner.is_some() && self.exposure.verified_exit_cash)?;
-        let changed = next != self.state || std::mem::take(&mut self.movement_changed);
+        let changed = std::mem::take(&mut self.persist_on_observe) || next != self.state;
         if changed {
             self.state = next
         }
@@ -816,7 +816,7 @@ impl Limits {
                 let previous = b.state.movements.clone();
                 if let Ok(flow) = b.state.movements(rt) {
                     b.exposure.flow = b.exposure.flow.checked_add(flow)?;
-                    b.movement_changed |= previous != b.state.movements;
+                    b.persist_on_observe |= previous != b.state.movements;
                 } else {
                     b.valid = false;
                 }
@@ -956,6 +956,7 @@ pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
                 Book {
                     owner: owner(scope)?,
                     sequence: row.uint_field("sequence")?,
+                    persist_on_observe: row.get("value").and_then(|v| v.get("reading")).is_none(),
                     state,
                     ..Default::default()
                 },
@@ -1058,6 +1059,9 @@ pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
                         state,
                         sequence: seq,
                         armed_at: seq,
+                        // Seeding over statistics may leave the basis unchanged.
+                        // Publish the first successful reading even in that case.
+                        persist_on_observe: true,
                         ..Default::default()
                     },
                 );
@@ -1211,7 +1215,7 @@ pub(in crate::service) fn cash_reading(rt: &Runtime, owner: Option<StrategyId>, 
     Ok((book.state.json(), book.latest.ok_or_else(invalid)?.json()))
 }
 
-pub(in crate::service) fn split_allowed(rt: &Runtime, source: &StrategyId) -> bool {
+pub(in crate::service) fn funding_allowed(rt: &Runtime, source: &StrategyId) -> bool {
     let p = &rt.protection;
     let now = Cut::here(rt);
     if p.blocked || (p.watch.is_some() && p.account_sync_reason(rt).is_some())
@@ -1219,6 +1223,9 @@ pub(in crate::service) fn split_allowed(rt: &Runtime, source: &StrategyId) -> bo
         return false;
     }
     let durable = rt.journal.durable_prefix();
+    if revision(rt, "valuation-complete") > durable {
+        return false;
+    }
     [GLOBAL, &format!("strategy:{}", source.as_str())].iter().all(|k| {
         p.limits.books.get(*k).is_none_or(|b| {
             b.sequence <= durable && !b.gate(durable, now.start).0
@@ -1235,6 +1242,13 @@ pub(in crate::service) fn price(rt: &mut Runtime, id: &InstrumentId) {
 pub(in crate::service) fn financial(rt: &mut Runtime, rows: &[DomainEvent]) {
     if rt.protection.limits.active() && rows.iter().any(DomainEvent::changes_valuation) {
         run(rt, Refresh::Events(rows), false);
+    }
+}
+// The pending transfer may leave the source temporarily unpriceable.
+// Rebuild from the released ledger, without reapplying any cash flows.
+pub(in crate::service) fn capital_acknowledged(rt: &mut Runtime, event: &DomainEvent) {
+    if rt.protection.limits.active() && event.changes_valuation() {
+        run(rt, Refresh::Events(std::slice::from_ref(event)), true);
     }
 }
 pub(super) fn maintain(rt: &mut Runtime, mark: bool) {

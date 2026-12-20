@@ -122,7 +122,6 @@ impl EconomicCore {
         if !self.desk_source_active() {
             self.check_desk_history()?;
         }
-        // Protection integration is intentionally unavailable on this prototype.
         if !matches!(command.action, CapitalAction::Revoke(_)) && !self.desk_evidence_clear() {
             return Err(EconError::Conflict {
                 what: "desk funding requires explicit risk and cost clearance",

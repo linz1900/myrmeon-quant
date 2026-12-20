@@ -1674,6 +1674,78 @@ fn confirmed_personal_cancel_preserves_audit_and_allows_desk_return() {
     }
 }
 
+fn loss_evidence() -> Json {
+    Json::parse(r#"{
+        "explicit":true,"start_ns":1,"time_ns":1,"units":"800","high_water":"1",
+        "day_open":"800","flow":"800","daily_loss":"10",
+        "reading":{"at_ns":2,"currently_over":false,"equity":"800","unit_nav":"1",
+            "net_daily_loss":"0","drawdown_bps":0}
+    }"#).unwrap()
+}
+
+fn risk_update(f: &mut Fixture, scope: &str, value: Json, command: Option<&str>) {
+    let prev = f.core.risk_record(scope).map_or(0, |r| r.uint_field("sequence").unwrap());
+    let request = command.map(|id| (id, Digest::of_json(&value)));
+    f.core.change_risk(scope, prev, "economic-owner", "valuation boundary",
+        request, value, &f.logical, &f.mono).unwrap();
+}
+
+#[test]
+fn desk_loss_evidence_rechecks_current_record_and_cut_with_cancel_history() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant_mode("3000", "2000", true, Mode::LiveControlled));
+    committed(&mut f, allocate("initial", "A", "800", "main-task"));
+    cancel_personal_gtc(&mut f, true, true);
+    let scope = "loss/strategy:A";
+    risk_update(&mut f, scope, loss_evidence(), Some("policy"));
+    assert!(f.core.desk_evidence_clear());
+    committed(&mut f, give_back("partial", "A", "100"));
+    let cut = f.core.pnl_cut();
+    assert!(cut > 0);
+    assert!(!f.core.desk_evidence_clear());
+    let marker = |seq| Json::object().set("cut", Json::int(seq));
+    risk_update(&mut f, "valuation-complete", marker(cut as i64 - 1), None);
+    assert!(!f.core.desk_evidence_clear());
+    risk_update(&mut f, "valuation-complete", marker(cut as i64), None);
+    assert!(f.core.desk_evidence_clear());
+    risk_update(&mut f, scope, loss_evidence().set("trigger", Json::str("DAILY_LOSS")), None);
+    assert!(submit(&mut f, give_back("exit", "A", "700")).is_err());
+    risk_update(&mut f, scope, loss_evidence(), Some("resume"));
+    let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    assert!(restored.desk_evidence_clear());
+    for id in ["policy", "resume", "cancel", "unsent"] {
+        assert!(restored.risk_receipt(id).is_some());
+    }
+    committed(&mut f, give_back("exit", "A", "700"));
+    assert!(!f.core.desk_evidence_clear());
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn desk_loss_evidence_rejects_unknown_or_incomplete_rows_on_restore() {
+    let over = loss_evidence().get("reading").unwrap().clone().set("currently_over", Json::Bool(true));
+    for (scope, row) in [
+        ("loss/strategy:", loss_evidence()),
+        ("loss/unknown", loss_evidence()),
+        ("loss/account", Json::object()),
+        ("loss/account", loss_evidence().set("reading", over)),
+        ("loss/account", loss_evidence().set("time_ns", Json::int(3))),
+        ("loss/account", loss_evidence().set("units", Json::str("0"))),
+        ("loss/account", loss_evidence().set("reading", Json::object()
+            .set("currently_over", Json::Bool(false)).set("at_ns", Json::int(2)))),
+        ("valuation-complete", Json::object().set("cut", Json::int(1))),
+    ] {
+        let mut f = desk_fixture();
+        let opening = f.core.to_state_json();
+        risk_update(&mut f, scope, row, None);
+        assert!(!f.core.desk_evidence_clear(), "{scope}");
+        let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        assert!(!restored.desk_evidence_clear(), "{scope}");
+        replay(&mut f, &opening);
+    }
+}
+
 #[test]
 fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
     check_cancel_evidence(false);

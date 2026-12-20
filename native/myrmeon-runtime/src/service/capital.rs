@@ -1400,6 +1400,23 @@ fn desk_funding_ready(rt: &Runtime, desk: &StrategyId) -> bool {
         && rt.protection.restart_matched(rt)
         && rt.capital_owner.as_ref().is_some_and(|owner| owner.venue_funding_verified)
         && rt.protection.personal_restriction(rt, desk, false).is_none()
+        && super::protection::loss::funding_allowed(rt, desk)
+}
+
+fn desk_targets_ready(rt: &Runtime, action: &CapitalAction) -> bool {
+    use CapitalAction::*;
+    let ready = |owner| super::protection::loss::funding_allowed(rt, owner);
+    match action {
+        Authorize(_) | Revoke(_) => true,
+        Allocate { allocation, .. } => ready(&allocation.strategy),
+        ActivateContract { contract, .. } => ready(&contract.strategy),
+        // The source is also checked for non-desk splits below.
+        Split { allocations, .. } => allocations.iter().all(|a| ready(&a.strategy)),
+        AddPrincipal { allocation_id, .. } | ReturnPrincipal { allocation_id, .. }
+        | ExitPrincipal { allocation_id, .. } | SetProfitPolicy { allocation_id, .. }
+        | SettleProfit { allocation_id, .. } => rt.core().capital().allocation(allocation_id)
+            .is_some_and(|a| ready(&a.strategy)),
+    }
 }
 
 // This is an exact confirmation challenge, never a credential. Each control
@@ -1531,7 +1548,8 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         return Err(invalid("CAPITAL_ECONOMIC_RESTORE_REQUIRED"));
     }
     if desk && !matches!(request.action, CapitalAction::Revoke(_))
-        && !desk_funding_ready(rt, &StrategyId::new("desk-tickets")?)
+        && (!desk_funding_ready(rt, &StrategyId::new("desk-tickets")?)
+            || !desk_targets_ready(rt, &request.action))
     {
         return Err(invalid("DESK_CAPITAL_ACCOUNT_EVIDENCE_REQUIRED"));
     }
@@ -1546,7 +1564,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     if let CapitalAction::Split { source_allocation_id, allocations, .. } = &request.action {
         let source = rt.core().capital().allocation(source_allocation_id)
             .ok_or_else(|| invalid("CAPITAL_SPLIT_SOURCE_REQUIRED"))?;
-        if !super::protection::loss::split_allowed(rt, &source.strategy) {
+        if !super::protection::loss::funding_allowed(rt, &source.strategy) {
             return Err(invalid("CAPITAL_SPLIT_RISK_REVIEW_REQUIRED"));
         }
         if desk {
@@ -1814,6 +1832,9 @@ pub(super) fn acknowledged(rt: &mut Runtime, released: &[DomainEvent]) {
                 event.event_id,
             ) {
                 Ok(Some(receipt)) => {
+                    if rt.core().capital().grant().is_some_and(|g| g.desk_source.is_some()) {
+                        super::protection::loss::capital_acknowledged(rt, event);
+                    }
                     let owner = rt.capital_owner.as_mut().expect("enabled owner");
                     let session = owner.pending_session.take();
                     let activated = owner.pending_activation.take();
