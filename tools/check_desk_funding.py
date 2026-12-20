@@ -10,11 +10,32 @@ import uuid
 
 from check_owner_reuse import Peer
 from check_personal_resume import cold_recovery
-from check_supervised_execution import cli, database, read, save, supervised, write_feed
+from check_supervised_execution import EXE, cli, database, read, save, supervised, write_feed
 from check_supervised_retirement import Retirement, wait_for
 
 
-def exercise(out, peer, proc, control, bins, scenario):
+def activation_command(out, bins, grant_id, expiry):
+    # Compose a real native strategy whose entry condition stays false on the
+    # synthetic feed. Use the controlled Reader's existing primary route.
+    worker = read(out / "worker.json")
+    scope = {key: worker[key] for key in ("venue", "product", "instrument")}
+    assert scope == dict(venue="binance", product="SPOT", instrument="BTCUSDT")
+    spec = cli["compose"]("A", scope, worker["source_bindings"][0], Retirement("flat").rules("SPOT")[:1])
+    with patch.dict(cli["native"].__globals__, binary=lambda name: bins / (name + EXE)):
+        composed = cli["native"]("myrmeon-replay", "--research", request=dict(spec, action="compose"))
+    assert composed["ok"], composed.get("validation")
+    request = composed["request"]
+    digests = {d["name"]: d["sha256"] for d in composed["validation"]["digests"]["values"]}
+    definition = dict(instrument=scope["instrument"], manifest=request["manifest"], program=request["program"])
+    contract = dict(strategy_id="A", allocation_id="a", contract_id="flat-a", generation=1,
+                    kind="CONTINUOUS", execution_id=None, expires_at_ms=expiry, definition=definition,
+                    manifest_digest=digests["manifest"], program_digest=digests["program"],
+                    config_digest=cli["_desk_digest"](definition))
+    return dict(action="ACTIVATE_CONTRACT", command_id="activate-a", grant_id=grant_id,
+                grant_generation=1, contract=contract)
+
+
+def exercise(out, peer, proc, control, bins, scenario, db):
     svc = read(out / "service.json")
     assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
     assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
@@ -57,7 +78,7 @@ def exercise(out, peer, proc, control, bins, scenario):
         assert result["status"] == "OK", result
         return result["members"][0]["reply"]["receipt"]
 
-    def recover_lost_reply(submit, payload, command):
+    def lose_reply(submit, payload):
         # Let the real control process finish, but discard its output before
         # the caller can parse or save a receipt. Only STATUS may resolve it.
         def drop_output(args, **kwargs):
@@ -71,6 +92,9 @@ def exercise(out, peer, proc, control, bins, scenario):
                 pass
             else:
                 raise AssertionError("caller unexpectedly received a reply")
+
+    def recover_lost_reply(submit, payload, command):
+        lose_reply(submit, payload)
         result = call(dict(action="STATUS", grant_id=grant_id, grant_generation=1,
                            desktop_commands=[command]))
         assert result["status"] == "OK" and not result["workers"] and not result["current_contracts"]
@@ -150,7 +174,92 @@ def exercise(out, peer, proc, control, bins, scenario):
     posted = recover_lost_reply(call, draw, draw["command"]) if scenario == "lifecycle" else call(draw)
     assert posted["status"] == "DURABLE", posted
     assert call(draw) == posted
-    check(800)
+    funded = check(800)
+
+    if scenario == "activation":
+        command = activation_command(out, bins, grant_id, expiry - 60_000)
+        contract = command["contract"]
+        preflight = dict(action="PREFLIGHT", command=command)
+        lookup = dict(action="STATUS", grant_id=grant_id, grant_generation=1, desktop_commands=[command])
+        changed = dict(command, contract=dict(contract, expires_at_ms=contract["expires_at_ms"] - 1))
+        worker_dir = out / "service-status.capital-workers"
+
+        def activations():
+            cursor = db.cursor()
+            cursor.execute("""SELECT payload FROM myrmeon_journal.journal_events
+                WHERE stream_id=%s AND event_type='CAPITAL_MANAGEMENT_INSTALLED'
+                AND payload->'payload'->'command'->>'action'='ACTIVATE_CONTRACT'""",
+                ("domain:" + domain["domain_id"],))
+            return [event for (event,) in cursor.fetchall()]
+
+        def review(balance):
+            row = call(preflight)
+            assert row["status"] == "PREFLIGHTED", row
+            assert row["command_id"] == command["command_id"] and row["command_digest"] == cli["_desk_digest"](command)
+            assert row["expires_at_ms"] > time.time_ns() // 1_000_000
+            assert row["financial_revision"] == balance["source_balance"]["financial_revision"]
+            assert len(row["review_sha256"]) == 64 and row["review_sha256"] != row["command_digest"]
+            snapshot = call(lookup)
+            assert snapshot["status"] == "OK" and snapshot["receipts"] == []
+            assert not snapshot["current_contracts"] and not snapshot["workers"]
+            assert state() == balance and not activations() and not worker_dir.exists()
+            return dict(action="CONFIRM_CONTRACT", command=command, review_sha256=row["review_sha256"])
+
+        assert call(preflight, "other")["status"] == "BLOCKED"
+        old = review(funded)
+        top = plan(action="ADD_PRINCIPAL", command_id="more-a", allocation_id="a", amount="100")
+        assert call(dict(top, action="CONFIRM_CONTRACT"))["status"] == "BLOCKED"
+        assert call(top)["status"] == "DURABLE"
+        revised = check(900)
+        refused = call(old)
+        assert refused["status"] == "BLOCKED" and "DESK_CONTRACT_REVIEW_CHANGED" in refused["reason"], refused
+        confirm = review(revised)
+        assert confirm["review_sha256"] != old["review_sha256"]
+        assert call(confirm, "other")["status"] == "BLOCKED"
+        for bad in (command, dict(confirm, action="CONFIRM_PRINCIPAL"), dict(confirm, command=changed),
+                    dict(confirm, review_sha256=top["review_sha256"]), old):
+            assert call(bad)["status"] == "BLOCKED"
+        assert check(900) == revised and not activations() and not worker_dir.exists()
+        print("PASS read-only preflight, stale funding, changed terms and crossed confirmations blocked", flush=True)
+
+        # Retain the intended command only. No caller receives the activation
+        # reply and no confirmation is reissued, including after a cold start.
+        saved = out / "activation-command.json"
+        save(saved, command)
+        lose_reply(call, confirm)
+        live = wait_for(status, lambda row: any(w["worker_ready"] and w["worker_pid"] for w in row["workers"]))
+        worker, = live["workers"]
+        assert worker["strategy_id"] == "A" and worker["error"] is None
+        config, = worker_dir.glob("*/worker.json")
+        launched = config.stat().st_mtime_ns
+        assert live["capital"]["contracts"] == [dict(contract, grant_id=grant_id, grant_generation=1)]
+        event, = activations()
+        assert event["payload"]["command"] == command and not peer.submitted
+        print("PASS separate confirmation, one durable activation and one ready native Worker, reply dropped", flush=True)
+
+        def inspect(_):
+            assert call(lookup, "other")["status"] == "BLOCKED"
+            assert call(dict(lookup, desktop_commands=[changed]))["status"] == "BLOCKED"
+            query = dict(lookup, desktop_commands=[read(saved)])
+            recovered = call(query)
+            assert recovered["status"] == "OK" and recovered["current_contracts"] == [contract["contract_id"]]
+            assert not recovered["workers"]
+            reply, = recovered["receipts"]
+            assert reply["status"] == "DURABLE"
+            receipt = reply["receipt"]
+            assert receipt["command_id"] == command["command_id"] and receipt["event_id"] == event["event_id"]
+            assert receipt["command_digest"] == cli["_desk_digest"](command)
+            assert receipt["effect"]["contract_id"] == contract["contract_id"]
+            after = status()
+            assert after["capital"]["contracts"] == live["capital"]["contracts"] and not after["workers"]
+            assert after["capital"]["allocated_principal"] == "900" and after["capital"]["source_balance"]["free"] == "9100"
+            assert call(query) == recovered and activations() == [event] and not peer.submitted
+            assert list(worker_dir.glob("*/worker.json")) == [config] and config.stat().st_mtime_ns == launched
+            print("PASS cold STATUS recovers exact activation receipt, no repeat Worker, activation or order", flush=True)
+
+        cold_recovery(out, bins, proc, control, lambda: write_feed(out, "SPOT", None, 250, lead=8, tail=240),
+                      lambda: peer.submitted, delayed=False, after_recovery=inspect)
+        return
 
     if scenario == "late-renewal":
         # The STOP window leaves a valid review on disk but no grant installed.
@@ -469,7 +578,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("pg_bin", type=Path)
-    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry"), default="lifecycle")
+    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry", "activation"), default="lifecycle")
     parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
     args = parser.parse_args()
@@ -478,7 +587,7 @@ if __name__ == "__main__":
     retirement.peer = Peer
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        with database(root, args.pg_bin):
+        with database(root, args.pg_bin) as db:
             with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
                 with patch.dict(os.environ, env):
-                    exercise(out, peer, proc, control, args.bin_dir, args.scenario)
+                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db)
