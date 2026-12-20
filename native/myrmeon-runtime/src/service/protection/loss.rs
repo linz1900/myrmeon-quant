@@ -89,8 +89,9 @@ struct State {
     seed: Option<Policy>,
     explicitly_set: bool,
     basis: Option<Basis>,
-    // Last active unit basis remains intact across a verified full split.
-    dormant: bool,
+    // Keep active units and flow at the final positive valuation. The
+    // post-exit flow can still include losses or returned non-principal cash.
+    closed_flow: Option<Cash>,
     latched: Option<String>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -173,8 +174,11 @@ impl State {
             .policy
             .json()
             .set("explicit", Json::Bool(self.explicitly_set));
-        if self.dormant {
+        if let Some(flow) = self.closed_flow {
             r = r.set("dormant", Json::Bool(true));
+            if !flow.is_zero() {
+                r = r.set("closed_flow", amount(flow));
+            }
         }
         if let Some(seed) = &self.seed {
             r = r.set("seed", seed.json());
@@ -231,11 +235,19 @@ impl State {
             None
         };
         let dormant = r.config_bool("dormant")?.unwrap_or(false);
-        if dormant && basis.as_ref().is_none_or(|b| !b.flow.is_positive()) {
-            return Err(invalid());
+        let closed_flow = match (dormant, r.get("closed_flow")) {
+            (true, Some(_)) => Some(cash(r, "closed_flow")?),
+            (true, None) => Some(Cash::ZERO),
+            (false, Some(_)) => return Err(invalid()),
+            (false, None) => None,
+        };
+        if let Some(flow) = closed_flow {
+            if !basis.as_ref().ok_or_else(invalid)?.flow.checked_sub(flow)?.is_positive() {
+                return Err(invalid());
+            }
         }
         Ok(Self {
-            dormant,
+            closed_flow,
             movements: Arc::new(
                 r.config_object("noncash")?
                     .and_then(Json::as_object)
@@ -262,22 +274,28 @@ impl State {
         })
     }
     fn observe_book(&mut self, equity: Cash, flow: Cash, at: i64, verified_cash: bool) -> Result<Reading> {
-        if self.dormant && (!verified_cash || equity != flow || flow.is_negative()) {
-            return Err(invalid());
+        if let Some(closed) = self.closed_flow {
+            if !verified_cash || equity.is_negative() || equity != flow.checked_sub(closed)? {
+                return Err(invalid());
+            }
         }
-        if verified_cash && equity.is_zero() && flow.is_zero() {
-            // Take the final reading before the outflow. Only a fully reconciled
-            // zero-net book can use this path. Preserve units, peak and latch.
-            let prior = self.basis.as_ref().filter(|b| b.flow.is_positive()).ok_or_else(invalid)?.flow;
-            let mut last = self.observe(prior, prior, at)?;
-            self.dormant = true;
+        if verified_cash && equity.is_zero() {
+            // The last positive equity is the amount actually withdrawn.
+            // Using the prior principal here would erase any realized loss.
+            let prior = self.basis.as_ref().ok_or_else(invalid)?.flow;
+            let withdrawn = prior.checked_sub(flow)?;
+            if !withdrawn.is_positive() {
+                return Err(invalid());
+            }
+            let mut last = self.observe(withdrawn, prior, at)?;
+            self.closed_flow = Some(flow);
             last.equity = Cash::ZERO;
             return Ok(last);
         }
         // When funded again the normal flow adjustment scales units and day
         // opening by the difference from the last active capital, preserving NAV.
         let reading = self.observe(equity, flow, at)?;
-        self.dormant = false;
+        self.closed_flow = None;
         Ok(reading)
     }
     fn observe(&mut self, equity: Cash, flow: Cash, at: i64) -> Result<Reading> {
@@ -629,10 +647,9 @@ impl Book {
         let mut next = self.state.clone();
         if let Some(b) = &mut next.basis {
             if day(at.wall) > day(b.last) {
-                if next.dormant && self.exposure.verified_split_cash {
-                    // No invested units crossed midnight. Retain the reference
-                    // flow until the next deposit is applied by observe_book.
-                    b.day_open = b.flow;
+                if let Some(closed) = next.closed_flow.filter(|_| self.exposure.verified_split_cash) {
+                    // The dormant reference is the last real equity, not Q.
+                    b.day_open = b.flow.checked_sub(closed)?;
                     b.last = at.wall;
                 } else if let Some(before) = prior.filter(|v| day(v.at) + 1 == day(at.wall)) {
                     b.day_open = before.equity;
@@ -1607,6 +1624,46 @@ mod tests {
     fn n(a: i64) -> Cash {
         Cash::from_raw(a as i128 * ONE)
     }
+    #[test]
+    fn verified_exit_retains_loss_and_requires_matching_net_inflow_after_restart() {
+        let mut book = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };
+        let at = |wall| Cut { registered: 0, epoch: 1, generation: 1, sequence: 1, start: wall, wall };
+        book.state.policy.set("daily_loss", "500", false).unwrap();
+        book.exposure.cash = n(3000);
+        book.exposure.flow = n(3000);
+        book.observe(at(1)).unwrap();
+        book.exposure.cash = n(0);
+        book.exposure.flow = n(500);
+        assert!(book.observe(at(2)).is_err());
+        book.exposure.verified_split_cash = true;
+        book.observe(at(3)).unwrap();
+        let closed = book.latest.unwrap();
+        assert_eq!(closed.daily, n(500));
+        assert_eq!(closed.equity, n(0));
+        assert_eq!(closed.drawdown, 1666);
+        assert_eq!(book.state.latched.as_deref(), Some("DAILY_LOSS"));
+        let checkpoint = book.state.json();
+        assert!(State::from(&checkpoint.clone().set("closed_flow", amount(n(3000)))).is_err());
+        for day in [0, 2 * DAY] {
+            book.latest = None;
+            book.state = State::from(&checkpoint).unwrap();
+            book.exposure.cash = n(0);
+            book.exposure.flow = n(500);
+            book.observe(at(day + 4)).unwrap();
+            book.exposure.cash = n(1000);
+            book.exposure.flow = n(1000);
+            assert!(book.observe(at(day + 5)).is_err());
+            book.exposure.flow = n(1500);
+            book.observe(at(day + 6)).unwrap();
+            let reopened = book.latest.unwrap();
+            assert_eq!(reopened.daily, if day == 0 { n(500) } else { n(0) });
+            assert_eq!(reopened.drawdown, closed.drawdown);
+            assert_eq!(reopened.nav, closed.nav);
+            assert_eq!(book.state.latched.as_deref(), Some("DAILY_LOSS"));
+            assert!(book.state.closed_flow.is_none());
+        }
+    }
+
     #[test]
     fn full_split_carries_day_loss_peak_and_latch_through_refunding() {
         let mut b = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };
