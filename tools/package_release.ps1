@@ -282,7 +282,7 @@ $productFiles = @(
     'mcp/myrmeon_raw_io.py', 'mcp/myrmeon_storage.py', 'mcp/myrmeon_mcp_reports.py', 'mcp/myrmeon_mcp_rustbridge.py', 'mcp/myrmeon_mcp_schema.py', 'mcp/research-catalog.json',
     'mcp/backtest-presets.json', 'mcp/requirements.txt', 'mcp/requirements.lock.txt',
     'mcp/templates/research-report.md', 'AGENTS.md', 'docs/command-reference.md', 'docs/research-parameters.md', 'mcp/README.md', 'mcp/LIFECYCLE.md', 'mcp/CANDLE.md', 'mcp/POLYMARKET.md', 'mcp/candle_probe.py', 'mcp/myrmeon_worker_checkpoint.py', 'mcp/product_probe.py', 'mcp/paper_delivery_probe.py',
-    'DEVLOG.md', 'defect.md', 'docs/MIGRATION.md', 'docs/live-account-upgrades.md', 'docs/lane-operations.md',
+    'DEVLOG.md', 'DEVLOG_CN.md', 'defect.md', 'defect_CN.md', 'docs/MIGRATION.md', 'docs/live-account-upgrades.md', 'docs/lane-operations.md',
     'configs/backtest-ema.json', 'datasets/synthetic-spot-600.jsonl',
     'datasets/b13-binance-books.json', 'datasets/b13-funding-observations.jsonl'
 )

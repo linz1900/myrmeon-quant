@@ -1,36 +1,44 @@
-# 缺陷记录
+# Defects and open work
 
-本表从 2.3.1 候选版开始维护。已修复表示源码通过所列验证，发布状态见 [发行说明](RELEASE-NOTES.md)。变更历史见 [开发日志](DEVLOG.md)。
+**English** · [简体中文](defect_CN.md)
 
-## PREC-01 · 适配器按交易标的校验精度与数量范围
+Started with the 2.3.1 candidate. Fixed entries describe verified source behavior. See the [release notes](RELEASE-NOTES.md) for availability and the [development log](DEVLOG.md) for history.
 
-**待实现 · 接入兼容性** · 原始设计记录 2026-12-07 · 补录 2026-12-20
+## UI-01 · Desktop Funding and Risk workflow
 
-**设计判断。** 当时针对 Binance 与 Polymarket 目标市场的评估认为，现有 8 位定点方案留有较大范围余量。保留该方案，按交易标的判断适用性。这个判断不构成对两个平台所有交易对的承诺。
+**Open · Missing in the 2.3.1 candidate** · 2026-12-20
 
-**已知边界。** `native/myrmeon-core/src/fixed.rs` 中价格与数量各保留 8 位小数。两者相乘时，整数乘积保留相当于 16 位小数的中间精度，再按记账方向舍入到 8 位。中间精度不能用于直接表示 1e-9 至 1e-12 级的订单价格。超出数量类型范围的单笔基础资产数量也无法表示。
+The strategy center lacks the planned Funding and Risk page for a live account. Existing manual order, cancellation, account observation and backtest cancellation changes cover only part of the desktop plan. The G01 service tests exercised no desktop funding controls.
 
-**历史动机。** 12 月 7 日的笔记以 KuCoin 精度调整为例，记录了部分市场从 9 位调整到 10 位，也有从 10 或 11 位调整到 8 或 10 位的情况。具体交易对与公告待补证。接入时以该标的当期规则为准。
+Acceptance requires an account overview, first allocation, top-up, split, return, profit policy and settlement, protection, contract review and recovery of receipts after reconnect. Keep simulation-only actions separate. Show unavailable actions and reasons without granting new authority. Verify both success and rejection for F01–F12, then complete U01–U08, including duplicate confirmation, restart and disconnected operation.
 
-**验收条件**
+## PREC-01 · Validate precision and quantity limits per instrument
 
-- 适配器首次接入及规则变更时，逐标的核对价格最小变动单位、数量步长、允许的价格范围和单笔数量上限。使用精确十进制校验，区分末尾补零和实际需要的有效小数位。
-- 对无法精确表示、范围溢出或规则缺失的标的，阻止新增订单并指出不兼容字段、原始值和支持范围。禁止静默截断或自动改价。保留已有订单的撤单、回报和核账路径。
-- 覆盖 1e-8、1e-9、1e-10、1e-12、可表示数量上界及超界一步。模拟同一标的精度双向变化，验证重新校验及其他兼容标的不受影响。
+**Open · Adapter compatibility** · Proposed 2026-12-07, recorded 2026-12-20
 
-## G01 · 持久风控记录阻止正常划拨，归零后估值失效
+The original assessment found adequate headroom for the target Binance and Polymarket markets. It made no guarantee about every instrument. Keep the eight-decimal representation and check each instrument against current venue rules.
 
-**已修复，受控现货验收通过** · 2026-12-20 · `29c17a1`
+In `native/myrmeon-core/src/fixed.rs`, price and quantity have eight fractional digits each. Their product has sixteen before rounding to the eight-decimal cash scale. This cannot represent order prices from 1e-9 to 1e-12 or single base quantities beyond the type limit.
 
-仅开启统计或已设置但未触发亏损阈值时，已有风险记录会阻止正常全退或全拆。资金入账期间的估值还可能因余额未释放而失败，确认后缺少重算。
+The December 7 note described KuCoin markets moving from nine to ten digits and others from ten or eleven to eight or ten. Specific markets and announcements still need verification. Use current instrument metadata for admission.
 
-现按当前风险证据判断，资金确认后由原估值模块重算。若仅资金日志落盘就中断，恢复后保留 `INCOMPLETE_RISK_PREFIX` 限制。触及阈值、有未平仓责任或证据不完整时仍拒绝操作。
+- Check tick size, quantity step, price range and maximum order size on registration and rule changes. Use exact decimals and distinguish trailing zeros from significant digits.
+- Reject new orders for unsupported, missing or overflowing rules. Report the field, input and supported range. Never silently truncate or reprice. Preserve cancellation, reports and reconciliation for existing orders.
+- Test 1e-8 through 1e-10, 1e-12, maximum quantity and one step beyond. Test rule changes in both directions and isolation of other instruments.
 
-- 复现与验收见 `revolving_exit_with_loss_replays_protection_and_requires_flat_inventory`。投入 80，手续费 0.008，全退 79.992 或分给 B、C 各 39.996。A 再投入 19.998 后日损仍为 0.008，回撤 1 个基点。B 成交与重启后估值正常。
-- 核心测试筛选 `desk_loss_evidence`。进程测试运行 `tools/check_desk_funding.py`，在隔离测试环境指定调试程序和 PostgreSQL 目录，使用 `--scenario split --split-risk account` 或 `--scenario split --split-risk statistics`。
+## G01 · Persistent protection prevented funding and left empty books unvalued
 
-## 现货 FIFO · 较早的整笔买入晚到
+**Fixed in controlled spot tests** · 2026-12-20 · `29c17a1`
 
-**已修复** · `df450ac`、`101d05c`
+Statistics and untriggered loss limits could block a full return or split. Pending credits could also prevent valuation with no refresh after confirmation.
 
-先收到价格 110 的 #100，再收到较早成交、价格 100 的 #99，各买入一单位。按 105 卖出一单位时，原结果为已实现 −5、剩余成本 100。按可证明的成交顺序恢复后，应为已实现 +5、剩余成本 110。连续入账、恢复、检查点和重放均须保持一致。若已有卖出导致顺序无法安全还原，暂停新增风险并核账。
+Funding now checks current evidence and refreshes valuation after journal acknowledgement. Recovery from a durable transfer missing its required valuation retains the `INCOMPLETE_RISK_PREFIX` restriction. Breaches, unresolved exposure and incomplete evidence still block funding.
+
+- `revolving_exit_with_loss_replays_protection_and_requires_flat_inventory` starts with 80 and a 0.008 fee. Return 79.992 or split it equally into two lots of 39.996. After reinvesting 19.998, daily loss remains 0.008 and drawdown one basis point. B retains a valid valuation after trading and restart.
+- Filter Core tests by `desk_loss_evidence`. Run `tools/check_desk_funding.py` with isolated debug binaries and PostgreSQL tools using `--scenario split --split-risk account` and `--scenario split --split-risk statistics`.
+
+## Spot FIFO · Earlier buy arrives in full after a later buy
+
+**Fixed** · `df450ac`, `101d05c`
+
+Receive one unit at 110 (#100) before the earlier unit at 100 (#99). Selling one unit at 105 used to realize −5 and leave cost 100. Proven execution order gives +5 and remaining cost 110 across continuous processing, recovery, checkpoint and replay. If settled sales prevent safe reconstruction, block new risk pending reconciliation.

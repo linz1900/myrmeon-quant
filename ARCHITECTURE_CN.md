@@ -1,0 +1,68 @@
+# Myrmeon 架构
+
+[English](ARCHITECTURE.md) · **简体中文**
+
+沿着一笔策略订单可以区分三种记录。MCP 命令回执回答管理请求如何处理，Journal 记录风险域内已持久化的经济事件，场所回报提供订单与成交证据。排查时先确定缺少哪种证据，避免把管理命令成功理解为已经成交。
+
+## 运行时全景
+
+箭头表示主要调用或数据流。图中展开了 Trading Service 内部的职责，省略了部分回执、监控和进程管理通道。不同运行模式只使用其中一部分。
+
+```mermaid
+flowchart TB
+    A["AI 客户端"] -->|stdio| M["Python MCP"]
+    M --> L["管理命令账本"]
+    M --> R["myrmeon-replay 研究入口"]
+    M --> C["myrmeon-control"]
+    U["桌面工作台"] --> T["Tauri 与 Python 桥接"]
+    T -->|状态查询等| C
+    C -->|控制命令| S
+    D["行情 Reader"] -->|行情切片| W["策略 Worker"]
+    W -->|提案| S
+    subgraph TS["Trading Service 进程"]
+        S["风险域服务与 EconomicCore"] -->|一次性发送许可| G["Gateway"]
+        G -->|传输事实| S
+        G --> V["场所适配器"]
+    end
+    V --> X["模拟或外部场所"]
+    X -->|场所回报| S
+    S -->|经济事件 IPC| J["独立 Journal"]
+    J --> P[("PostgreSQL")]
+    P -->|恢复时读取| H["恢复与对账"]
+    H -->|重建状态| S
+```
+
+[Supervisor](native/myrmeon-runtime/src/supervisor.rs) 负责组件启停和控制协调。它不授予交易权限。[MCP 入口](src/myrmeon/runtime/mcp_server.py) 加载 [Python 服务](mcp/myrmeon_mcp_server.py)，其 stdio 会话与交易服务的生命周期分离。客户端断开不能作为交易已停止的证据。
+
+## 三条关键链路
+
+1. **研究与回测**。[产品工具](mcp/myrmeon_mcp_product.py) 可通过 `myrmeon-replay --research` 调用原生研究功能。[进程内回测驱动](native/myrmeon-runtime/src/backtest.rs) 用虚拟时间推进历史数据、策略计算和模拟撮合，复用经济内核。这条回测路径无需运行图中的网络服务或 PostgreSQL。
+2. **管理与操作**。MCP 侧通过[策略与授权检查](mcp/myrmeon_mcp_policy.py)、[持久命令账本](mcp/myrmeon_mcp_ledger.py)及 [Rust 桥接](mcp/myrmeon_mcp_rustbridge.py)处理受控请求。桌面则由 [Tauri](desktop/src-tauri/src/lib.rs) 调用[工作台桥接](desktop/bridge/workbench_bridge.py)，部分操作经 [operator_live](desktop/bridge/operator_live.py) 调用同一个原生控制客户端。两条入口有各自的处理逻辑，修改一侧时应单独检查另一侧。
+3. **行情到执行**。[Reader](native/myrmeon-runtime/src/reader.rs) 发布固定版本的行情切片，原始数据另行归档。[Worker](native/myrmeon-runtime/src/worker.rs) 在组件计划模式下先更新声明的组件，命中决策通道才可能生成提案。[Service](native/myrmeon-runtime/src/service.rs) 持有风险域的经济状态并决定能否发送。[Gateway](native/myrmeon-runtime/src/gateway.rs) 在实际写出前复核授权，通过[适配器](native/myrmeon-runtime/src/adapter.rs)访问场所，再把传输事实交回服务处理。MCP 不参与逐单发送。
+
+## 源码分层与依赖边界
+
+下表按 [Cargo 工作区](native/Cargo.toml) 内的直接依赖列出。进程间通信与 crate 依赖是两种不同关系。
+
+| 模块 | 主要职责 | 直接依赖的工作区 crate |
+| --- | --- | --- |
+| [myrmeon-core](native/myrmeon-core/Cargo.toml) | [经济状态转换](native/myrmeon-core/src/core.rs)、风险、策略与模拟撮合 | 无 |
+| [myrmeon-market-state](native/myrmeon-market-state/Cargo.toml) | [行情状态与订单簿结构](native/myrmeon-market-state/src/lib.rs) | 无 |
+| [myrmeon-platform](native/myrmeon-platform/Cargo.toml) | 时钟、进程、IPC、持久化与 PostgreSQL 访问 | core |
+| [myrmeon-runtime](native/myrmeon-runtime/Cargo.toml) | [可执行入口](native/myrmeon-runtime/src/bin)、服务编排、回测、场所接入与恢复 | core、platform、market-state |
+
+修改经济规则时从 core 的事件和状态转换入手，同时检查回测与重放。新增场所协议时从 runtime 的适配器入手，避免把网络连接或数据库访问引入经济内核。
+
+## 不变量与故障恢复
+
+- **命令去重**。对纳入 DurableLedger 的写命令，先记录意图，再执行副作用并保存回执。相同命令重试时复用已有回执。若账本标记为 `UNCERTAIN_EFFECT`，拒绝重新派发，应先核对原命令与相关外部记录。
+- **单一经济状态所有者**。每个风险域由 Service 持有一个 EconomicCore。Gateway 报告传输事实，[Journal](native/myrmeon-runtime/src/journal.rs) 持久化事件，两者均不独立做资金决策。STOP 受作用域约束，不能据此推断其他策略已停，也不能撤销已写出的请求。
+- **跨代序列连续**。同一 `stream_id` 的运行代次 `epoch` 可以变化，经济事件序号保持连续。若上次持久前缀为 D，下一条事件从 D + 1 开始。遇到缺口、摘要不符或序号回退时，恢复应保持阻塞。
+
+### 交易服务重启时的检查顺序
+
+1. 保持发送关闭，按原静态配置或兼容基线构建内核。[恢复模块](native/myrmeon-runtime/src/recovery.rs) 只读校验 Journal 持久前缀，按绝对序号重放尚未应用的事件。
+2. 对照独立场所证据。以模拟场所成交记录为例，无法归属的成交、未解决的成交差异或缺少场所证据的本地未结订单都会阻止恢复完成。对账产生的修正仍经 Journal 确认持久化。
+3. 分别检查经济恢复完成、持久 STOP 状态和可信恢复批准。重放完成本身不授予发送权限。Worker 私有状态另按[检查点逻辑](native/myrmeon-runtime/src/worker_checkpoint.rs)处理，不能从经济序号推断策略已恢复。
+
+可结合[网关重启与重复重放测试](native/myrmeon-runtime/src/recovery_gateway_tests.rs)和[日志归档重启测试](native/myrmeon-runtime/src/journal_archive_restart_pg_tests.rs)核对边界条件。架构取舍及其演进见[架构决策记录](docs/adr/README_CN.md)。

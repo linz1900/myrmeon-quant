@@ -1,16 +1,25 @@
-# 开发日志
+# Development log
 
-按日期倒序记录主要改动、验证范围和发布状态。缺陷复现与回归入口见 [defect.md](defect.md)。
+**English** · [简体中文](DEVLOG_CN.md)
 
-## 2026-12-20 · 2.3.1 候选版 · 受控现货资金轮换
+Entries are in reverse chronological order. See the [defect register](defect.md) for reproduction steps and regression coverage.
 
-- `73cd83f` 补充账户与策略同时启用保护的模拟成交、重放和再投入测试。
-- `4450b53` 增加仅统计和账户保护两种进程场景。使用本地回环、隔离数据库和合成余额。
-- `29c17a1` 依据当前风险记录核验划拨，在日志确认并释放资金后更新估值。保留原有日损、回撤、撤单凭据和未决责任检查。
-- 核心 371 项、运行时选测 249 项、网关与重放 49 项通过。13 项按标记忽略，运行时另有 408 项未选入。7 个独立进程场景通过。未验证真实交易所或永续资金轮换。
+## 2026-12-20 · Engineering documentation and delivery
 
-## 2026-12-20 · 前序修复回填
+[Architecture](https://github.com/linz1900/myrmeon-quant/blob/main/ARCHITECTURE.md) · [Decisions](https://github.com/linz1900/myrmeon-quant/blob/main/docs/adr/README.md) · [Roadmap](https://github.com/linz1900/myrmeon-quant/blob/main/ROADMAP.md) · [Testing](https://github.com/linz1900/myrmeon-quant/blob/main/TESTING.md) · [Validation](https://github.com/linz1900/myrmeon-quant/blob/main/VALIDATION-2.3.1.md)
 
-- `df450ac`、`101d05c` 修正现货成交乱序对 FIFO 的影响，覆盖已发生卖出的冲突。
-- 截至 `b742d90`，个人交易与策略使用统一账户账本。新配置省略独立资金池开关。历史审批、账本及回退要求见 [账户升级说明](docs/live-account-upgrades.md)。
-- `beb395a` 更新中英文首页，公开 12 次现货延迟测量及测量边界。
+- Documented six design decisions in English and Chinese. Instrument validation (PREC-01) and the desktop Funding and Risk workflow (UI-01) remain open.
+- The local Windows candidate was built at `8cf1359`. All nine native binaries matched and all eight clean-environment smoke checks passed. Commit `26814ac` added the precision issue. The repair branch was fast-forwarded into main. No GitHub Release was published.
+
+## 2026-12-20 · 2.3.1 candidate · Controlled spot funding
+
+- `73cd83f` added simulated trades, replay and reinvestment with account and strategy loss limits enabled.
+- `4450b53` added process scenarios for statistics and account protection using loopback services, an isolated database and synthetic balances.
+- `29c17a1` checked current risk evidence and refreshed valuation after journal confirmation released cash. Daily losses, drawdown, cancellation evidence and outstanding obligations still apply.
+- 371 Core, 249 selected Runtime and 49 gateway/replay tests passed. Thirteen were ignored and 408 other Runtime tests were filtered out. Seven process scenarios passed. Real venues and perpetual funding rotation were outside scope.
+
+## 2026-12-20 · Earlier changes
+
+- `df450ac` and `101d05c` handled out-of-order spot fills and conflicts with settled sales.
+- By `b742d90`, manual trading and strategies shared the account ledger. Omit the dedicated pool switch from new configurations. See [account upgrades](docs/live-account-upgrades.md) for historical approvals and rollback.
+- `beb395a` published all twelve spot latency runs and their measurement boundaries on both home pages.

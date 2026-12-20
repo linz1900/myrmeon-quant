@@ -241,6 +241,7 @@ Backtesting, paper trading, and selected Live and ledger workflows have been tes
 | Markets and strategies | [Capabilities](CAPABILITIES.md) · [Market data](docs/capabilities/Market-data.md) · [Strategies and learning](docs/capabilities/Strategy-and-learning.md) |
 | Trading operations | [Lane operations](docs/lane-operations.md) · [Credentials](docs/credentials.md) · [Runtime options](docs/runtime-options.md) · [Command reference](docs/command-reference.md) |
 | Release and support | [Release notes](RELEASE-NOTES.md) · [Troubleshooting](TROUBLESHOOTING.md) |
+| Engineering | [Architecture](https://github.com/linz1900/myrmeon-quant/blob/main/ARCHITECTURE.md) · [Decisions](https://github.com/linz1900/myrmeon-quant/blob/main/docs/adr/README.md) · [Roadmap](https://github.com/linz1900/myrmeon-quant/blob/main/ROADMAP.md) · [Testing](https://github.com/linz1900/myrmeon-quant/blob/main/TESTING.md) · [2.3.1 validation](https://github.com/linz1900/myrmeon-quant/blob/main/VALIDATION-2.3.1.md) |
 
 Have an idea, found a bug, or want to contribute? Open an issue on GitHub. For bug reports, include the version you're running, the market and mode, and enough sanitized evidence to reproduce the problem. Never share API keys, private keys, account credentials, or personal trading records.
 

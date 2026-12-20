@@ -10,7 +10,7 @@
   <p>
     <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">下载 Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">发行说明</a> ·
-    <a href="DEVLOG.md">开发日志</a> · <a href="defect.md">缺陷记录</a> ·
+    <a href="DEVLOG_CN.md">开发日志</a> · <a href="defect_CN.md">缺陷记录</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#个人交易与策略授权">交易授权</a> ·
     <a href="#系统架构">系统架构</a> ·
@@ -240,6 +240,7 @@ cargo test --release --locked --offline -p myrmeon-core --lib t17_order_lifecycl
 | 市场与策略 | [能力目录](CAPABILITIES.md) · [行情数据](docs/capabilities/Market-data.md) · [策略与在线学习](docs/capabilities/Strategy-and-learning.md) |
 | 实际交易操作 | [运行环境操作](docs/lane-operations.md) · [凭据管理](docs/credentials.md) · [运行选项](docs/runtime-options.md) · [命令参考](docs/command-reference.md) |
 | 发行与支持 | [发行说明](RELEASE-NOTES.md) · [常见问题排查](TROUBLESHOOTING.md) |
+| 开发文档 | [架构](https://github.com/linz1900/myrmeon-quant/blob/main/ARCHITECTURE_CN.md) · [架构决策](https://github.com/linz1900/myrmeon-quant/blob/main/docs/adr/README_CN.md) · [路线图](https://github.com/linz1900/myrmeon-quant/blob/main/ROADMAP_CN.md) · [测试指南](https://github.com/linz1900/myrmeon-quant/blob/main/TESTING_CN.md) · [2.3.1 验收](https://github.com/linz1900/myrmeon-quant/blob/main/VALIDATION-2.3.1_CN.md) |
 
 欢迎通过 GitHub Issues 提交可复现的问题、研究想法及贡献建议。请提供发行版本、市场、运行模式及脱敏证据。切勿公开 API Key、私钥、账户凭据或私人交易记录。
 
