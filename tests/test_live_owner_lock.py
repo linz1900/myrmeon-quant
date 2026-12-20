@@ -34,6 +34,72 @@ class OwnerLockTests(unittest.TestCase):
                     launch.assert_not_called()
                     self.assertEqual(list(lane.iterdir()), [])
 
+    def test_personal_recovery_holds_lock_through_status_and_every_poll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp).resolve() / "live" / "owner-demo" / ("0" * 24)
+            lane.mkdir(parents=True)
+            cli.write(lane/"service.json", dict(domain=dict(risk_domain="demo")))
+            def probe():
+                return subprocess.check_output(
+                    [sys.executable, "-B", __file__, "probe", str(lane.parent.parent/"demo.lock")],
+                    text=True, timeout=10).strip()
+            def status(*args, **kwargs):
+                self.assertEqual(probe(), "busy")
+                return dict(restore_epoch=3, stopped=True)
+            replies = iter(["WAITING_FOR_ACCOUNT_AND_JOURNAL", "READY"])
+            def resume(_lane, operation, key, **kwargs):
+                self.assertEqual(operation, "RESUME_ACCOUNT")
+                self.assertEqual(probe(), "busy")
+                return dict(state=next(replies))
+            with patch.object(cli, "native", side_effect=status) as query, patch.object(
+                    cli, "personal_control", side_effect=resume) as control:
+                cli.resume_personal_account(lane)
+                self.assertEqual(query.call_count, 2)
+                self.assertEqual(control.call_count, 2)
+            self.assertEqual(probe(), "free")
+
+    def test_personal_service_blocked_before_readers_preserves_diagnosis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp).resolve() / "live" / "owner-demo" / ("0" * 24)
+            lane.mkdir(parents=True)
+            names = {"journal","service","reader","reader_route1"}
+            report = lane/"supervisor-report.json"
+            cli.write(lane/"launch.json", {})
+            cli.write(lane/"service.json",dict(domain=dict(risk_domain="demo",spot_instruments=[{}]),
+                      execution_risk=dict(manual_operator="personal-order-v1")))
+            cli.write(lane/"supervisor.json",dict(work_dir=str(lane),report_path=str(report),
+                components={k:dict(config=str(lane/(k+".json")),program=str(cli.component_program(k))) for k in names}))
+            cli.write(lane/"service-status.recovery.json",dict(current_epoch=2,writer_instance_id="fixture",
+                      witness_differences=["VENUE_TAPE: missing"]))
+            rows = dict(service=dict(status="BLOCKED"),journal=dict(status="READY"))
+            def spawn(*args,**kwargs):
+                report.write_text(json.dumps(dict(pid=42,launch_id="current",state="BLOCKED",components=rows)))
+                return SimpleNamespace(pid=42,poll=lambda:None)
+            def native(*args, **kwargs):
+                if args[1:3]==("credentials","inspect-live"):
+                    return dict(strategy_grants=[],manual_operator="personal-order-v1",funding_source="desk-tickets",
+                                required_components=["journal","service","reader"])
+                if cli.document(report)["launch_id"]=="previous":
+                    raise ValueError("owner exited")
+                return dict(stopped=True,restore_epoch=2,writer_instance_id="fixture")
+            with patch.object(cli, "native", native), patch.object(cli.subprocess,"Popen",spawn), patch.object(
+                    cli, "_recovery_database",return_value=dict(target={})), patch.object(
+                    cli,"personal_control",return_value=dict(state="VENUE_RECONCILIATION_REQUIRED")) as control:
+                for extra in (None,"reader","unknown"):
+                    report.write_text(json.dumps(dict(launch_id="previous",components={})))
+                    if extra:
+                        rows[extra] = dict(status="READY")
+                    with self.assertRaises(cli.RecoveryFault) as error:
+                        cli.resume_personal_account(lane)
+                    if extra:
+                        self.assertEqual(error.exception.code, "RECOVERY_SERVICE_BLOCKED")
+                        del rows[extra]
+                    else:
+                        self.assertEqual(error.exception.code, "RECOVERY_VENUE_EVIDENCE_REQUIRED")
+                        self.assertEqual(error.exception.context["missing_evidence"], ["VENUE_TAPE"])
+                    self.assertEqual(cli.supervisor_phase(lane,42,expected=names,launch_id="current"),"BLOCKED")
+                control.assert_called_once()
+
     def test_connect_and_resume_reject_busy_owner_then_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -57,7 +123,7 @@ class OwnerLockTests(unittest.TestCase):
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:
                 try:
                     self.assertEqual(owner.stdout.readline().strip(), "locked")
-                    for method, arg in ((cli.connect_live, args), (cli.resume_owner, lane)):
+                    for method, arg in ((cli.connect_live, args), (cli.resume_owner, lane), (cli.resume_personal_account, lane)):
                         with self.assertRaisesRegex(ValueError, "ACCOUNT_BUSY"):
                             method(arg)
                     connect.assert_not_called()
@@ -72,7 +138,10 @@ class OwnerLockTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1].endswith("demo.lock"):
+    if len(sys.argv) == 3 and sys.argv[1] == "probe":
+        with file_lock(Path(sys.argv[2]), wait=False) as acquired:
+            print("free" if acquired else "busy")
+    elif len(sys.argv) == 2 and sys.argv[1].endswith("demo.lock"):
         with file_lock(Path(sys.argv[1]), wait=False) as acquired:
             assert acquired
             print("locked", flush=True)

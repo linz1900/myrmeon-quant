@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import ipaddress
@@ -2642,7 +2642,12 @@ def control_query_fault(error):
 
 def resume_personal_account(lane):
     """Explicit private workbench recovery. Never create or repeat an order."""
-    resume_owner(lane)
+    with _owner_recovery_lock(lane):
+        _resume_owner_locked(lane, personal=True)
+        _resume_personal_locked(lane)
+
+
+def _resume_personal_locked(lane):
     service = document(lane/"service.json")
     domain = service["domain"]["risk_domain"]
     deadline = time.monotonic()+30
@@ -3314,129 +3319,144 @@ def connect_locked(args, root, lane, intent, account, expiry):
 
 def resume_owner(lane):
     """Reattach to a healthy owner or restart its exact journal. Never re-arm an order."""
+    with _owner_recovery_lock(lane):
+        _resume_owner_locked(lane)
+
+
+@contextmanager
+def _owner_recovery_lock(lane):
     from myrmeon_mcp_ledger import file_lock
     with file_lock(lane.parent.parent/(lane.parent.name[6:]+".lock"),wait=False) as acquired:
         if not acquired:
             raise ValueError("ACCOUNT_BUSY: 账户正在处理另一项操作。 / Another account operation is in progress.")
-        ctl = str(lane/"control.json")
-        try:
-            native("myrmeon-control","--config",ctl,"--action","status",timeout=3)
-            return
-        except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
-            raise control_query_fault(exc) from exc
-        except ValueError as exc:
-            # A native control client may report a socket timeout on stderr.
-            # Neither a timed-out status request nor an invalid reply proves exit.
-            fault = control_query_fault(exc)
-            if fault.code == "CONTROL_QUERY_TIMEOUT":
-                raise fault from exc
-        report = document(lane/"supervisor-report.json")
-        if not report.get("launch_id") or not (lane/"launch.json").is_file():
-            raise ValueError("Missing original supervisor evidence")
-        # Never start a competing supervisor when an old owner may be recovering.
-        for row in [report,*report.get("components",{}).values()]:
-            pid = row.get("pid")
-            if not pid:
-                continue
-            if os.name=="nt":
-                import ctypes
-                kernel = ctypes.WinDLL("kernel32",use_last_error=True)
-                kernel.OpenProcess.restype=ctypes.c_void_p
-                handle=kernel.OpenProcess(0x100000,False,int(pid))
-                if handle:
-                    try:
-                        # An exited child can still have a PID while the launcher
-                        # owns a handle. Only a signalled process proves exit.
-                        if kernel.WaitForSingleObject(ctypes.c_void_p(handle),0) != 0:
-                            raise ValueError("Previous process still present. Wait for reconciliation")
-                    finally:
-                        kernel.CloseHandle(ctypes.c_void_p(handle))
-                    continue
-                if ctypes.get_last_error()!=87:
-                    raise ValueError("Cannot verify previous owner shutdown")
-            else:
+        yield
+
+
+def _resume_owner_locked(lane, *, personal=False):
+    ctl = str(lane/"control.json")
+    try:
+        native("myrmeon-control","--config",ctl,"--action","status",timeout=3)
+        return
+    except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
+        raise control_query_fault(exc) from exc
+    except ValueError as exc:
+        # A native control client may report a socket timeout on stderr.
+        # Neither a timed-out status request nor an invalid reply proves exit.
+        fault = control_query_fault(exc)
+        if fault.code == "CONTROL_QUERY_TIMEOUT":
+            raise fault from exc
+    report = document(lane/"supervisor-report.json")
+    if not report.get("launch_id") or not (lane/"launch.json").is_file():
+        raise ValueError("Missing original supervisor evidence")
+    # Never start a competing supervisor when an old owner may be recovering.
+    for row in [report,*report.get("components",{}).values()]:
+        pid = row.get("pid")
+        if not pid:
+            continue
+        if os.name=="nt":
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32",use_last_error=True)
+            kernel.OpenProcess.restype=ctypes.c_void_p
+            handle=kernel.OpenProcess(0x100000,False,int(pid))
+            if handle:
                 try:
-                    os.kill(int(pid),0)
-                except ProcessLookupError:
-                    continue
-                raise ValueError("Previous process still present")
-        cfg=document(lane/"supervisor.json")
-        original = document(lane/"service.json")
-        expected = inspect_components(lane, original)
-        cfg = recovery_supervisor(lane, cfg, expected)
-        # This action recovers the account, not strategy execution. A crashed
-        # Worker cannot prove a clean cross-service checkpoint. Keep its
-        # original files intact for separate, verified strategy recovery.
-        service = document(lane/"service.json")
-        if service != original:
-            raise ValueError("Original service changed during recovery")
-        risk = service.get("execution_risk",{})
-        account_only = "worker" not in expected or bool(sole_execution_grant(service).get("single_execution")) or (
-            risk.get("manual_operator") and service.get("recovery") and
-            (service["domain"]["product"] != "PERP" or service["domain"].get("spot_instruments")
-             or service["domain"].get("margin_policy") == "FIXED_USDM_BOOKS_V1"))
-        if account_only:
-            expected.discard("worker")
-            cfg["components"].pop("worker",None)
-            if "auto_restart" in cfg:
-                policy=cfg["auto_restart"]
-                policy["components"]=[n for n in policy["components"] if n!="worker"]
-                if not policy["components"]:
-                    del cfg["auto_restart"]
-        validate_supervisor(lane, cfg, expected)
-        previous_launch = report["launch_id"]
-        launch_id = None
-        restart=lane/("resume-"+uuid4().hex+".json")
-        write(restart,cfg)
-        # Check the exact saved Journal target before starting a new Supervisor.
-        # This is a connection check only: Myrmeon has no trusted installation
-        # record for managing this PostgreSQL cluster and therefore never starts
-        # a database program or a machine-specific script here.
-        database = _recovery_database(lane)
-        with (lane/"supervisor.log").open("ab") as log:
-            proc=subprocess.Popen([binary("myrmeon-supervisor"),"--config",str(restart)],cwd=lane,
-                stdin=subprocess.DEVNULL,stdout=log,stderr=log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-        # Include the native component readiness budgets, with room for
-        # the final status call inside the desktop request timeout.
-        deadline = time.monotonic() + 100
-        while time.monotonic() < deadline:
-            report = _report_for(lane, proc.pid)
-            if report is not None:
-                current, rows = report[0], report[0].get("components")
-                rows = rows if isinstance(rows, dict) else {}
-                launch_id = pin_launch(current, previous_launch, launch_id)
-                state = current.get("state")
-                if state == "FAILED":
-                    raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
-                phase = supervisor_phase(lane, proc.pid, expected=expected, launch_id=launch_id)
-                if phase == "READY":
-                    return
-                # A recovered personal account deliberately reports its Service
-                # as BLOCKED until the owner sends RESUME_ACCOUNT. That is not a
-                # failed startup: once this exact Service answers STATUS, return
-                # to resume_personal_account so that the explicit recovery step
-                # can classify stop, evidence and synchronization state. A
-                # different failed/blocked component is still a startup failure.
-                blocking = [name for name, row in rows.items()
-                            if not isinstance(row, dict) or row.get("status") != "READY"]
-                if (state == "BLOCKED" and set(rows) == expected and blocking == ["service"]
-                        and isinstance(rows["service"], dict) and rows["service"].get("status") == "BLOCKED"):
-                    try:
-                        native("myrmeon-control", "--config", str(lane / "control.json"),
-                               "--action", "status", timeout=2)
-                        return
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        pass
-                elif phase == "BLOCKED":
-                    fault = _failed_start(lane, proc.pid, database=database["target"].get("database"))
-                    fault.context["process_alive"] = proc.poll() is None
-                    raise fault
-            if proc.poll() is not None:
-                # The Supervisor writes its terminal report durably before exit.
-                # Only a report stamped with this exact PID is admissible here.
+                    # An exited child can still have a PID while the launcher
+                    # owns a handle. Only a signalled process proves exit.
+                    if kernel.WaitForSingleObject(ctypes.c_void_p(handle),0) != 0:
+                        raise ValueError("Previous process still present. Wait for reconciliation")
+                finally:
+                    kernel.CloseHandle(ctypes.c_void_p(handle))
+                continue
+            if ctypes.get_last_error()!=87:
+                raise ValueError("Cannot verify previous owner shutdown")
+        else:
+            try:
+                os.kill(int(pid),0)
+            except ProcessLookupError:
+                continue
+            raise ValueError("Previous process still present")
+    cfg=document(lane/"supervisor.json")
+    original = document(lane/"service.json")
+    expected = inspect_components(lane, original)
+    cfg = recovery_supervisor(lane, cfg, expected)
+    # This action recovers the account, not strategy execution. A crashed
+    # Worker cannot prove a clean cross-service checkpoint. Keep its
+    # original files intact for separate, verified strategy recovery.
+    service = document(lane/"service.json")
+    if service != original:
+        raise ValueError("Original service changed during recovery")
+    risk = service.get("execution_risk",{})
+    account_only = "worker" not in expected or bool(sole_execution_grant(service).get("single_execution")) or (
+        risk.get("manual_operator") and service.get("recovery") and
+        (service["domain"]["product"] != "PERP" or service["domain"].get("spot_instruments")
+         or service["domain"].get("margin_policy") == "FIXED_USDM_BOOKS_V1"))
+    if account_only:
+        expected.discard("worker")
+        cfg["components"].pop("worker",None)
+        if "auto_restart" in cfg:
+            policy=cfg["auto_restart"]
+            policy["components"]=[n for n in policy["components"] if n!="worker"]
+            if not policy["components"]:
+                del cfg["auto_restart"]
+    validate_supervisor(lane, cfg, expected)
+    previous_launch = report["launch_id"]
+    launch_id = None
+    restart=lane/("resume-"+uuid4().hex+".json")
+    write(restart,cfg)
+    # Check the exact saved Journal target before starting a new Supervisor.
+    # This is a connection check only: Myrmeon has no trusted installation
+    # record for managing this PostgreSQL cluster and therefore never starts
+    # a database program or a machine-specific script here.
+    database = _recovery_database(lane)
+    with (lane/"supervisor.log").open("ab") as log:
+        proc=subprocess.Popen([binary("myrmeon-supervisor"),"--config",str(restart)],cwd=lane,
+            stdin=subprocess.DEVNULL,stdout=log,stderr=log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    # Include the native component readiness budgets, with room for
+    # the final status call inside the desktop request timeout.
+    deadline = time.monotonic() + 100
+    while time.monotonic() < deadline:
+        report = _report_for(lane, proc.pid)
+        if report is not None:
+            current, rows = report[0], report[0].get("components")
+            rows = rows if isinstance(rows, dict) else {}
+            launch_id = pin_launch(current, previous_launch, launch_id)
+            state = current.get("state")
+            if state == "FAILED":
                 raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
-            time.sleep(.25)
-        raise _start_timeout(lane, proc.pid, proc.poll() is None)
+            phase = _supervisor_report_phase(current, proc.pid, expected, launch_id)
+            if phase == "READY":
+                return
+            # A recovered personal account deliberately reports its Service
+            # as BLOCKED until the owner sends RESUME_ACCOUNT. That is not a
+            # failed startup: once this exact Service answers STATUS, return
+            # to resume_personal_account so that the explicit recovery step
+            # can classify stop, evidence and synchronization state. A
+            # different failed/blocked component is still a startup failure.
+            blocking = [name for name, row in rows.items()
+                        if not isinstance(row, dict) or row.get("status") != "READY"]
+            # Native startup stops at a blocked Service before any Reader starts.
+            # Only explicit personal recovery may continue from that exact prefix.
+            prefix = (personal and risk.get("manual_operator") == "personal-order-v1"
+                      and set(rows) == {"journal", "service"} and "worker" not in expected)
+            if (state == "BLOCKED" and (set(rows) == expected or prefix) and blocking == ["service"]
+                    and isinstance(rows["service"], dict) and rows["service"].get("status") == "BLOCKED"
+                    and proc.poll() is None):
+                try:
+                    native("myrmeon-control", "--config", str(lane / "control.json"),
+                           "--action", "status", timeout=2)
+                    return
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            elif phase == "BLOCKED":
+                fault = _failed_start(lane, proc.pid, database=database["target"].get("database"))
+                fault.context["process_alive"] = proc.poll() is None
+                raise fault
+        if proc.poll() is not None:
+            # The Supervisor writes its terminal report durably before exit.
+            # Only a report stamped with this exact PID is admissible here.
+            raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
+        time.sleep(.25)
+    raise _start_timeout(lane, proc.pid, proc.poll() is None)
 
 
 def pin_launch(report, previous_launch, launch_id):
@@ -3452,6 +3472,10 @@ def supervisor_phase(lane, pid, *, expected=None, launch_id=None):
         report = document(lane / "supervisor-report.json")
     except (OSError, ValueError):
         return "WAIT"
+    return _supervisor_report_phase(report, pid, expected, launch_id)
+
+
+def _supervisor_report_phase(report, pid, expected, launch_id):
     if report.get("pid") != pid or not report.get("launch_id"):
         return "WAIT"
     if report.get("state") in ("FAILED", "BLOCKED"):

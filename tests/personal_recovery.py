@@ -152,8 +152,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def refuse(*_args, **_kwargs):
         return {"status": "OK", "request_id": "restore-request", "state": "VENUE_RECONCILIATION_REQUIRED"}
 
-    with patch.object(cli, "resume_owner", lambda _lane: None), \
-            patch.object(cli, "native", lambda *_args, **_kwargs: stopped), \
+    with patch.object(cli, "native", lambda *_args, **_kwargs: stopped), \
             patch.object(cli, "personal_control", refuse):
         error = fault(lambda: cli.resume_personal_account(lane))
     assert error.code == "RECOVERY_VENUE_EVIDENCE_REQUIRED"
@@ -162,8 +161,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     save(lane / "service-status.recovery.json", {"current_epoch": 1, "witness_differences": [
         "VENUE_TAPE: stale"], "writer_instance_id": "current-writer"})
-    with patch.object(cli, "resume_owner", lambda _lane: None), \
-            patch.object(cli, "native", lambda *_args, **_kwargs: stopped), \
+    with patch.object(cli, "native", lambda *_args, **_kwargs: stopped), \
             patch.object(cli, "personal_control", refuse):
         error = fault(lambda: cli.resume_personal_account(lane))
     assert error.code == "RECOVERY_VENUE_EVIDENCE_REQUIRED" and error.context["missing_evidence"] == []
