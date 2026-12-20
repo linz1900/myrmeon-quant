@@ -2539,9 +2539,13 @@ fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
 }
 
 fn b_activation(contract_id: &str) -> Json {
+    desk_activation("B", contract_id)
+}
+
+fn desk_activation(owner: &str, contract_id: &str) -> Json {
     let definition = Json::object().set("instrument", Json::str("BTCUSDT"));
     cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
-        .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B"))
+        .set("strategy_id", Json::str(owner)).set("allocation_id", Json::str(owner))
         .set("contract_id", Json::str(contract_id)).set("generation", Json::int(1))
         .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
         .set("program_digest", Json::str(Digest::of(b"program").hex()))
@@ -2552,8 +2556,12 @@ fn b_activation(contract_id: &str) -> Json {
 }
 
 fn fill_b(sim: &mut Sim, slot: u32, side: Side, trade_id: &str) -> Vec<DomainEvent> {
+    desk_fill(sim, "B", slot, side, trade_id, "0")
+}
+
+fn desk_fill(sim: &mut Sim, owner: &str, slot: u32, side: Side, trade_id: &str, fee: &str) -> Vec<DomainEvent> {
     let mut proposal = binance_limit(&sim.rt, slot, side, "0.1", false);
-    proposal.strategy_instance = StrategyId::new("B").unwrap();
+    proposal.strategy_instance = StrategyId::new(owner).unwrap();
     proposal.decision_key.strategy_id = proposal.strategy_instance.clone();
     let mono = sim.rt.authority.now();
     let logical = sim.rt.visible_time(&mono, None);
@@ -2564,7 +2572,7 @@ fn fill_b(sim: &mut Sim, slot: u32, side: Side, trade_id: &str) -> Vec<DomainEve
     let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
     apply_sale_report(&mut sim.rt, VenueReport {
         kind: VenueReportKind::Filled, qty: Qty::parse("0.1").unwrap(),
-        native_trade_id: Some(trade_id.into()),
+        fee: Cash::parse(fee).unwrap(), native_trade_id: Some(trade_id.into()),
         gross_quote: receipt.order_refs[0].mode.requires_native_consideration(Product::Spot)
             .then(|| Cash::parse("10").unwrap()), ..report
     });
@@ -2582,8 +2590,13 @@ fn full_return_preserves_valuation_across_b_fills_and_checkpoint_replay() {
     desk_return_replay(true);
 }
 
-fn desk_return_replay(redeploy: bool) {
-    use protection::loss::cash_reading;
+fn desk_allocation(amount: &str) -> Json {
+    cmd("ALLOCATE").set("allocation_id", Json::str("A"))
+        .set("strategy_id", Json::str("A")).set("amount", Json::str(amount))
+        .set("allow_additional_principal", Json::Bool(true)).set("task_id", Json::str("desktop"))
+}
+
+fn funded_desk() -> (Sim, EconomicCore, Vec<DomainEvent>) {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim.rt.config.allocations[0].0 = "desk-tickets".into();
     sim.rt.config.execution_authorizations.clear();
@@ -2591,17 +2604,13 @@ fn desk_return_replay(redeploy: bool) {
     *sim.rt.core_mut() = opening.clone();
     let binding = Digest::of(b"test credential revision");
     sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, Some(binding), None));
-    let a = Some(StrategyId::new("A").unwrap());
-    let book = |amount| cmd("ALLOCATE").set("allocation_id", Json::str("A"))
-        .set("strategy_id", Json::str("A")).set("amount", Json::str(amount))
-        .set("allow_additional_principal", Json::Bool(true)).set("task_id", Json::str("desktop"));
     let source = Json::object().set("schema", Json::str("myrmeon-desk-principal/1"))
         .set("book", Json::str("desk-tickets")).set("mode", Json::str(sim.rt.config.mode.as_str()))
         .set("venue", Json::str("binance")).set("account", Json::str("synthetic"))
         .set("product", Json::str("SPOT")).set("settlement_asset", Json::str("USDT"))
         .set("rule", Json::str("REVOLVING"))
         .set("rotation_tasks", Json::array(vec![Json::str("desktop")]))
-        .set("strategies_by_task", Json::object().set("desktop", Json::array(vec![Json::str("A"), Json::str("B")])));
+        .set("strategies_by_task", Json::object().set("desktop", Json::array(vec![Json::str("A"), Json::str("B"), Json::str("C")])));
     propose(&mut sim.rt, cmd("AUTHORIZE").set("principal", Json::str("private-operator"))
         .set("credential_binding", Json::str(binding.hex())).set("principal_source", source)
         .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
@@ -2610,8 +2619,15 @@ fn desk_return_replay(redeploy: bool) {
         .set("task_limits", Json::object().set("desktop", Json::object()
             .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(true)))));
     let mut log = sim.ack_events();
-    propose(&mut sim.rt, book("80"));
+    propose(&mut sim.rt, desk_allocation("80"));
     log.extend(sim.ack_events());
+    (sim, opening, log)
+}
+
+fn desk_return_replay(redeploy: bool) {
+    use protection::loss::cash_reading;
+    let (mut sim, opening, mut log) = funded_desk();
+    let a = Some(StrategyId::new("A").unwrap());
     let (initial, reading) = cash_reading(&sim.rt, a.clone(), None).unwrap();
     assert_eq!(reading.str_field("equity"), Ok("80"));
     let (account, _) = cash_reading(&sim.rt, None, None).unwrap();
@@ -2626,7 +2642,7 @@ fn desk_return_replay(redeploy: bool) {
         let checkpoint = sim.rt.core().to_state_json();
         let cut = log.len();
         let b = StrategyId::new("B").unwrap();
-        propose(&mut sim.rt, book("40").set("command_id", Json::str("allocate-b"))
+        propose(&mut sim.rt, desk_allocation("40").set("command_id", Json::str("allocate-b"))
             .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B")));
         log.extend(sim.ack_events());
         let (b_start, _) = cash_reading(&sim.rt, Some(b.clone()), None).unwrap();
@@ -2673,6 +2689,131 @@ fn desk_return_replay(redeploy: bool) {
         let (_, total) = cash_reading(&sim.rt, None, Some(&account)).unwrap();
         assert_eq!(total.str_field("equity"), Ok("10000"));
         assert_eq!(total.str_field("net_daily_loss"), Ok("0"));
+    }
+}
+
+#[test]
+fn revolving_exit_with_loss_replays_protection_and_requires_flat_inventory() {
+    use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
+    for split in [false, true] {
+        let (mut sim, opening, mut log) = funded_desk();
+        let owner = Some(StrategyId::new("A").unwrap());
+        let (initial, _) = protection::loss::cash_reading(&sim.rt, owner.clone(), None).unwrap();
+        let mut state = initial.set("daily_loss", Json::str("1")).set("drawdown_bps", Json::int(2));
+        propose(&mut sim.rt, desk_activation("A", "before-exit").set("command_id", Json::str("activate-a")));
+        log.extend(sim.ack_events());
+        log.extend(desk_fill(&mut sim, "A", 0, Side::Buy, "701", "0"));
+        let leg = |id| Json::object().set("allocation_id", Json::str(id))
+            .set("strategy_id", Json::str(id)).set("amount", Json::str("39.996"))
+            .set("allow_additional_principal", Json::Bool(true));
+        let row = if split {
+            cmd("SPLIT").set("source_allocation_id", Json::str("A"))
+                .set("allocations", Json::array(vec![leg("B"), leg("C")]))
+        } else {
+            cmd("RETURN_PRINCIPAL").set("allocation_id", Json::str("A"))
+                .set("amount", Json::str("79.992")).set("other_cash", Json::str("0"))
+        };
+        // Use the same post-contract timestamp before and after settling the inventory.
+        let after = (jsonutil::now_ns() / 1_000_000 + 31000) as u64;
+        let exit = |rt: &mut Runtime| {
+            let mono = rt.authority.now();
+            let logical = rt.visible_time(&mono, None);
+            rt.core_mut().propose_capital_command(&CapitalCommand::from_json(&row).unwrap(),
+                after, &logical, &mono)
+        };
+        let before = sim.rt.core().semantic_digest();
+        assert!(matches!(exit(&mut sim.rt), Err(EconError::Conflict { what })
+            if what.contains("settlement responsibility")));
+        assert_eq!(sim.rt.core().semantic_digest(), before);
+        log.extend(desk_fill(&mut sim, "A", 1, Side::Sell, "702", "0.008"));
+        // The desk rejects durable risk records. Keep the valuation witness
+        // separate and pass it through the production cash-only valuation path.
+        let check = |rt: &Runtime, prior: &Json, equity: &str| {
+            let (state, reading) = protection::loss::cash_reading(rt, owner.clone(), Some(prior)).unwrap();
+            assert_eq!(reading.str_field("equity"), Ok(equity));
+            assert_eq!(reading.str_field("net_daily_loss"), Ok("0.008"));
+            assert_eq!(reading.int_field("drawdown_bps"), Ok(1));
+            assert_eq!(reading.str_field("unit_nav"), Ok("0.9999"));
+            assert_eq!(reading.bool_field("currently_over"), Ok(false));
+            assert_eq!(state.get("dormant").is_some(), equity == "0");
+            state
+        };
+        state = check(&sim.rt, &state, "79.992");
+        assert!(matches!(exit(&mut sim.rt).unwrap(), CapitalSubmission::Pending(_)));
+        flush_core_events(&mut sim.rt);
+        assert!(protection::loss::cash_reading(&sim.rt, owner.clone(), Some(&state)).is_err());
+        log.extend(sim.ack_events());
+        state = check(&sim.rt, &state, "0");
+        if !split {
+            propose(&mut sim.rt, cmd("ALLOCATE").set("command_id", Json::str("allocate-b"))
+                .set("task_id", Json::str("desktop")).set("strategy_id", Json::str("B"))
+                .set("allocation_id", Json::str("B")).set("amount", Json::str("40"))
+                .set("allow_additional_principal", Json::Bool(true)));
+            log.extend(sim.ack_events());
+        }
+        propose(&mut sim.rt, b_activation("after-exit"));
+        log.extend(sim.ack_events());
+        log.extend(fill_b(&mut sim, 2, Side::Buy, "703"));
+        state = check(&sim.rt, &state, "0");
+        for equity in ["0", "19.998"] {
+            if equity != "0" {
+                propose(&mut sim.rt, cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A"))
+                    .set("amount", Json::str(equity)));
+                log.extend(sim.ack_events());
+                state = check(&sim.rt, &state, equity);
+            }
+            let mut restart = Sim::product_fixture(Product::Spot, false, None, false);
+            *restart.rt.core_mut() = opening.clone();
+            restart.rt.core_mut().replay_events(&log).unwrap();
+            assert_eq!(restart.rt.core().semantic_digest(), sim.rt.core().semantic_digest());
+            check(&restart.rt, &state, equity);
+        }
+    }
+}
+
+#[test]
+fn desk_exit_stays_restricted_with_persisted_protection_even_below_limits() {
+    use myrmeon_core::capital::CapitalCommand;
+    for statistics_only in [false, true] {
+        let (mut sim, mut opening, mut log) = funded_desk();
+        assert!(sim.rt.core().desk_evidence_clear());
+        sim.rt.config.execution_risk = Some(if statistics_only {
+            Json::object().set("statistics", Json::Bool(true))
+        } else {
+            Json::object().set("policies", Json::array(vec![Json::object()
+                .set("scope", Json::str("strategy:A")).set("daily_loss", Json::str("1"))
+                .set("drawdown_bps", Json::int(2))]))
+        });
+        protection::init(&mut sim.rt, None).unwrap();
+        log.extend(sim.ack_events());
+        protection::tick(&mut sim.rt);
+        assert!(protection::loss::split_allowed(&sim.rt, &StrategyId::new("A").unwrap()));
+        opening.replay_events(&log).unwrap();
+        let leg = |id| Json::object().set("allocation_id", Json::str(id))
+            .set("strategy_id", Json::str(id)).set("amount", Json::str("40"))
+            .set("allow_additional_principal", Json::Bool(true));
+        let mono = sim.rt.authority.now();
+        let logical = sim.rt.visible_time(&mono, None);
+        for core in [sim.rt.core_mut(), &mut opening] {
+            assert!(core.risk_record(if statistics_only { "loss/account" } else { "loss/strategy:A" }).is_some());
+            assert_eq!(core.pnl_cut(), 0);
+            assert!(core.risk_record("valuation-complete").is_none());
+            assert!(!core.desk_evidence_clear());
+            let before = core.semantic_digest();
+            for row in [
+                cmd("RETURN_PRINCIPAL").set("allocation_id", Json::str("A"))
+                    .set("amount", Json::str("80")).set("other_cash", Json::str("0")),
+                cmd("SPLIT").set("source_allocation_id", Json::str("A"))
+                    .set("allocations", Json::array(vec![leg("B"), leg("C")])),
+            ] {
+                let result = core.propose_capital_command(&CapitalCommand::from_json(&row).unwrap(),
+                    (jsonutil::now_ns() / 1_000_000) as u64, &logical, &mono);
+                assert!(matches!(result, Err(EconError::Conflict {
+                    what: "desk funding requires explicit risk and cost clearance"
+                })));
+                assert_eq!(core.semantic_digest(), before);
+            }
+        }
     }
 }
 
