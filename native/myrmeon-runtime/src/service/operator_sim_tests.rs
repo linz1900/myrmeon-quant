@@ -2538,8 +2538,51 @@ fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
     assert_eq!(restart.rt.core().capital_command_receipt(&revoke).unwrap(), receipt);
 }
 
+fn b_activation(contract_id: &str) -> Json {
+    let definition = Json::object().set("instrument", Json::str("BTCUSDT"));
+    cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
+        .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B"))
+        .set("contract_id", Json::str(contract_id)).set("generation", Json::int(1))
+        .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
+        .set("program_digest", Json::str(Digest::of(b"program").hex()))
+        .set("config_digest", Json::str(Digest::of_json(&definition).hex()))
+        .set("definition", definition).set("kind", Json::str("CONTINUOUS"))
+        .set("execution_id", Json::Null)
+        .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000)))
+}
+
+fn fill_b(sim: &mut Sim, slot: u32, side: Side, trade_id: &str) -> Vec<DomainEvent> {
+    let mut proposal = binance_limit(&sim.rt, slot, side, "0.1", false);
+    proposal.strategy_instance = StrategyId::new("B").unwrap();
+    proposal.decision_key.strategy_id = proposal.strategy_instance.clone();
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim.rt.core_mut().admit_at_trigger_deadline(&proposal, &logical, &mono,
+        Some(Price::parse("100").unwrap()), deadline).unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+    let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+    apply_sale_report(&mut sim.rt, VenueReport {
+        kind: VenueReportKind::Filled, qty: Qty::parse("0.1").unwrap(),
+        native_trade_id: Some(trade_id.into()),
+        gross_quote: receipt.order_refs[0].mode.requires_native_consideration(Product::Spot)
+            .then(|| Cash::parse("10").unwrap()), ..report
+    });
+    flush_core_events(&mut sim.rt);
+    sim.ack_events()
+}
+
 #[test]
 fn desk_boundary_requires_ack_and_preserves_account_equity_on_replay() {
+    desk_return_replay(false);
+}
+
+#[test]
+fn full_return_preserves_valuation_across_b_fills_and_checkpoint_replay() {
+    desk_return_replay(true);
+}
+
+fn desk_return_replay(redeploy: bool) {
     use protection::loss::cash_reading;
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim.rt.config.allocations[0].0 = "desk-tickets".into();
@@ -2579,6 +2622,44 @@ fn desk_boundary_requires_ack_and_preserves_account_equity_on_replay() {
     let (closed, empty) = cash_reading(&sim.rt, a.clone(), Some(&initial)).unwrap();
     assert_eq!(closed.bool_field("dormant"), Ok(true));
     assert_eq!(empty.str_field("equity"), Ok("0"));
+    if redeploy {
+        let checkpoint = sim.rt.core().to_state_json();
+        let cut = log.len();
+        let b = StrategyId::new("B").unwrap();
+        propose(&mut sim.rt, book("40").set("command_id", Json::str("allocate-b"))
+            .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B")));
+        log.extend(sim.ack_events());
+        let (b_start, _) = cash_reading(&sim.rt, Some(b.clone()), None).unwrap();
+        // Synthetic Core execution only, never route a Worker or an order.
+        propose(&mut sim.rt, b_activation("after-return"));
+        log.extend(sim.ack_events());
+        log.extend(fill_b(&mut sim, 0, Side::Buy, "501"));
+        let check_a = |rt: &Runtime| {
+            let (state, reading) = cash_reading(rt, a.clone(), Some(&closed)).unwrap();
+            assert_eq!(state.bool_field("dormant"), Ok(true));
+            assert_eq!(reading.str_field("equity"), Ok("0"));
+            assert_eq!(reading.str_field("net_daily_loss"), Ok("0"));
+        };
+        check_a(&sim.rt);
+        log.extend(fill_b(&mut sim, 1, Side::Sell, "502"));
+        let original = sim.rt.core().semantic_digest();
+        let live = sim.rt.core().clone();
+        for (mut restart, events) in [
+            (opening.clone(), &log[..]),
+            (EconomicCore::from_state_json(&checkpoint).unwrap(), &log[cut..]),
+        ] {
+            restart.replay_events(events).unwrap();
+            assert_eq!(restart.semantic_digest(), original);
+            *sim.rt.core_mut() = restart;
+            check_a(&sim.rt);
+            let (_, read_b) = cash_reading(&sim.rt, Some(b.clone()), Some(&b_start)).unwrap();
+            assert_eq!(read_b.str_field("equity"), Ok("40"));
+            let (_, total) = cash_reading(&sim.rt, None, Some(&account)).unwrap();
+            assert_eq!(total.str_field("equity"), Ok("10000"));
+            assert_eq!(total.str_field("net_daily_loss"), Ok("0"));
+        }
+        *sim.rt.core_mut() = live;
+    }
     propose(&mut sim.rt, cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A")).set("amount", Json::str("20")));
     assert!(cash_reading(&sim.rt, a.clone(), Some(&closed)).is_err());
     log.extend(sim.ack_events());
@@ -2629,16 +2710,7 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
             >= rt.core().pnl_cut());
     };
     check(&mut sim.rt, "0");
-    let definition = Json::object().set("instrument", Json::str("BTCUSDT"));
-    let activation = cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
-        .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B"))
-        .set("contract_id", Json::str("after-split")).set("generation", Json::int(1))
-        .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
-        .set("program_digest", Json::str(Digest::of(b"program").hex()))
-        .set("config_digest", Json::str(Digest::of_json(&definition).hex()))
-        .set("definition", definition).set("kind", Json::str("CONTINUOUS"))
-        .set("execution_id", Json::Null)
-        .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000)));
+    let activation = b_activation("after-split");
     propose(&mut sim.rt, activation.clone());
     log.extend(sim.ack_events());
     let before = sim.rt.core().semantic_digest();
@@ -2651,28 +2723,11 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
         assert_eq!(capital::WORKER_LAUNCH_ATTEMPTS.get(), launches);
         assert!(sim.wire.try_recv().is_err());
     }
-    let mut buy = binance_limit(&sim.rt, 0, Side::Buy, "0.1", false);
-    buy.strategy_instance = StrategyId::new("B").unwrap();
-    buy.decision_key.strategy_id = buy.strategy_instance.clone();
-    let mono = sim.rt.authority.now();
-    let logical = sim.rt.visible_time(&mono, None);
-    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
-    let receipt = sim.rt.core_mut().admit_at_trigger_deadline(&buy, &logical, &mono,
-        Some(Price::parse("100").unwrap()), deadline).unwrap();
-    assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
-    let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
-    apply_sale_report(&mut sim.rt, VenueReport {
-        kind: VenueReportKind::Filled, qty: Qty::parse("0.1").unwrap(),
-        native_trade_id: Some("482".into()),
-        gross_quote: receipt.order_refs[0].mode.requires_native_consideration(Product::Spot)
-            .then(|| Cash::parse("10").unwrap()), ..report
-    });
-    flush_core_events(&mut sim.rt);
-    log.extend(sim.ack_events());
+    log.extend(fill_b(&mut sim, 0, Side::Buy, "482"));
     check(&mut sim.rt, "0");
     let mut restart = Sim::product_fixture(Product::Spot, false, None, false);
     restart.rt.core_mut().replay_events(&log).unwrap();
-    assert_eq!(restart.rt.core().ledger().strategy(&buy.strategy_instance).unwrap().assets
+    assert_eq!(restart.rt.core().ledger().strategy(&StrategyId::new("B").unwrap()).unwrap().assets
         .balance(&AssetId::new("USDT").unwrap()).free, Cash::parse("30").unwrap());
     restart.rt.config.execution_risk = Some(policies);
     protection::init(&mut restart.rt, None).unwrap();
