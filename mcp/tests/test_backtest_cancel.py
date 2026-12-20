@@ -79,6 +79,28 @@ class CancelTests(TestCase):
         self.facade.bridge.spawn_backtest.assert_not_called()
         self.assertEqual(self.task()["state"], "CANCELLED")
 
+    def test_local_cancellation_requires_research_and_same_principal(self):
+        instance = object.__new__(server.ManagementFacade)
+        instance.ledger, instance.local_workbench = self.ledger, True
+        instance.grants = Mock()
+        instance.ensure_recovered = Mock()
+        args = {"task_id": self.key, "command_id": "cancel001"}
+        with patch.object(server, "facade", return_value=instance):
+            instance.grants.require_capabilities.side_effect = server.PolicyError("PERMISSION_DENIED", "fixture")
+            with self.assertRaises(server.PolicyError):
+                server.dispatch_tool("cancel_backtest", args)
+            instance.grants.require_capabilities.assert_called_once_with(("research",))
+            instance.grants.require_capabilities.side_effect = None
+            self.ledger.update_task(self.key, principal="different-principal")
+            denied = server.dispatch_tool("cancel_backtest", args).structured_content
+            self.assertEqual(denied["error"], "TASK_NOT_FOUND")
+            self.assertNotIn("cancel_request", self.task())
+            self.ledger.update_task(self.key, principal=server.PRINCIPAL)
+            receipt = server.dispatch_tool("cancel_backtest", args).structured_content
+            self.assertEqual(receipt["effect_state"], "CANCELLATION_REQUESTED")
+            self.assertEqual(receipt["task"]["state"], "CANCELLED")
+            self.assertTrue(server.dispatch_tool("cancel_backtest", args).structured_content["idempotent_replay"])
+
     def test_ownership_rechecked(self):
         begin = self.ledger.begin
 

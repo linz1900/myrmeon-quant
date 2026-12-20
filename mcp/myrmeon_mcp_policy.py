@@ -52,7 +52,7 @@ WORKBENCH_RESEARCH_READS = frozenset({"list_research_experiments", "read_researc
 WORKBENCH_READS = WORKBENCH_RESEARCH_READS | {"get_task", "get_local_activity", "get_storage_usage"}
 # These are exposed UI actions, not a grant: the facade still calls _authorize.
 WORKBENCH_RESEARCH_ACTIONS = frozenset({"freeze_prediction_study", "run_prediction_study", "record_prediction_books", "select_prediction_segment",
-                                      "register_research_experiment", "submit_backtest", "prepare_backtest_data", "compose_strategy",
+                                      "register_research_experiment", "submit_backtest", "cancel_backtest", "prepare_backtest_data", "compose_strategy",
                                       "prepare_backtest_example", "register_backtest_dataset",
                                       "register_backtest_target", "get_strategy_language"})
 WORKBENCH_TOOLS = WORKBENCH_READS | WORKBENCH_RESEARCH_ACTIONS

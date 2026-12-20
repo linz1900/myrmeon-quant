@@ -48,6 +48,50 @@ class FakeClient:
         return self.activity
 
 
+class CancellationTests(unittest.TestCase):
+    task = {"task_id": "task-" + "a" * 24, "task_type": "BACKTEST", "command_id": "submit001"}
+
+    def test_fixed_command_and_receipt_identity(self):
+        calls = []
+
+        class Client(FakeClient):
+            def request(inner, tool, args, timeout):
+                calls.append((tool, args))
+                return dict(ok=True, effect_kind="BACKTEST_CANCEL", effect_state="CANCELLATION_REQUESTED",
+                            command_id=args["command_id"], task=inner.outcome)
+
+        client = Client(self.task)
+        with patch.object(bridge, "researcher", return_value=client):
+            cancel = bridge.METHODS["research.cancel"]
+            args = {"task_id": self.task["task_id"]}
+            for bad in ({"task_id": "task-../"}, dict(args, command_id="chosen"), dict(args, tool="other")):
+                with self.assertRaises(bridge.BridgeFault):
+                    cancel(bad)
+            self.assertFalse(calls)
+            self.assertEqual(cancel(args), dict(args, requested=True))
+            cancel(args)
+            self.assertEqual(calls[0], calls[1])
+            self.assertEqual(calls[0][0], "cancel_backtest")
+            self.assertRegex(calls[0][1]["command_id"], bridge.COMMAND_ID)
+            client.outcome = dict(self.task, task_id="task-" + "b" * 24)
+            with self.assertRaisesRegex(bridge.BridgeFault, "MCP_REPLY_INVALID"):
+                cancel(args)
+
+    def test_offline_supervisor_does_not_confirm_cancellation(self):
+        client = FakeClient(None, {"backtest_service":"OFFLINE"})
+        client.get_task = lambda _: dict(self.task, state="RUNNING", cancel_request={"command_id":"cancel001"})
+        args = {"task_id": self.task["task_id"]}
+        with patch.object(bridge, "researcher", return_value=client):
+            task = bridge.research_report(args)["task"]
+            self.assertEqual((task["state"], task["backtest_service"]), ("RUNNING", "OFFLINE"))
+            def unavailable(*args, **kwargs):
+                raise client.BacktestError("RESEARCH_TIMEOUT")
+            client.request = unavailable
+            self.assertEqual(bridge.research_report(args)["task"]["backtest_service"], "UNKNOWN")
+            with self.assertRaisesRegex(bridge.BridgeFault, "RESEARCH_TIMEOUT"):
+                bridge.research_cancel(args)
+
+
 class OutboxTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="outbox-")

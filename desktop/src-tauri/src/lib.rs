@@ -377,6 +377,17 @@ fn research_submit(state: tauri::State<'_, BridgeState>, submit: Value) -> Resul
 }
 
 #[tauri::command]
+async fn research_cancel(
+    state: tauri::State<'_, BridgeState>,
+    task_id: String,
+) -> Result<Value, BridgeError> {
+    if !valid_task_id(&task_id) {
+        return Err(BridgeError::new("TASK_ID_REQUIRED", "task-<24 hex>"));
+    }
+    with_bridge(&state, "research.cancel", json!({ "task_id": task_id }), Ok)
+}
+
+#[tauri::command]
 fn research_activity(
     state: tauri::State<'_, BridgeState>,
     command_id: String,
@@ -1302,6 +1313,7 @@ pub fn run() {
             paper_activate,
             research_prepare_example,
             research_submit,
+            research_cancel,
             research_activity,
             research_pending,
             bridge_hello,

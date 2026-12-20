@@ -375,6 +375,28 @@ def research_submit(params):
     return record
 
 
+def research_cancel(params):
+    task_id = params.get("task_id")
+    if set(params) != {"task_id"} or not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+        raise BridgeFault("TASK_ID_REQUIRED")
+    # One immutable cancellation per task. A lost reply or a reopened window
+    # uses the original command, never a new attempt to stop a process.
+    command = "desk-" + hashlib.sha256(("cancel_backtest/" + task_id).encode()).hexdigest()[:32]
+    client = researcher()
+    try:
+        result = client.request("cancel_backtest", {"task_id": task_id, "command_id": command}, timeout=12)
+    except client.BacktestError as error:
+        raise BridgeFault(error.code) from error
+    task = result.get("task") if isinstance(result, dict) else None
+    if (not isinstance(task, dict) or task.get("task_type") != "BACKTEST" or task.get("task_id") != task_id
+            or result.get("command_id") != command or result.get("ok") is not True
+            or result.get("effect_kind") != "BACKTEST_CANCEL"
+            or result.get("effect_state") != "CANCELLATION_REQUESTED"):
+        raise BridgeFault("MCP_REPLY_INVALID")
+    # The receipt confirms only the request. Poll get_task for the outcome.
+    return {"task_id": task_id, "requested": True}
+
+
 def research_activity(params):
     command = params.get("command_id")
     if not isinstance(command, str) or not COMMAND_ID.fullmatch(command):
@@ -654,6 +676,13 @@ def research_report(params):
     task = client.get_task(task_id)
     if task.get("task_type") != "BACKTEST":
         raise BridgeFault("BACKTEST_TASK_REQUIRED")
+    if task.get("cancel_request") and task.get("state") == "RUNNING":
+        try:
+            activity = client.request("get_local_activity", {"command_id": task["command_id"]}, timeout=8)
+            service = activity.get("backtest_service")
+        except (client.BacktestError, KeyError):
+            service = None
+        task = {**task, "backtest_service": service if service in ("ONLINE", "OFFLINE") else "UNKNOWN"}
     if task.get("state") not in ("SUCCEEDED", "ABORTED", "REFUSED"):
         return {"task": safe(task), "report": None, "series": None}
     report = client.result(task_id)
@@ -2249,6 +2278,7 @@ METHODS = {
     "lanes.history": lanes_history,
     "research.prepare_example": research_prepare_example,
     "research.submit": research_submit,
+    "research.cancel": research_cancel,
     "research.activity": research_activity,
     "research.pending": research_pending,
     "research.datasets": research_datasets,

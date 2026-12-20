@@ -1,8 +1,8 @@
 import { EventStudy } from "./EventStudy";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Picker, Step } from "./EntryContext";
-import { useQuery } from "@tanstack/react-query";
-import { researchReport } from "../../api";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FaultError, researchCancel, researchReport } from "../../api";
 import { useAutoQuery } from "../../refresh";
 import { CandleChart } from "../../CandleChart";
 import { Metric, StatusBadge } from "../../components/Primitives";
@@ -21,6 +21,40 @@ function fraction(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";
   const number = Number(value);
   return Number.isFinite(number) ? `${(number * 100).toFixed(4)}%` : "—";
+}
+
+function CancelBacktest({taskId, task, zh}: {
+  taskId: string; task: Record<string, unknown>; zh: boolean;
+}) {
+  const client = useQueryClient();
+  const [confirm, setConfirm] = useState(false);
+  const cancel = useMutation({
+    mutationFn: () => researchCancel(taskId),
+    retry: false,
+    networkMode: "always",
+    onSettled: async () => {
+      setConfirm(false);
+      await Promise.all([
+        client.invalidateQueries({queryKey:["report",taskId]}),
+        client.invalidateQueries({queryKey:["runs"]}),
+      ]);
+    },
+  });
+  if (task.cancel_error) return <p role="alert">{zh?"取消遇到错误，请核查任务状态。":"Cancellation error. Check the task status."}</p>;
+  if (task.cancel_request || cancel.isSuccess) return <p role="status">
+    {zh?"取消请求已记录，等待最终结果。":"Cancellation requested. Waiting for the final outcome."}
+    {task.backtest_service==="OFFLINE" && (zh?" 回测服务未运行，尚未确认停止。":" Backtest service offline. Stop unconfirmed.")}
+    {task.backtest_service==="UNKNOWN" && (zh?" 无法核实回测服务状态。":" Backtest service status unknown.")}
+  </p>;
+  const code = cancel.error instanceof FaultError ? cancel.error.code : "UNKNOWN";
+  return <>
+    {cancel.isError && <p role="alert">{zh?"取消未确认，请核对任务状态。":"Cancellation unconfirmed. Check task status."} {code}</p>}
+    {confirm ? <>
+      <p>{zh?"请求停止此回测？已完成的结果会保留。":"Request cancellation of this backtest? Completed results will be kept."}</p>
+      <button disabled={cancel.isPending} onClick={()=>cancel.mutate()}>{zh?"确认取消":"Confirm cancellation"}</button>
+      <button disabled={cancel.isPending} className="ghost" onClick={()=>setConfirm(false)}>{zh?"继续运行":"Keep running"}</button>
+    </> : <button disabled={cancel.isPending} onClick={()=>setConfirm(true)}>{zh?"取消回测":"Cancel backtest"}</button>}
+  </>;
 }
 
 export function ReportPanel({
@@ -46,6 +80,16 @@ export function ReportPanel({
     refetchInterval: (query) => ["ACCEPTED", "QUEUED", "RUNNING"].includes(String(query.state.data?.task.state))
       ? 2500 : auto.refetchInterval,
   });
+  const client = useQueryClient();
+  const active = useRef<string | null>(null);
+  const state = report.data?.task.state;
+  useEffect(() => {
+    if (state==="RUNNING" || state==="QUEUED") active.current=taskId;
+    else if (state && active.current===taskId) {
+      active.current=null;
+      void client.invalidateQueries({queryKey:["runs"]});
+    }
+  },[client,taskId,state]);
   const [selection,setSelection]=useState(0);
   const entries=report.data?.report?.entries??[];
   const entry=entries[selection]??entries[0];
@@ -74,6 +118,9 @@ export function ReportPanel({
       ) : null}
       {report.error ? <p className="error">{String(report.error)}</p> : null}
       {report.data && <p role="status">{String(report.data.task.state)} · {String(report.data.task.detail ?? "")}</p>}
+      {!report.error && report.data?.task.task_id===taskId && report.data.task.task_type==="BACKTEST"
+        && ["QUEUED","RUNNING"].includes(String(report.data.task.state)) &&
+        <CancelBacktest key={taskId} taskId={taskId} task={report.data.task} zh={zh}/>}
       {report.data?.report ? (
         <>
           <p>{outcome} · {report.data.report.venue_dispositions?.join(" · ")}</p>

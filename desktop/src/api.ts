@@ -165,6 +165,15 @@ export async function researchRuns(strategyId?: string): Promise<{ runs: RunRow[
   }
 }
 
+export async function researchCancel(taskId: string): Promise<void> {
+  try {
+    const receipt = await invoke<{task_id: string; requested: boolean}>("research_cancel", { taskId });
+    if (receipt?.task_id !== taskId || receipt.requested !== true) throw new Error("MCP_REPLY_INVALID");
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
 export async function researchReport(taskId: string, stepMs: number): Promise<ReportPayload> {
   try {
     return (await invoke("research_report", { taskId, stepMs })) as ReportPayload;
