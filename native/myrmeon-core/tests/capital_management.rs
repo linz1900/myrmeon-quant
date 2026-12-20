@@ -1775,3 +1775,38 @@ fn exit_estimate_uses_bid_for_long_and_ask_for_short_without_changing_risk_marks
 
 #[path="capital_management/desk.rs"]
 mod desk;
+
+#[test]
+fn decisions_without_orders_do_not_install_strategy_books() {
+    use myrmeon_core::event::Action;
+
+    let mut f = spot_core();
+    let opening = f.core.to_state_json();
+    let owner = strategy("manual");
+    let rejected = admit(&mut f, "manual", 1, Side::Buy, "100", "1");
+    assert_eq!(rejected.disposition.code(), Some("INSUFFICIENT_FUNDS"));
+    assert!(rejected.order_refs.is_empty());
+    assert!(f.core.ledger().strategy(&owner).is_none());
+    let checkpoint = f.core.to_state_json();
+
+    let mut proposal = make_proposal(&f, &owner, 2, Side::Buy, "100", "1", Product::Spot, "BTCUSDT");
+    proposal.actions = vec![Action::NoOrder];
+    let accepted = f.core.admit(&proposal, &f.logical, &f.mono, None).unwrap();
+    assert_eq!(accepted.disposition, Disposition::Accepted);
+    assert!(accepted.order_refs.is_empty());
+    assert!(f.core.ledger().strategy(&owner).is_none());
+
+    let history = f.core.drain_events();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].event_type, DomainEventType::DecisionRejected);
+    assert_eq!(history[1].event_type, DomainEventType::DecisionAccepted);
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&history[..1]).unwrap();
+    assert_eq!(replay.to_state_json(), checkpoint);
+    let mut restored = EconomicCore::from_state_json(&checkpoint).unwrap();
+    for core in [&mut replay, &mut restored] {
+        core.replay_events(&history[1..]).unwrap();
+        assert_eq!(core.semantic_digest(), f.core.semantic_digest());
+        assert_eq!(core.to_state_json(), f.core.to_state_json());
+    }
+}

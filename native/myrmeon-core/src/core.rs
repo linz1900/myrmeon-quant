@@ -2701,12 +2701,10 @@ impl EconomicCore {
         if actions.len() > MAX_PROPOSAL_ACTIONS {
             return Ok(reject(self, "TOO_MANY_ACTIONS", "action budget", logical, mono));
         }
-        // Verify that the strategy has an installed book.
-        if self.ledger.strategy(book_key).is_none() {
-            self.ledger.ensure_strategy(book_key);
-        }
-        if (self.position_inventory.is_some() && self.config.descriptor.product == Product::PredictionClaim)
-            || (personal.is_some() && !self.is_perp()) {
+        // Decision events do not install books. Keep absent balances at zero during prepare.
+        let has_book = self.ledger.strategy(book_key).is_some();
+        if has_book && ((self.position_inventory.is_some() && self.config.descriptor.product == Product::PredictionClaim)
+            || (personal.is_some() && !self.is_perp())) {
             self.ledger.restore_managed_lot_basis(book_key)?;
         }
         // Prepare phase: every check that can fail runs before the first mutation, and
@@ -3350,6 +3348,10 @@ impl EconomicCore {
             }
         }
         if !pending.is_empty() {
+            // Replay requires an installed book even for orders with zero reservation.
+            if !has_book {
+                return Ok(reject(self, "MISSING_STRATEGY_BOOK", "order requires an installed strategy book", logical, mono));
+            }
             let risk_view = base_risk_view
                 .ok_or(EconError::Conflict { what: "placement missing prepared risk view" })?;
             if let Err(err) = self.check_capital(
