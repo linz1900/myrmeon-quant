@@ -900,7 +900,7 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
         || !rt
             .core()
             .capital()
-            .grant()
+            .confirmed_grant()
             .is_some_and(|grant| cap.covers(grant))
     {
         return false;
@@ -966,7 +966,8 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         Some(grant)
             if grant.principal == principal
                 && capability
-                    .is_none_or(|cap| cap.covers(grant) && (cap.use_contracts || cap.manage))
+                    .is_none_or(|cap| capital.confirmed_grant().is_some()
+                        && cap.covers(grant) && (cap.use_contracts || cap.manage))
                 && request
                     .get("grant_id")
                     .is_none_or(|id| id.as_str() == Some(grant.grant_id.as_str()))

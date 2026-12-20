@@ -99,6 +99,11 @@ fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     };
     propose(&mut sim.rt, renewal.to_json());
     let future = status.clone().set("grant_generation", Json::int(2));
+    let query = |rt: &Runtime| {
+        let request = cmd("STATUS").set("grant_generation", Json::int(2));
+        capital::query(rt, PRINCIPAL, &request, Some(&next))
+    };
+    assert_eq!(query(&sim.rt).str_field("status"), Ok("BLOCKED"));
     assert!(!accepts(&sim.rt, &old));
     assert!(!accepts(&sim.rt, &next));
     assert!(risk(&mut sim.rt, &old, &status).is_err());
@@ -106,6 +111,7 @@ fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     sim.ack_events();
     assert!(!accepts(&sim.rt, &old));
     assert!(accepts(&sim.rt, &next));
+    assert_eq!(query(&sim.rt).str_field("status"), Ok("OK"));
     assert!(risk(&mut sim.rt, &old, &status).is_err());
     assert!(risk(&mut sim.rt, &next, &future).is_ok());
     propose(
@@ -113,6 +119,7 @@ fn t25_session_and_risk_wait_for_grant_acknowledgment() {
         cmd("REVOKE").set("grant_generation", Json::int(2)),
     );
     assert!(!accepts(&sim.rt, &next));
+    assert_eq!(query(&sim.rt).str_field("status"), Ok("BLOCKED"));
     sim.ack_events();
     assert!(!accepts(&sim.rt, &next));
     assert!(sim.wire.try_recv().is_err());
