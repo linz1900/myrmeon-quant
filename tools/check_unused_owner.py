@@ -1,14 +1,12 @@
-"""Disposable expired-owner migration and local execution.
+"""Disposable expired-owner migration against an isolated loopback journal.
 Args: program directory, control exe, postgres bin, runtime unit-test exe.
-The synthetic LIVE profile is never started. Only its reviewed strategy runs
-under LIVE_CONTROLLED on the independent local TLS peer.
+The launch hook captures the reviewed configuration. No account or strategy is started.
 """
 import json, os, sys, tempfile, subprocess
 from pathlib import Path
 from unittest.mock import patch
 from check_live_connect import cli, installed, control, operator_module, real
 from check_supervised_execution import database, read, save
-from check_owner_claims import exercise
 
 def rejected(fn, reason):
     try:
@@ -47,9 +45,10 @@ def migration(root, db, tester):
         cursor.execute("ALTER TABLE myrmeon_journal.journal_events ADD epoch bigint DEFAULT 1, ADD sequence bigint, ADD event_type text, ADD logical_run text DEFAULT 'demo', ADD payload jsonb")
         cursor.execute("ALTER TABLE myrmeon_journal.journal_streams ADD epoch bigint DEFAULT 1")
     save(root/'expired.json',old)
-    subprocess.run([tester,'--ignored','--exact','credentials::tests::seed_unused_owner_fixture'],
-                   env=dict(os.environ,MYRMEON_UNUSED_TEST_ROOT=str(root)),check=True)
     profile=root/'isolated-operator'
+    subprocess.run([tester,'--ignored','--exact','credentials::tests::seed_unused_owner_fixture'],
+                   env=dict(os.environ,MYRMEON_UNUSED_TEST_ROOT=str(root),MYRMEON_TEST_APPROVED_ORIGINAL="0",
+                            LOCALAPPDATA=str(profile),XDG_DATA_HOME=str(profile)),check=True)
     assert (profile/'Myrmeon-credentials/catalogue.sec').exists()
     config=root/'config'
     legacy=config/'live/owner-mock'
@@ -78,6 +77,8 @@ def migration(root, db, tester):
             if cmd[1]=='authorize-live':
                 assert request['initial_or_same'] and request['replace_unused']['service_config']==str(previous)
                 calls.append(request)
+        elif (exe,cmd[0]) not in (("myrmeon-control","validate-lane"),("myrmeon-reader","--polymarket-claims")):
+            raise AssertionError("Unexpected native operation")
         return real(exe,*cmd,request=request,**kw)
     intent=dict(kind='SINGLE_EXECUTION',execution_id='first',capital='6',max_order='6',
         order=dict(side='BUY',order_type='FAK',total_pusd='5.5',price='0.5'),
@@ -93,7 +94,9 @@ def migration(root, db, tester):
         assert read(lane/'service.json')['mode']=='LIVE'
         service=read(lane/'service.json')
         workers.append(service)
-        assert not service["execution_authorizations"]
+        assert service["execution_authorizations"] == [] and "capital_management" not in service
+        assert service["execution_risk"]["manual_operator"] == "personal-order-v1"
+        assert not (lane/"worker.json").exists() and not (lane/"launch.json").exists()
         if retired:
             assert service["limits"]==old["limits"] and service["capital"]["cap"]==old["capital"]["cap"]
         assert cli.decimal_cash(service["allocations"][0]["amount"])==(20 if wallet or not retired else cli.decimal_cash("0.05"))
@@ -103,6 +106,14 @@ def migration(root, db, tester):
         if retired:
             cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',5)")
             events = json.loads((root / "rejected.json").read_text(encoding="utf-8"))
+            assert len(events) == 5
+            def binding():
+                return real("myrmeon-control", "credentials", "inspect-binding",
+                            request=dict(account_id="mock", expected_revision=1, service_config=str(previous)))["state"]
+            def history():
+                cursor.execute("""SELECT sequence, event_type, payload::text FROM myrmeon_journal.journal_events
+                    WHERE stream_id='domain:unused' ORDER BY sequence""")
+                return [(n, kind, json.loads(payload)) for n, kind, payload in cursor.fetchall()]
             for n, payload in enumerate(events, 1):
                 kind = payload["type"]
                 cursor.execute("""INSERT INTO myrmeon_journal.journal_events(stream_id,sequence,event_type,payload)
@@ -112,11 +123,24 @@ def migration(root, db, tester):
                     payload=payload||jsonb_build_object('type','PERSONAL_REQUEST_CHANGED','payload',
                     jsonb_build_object('request',CASE WHEN sequence%2=1 THEN 'WAITING' ELSE 'REJECTED' END,
                     'terms',jsonb_build_object('request_id',((sequence+1)/2)::text))) WHERE sequence<5""")
+            baseline = history()
+            assert [n for n, _, _ in baseline] == list(range(1,6))
+            assert baseline[-1][1] == "STOP_EFFECTIVE"
+            assert binding() == "EXPIRED_REJECTED"
+            if wallet:
+                assert [kind for _, kind, _ in baseline[:4]] == ["PERSONAL_REQUEST_CHANGED"] * 4
+                assert [row["payload"]["request"] for _, _, row in baseline[:4]] == ["WAITING","REJECTED"] * 2
+                for change in (dict(request="WAITING"), dict(request="ADMITTED"), dict(approved=True)):
+                    updated = dict(baseline[3][2]["payload"], **change)
+                    cursor.execute("""UPDATE myrmeon_journal.journal_events SET payload=jsonb_set(payload,
+                        '{payload}', %s::jsonb) WHERE sequence=4""", (json.dumps(updated),))
+                    assert binding() == "OWNED"
+                cursor.execute("UPDATE myrmeon_journal.journal_events SET payload=%s::jsonb WHERE sequence=4",
+                               (json.dumps(baseline[3][2]),))
             else:
-                def binding():
-                    return real("myrmeon-control", "credentials", "inspect-binding",
-                                request=dict(account_id="mock", expected_revision=1, service_config=str(previous)))["state"]
-                assert binding() == "EXPIRED_REJECTED"
+                assert [kind for _, kind, _ in baseline[:4]] == ["CAPITAL_MANAGEMENT_INSTALLED"]*3 + ["DECISION_REJECTED"]
+                assert [row["payload"]["command"]["action"] for _, _, row in baseline[:3]] == [
+                    "AUTHORIZE","ALLOCATE","ACTIVATE_CONTRACT"]
                 for change in (dict(schema="myrmeon-capital-management/4"), dict(command=dict(action="ALLOCATE")),
                                dict(effect=dict(events[1]["payload"]["effect"], source_debit="0.05"))):
                     updated = dict(events[1]["payload"], **change)
@@ -125,14 +149,24 @@ def migration(root, db, tester):
                     assert binding() == "OWNED"
                 cursor.execute("""UPDATE myrmeon_journal.journal_events SET payload=jsonb_set(payload,
                     '{payload}', %s::jsonb) WHERE sequence=2""", (json.dumps(events[1]["payload"]),))
+            assert history() == baseline and binding() == "EXPIRED_REJECTED"
             r=review()
-            cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type='ORDER_SENT' WHERE sequence=1")
+            assert r["status"] == "REVIEW_REQUIRED" and r["account_only"]
+            # Keep the event index and envelope consistent during the mutation.
+            cursor.execute("""UPDATE myrmeon_journal.journal_events SET event_type='ORDER_SENT',
+                payload=jsonb_set(payload,'{type}',to_jsonb('ORDER_SENT'::text)) WHERE sequence=1""")
+            assert binding() == "OWNED"
             rejected(lambda:confirm(r),'Original owner retained')
-            cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type=payload->>'type' WHERE sequence=1")
+            assert not calls and not workers and previous.read_bytes() == before
+            cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type=%s,payload=%s::jsonb WHERE sequence=1",
+                           (baseline[0][1], json.dumps(baseline[0][2])))
+            assert history() == baseline and binding() == "EXPIRED_REJECTED"
             r=review()
             assert confirm(r)['status']=='CAPTURED'
-            assert len(calls)==1 and previous.read_bytes()==before
-            print("PASS rejected-only migration, changed journal blocks confirmation, one replacement")
+            rejected(lambda:confirm(r),'Already submitted')
+            assert binding() == "OTHER"
+            assert len(workers)==len(calls)==1 and previous.read_bytes()==before and history()==baseline
+            print("PASS", "wallet" if wallet else "ticket", "five closed events, changed history blocked, one replacement")
             return None
         cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',1)")
         rejected(review,'LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED')
@@ -170,5 +204,4 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
         with database(root,Path(sys.argv[1])) as db:
-            worker=migration(root, db,Path(sys.argv[2]))
-            if worker: exercise(root,control.parent,worker)
+            migration(root, db,Path(sys.argv[2]))
