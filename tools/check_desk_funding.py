@@ -127,12 +127,13 @@ def exercise(out, peer, proc, control, bins, scenario, db):
 
     grant_id = "desk-test"
     can_add = scenario != "late-renewal"
+    strategies = ["A", "B", "C"] if scenario == "split" else ["A", "B"]
     now = time.time_ns() // 1_000_000
     expiry = now + (60000 if scenario == "expiry" else 600_000)
     first = cli["desk_authorization_plan"](svc, status(), command_id="first-grant",
         expires_at_ms=expiry, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
             max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
-                max_principal="2000", allow_rotation=True, allow_additional_principal=can_add, strategies=["A", "B"]))))
+                max_principal="2000", allow_rotation=True, allow_additional_principal=can_add, strategies=strategies))))
     request = first["request"]
     scope = request["principal_source"]
     for wrong in (dict(request, principal_source=dict(scope, account="different-account")),
@@ -175,6 +176,10 @@ def exercise(out, peer, proc, control, bins, scenario, db):
     assert posted["status"] == "DURABLE", posted
     assert call(draw) == posted
     funded = check(800)
+
+    if scenario == "split":
+        from check_desk_split import exercise_split
+        return exercise_split(out, peer, proc, control, bins, db, svc, call, status, check, plan, funded)
 
     if scenario == "activation":
         command = activation_command(out, bins, grant_id, expiry - 60_000)
@@ -578,7 +583,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("pg_bin", type=Path)
-    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry", "activation"), default="lifecycle")
+    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry", "activation", "split"),
+                        default="lifecycle")
     parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
     args = parser.parse_args()
