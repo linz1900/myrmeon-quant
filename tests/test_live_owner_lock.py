@@ -41,27 +41,28 @@ class OwnerLockTests(unittest.TestCase):
             cli.write(lane/"service.json", dict(domain=dict(risk_domain="demo")))
             names = {"journal","service","reader"}
             cli.write(lane/"supervisor-report.json",dict(pid=42,launch_id="current",state="READY",
-                      components={name:dict(status="READY") for name in names}))
+                      components={name:dict(status="READY",writer_instance_id="fixture") for name in names}))
             def probe():
                 return subprocess.check_output(
                     [sys.executable, "-B", __file__, "probe", str(lane.parent.parent/"demo.lock")],
                     text=True, timeout=10).strip()
             def status(*args, **kwargs):
                 self.assertEqual(probe(), "busy")
-                return dict(restore_epoch=3, stopped=True)
+                return dict(restore_epoch=3, stopped=control.call_count<2,writer_instance_id="fixture",
+                            gateway_stopped=False,send_control="AUTHORIZED",auth_generation=1,economic_restore_complete=True)
             replies = iter(["WAITING_FOR_ACCOUNT_AND_JOURNAL", "READY"])
             def resume(_lane, operation, key, **kwargs):
                 self.assertEqual(operation, "RESUME_ACCOUNT")
                 self.assertEqual(probe(), "busy")
                 return dict(state=next(replies))
-            def components(*args):
+            def components(*args, **kwargs):
                 self.assertEqual(probe(), "busy")
                 return names
             with patch.object(cli, "native", side_effect=status) as query, patch.object(
                     cli, "personal_control", side_effect=resume) as control, patch.object(
                     cli, "inspect_components", side_effect=components):
                 cli.resume_personal_account(lane)
-                self.assertEqual(query.call_count, 2)
+                self.assertEqual(query.call_count, 3)
                 self.assertEqual(control.call_count, 2)
             self.assertEqual(probe(), "free")
 
@@ -88,7 +89,8 @@ class OwnerLockTests(unittest.TestCase):
                                 required_components=["journal","service","reader"])
                 if cli.document(report)["launch_id"]=="previous":
                     raise ValueError("owner exited")
-                return dict(stopped=True,restore_epoch=2,writer_instance_id="fixture")
+                return dict(stopped=cli.document(report)["state"]!="READY",restore_epoch=2,writer_instance_id="fixture",
+                            gateway_stopped=False,send_control="AUTHORIZED",auth_generation=1,economic_restore_complete=True)
             with patch.object(cli, "native", native), patch.object(cli.subprocess,"Popen",spawn), patch.object(
                     cli, "_recovery_database",return_value=dict(target={})), patch.object(
                     cli,"personal_control",return_value=dict(state="VENUE_RECONCILIATION_REQUIRED")) as control:
@@ -131,7 +133,7 @@ class OwnerLockTests(unittest.TestCase):
                                              status="BLOCKED" if state=="BLOCKED" else "READY")
                 path.write_text(json.dumps(dict(pid=pid,launch_id=launch,state=state,components=components)))
             save("BLOCKED",{"journal","service"})
-            state = dict(stopped=True,restore_epoch=2,writer_instance_id="fixture")
+            state = dict(stopped=True,restore_epoch=2,writer_instance_id="fixture",auth_generation=1,gateway_stopped=False)
             with patch.object(cli,"native",return_value=state), patch.object(
                     cli,"inspect_components",return_value=names), patch.object(
                     cli,"personal_control",return_value=dict(state="READY")) as resume, patch.object(
@@ -139,6 +141,7 @@ class OwnerLockTests(unittest.TestCase):
                 def progress(_):
                     resume.assert_called_once()
                     save("READY",names)
+                    state.update(stopped=False,send_control="AUTHORIZED",economic_restore_complete=True)
                 with patch.object(cli.time,"sleep",side_effect=progress) as wait:
                     cli.resume_personal_account(lane)
                     wait.assert_called_once()
@@ -154,10 +157,74 @@ class OwnerLockTests(unittest.TestCase):
                     with patch.object(cli.time,"sleep",side_effect=lambda _: save("READY",names,launch,pid)), self.assertRaises(cli.RecoveryFault):
                         cli.resume_personal_account(lane)
                 save("BLOCKED",{"journal","service"})
-                with patch.object(cli.time,"monotonic",side_effect=[0,0,0,36]), self.assertRaises(cli.RecoveryFault):
+                with patch.object(cli.time,"monotonic",return_value=0) as clock, patch.object(
+                        cli.time,"sleep",side_effect=lambda _: setattr(clock,"return_value",36)), self.assertRaises(cli.RecoveryFault):
                     cli.resume_personal_account(lane)
                 resume.assert_called_once()
                 spawn.assert_not_called()
+
+    def test_stop_or_changed_status_after_reader_start_cannot_report_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp).resolve()/"live"/"owner-demo"/("0"*24)
+            lane.mkdir(parents=True)
+            cli.write(lane/"service.json",dict(domain=dict(risk_domain="demo")))
+            path = lane/"supervisor-report.json"
+            names = {"journal","service","reader"}
+            def report(state, **kwargs):
+                rows = {name:dict(status="READY",writer_instance_id="fixture") for name in names}
+                path.write_text(json.dumps(dict(pid=42,launch_id="current",state=state,components=rows,**kwargs)))
+            ready = dict(stopped=False,restore_epoch=3,writer_instance_id="fixture",auth_generation=2,
+                         send_control="AUTHORIZED",gateway_stopped=False,economic_restore_complete=True)
+            with patch.object(cli,"inspect_components",return_value=names), patch.object(
+                    cli,"personal_control",return_value=dict(state="READY")) as resume:
+                for key,value in dict(stopped=True,gateway_stopped=True,restore_epoch=4,auth_generation=3,
+                                      writer_instance_id="other",economic_restore_complete=False,send_control="STOP").items():
+                    report("STARTING")
+                    before = dict(ready,stopped=True)
+                    with patch.object(cli,"native",side_effect=[before,before,{**ready,key:value}]), patch.object(
+                            cli.time,"sleep",side_effect=lambda _: report("READY")), self.assertRaises(cli.RecoveryFault):
+                        cli.resume_personal_account(lane)
+                    resume.assert_called_once()
+                    resume.reset_mock()
+                for reason,code in [("RECOVERY_STOPPED_DURING_READER_START","RECOVERY_STOP_REMAINS_ACTIVE"),
+                                    ("RECOVERY_STOP_EVIDENCE_UNAVAILABLE","RECOVERY_STOP_EVIDENCE_UNAVAILABLE"),
+                                    ("REVIEWED_READER_CONFIGURATION_CHANGED","RECOVERY_READER_CONFIGURATION_CHANGED")]:
+                    report("BLOCKED",reader_error=reason)
+                    with patch.object(cli,"native",return_value=ready), patch.object(cli.time,"sleep") as wait, self.assertRaises(cli.RecoveryFault) as error:
+                        cli.resume_personal_account(lane)
+                    self.assertEqual(error.exception.code,code)
+                    wait.assert_not_called()
+                resume.assert_not_called()
+
+    def test_legacy_status_needs_matching_service_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp).resolve()
+            rows = {name:dict(status="READY") for name in ("journal","service","reader")}
+            rows["service"].update(pid=98,writer_instance_id="original")
+            cli.write(lane/"supervisor-report.json",dict(pid=42,launch_id="current",state="READY",components=rows))
+            launch = (42,"current",set(rows))
+            with self.assertRaises(cli.RecoveryFault):
+                cli._await_personal_readers(lane,launch,None,0)
+            cli.write(lane/"service-ready.json",rows["service"])
+            cli._await_personal_readers(lane,launch,None,0)
+
+    def test_resume_timeout_uses_remaining_budget_and_only_rechecks_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp).resolve()/"live"/"owner-demo"/("0"*24)
+            lane.mkdir(parents=True)
+            cli.write(lane/"service.json",dict(domain=dict(risk_domain="demo")))
+            before = dict(stopped=True,restore_epoch=3,writer_instance_id="fixture",auth_generation=2)
+            with patch.object(cli.time,"monotonic",return_value=105) as clock:
+                def timeout(*args, **kwargs):
+                    self.assertEqual(kwargs["timeout"],4)
+                    clock.return_value=110
+                    raise subprocess.TimeoutExpired("synthetic",4)
+                with patch.object(cli,"native",side_effect=[before,before]) as status, patch.object(
+                        cli,"personal_control",side_effect=timeout) as resume, self.assertRaises(cli.RecoveryFault):
+                    cli._resume_personal_locked(lane,112)
+                self.assertEqual(status.call_count,2)
+                self.assertEqual(status.call_args.kwargs["timeout"],2)
+                resume.assert_called_once()
 
     def test_connect_and_resume_reject_busy_owner_then_retry(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -86,7 +86,7 @@ def _pg_target(value):
     return {key: value.get(key) for key in ("host", "port", "user", "database")}
 
 
-def _recovery_database(lane):
+def _recovery_database(lane, *, deadline=None):
     """Check only the effective Journal target. Never return credentials or start a server."""
     config_root = None
     for ancestor in lane.parents:
@@ -142,7 +142,7 @@ def _recovery_database(lane):
     # configured endpoint accepts a connection; the native Journal verifies
     # authentication, schema and ledger identity on startup.
     try:
-        with socket.create_connection((str(target["host"]), int(target["port"])), timeout=0.75):
+        with socket.create_connection((str(target["host"]), int(target["port"])), timeout=_recovery_budget(deadline,.75)):
             pass
     except OSError as error:
         endpoint = f"{target['host']}:{target['port']}"
@@ -1009,8 +1009,8 @@ def recovery_supervisor(lane, cfg, expected):
     return restored
 
 
-def inspect_components(lane, service):
-    inspection = native("myrmeon-control", "credentials", "inspect-live",
+def inspect_components(lane, service, *, timeout=45):
+    inspection = native("myrmeon-control", "credentials", "inspect-live", timeout=timeout,
                         request={"service_config": str(lane / "service.json")})
     return review_components(service, inspection)
 
@@ -2640,11 +2640,41 @@ def control_query_fault(error):
     )
 
 
+def _recovery_budget(deadline, limit):
+    if deadline is None:
+        return limit
+    remaining = deadline-time.monotonic()
+    if remaining <= 0:
+        raise RecoveryFault("RECOVERY_SYNC_TIMEOUT", "恢复超时，请先核对账户状态。 / Recovery timed out. Check account status before retrying.",
+                            phase="account",component="service",retryable=True)
+    return min(limit, remaining)
+
+
+def _confirm_personal_status(lane, before, deadline):
+    timeout = _recovery_budget(deadline,3)
+    try:
+        current = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status",timeout=timeout)
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        raise RecoveryFault("RECOVERY_CONTROL_UNAVAILABLE","无法核实恢复状态，请核对原账户。 / Recovery status unavailable. Check the original account.",
+                            phase="account",component="service",retryable=True) from exc
+    if (any(type(before.get(k)) is not int or type(current.get(k)) is not int or before[k]!=current[k]
+            for k in ("restore_epoch","auth_generation"))
+            or before.get("writer_instance_id")!=current.get("writer_instance_id")):
+        raise RecoveryFault("RECOVERY_SCOPE_BLOCKED","恢复期间服务身份或授权发生变化。 / Service identity or authorization changed during recovery.",
+                            phase="account",component="service")
+    if (current.get("send_control")!="AUTHORIZED" or current.get("stopped") is not False
+            or current.get("gateway_stopped") is not False or current.get("economic_restore_complete") is not True):
+        raise RecoveryFault("RECOVERY_STOP_REMAINS_ACTIVE" if current.get("stopped") or current.get("gateway_stopped")
+                            else "RECOVERY_ACCOUNT_NOT_READY","账户尚未就绪，请核对停止保护和恢复状态。 / Account not ready. Check STOP and recovery status.",
+                            phase="account",component="service")
+    _recovery_budget(deadline,3)
+
+
 def resume_personal_account(lane):
     """Explicit private workbench recovery. Never create or repeat an order."""
     with _owner_recovery_lock(lane):
         deadline = time.monotonic()+112  # leave room for the desktop's 120s request timeout
-        launch = _resume_owner_locked(lane, personal=True)
+        launch = _resume_owner_locked(lane, personal=True, deadline=deadline-3)
         if launch is None:
             # Already running. Pin its report before issuing explicit recovery,
             # but let the service diagnose missing evidence even without a report.
@@ -2653,33 +2683,57 @@ def resume_personal_account(lane):
             except (OSError, ValueError):
                 report = {}
             launch = report.get("pid"), report.get("launch_id"), None
-        writer = _resume_personal_locked(lane)
-        _await_personal_readers(lane, launch, writer, min(deadline,time.monotonic()+35))
+        before = _resume_personal_locked(lane, deadline)
+        _await_personal_readers(lane, launch, before.get("writer_instance_id"), min(deadline-3,time.monotonic()+35))
+        _confirm_personal_status(lane, before, deadline)
+
+
+def _check_reader_error(report, launch_id):
+    reason = report.get("reader_error")
+    if reason:
+        code, message = {
+            "RECOVERY_STOPPED_DURING_READER_START": ("RECOVERY_STOP_REMAINS_ACTIVE","行情进程启动期间触发了停止保护。 / STOP during market reader startup."),
+            "RECOVERY_STOP_EVIDENCE_UNAVAILABLE": ("RECOVERY_STOP_EVIDENCE_UNAVAILABLE","无法核实行情进程启动期间的停止保护状态。 / Cannot verify STOP during market reader startup."),
+            "REVIEWED_READER_CONFIGURATION_CHANGED": ("RECOVERY_READER_CONFIGURATION_CHANGED","已审核的行情配置发生变化。 / Reviewed market reader configuration changed."),
+        }.get(str(reason),("RECOVERY_READERS_NOT_READY","行情进程启动失败。 / Market reader startup failed."))
+        raise RecoveryFault(code,message,phase="launch",component="reader",launch_id=launch_id)
 
 
 def _await_personal_readers(lane, launch, writer, deadline):
     """Service READY alone cannot prove the original market readers started."""
     pid, launch_id, expected = launch
     if expected is None:
-        expected = inspect_components(lane, document(lane/"service.json"))
+        expected = inspect_components(lane, document(lane/"service.json"), timeout=_recovery_budget(deadline,45))
     while type(pid) is int and pid > 0 and isinstance(launch_id,str) and launch_id:
         observed = _report_for(lane, pid)
         if not observed or observed[0]["launch_id"] != launch_id:
             break
         report = observed[0]
+        _check_reader_error(report, launch_id)
         rows = report.get("components")
         if (report.get("state") not in ("STARTING","BLOCKED","READY")
                 or not isinstance(rows,dict) or not set(rows) <= expected
                 or any(not isinstance(row,dict) or row.get("status")=="FAILED"
                        or row.get("process_state") in ("EXITED","COMPLETED") for row in rows.values())):
             break
-        if writer and rows.get("service",{}).get("writer_instance_id") != writer:
+        if writer is not None and (not isinstance(writer,str) or not writer or rows.get("service",{}).get("writer_instance_id") != writer):
             break
         if _supervisor_report_phase(report,pid,expected,launch_id)=="READY":
-            return
+            if writer:
+                return
+            # Older status replies lacked the writer. Require the independent
+            # service readiness file to match this launch's service exactly.
+            try:
+                ready = document(lane/"service-ready.json")
+            except (OSError,ValueError):
+                break
+            if (ready.get("status")=="READY" and ready.get("pid") and ready.get("writer_instance_id")
+                    and all(ready[k]==rows["service"].get(k) for k in ("pid","writer_instance_id"))):
+                return
+            break
         if report.get("state")=="READY" or time.monotonic() >= deadline:
             break
-        time.sleep(.25)
+        time.sleep(_recovery_budget(deadline,.25))
     raise RecoveryFault(
         "RECOVERY_READERS_NOT_READY",
         "账户恢复已确认，尚未核实全部服务和行情进程就绪。请先核对行情恢复状态。本次未提交或重发订单。 / "
@@ -2689,27 +2743,36 @@ def _await_personal_readers(lane, launch, writer, deadline):
     )
 
 
-def _resume_personal_locked(lane):
+def _resume_personal_locked(lane, deadline):
     service = document(lane/"service.json")
     domain = service["domain"]["risk_domain"]
-    deadline = time.monotonic()+30
+    sync_limit = min(deadline-3,time.monotonic()+30)
+    timeout = _recovery_budget(sync_limit,3)
     try:
-        state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status",timeout=3)
+        state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status",timeout=timeout)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise RecoveryFault(
             "RECOVERY_CONTROL_UNAVAILABLE", "原账户服务尚未通过状态查询确认。本次恢复未提交新订单。请稍后重试并核对原账户状态。 / The original account status could not be confirmed. No new order was submitted. Retry and check the original account.",
             phase="account", component="service", retryable=True, submitted=False,
         ) from error
     if state.get("send_control")=="AUTHORIZED" and not state.get("stopped") and state.get("economic_restore_complete"):
-        return state.get("writer_instance_id")
+        return state
     epoch = state.get("restore_epoch",0)
     key = "resume-" + sha256(f"{domain}:{epoch}".encode()).hexdigest()[:24]
     while True:
-        result = personal_control(lane,"RESUME_ACCOUNT",key,epoch=epoch,risk_domain=domain)
+        timeout = _recovery_budget(sync_limit,45)
+        try:
+            result = personal_control(lane,"RESUME_ACCOUNT",key,epoch=epoch,risk_domain=domain,timeout=timeout)
+        except (TimeoutError,subprocess.TimeoutExpired,ValueError) as exc:
+            if isinstance(exc,ValueError) and control_query_fault(exc).code!="CONTROL_QUERY_TIMEOUT":
+                raise
+            # The write may have committed. Do not issue another RESUME.
+            _confirm_personal_status(lane,state,deadline)
+            return state
         reason = result.get("state")
         if reason=="READY":
-            return state.get("writer_instance_id")
-        if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL" and time.monotonic()<deadline:
+            return state
+        if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL" and time.monotonic()+.4<sync_limit:
             time.sleep(.4)
             continue
         if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL":
@@ -3374,10 +3437,11 @@ def _owner_recovery_lock(lane):
         yield
 
 
-def _resume_owner_locked(lane, *, personal=False):
+def _resume_owner_locked(lane, *, personal=False, deadline=None):
     ctl = str(lane/"control.json")
+    timeout = _recovery_budget(deadline,3)
     try:
-        native("myrmeon-control","--config",ctl,"--action","status",timeout=3)
+        native("myrmeon-control","--config",ctl,"--action","status",timeout=timeout)
         return
     except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
         raise control_query_fault(exc) from exc
@@ -3419,7 +3483,7 @@ def _resume_owner_locked(lane, *, personal=False):
             raise ValueError("Previous process still present")
     cfg=document(lane/"supervisor.json")
     original = document(lane/"service.json")
-    expected = inspect_components(lane, original)
+    expected = inspect_components(lane, original, timeout=_recovery_budget(deadline,45))
     cfg = recovery_supervisor(lane, cfg, expected)
     # This action recovers the account, not strategy execution. A crashed
     # Worker cannot prove a clean cross-service checkpoint. Keep its
@@ -3449,19 +3513,22 @@ def _resume_owner_locked(lane, *, personal=False):
     # This is a connection check only: Myrmeon has no trusted installation
     # record for managing this PostgreSQL cluster and therefore never starts
     # a database program or a machine-specific script here.
-    database = _recovery_database(lane)
+    database = _recovery_database(lane, deadline=deadline)
+    _recovery_budget(deadline,100)
     with (lane/"supervisor.log").open("ab") as log:
         proc=subprocess.Popen([binary("myrmeon-supervisor"),"--config",str(restart)],cwd=lane,
             stdin=subprocess.DEVNULL,stdout=log,stderr=log,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     # Include the native component readiness budgets, with room for
     # the final status call inside the desktop request timeout.
-    deadline = time.monotonic() + 100
+    deadline = min(deadline or float("inf"), time.monotonic()+100)
     while time.monotonic() < deadline:
         report = _report_for(lane, proc.pid)
         if report is not None:
             current, rows = report[0], report[0].get("components")
             rows = rows if isinstance(rows, dict) else {}
             launch_id = pin_launch(current, previous_launch, launch_id)
+            if personal:
+                _check_reader_error(current, launch_id)
             state = current.get("state")
             if state == "FAILED":
                 raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
@@ -3483,9 +3550,10 @@ def _resume_owner_locked(lane, *, personal=False):
             if (state == "BLOCKED" and (set(rows) == expected or prefix) and blocking == ["service"]
                     and isinstance(rows["service"], dict) and rows["service"].get("status") == "BLOCKED"
                     and proc.poll() is None):
+                timeout = _recovery_budget(deadline,2)
                 try:
                     native("myrmeon-control", "--config", str(lane / "control.json"),
-                           "--action", "status", timeout=2)
+                           "--action", "status", timeout=timeout)
                     return proc.pid, launch_id, expected
                 except (OSError, ValueError, subprocess.SubprocessError):
                     pass
@@ -3497,7 +3565,7 @@ def _resume_owner_locked(lane, *, personal=False):
             # The Supervisor writes its terminal report durably before exit.
             # Only a report stamped with this exact PID is admissible here.
             raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
-        time.sleep(.25)
+        time.sleep(min(.25,max(0,deadline-time.monotonic())))
     raise _start_timeout(lane, proc.pid, proc.poll() is None)
 
 
