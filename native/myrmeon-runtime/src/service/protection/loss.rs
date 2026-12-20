@@ -1749,6 +1749,63 @@ mod tests {
     }
 
     #[test]
+    fn drawdown_gate_survives_verified_exit_restart_and_recovery() {
+        let fresh = |state| Book {
+            valid: true,
+            owner: Some(StrategyId::new("A").unwrap()),
+            state,
+            ..Default::default()
+        };
+        let at = |wall| Cut { registered: 0, epoch: 1, generation: 1, sequence: 1, start: wall, wall };
+        // At exit the last 2700 is removed from a 3200 deposit after a 4000 peak.
+        // Test both sides of the exact 32.5% drawdown boundary.
+        for limit in ["3250", "3251"] {
+            let mut source = fresh(State::default());
+            source.state.policy.set("daily_loss", "501", false).unwrap();
+            source.state.policy.set("drawdown_bps", limit, false).unwrap();
+            source.exposure.cash = n(3200);
+            source.exposure.flow = n(3200);
+            source.observe(at(1)).unwrap();
+            source.exposure.cash = n(4000);
+            source.observe(at(2)).unwrap();
+            source.exposure.cash = n(0);
+            source.exposure.flow = n(500);
+            source.exposure.verified_exit_cash = true;
+            source.observe(at(3)).unwrap();
+            let locked = limit == "3250";
+            let closed = source.latest.unwrap();
+            assert_eq!(closed.drawdown, 3250);
+            assert_eq!(closed.daily, n(500));
+            assert_eq!(source.gate(0, 3).0, locked);
+            for offset in [0, 2 * DAY] {
+                let mut book = fresh(State::from(&source.state.json()).unwrap());
+                // Pending clearance prevents both a dormant mark and re-entry,
+                // even if the apparent inflow already matches the cash.
+                book.exposure.flow = n(500);
+                assert!(book.observe(at(offset + 4)).is_err());
+                book.exposure.cash = n(1350);
+                book.exposure.flow = n(1850);
+                assert!(book.observe(at(offset + 5)).is_err());
+                assert!(book.gate(0, offset + 5).0);
+                assert_eq!(book.state, source.state);
+                book.exposure.verified_exit_cash = true;
+                book.observe(at(offset + 6)).unwrap();
+                let funded = book.latest.unwrap();
+                assert_eq!(funded.nav, closed.nav);
+                assert_eq!(funded.drawdown, 3250);
+                assert_eq!(funded.daily, if offset == 0 { n(500) } else { n(0) });
+                assert_eq!(book.gate(0, offset + 6).0, locked);
+                book.exposure.cash = n(2000);
+                book.observe(at(offset + 7)).unwrap();
+                assert_eq!(book.latest.unwrap().drawdown, 0);
+                assert_eq!(book.latest.unwrap().daily, n(0));
+                assert_eq!(book.state.latched.as_deref(), locked.then_some("DRAWDOWN"));
+                assert_eq!(book.gate(0, offset + 7).0, locked);
+            }
+        }
+    }
+
+    #[test]
     fn full_split_carries_day_loss_peak_and_latch_through_refunding() {
         let mut b = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };
         b.state.policy.set("daily_loss", "5", false).unwrap();
