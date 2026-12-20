@@ -543,6 +543,15 @@ fn authorize_live(store: &Store, request: &Json, lane: &crate::service::ServiceC
     };
     let path = std::path::absolute(string(request, "service_config")?)
         .map_err(|_| error("LIVE_SERVICE_PATH_REQUIRED"))?;
+    // Read the same source that was parsed, before admitting either a new
+    // approval or an unused-owner replacement. Old files are recovery evidence.
+    let original = SecretJson(jsonutil::load(&path)?);
+    if Digest::of_json(&original.0) != digest {
+        return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
+    }
+    if original.0.get("capital_management").is_some() {
+        return Err(error("LEGACY_SERVICE_REVIEW_REQUIRED"));
+    }
     // The desktop reviews a temporary sibling copy. Only register its
     // durable source after independently checking the same approved bytes.
     let path = if path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
@@ -612,11 +621,11 @@ fn commit_approval(store: &Store, account: &str, expected: i64, venue: &str, pro
         object(slot)?.insert("retired_unused_approval".into(), Json::object()
             .set("previous_sha256", Json::str(prior)).set("replacement_sha256",Json::str(digest.hex()))
             .set("at_ns",Json::int(jsonutil::now_ns())));
-    } else if initial && slot.get("approved_lane_sha256").is_some() {
+    } else if slot.get("approved_lane_sha256").is_some() {
         if slot.str_field("approved_lane_sha256")? != digest.hex() {
             return Err(error("LIVE_LANE_ALREADY_BOUND"));
         }
-        if registry.is_none() {
+        if initial && registry.is_none() {
             return Ok(view(account, row)?.set("approved_lane_sha256", Json::str(digest.hex())));
         }
     }
@@ -1043,6 +1052,9 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                         fields(&request.0,&["service_config"])?;
                         return Ok(summary);
                     }
+                    if doc.get("capital_management").is_some() {
+                        return Err(error("LEGACY_SERVICE_REVIEW_REQUIRED"));
+                    }
                     // A single-contract confirmation cannot approve a family.
                     fields(&request.0,&["account_id","expected_revision","service_config","confirm_series_sha256"])?;
                     let account=string(&request.0,"account_id")?;
@@ -1200,7 +1212,11 @@ impl Reference {
             .iter()
             .find(|slot| slot.int_field("revision") == Ok(self.revision))
             .ok_or_else(|| error("CREDENTIAL_RECONCILIATION_MATERIAL_UNAVAILABLE"))?;
-        let can_write = can_write && live_config.is_none_or(|hash| slot.str_field("approved_lane_sha256").ok() == Some(hash.hex().as_str()));
+        // "used" permits reconciliation of the original lane on a revoked
+        // revision. It never admits a rewritten document with the same owner.
+        if live_config.is_some_and(|hash| slot.str_field("approved_lane_sha256") != Ok(hash.hex().as_str())) {
+            return Err(error("LIVE_LANE_NOT_AUTHORIZED"));
+        }
         if live_config.is_some() && !can_write && slot.bool_field("used") != Ok(true) { return Err(error("LIVE_LANE_NOT_AUTHORIZED")); }
         if !can_write && slot.bool_field("used") != Ok(true) {
             return Err(error("CREDENTIAL_REVISION_REVOKED"));
