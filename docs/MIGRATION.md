@@ -2,6 +2,8 @@
 
 Use a separate program directory and a fresh private ConfigRoot for this edition. Follow [Install](../INSTALL.md) to verify the ZIP and initialize the new configuration. Use a fresh dedicated PostgreSQL database for connected Paper and Live. The installer leaves existing databases, credentials, lane state and previous program files in place.
 
+Before connecting any previously used wallet, follow the [Live account upgrade and rollback checks](live-account-upgrades.md). A fresh installation does not release the original owner's obligations.
+
 ## Keep your research workspace
 
 Select your existing DataRoot to keep Markdown reports, research memory and user-authored Skills. Keep any raw data roots at their current paths. You can pass an existing storage settings file with `-StorageConfig` to the workspace setup and desktop launcher. This selects the file without rewriting it. Alternatively, configure the same roots in the new ConfigRoot.

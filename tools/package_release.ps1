@@ -282,7 +282,7 @@ $productFiles = @(
     'mcp/myrmeon_raw_io.py', 'mcp/myrmeon_storage.py', 'mcp/myrmeon_mcp_reports.py', 'mcp/myrmeon_mcp_rustbridge.py', 'mcp/myrmeon_mcp_schema.py', 'mcp/research-catalog.json',
     'mcp/backtest-presets.json', 'mcp/requirements.txt', 'mcp/requirements.lock.txt',
     'mcp/templates/research-report.md', 'AGENTS.md', 'docs/command-reference.md', 'docs/research-parameters.md', 'mcp/README.md', 'mcp/LIFECYCLE.md', 'mcp/CANDLE.md', 'mcp/POLYMARKET.md', 'mcp/candle_probe.py', 'mcp/myrmeon_worker_checkpoint.py', 'mcp/product_probe.py', 'mcp/paper_delivery_probe.py',
-    'docs/MIGRATION.md',
+    'docs/MIGRATION.md', 'docs/live-account-upgrades.md', 'docs/lane-operations.md',
     'configs/backtest-ema.json', 'datasets/synthetic-spot-600.jsonl',
     'datasets/b13-binance-books.json', 'datasets/b13-funding-observations.jsonl'
 )
@@ -541,14 +541,14 @@ Write-TextFile -Path (Join-Path $docsDir 'INSTALL.md') -Value $installDoc
 $uninstallDoc = @'
 # Uninstall an installed version
 
-See [Roll back or uninstall](MIGRATION.md#roll-back-or-uninstall) for the existing version helper and for keeping external operator data and outstanding trading responsibility intact.
+Review [Live account compatibility](live-account-upgrades.md) and [rollback requirements](MIGRATION.md#stop-roll-back-or-uninstall) for the existing version helper and for keeping external operator data and outstanding trading responsibility intact.
 '@
 Write-TextFile -Path (Join-Path $docsDir 'UNINSTALL.md') -Value $uninstallDoc
 
 $rollbackDoc = @'
 # Roll back Myrmeon
 
-See [Roll back or uninstall](MIGRATION.md#roll-back-or-uninstall) before selecting the previous verified version. Reconcile active lanes and confirm state compatibility before restarting an earlier binary.
+Review [Live account compatibility](live-account-upgrades.md) and [rollback requirements](MIGRATION.md#stop-roll-back-or-uninstall) before selecting the previous verified version. Reconcile active lanes and confirm state compatibility before restarting an earlier binary.
 '@
 Write-TextFile -Path (Join-Path $docsDir 'ROLLBACK.md') -Value $rollbackDoc
 
@@ -951,15 +951,12 @@ read adopted research methods through [RSI Workspace](RSI-WORKSPACE.md). See
 [runtime options](docs/runtime-options.md) for configuration and [Paper benchmark evidence](docs/benchmarks/ema-paper-20261210.md)
 for the historical local measurements. The official project is [Myrmeon Quant](https://github.com/linz1900/myrmeon-quant).
 
-## Capital Pool
+## Strategy budgets
 
-Capital Pool is off by default. To enable it on a Live lane, run
-`Myrmeon.py prepare --capital-management --spec FILE --pg-config PG.json --lane DIR`,
-complete the local Live review, then start the lane and issue an operator grant with
-`Myrmeon.py capital grant --input FILE`. To revoke that grant, run
-`Myrmeon.py capital revoke --input FILE` with its original grant ID and generation.
-The owner continues to reconcile open, in-flight and uncertain orders after revocation.
-See [Capital-managed Live](docs/lane-operations.md#set-up-a-capital-managed-live-owner).
+The local operator reviews strategy budgets independently of account setup.
+Keep an existing wallet on its original approved Service and Journal.
+See [Live account upgrades](docs/live-account-upgrades.md) and
+[operator grants](docs/lane-operations.md#set-up-a-capital-managed-live-owner).
 
 ## Quick verify
 
@@ -994,9 +991,31 @@ used by MCP. Supply its Python executable with `-Python` if needed.
 Built with pinned Rust `@RUSTC@` from source-tree digest
 `@NATIVE_DIGEST@`. See `docs\BUILD-PROVENANCE.json`.
 '@
+function Assert-LiveAccountExamples([string]$Directory) {
+    # Limit checks to new templates and instructions. Historical approvals must stay intact.
+    foreach ($relative in @('README.md', 'README_CN.md', 'docs/lane-operations.md', 'docs/live-account-upgrades.md')) {
+        $file = Join-Path $Directory $relative
+        if ($relative -eq 'README_CN.md' -and -not (Test-Path -LiteralPath $file)) { continue }
+        if ((Get-Content -Raw -Encoding UTF8 -LiteralPath $file -ErrorAction Stop) -match '--capital-management\b') {
+            throw "Retired account option in $relative"
+        }
+    }
+    $config = Join-Path $Directory 'config'
+    if (Test-Path -LiteralPath $config) {
+        foreach ($file in Get-ChildItem -LiteralPath $config -Filter '*.lane.json' -File -ErrorAction Stop) {
+            $spec = Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($spec.PSObject.Properties['capital_management'] -or
+                ($spec.PSObject.Properties['service'] -and $null -ne $spec.service -and $spec.service.PSObject.Properties['capital_management'])) {
+                throw "Retired account field in $($file.Name)"
+            }
+        }
+    }
+}
+
 if (-not $desktopProduct) {
     Write-TextFile -Path (Join-Path $stage 'README.md') -Value (Expand-ReleaseMarkdown $packageReadme $docValues)
 }
+Assert-LiveAccountExamples $stage
 
 # --------------------------------------------------------------------------------------
 # 6b. Project license and third-party notices (P0-2 of the README V4 review).

@@ -111,7 +111,7 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 
 ## 自主交易与资本管理
 
-**个人交易由你确认。** 单独配置的 Capital Pool 用于管理策略预算。推送提案不提供本金池授权，也不允许 Agent 修改或撤销个人订单。
+**个人交易由你确认。** 策略预算须单独审批。推送提案不提供本金池授权，也不允许 Agent 修改或撤销个人订单。
 
 <p align="center">
   <img src="assets/03-capital-management-cn.svg" alt="500 USDT 授权本金示例：200 独立资金、200 共同管理资金、100 未分配；已确认净盈利 20 USDT 的一半用于复投，另一半留存。" width="100%">
@@ -119,9 +119,9 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 
 支持单次交易与持续策略，可选择固定资本、全额或部分复投符合条件的已确认净盈利，以及是否允许追加本金。并行执行取决于市场支持，本金不会重复分配。
 
-**Capital Pool 默认关闭，按需启用。** 如果你希望自行审批和部署每个策略，则无需启用本金池。实盘账户要求、权限及各市场的具体规则见下方操作文档。
+**在桌面端启用新个人账户。** 先核对钱包和限额。连接账户不会授权策略划款或下单。已有钱包应保留原服务、日志和批准文件，详见[实盘账户升级与回退](docs/live-account-upgrades.md)。
 
-使用 `Myrmeon.py prepare --capital-management --spec FILE --pg-config PG.json --lane DIR` 创建受管交易通道。操作员通过 `Myrmeon.py capital grant --input FILE` 发放授权，通过 `Myrmeon.py capital revoke --input FILE` 撤销授权。
+对于已审核且符合条件的账户，本机操作员通过 `Myrmeon.py capital grant --input FILE` 发放授权，通过 `Myrmeon.py capital revoke --input FILE` 撤销授权。
 
 [本金管理与实盘操作](docs/lane-operations.md#set-up-a-capital-managed-live-owner) · [MCP 权限配置](mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant) · [USD-M 账户责任](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 

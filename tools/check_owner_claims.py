@@ -184,6 +184,9 @@ def exercise(root,bins,reviewed_worker=None):
             assert not binary("strategy-worker").exists() and not binary("replay").exists()
             svc.update(allocations=[],execution_authorizations=[],
                        execution_risk=dict(account_watch=True,refresh_ms=5000,valid_ms=20000))
+            if not personal:
+                # Historical dedicated-pool fixture only.
+                svc["capital_management"] = True
             if personal:
                 del components["reader"]
                 svc.update(allocations=[dict(strategy="desk-tickets",amount="18",asset="pUSD")])

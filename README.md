@@ -112,7 +112,7 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 ## Autonomous trading and capital management
 
-**You confirm personal trades.** Capital Pool is a separately configured mechanism for allocating strategy budgets. Sending a proposal grants no authority to use a pool, change personal orders or cancel them.
+**You confirm personal trades.** Strategy budgets require separate approval. Sending a proposal grants no authority to use a pool, change personal orders or cancel them.
 
 <p align="center">
   <img src="assets/03-capital-management.svg" alt="Example of a 500 USDT budget: 200 allocated independently, 200 managed jointly, and 100 available for future allocations. A 50 percent reinvestment policy splits 20 USDT of confirmed net profit equally between reinvestment and retained profit." width="100%">
@@ -120,9 +120,9 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 Approved contracts can run independently. A pool can retain or reinvest confirmed net profits according to its policy. Funds can be split among strategies or managed jointly, with parallel execution where the market supports it. The same capital cannot be allocated twice.
 
-Capital Pool is **optional and disabled by default**. If you prefer to approve and deploy each strategy yourself, you do not need a capital pool. See the trading guides below for Live account requirements, permissions, and market-specific rules.
+**Enable a new personal account in the desktop.** Confirm its wallet and limits first. Connecting an account gives no strategy permission to move funds or send orders. For an existing wallet, keep the original Service, Journal and approval files. See [Live account upgrades](docs/live-account-upgrades.md).
 
-Prepare a managed lane with `Myrmeon.py prepare --capital-management --spec FILE --pg-config PG.json --lane DIR`. The operator issues authority with `Myrmeon.py capital grant --input FILE` and revokes it with `Myrmeon.py capital revoke --input FILE`.
+On an eligible, reviewed account the local operator issues a separate grant with `Myrmeon.py capital grant --input FILE` and revokes it with `Myrmeon.py capital revoke --input FILE`.
 
 [Capital management and Live setup](docs/lane-operations.md#set-up-a-capital-managed-live-owner) · [Agent permissions](mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant) · [USD-M wallet requirements](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 

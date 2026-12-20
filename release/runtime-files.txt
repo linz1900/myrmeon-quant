@@ -37,6 +37,7 @@ TROUBLESHOOTING.md
 RELEASE-NOTES.md
 CAPABILITIES.md
 docs/MIGRATION.md
+docs/live-account-upgrades.md
 docs/command-reference.md
 docs/cpu-affinity.md
 docs/credentials.md

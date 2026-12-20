@@ -176,15 +176,15 @@ Have the operator provision credentials once in the private `myrmeon-control.exe
 
 ### Several contracts on one Live account
 
-Each real trading account has one authoritative Live recovery owner. In a static native Spot Service configuration, several preconfigured strategies can use that owner. They share one account ledger, with separate strategy IDs, opening allocations and approved programs. Standard `prepare` builds one fixed Live Worker. Use the separate capital-managed setup for working with allocations and contracts on the running owner. Both setups bind authority to the reviewed configuration, and a different API key cannot duplicate the account's capital.
+Each real trading account has one authoritative Live recovery owner. In a static native Spot Service configuration, several preconfigured strategies can use that owner. They share one account ledger, with separate strategy IDs, opening allocations and approved programs. Standard `prepare` builds one fixed Live Worker. Keep the approved Service for that wallet. A different API key creates no additional capital or authority.
 
 Binance USD-M permits one sending strategy for the real margin account. Perpetual margin collateral and the notional size of an order or position are different risk quantities. The prepared standalone workflow binds one explicitly armed single-execution contract per lane.
 
 ### Set up a capital-managed Live owner
 
-1. Use a new Live specification for the intended real account and exact registered execution instrument. Set the approved capital and risk ceiling, empty `allocations` and `inventory`, and remove `worker_request` and `live_grant`. For a prediction claim, use the discovered outcome-specific instrument and the same claim asset in the reviewed native route. Keep the actual opening balances and account evidence required by the venue.
-2. Run `Myrmeon.py prepare --capital-management --spec FILE --pg-config PG.json --lane DIR`. Use `live-inspect`, any separately authorized `live-verify`, and the local `live-authorize` review for the exact baseline. Then `start --lane DIR` and check `status --lane DIR`. The prepared owner has zero static Workers or grants. Capital authority is a separate operator decision.
-3. The local operator runs `Myrmeon.py capital grant --input FILE`. The following example allocates at most 500 USDT of new principal to one recovery owner and limits its independent `trend-study` task to 50 USDT. The task can reuse its available capital within a cumulative 400 USDT of turnover. Its principal cannot be increased. Use account names, revision, lane paths, asset codes, and expiry from the intended review.
+1. For a new personal account, use the desktop account review to confirm the wallet, limits and recovery requirements. For a fixed strategy use the reviewed `prepare --strategy-request` workflow. Keep the original owner for existing wallets, including legacy dedicated pools. See [Live account upgrades](live-account-upgrades.md) before changing versions.
+2. Verify the approved account, credential revision, funding source, strategy grants and required components before proceeding. An account connection alone authorizes no allocation or order. Stop here if the source is unknown, the wallet has conflicting owners or the requested operation is unavailable for that product.
+3. The local operator runs `Myrmeon.py capital grant --input FILE`. The following example authorizes at most 500 USDT of new principal to one recovery owner and limits its independent `trend-study` task to 50 USDT. The task can reuse its available capital within a cumulative 400 USDT of turnover. Its principal cannot be increased. Use account names, revision, lane paths, asset codes, and expiry from the intended review.
 
 ```json
 {
