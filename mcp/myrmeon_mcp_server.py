@@ -147,7 +147,7 @@ from myrmeon_mcp_rustbridge import BridgeError, RustBridge, sha256_file
 from myrmeon_mcp_schema import SchemaViolation, validate as validate_schema
 
 MCP_SERVER_NAME = "myrmeon"
-MCP_SERVER_VERSION = "2.3.0"
+MCP_SERVER_VERSION = "2.3.1"
 TOOL_RESULT_SCHEMA = "myrmeon-mcp-tool-result/2"
 REQUEST_SCHEMA = "myrmeon-manifest-validation-request/1"
 
