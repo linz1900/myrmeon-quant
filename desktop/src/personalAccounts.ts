@@ -31,7 +31,7 @@ export function usePersonalAccounts(enabled = true) {
     queryFn: personalAccounts,
     enabled,
     retry: false,
-    ...auto,
+    ...auto, meta: {...auto.meta, economic: true},
   });
 }
 

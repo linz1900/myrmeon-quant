@@ -15,7 +15,7 @@ flowchart TB
     M --> R["myrmeon-replay research entry point"]
     M --> C["myrmeon-control"]
     U["Desktop workbench"] --> T["Tauri and Python bridge"]
-    T -->|Status queries| C
+    T -->|Status and reviewed operations| C
     C -->|Control commands| S
     D["Market Reader"] -->|Market snapshots| W["Strategy Worker"]
     W -->|Proposals| S
@@ -39,6 +39,10 @@ The [Supervisor](native/myrmeon-runtime/src/supervisor.rs) starts and stops comp
 1. **Research and backtesting.** [Product tools](mcp/myrmeon_mcp_product.py) can invoke native research operations through `myrmeon-replay --research`. The [in-process backtest driver](native/myrmeon-runtime/src/backtest.rs) advances a virtual clock to feed historical data, run strategies, and simulate matching. It reuses the economic core without requiring network services or PostgreSQL.
 2. **Management and operations.** MCP uses [policy checks](mcp/myrmeon_mcp_policy.py), a [durable command ledger](mcp/myrmeon_mcp_ledger.py), and a [Rust bridge](mcp/myrmeon_mcp_rustbridge.py) to handle controlled requests. On the desktop, [Tauri](desktop/src-tauri/src/lib.rs) calls the [workbench bridge](desktop/bridge/workbench_bridge.py). For operations such as status queries, [operator_live](desktop/bridge/operator_live.py) invokes the same native control client. Check both entry points when changing a shared command.
 3. **Market data and execution.** The [Reader](native/myrmeon-runtime/src/reader.rs) publishes snapshots from pinned book versions and archives raw data separately. In component-plan mode, the [Worker](native/myrmeon-runtime/src/worker.rs) updates declared components first. Only events on a declared decision channel can trigger a proposal. The [Service](native/myrmeon-runtime/src/service.rs) owns the risk domain's economic state and decides whether to authorize a send. The [Gateway](native/myrmeon-runtime/src/gateway.rs) rechecks authorization at the write boundary, uses the [adapter](native/myrmeon-runtime/src/adapter.rs) to reach the venue, and returns transport facts to the Service. MCP stays out of the per-order path.
+
+### Desktop funds and risk
+
+The [funding bridge](desktop/bridge/funding_bridge.py) resolves the selected account and the existing service. A verified private Binance spot Live account can authorize and move principal between its own books. This grants no trading, contract, profit management, risk management or delegation rights. Other personal Live accounts retain the read-only health view. Controlled Binance spot loopback and Paper each have their own permitted actions. The desktop keeps the exact reviewed plan, records the attempt before dispatch and reconciles an uncertain result by the original command ID. Only the Service can post economic changes. [ADR 0007](docs/adr/0007-desktop-funding-reviews.md) describes permissions, side effects and receipt handling.
 
 ## Module responsibilities and dependencies
 
@@ -66,3 +70,5 @@ For economic rule changes, start with events and state transitions in core, then
 3. Check economic restore completion, persistent STOP state, and trusted recovery approval separately. Replay alone cannot authorize sending. The Worker restores private strategy state through its own [checkpoint logic](native/myrmeon-runtime/src/worker_checkpoint.rs). The economic sequence alone cannot establish that the strategy has recovered.
 
 See the [Gateway restart and duplicate replay tests](native/myrmeon-runtime/src/recovery_gateway_tests.rs) and [Journal archive restart tests](native/myrmeon-runtime/src/journal_archive_restart_pg_tests.rs) for failure cases. The [architecture decision records](docs/adr/README.md) document design choices and their rationale.
+
+[ADR 0009 · Forward recovery after LIVE principal writes](docs/adr/0009-ledger-forward-recovery.md)

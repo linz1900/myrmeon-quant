@@ -2390,6 +2390,8 @@ class ManagementFacade:
         task = self._reconcile_strategy_task(task) or task
         structured = {"ok": True, "task": self._task_public(task)}
         if task.get("task_type") == "BACKTEST":
+            if self.local_workbench:
+                structured["task"]["backtest_service_owned"] = task.get("backtest_service_owned") is True
             structured["outcome"] = {
                 "status": task.get("outcome_status"),
                 "reason": task.get("outcome_reason"),

@@ -4,6 +4,7 @@ All IPC ends in the synthetic invoke handler. No app profile, local API or Tauri
 """
 from pathlib import Path
 import subprocess
+import sys
 
 from playwright.sync_api import sync_playwright, expect
 
@@ -12,7 +13,7 @@ BUILD = """
 const esbuild = require('node:module').createRequire(require.resolve('vite'))('esbuild');
 const bundle = esbuild.buildSync({
   stdin: { contents: require('fs').readFileSync(0,'utf8'), loader:'tsx', resolveDir:process.cwd() },
-  loader:{'.png':'empty','.svg':'empty'}, write:false, bundle:true, jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}
+  loader:{'.png':'empty','.svg':'empty','.css':'empty'}, write:false, bundle:true, jsx:'automatic', define:{'process.env.NODE_ENV':'"production"'}
 });
 process.stdout.write(bundle.outputFiles[0].contents);
 """
@@ -20,6 +21,7 @@ ENTRY = """
 import {createRoot} from 'react-dom/client';
 import {QueryClient, QueryClientProvider} from '@tanstack/react-query';
 import {AccountActivity} from './src/pages/lane/OrderActivity';
+import {ContractManagement} from './src/pages/lane/ContractManagement';
 import {SettingsPage} from './src/pages/Settings';
 import {ManualLive} from './src/pages/lane/ManualLive';
 import {selectPersonalAccount} from './src/personalAccounts';
@@ -36,15 +38,23 @@ const accounts=["ETH","BTC"].map((base,i)=>({
 window.accountsForTest=()=>accounts[0].ticket_defaults;
 window.requests=[];
 window.choose=selectPersonalAccount;
+window.contractOrder={id:"contract-order",instrument:"ETHUSDT",side:"BUY",price:"100",
+  filled:"0.2",quantity:"1",revision:"order-v1",state:"PARTIALLY_FILLED",cancel_state:"CANCEL_POSSIBLY_SENT",
+  cancelable:true,liability:"PARTIAL_AND_RESERVED",reserved_cash:"80.08",reserved_qty:"0",reserved_fee:"0.02",released:"0"};
 window.rebind=patch=>{
   Object.assign(accounts[0],patch);
   client.setQueryData(["personal-accounts"],{accounts:structuredClone(accounts)});
 };
 window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
+  if(name==="manual_live_contract" && args.request?.operation==="STATUS"){
+    return {id:"contract",account:"ETH",strategy:"fixture",revision:"v1",restored:true,
+      orders:[structuredClone(contractOrder)],observed_at_ns:"1790000000000000001"};
+  }
   if(name==="settings_snapshot")return {proxy:{value:"direct",source:"desktop"}};
   if(name==="settings_preferences")return {preferences:{theme:"dark"}};
   if(name==="accounts_status")return {accounts:[{account_id:"ETH",venue:"binance",product:"PERP",revision:1}]};
   if(name==="accounts_observations")return {accounts:{ETH:window.reading}};
+  if(name==="personal_activity") window.activityReads=(window.activityReads??0)+1;
   if(name==="personal_activity") return {
     account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
     complete:true,unverified:[],requests:[
@@ -95,18 +105,97 @@ window.settings=()=>{
 };
 window.changeAccountProduct=(product,venue)=>client.setQueryData(["accounts","status"],
   {accounts:[{account_id:"ETH",venue,product,revision:1}]});
+window.replaceObservation=reading=>{
+  window.reading=reading;
+  client.setQueryData(["accounts","observations"],{accounts:{ETH:reading}});
+};
 window.changeObservation=(patch)=>{
   window.reading={...window.reading,...patch};
   client.setQueryData(["accounts","observations"],{accounts:{ETH:window.reading}});
 };
 window.activity=()=>root.render(<QueryClientProvider client={client}>
   <AccountActivity language="en" account="ETH" scope={["fixture"]}/></QueryClientProvider>);
+window.contract=()=>root.render(<QueryClientProvider client={client}><ContractManagement language="zh" submitted="contract"/></QueryClientProvider>);
 root.render(
   <QueryClientProvider client={client}><ManualLive language="en"/></QueryClientProvider>);
 """
 
 
-def check(page):
+def check_projected_assets(page, detail):
+    """Exercise the real read-only bridge projection and Settings with synthetic segments."""
+    sys.path.insert(0, str(DESKTOP / "bridge" / "tests"))
+    from test_account_observation import AT, bridge, fixture, observed, prediction
+
+    def show(record):
+        record["credential_revision"] = 1
+        page.evaluate("replaceObservation", bridge._project_observation(record))
+
+    metrics = detail.locator(".metrics .metric strong")
+    locked = detail.locator("dl.rows > div").filter(has_text="Locked by open orders").locator("dd")
+    page.evaluate("changeAccountProduct('PERP','binance')")
+    wallet = dict(asset="USDT", balance="3000", availableBalance="2400",
+                  crossWalletBalance="3000", crossUnPnl="-1.25")
+    position = dict(symbol="BTCUSDT", positionSide="BOTH", positionAmt="-0.01",
+                    entryPrice="50000", markPrice="50125", unRealizedProfit="-1.25")
+    perp = fixture(account_type=observed("USD_M"), balances=observed([wallet]), positions=observed([position]))
+    show(perp)
+    expect(metrics).to_have_text(["3000 USDT"])
+    expect(detail.locator("tbody tr").first.locator("td")).to_have_text(["USDT", "3000", "2400"])
+    expect(detail.locator("tbody tr").last.locator("td")).to_have_text(
+        ["BTCUSDT", "BOTH", "-0.01", "50000", "50125", "-1.25"])
+    expect(locked).to_have_text("—")
+    expect(detail).not_to_contain_text("600 USDT")
+    del wallet["availableBalance"]
+    show(perp)
+    expect(detail).to_contain_text("Balance missing or stale")
+    expect(metrics).to_have_count(0)
+    wallet.update(balance="0", availableBalance="0", crossWalletBalance="0", crossUnPnl="0")
+    perp["segments"]["positions"] = observed([])
+    show(perp)
+    expect(metrics).to_have_text(["0 USDT"])
+    expect(detail.locator("tbody tr td")).to_have_text(["USDT", "0", "0"])
+    expect(locked).to_have_text("—")
+    page.evaluate("changeAccountProduct('SPOT','binance')")
+    spot = fixture(account_type=observed("SPOT"), balances=observed([
+        dict(asset="USDT", free="10", locked="2"), dict(asset="DUST", free="0.000000000123", locked="0")]))
+    show(spot)
+    expect(locked).to_have_text("2 USDT")
+    expect(detail.locator("tbody tr").last.locator("td")).to_have_text(["DUST", "0.000000000123", "0"])
+    show(dict(spot, identity_comparison="MISMATCH"))
+    expect(detail).to_contain_text("Asset readings hidden")
+    expect(detail).not_to_contain_text("0.000000000123")
+    expect(metrics).to_have_count(0)
+    print("PASS projected USD-M signed position, absent vs zero, no inferred freeze, spot precision and identity")
+
+    page.evaluate("changeAccountProduct('PREDICTION_CLAIM','polymarket')")
+    record = prediction()
+    partial = dict(status="STALE", error="MISSING_PAGE", partial_at_ns=AT,
+                   partial_value=dict(status="PARTIAL", data=[dict(title="Known row", current_value="9")]))
+    record["segments"]["positions"] = partial
+    show(record)
+    expect(detail).to_contain_text("Last complete read —")
+    expect(detail).to_contain_text("Known row")
+    expect(detail).to_contain_text("MISSING_PAGE")
+    expect(metrics).to_have_text(["12.0 pUSD"])
+    expect(detail).not_to_contain_text("there are no positions")
+    show(prediction())
+    expect(metrics).to_have_text(["15.50 pUSD", "12.0 pUSD"])
+    expect(detail).not_to_contain_text("Portfolio total unavailable")
+    partial.update(value=prediction()["segments"]["positions"]["value"], observed_at_ns=1700000000000000000)
+    show(record)
+    expect(detail).to_contain_text("Last complete read 2023-11-14 22:13:20 UTC")
+    expect(detail).to_contain_text("Portfolio total unavailable")
+    expect(metrics).to_have_text(["12.0 pUSD"])
+    record["segments"]["positions"] = observed([], coverage="COMPLETE_OPEN_POSITIONS")
+    show(record)
+    expect(metrics).to_have_text(["12.0 pUSD", "12.0 pUSD"])
+    expect(detail).to_contain_text("Read successfully; there are no positions.")
+    expect(detail).not_to_contain_text("Known row")
+    expect(detail).not_to_contain_text("MISSING_PAGE")
+    print("PASS projected Polymarket first page loss, recovery, later loss, last complete time and verified empty")
+
+
+def check(page, verify_refresh=False):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(4000)
@@ -350,6 +439,11 @@ def check(page):
     button("Edit").click()
     page.evaluate("rebind({environment:'PAPER'})")
     expect(label("Quantity")).to_have_value("")
+    button("Review order").click()
+    expect(page.get_by_role("alert")).to_contain_text("Choose a live account")
+    assert page.evaluate("requests.length") == 4
+    page.evaluate("rebind({environment:'LIVE'})")
+    expect(page.get_by_role("alert")).to_have_count(0)
     side.select_option("SELL")
     label("Quantity").fill("3")
     page.evaluate("rebind({ticket_defaults:{...accountsForTest(),base:'SOL',instrument:'SOLUSDT'}})")
@@ -364,6 +458,16 @@ def check(page):
     page.evaluate("completeReview()")
     button("Confirm and submit").click()
     page.wait_for_function("typeof completeSubmit==='function'")
+    if verify_refresh:
+        assert page.evaluate("!window.activityReads")
+        page.evaluate("completeSubmit()")
+        page.wait_for_function("window.activityReads===1")
+        button("Check original request").click()
+        expect(page.get_by_text("Manual orders on this account")).to_be_visible()
+        expect(page.get_by_text("awaiting journal")).to_be_visible()
+        assert page.evaluate("activityReads===1 && orderConfirms===1") and not errors, errors
+        print("PASS one order submission and one shared Activity read")
+        return
     page.evaluate("choose('BTC')")
     expect(account).to_have_value("BTC")
     page.evaluate("completeSubmit()")
@@ -373,7 +477,7 @@ def check(page):
     expect(page.get_by_text("old-review", exact=True)).to_be_visible()
     expect(label("Quantity")).to_have_value("")
     page.evaluate("activity()")
-    expect(page.get_by_text("Personal orders on this account")).to_be_visible()
+    expect(page.get_by_text("Manual orders on this account")).to_be_visible()
     expect(page.get_by_text("Strategy orders and other exchange orders are excluded",exact=False)).to_be_visible()
     expect(page.get_by_text("awaiting journal")).to_be_visible()
     expect(button("Withdraw request")).to_have_count(0)
@@ -388,6 +492,25 @@ def check(page):
     expect(page.locator(".order-detail")).to_contain_text("Do not resubmit")
     expect(button("Review cancellation")).to_have_count(0)
     print("PASS partial fill, unconfirmed cancellation, remaining hold and pending settlement")
+    page.evaluate("contract()")
+    button("查看刚提交的合同").click()
+    row = page.locator("div").filter(has=page.get_by_text("contract-order", exact=True)).last
+    for value in ("已成交 0.2 / 1", "撤单可能已发送", "部分成交，仍有预留", "80.08", "0.02"):
+        expect(row).to_contain_text(value)
+    expect(button("撤销此单")).to_have_count(0)
+    page.evaluate("Object.assign(contractOrder,{cancel_state:'CANCEL_PROVEN_NOT_SENT',cancelable:false})")
+    button("刷新合同状态").click()
+    expect(row).to_contain_text("撤单确认未发送")
+    expect(button("撤销此单")).to_have_count(0)
+    page.evaluate("contractOrder.cancelable=true")
+    button("刷新合同状态").click()
+    expect(button("撤销此单")).to_be_visible()
+    page.evaluate("Object.assign(contractOrder,{state:'CANCELED',liability:'SETTLEMENT_PENDING'})")
+    button("刷新合同状态").click()
+    expect(row).to_contain_text("待结算，仍需核对")
+    expect(row).to_contain_text("撤单记录")
+    expect(button("撤销此单")).to_have_count(0)
+    print("PASS contract order, native cancellation permission, terminal settlement liability")
     page.evaluate("settings()")
     button("Accounts").click()
     detail = page.locator(".account-detail")
@@ -414,7 +537,18 @@ def check(page):
     expect(detail).to_contain_text("Partial evidence")
     expect(detail).to_contain_text("Partial read 2026")
     expect(detail).to_contain_text("Last complete read 2023-11-14 22:13:20 UTC")
+    page.evaluate("""changeObservation({summary:{asset:'pUSD',portfolio:'1000',cash:'800'},
+      positions:{complete:false,status:'STALE',rows:[{current_value:'200'}]}})""")
+    expect(detail.locator(".metrics")).to_contain_text("800")
+    expect(detail.locator(".metrics")).not_to_contain_text("1000")
+    page.evaluate("changeObservation({positions:null})")
+    expect(detail).to_contain_text("Portfolio total unavailable")
+    expect(detail.locator(".metrics")).not_to_contain_text("1000")
+    page.evaluate("changeObservation({collateral:{current:false}})")
+    expect(detail).to_contain_text("Balance missing or stale")
+    expect(detail.locator(".metrics")).to_have_count(0)
     print("PASS wallet vs available balance, hidden identity mismatch, partial position warning")
+    check_projected_assets(page, detail)
     assert not page.evaluate("window.unexpected") and not errors, errors
     print("PASS fixed-quantity cap, account switch, credential rotation, late reviews and new IDs")
 
@@ -424,5 +558,6 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
             check(browser.new_page())
+            check(browser.new_page(), verify_refresh=True)
         finally:
             browser.close()

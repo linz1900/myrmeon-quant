@@ -15,9 +15,13 @@ window.requests=[];
 window.show=(taskId,language='en')=>root.render(<QueryClientProvider client={client}>
   <ReportPanel taskId={taskId} language={language} stepMs={60000} onStep={()=>{}} onBack={()=>{}}/>
 </QueryClientProvider>);
-window.tasks={a:{state:'RUNNING'},b:{state:'QUEUED'}};
+window.tasks={a:{state:'RUNNING',backtest_service_owned:true},b:{state:'QUEUED',backtest_service_owned:true},
+  legacy:{state:'RUNNING',backtest_service_owned:false},unknown:{state:'QUEUED'}};
 window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
-  if(name==="research_report")return {task:{task_id:args.taskId,task_type:"BACKTEST",...tasks[args.taskId]}};
+  if(name==="research_report"){
+    if(args.taskId==='other')throw {code:'TASK_NOT_FOUND'};
+    return {task:{task_id:args.taskId,task_type:"BACKTEST",...tasks[args.taskId]}};
+  }
   if(name==="research_cancel"){
     requests.push(args);
     if(args.taskId==='b')throw {code:'PERMISSION_DENIED'};
@@ -55,8 +59,16 @@ def check(page):
     page.evaluate("tasks.a={state:'SUCCEEDED',cancel_request:{}}")
     expect(page.get_by_text("SUCCEEDED", exact=False)).to_be_visible()
     expect(page.get_by_text("Cancellation requested", exact=False)).to_have_count(0)
+    expect(page.get_by_text("Only queued or running", exact=False)).to_be_visible()
+    for task in ("legacy", "unknown"):
+        page.evaluate("id=>show(id)", task)
+        expect(page.get_by_text("Local backtest service ownership", exact=False)).to_be_visible()
+        expect(button("Cancel backtest")).to_have_count(0)
+    page.evaluate("show('other')")
+    expect(page.get_by_role("alert")).to_contain_text("unavailable to this user")
+    expect(button("Cancel backtest")).to_have_count(0)
     assert page.evaluate("requests") == [{"taskId":"a"}, {"taskId":"b"}]
-    print("PASS explicit cancellation, switched task, denial, offline and native completion")
+    print("PASS explicit cancellation, switched task, denial, offline, completion and ownership gates")
 
 
 if __name__ == "__main__":

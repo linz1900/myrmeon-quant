@@ -385,3 +385,242 @@ fn t25_worker_visibility_matches_bound_instrument() {
     }
     assert!(sim.wire.try_recv().is_err());
 }
+
+// The real control dispatcher and framed session writer run against a synthetic
+// owner. Keep the same peer open through grant replacement and revocation.
+#[test]
+fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
+    use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim_grant(&mut sim, true);
+    sim.rt.config.opening_book = Some(OpeningBook::Unallocated);
+    allocate_for_risk(&mut sim);
+    sim.ack_events();
+    let row = delegation().set("risk_select", Json::Bool(true));
+    let cap = simulated_capability(&row).unwrap();
+    let risk = simulated_capability(&row.clone().set("manage", Json::Bool(false))).unwrap();
+    let mut peers = vec![];
+    for (id, capability) in [(1, Some(cap)), (2, Some(risk)), (3, None)] {
+        if let Some(ref c) = capability {
+            assert!(accepts_capital_session(&sim.rt, PeerRole::Control, c));
+        }
+        let (writer, peer, _reader) = crate::service::tests::writer_test_pair();
+        peers.push(peer);
+        sim.rt.sessions.insert(
+            id,
+            Session {
+                #[cfg(feature = "interval")]
+                reader_closed: Default::default(),
+                #[cfg(feature = "interval")]
+                managed_reader: false,
+                capital_capability: capability,
+                durable_accepted_cursor: None,
+                managed_adoption: false,
+                clean_restore_only: false,
+                declared_window_ns: None,
+                execution_instrument: None,
+                id,
+                role: PeerRole::Control,
+                writer,
+                strategy: None,
+                buy_budget_authorized: false,
+                economic_inputs: false,
+                callback_events: false,
+                economic_mark: Default::default(),
+                native_rules: Vec::new(),
+                ioc_authorized: false,
+                manifest_digest: None,
+                strategy_version: None,
+                program_digest: None,
+                installed_auth_generation: None,
+                ready_generation: None,
+                subscriptions: Vec::new(),
+                subscription_aliases: Default::default(),
+                subscription_channels: Default::default(),
+            },
+        );
+    }
+    let mut call = |rt: &mut Runtime, id: u64, request: Json, operator: bool, expected: &str| {
+        let seq = rt.core().seq();
+        let mut msg = protocol::message("CAPITAL_CONTROL")
+            .set("scope", Json::str(rt.config.scope.as_str()))
+            .set("mode", Json::str(rt.config.mode.as_str()))
+            .set("request", request);
+        if operator {
+            msg = msg
+                .set("principal", Json::str(PRINCIPAL))
+                .set("control_token", Json::str(&rt.config.control_token));
+        }
+        assert!(handle_session_message(rt, id, &msg));
+        let reply = read_frame(&mut peers[id as usize - 1]).unwrap();
+        assert_eq!(reply.str_field("status"), Ok(expected), "{reply:?}");
+        assert_eq!(rt.core().seq(), seq);
+        reply
+    };
+    call(&mut sim.rt, 3, cmd("STATUS"), false, "BLOCKED");
+    call(&mut sim.rt, 3, cmd("STATUS"), true, "OK");
+    call(&mut sim.rt, 1, cmd("STATUS"), true, "BLOCKED");
+    let view = call(&mut sim.rt, 1, cmd("STATUS"), false, "OK");
+    let scoped = view.get("capital").unwrap();
+    assert_eq!(scoped.str_field("task_id"), Ok("desktop"));
+    for key in ["grant", "source_balance", "remaining_principal"] {
+        assert!(scoped.get(key).is_none(), "{key}");
+    }
+    call(&mut sim.rt, 2, cmd("STATUS"), false, "BLOCKED");
+    let status = cmd("RISK_STATUS").set("scope", Json::str("strategy:A"));
+    call(&mut sim.rt, 2, status.clone(), false, "OK");
+    for target in ["account", "strategy:B"] {
+        call(
+            &mut sim.rt,
+            2,
+            status.clone().set("scope", Json::str(target)),
+            false,
+            "BLOCKED",
+        );
+    }
+    let allocation = |name: &str| {
+        Json::object()
+            .set("strategy_id", Json::str(name))
+            .set("allocation_id", Json::str(name))
+            .set("amount", Json::str("1"))
+            .set("allow_additional_principal", Json::Bool(false))
+    };
+    let book = |action| cmd(action).set("allocation_id", Json::str("outside"));
+    let commands = [
+        book("ALLOCATE")
+            .set("strategy_id", Json::str("outside"))
+            .set("task_id", Json::str("other"))
+            .set("amount", Json::str("1"))
+            .set("allow_additional_principal", Json::Bool(false)),
+        book("ADD_PRINCIPAL").set("amount", Json::str("1")),
+        cmd("SPLIT")
+            .set("source_allocation_id", Json::str("desk-tickets"))
+            .set(
+                "allocations",
+                Json::array(vec![allocation("left"), allocation("right")]),
+            ),
+        book("RETURN_PRINCIPAL")
+            .set("amount", Json::str("1"))
+            .set("other_cash", Json::str("0")),
+        book("SETTLE_PROFIT"),
+        cmd("REVOKE"),
+    ];
+    for request in commands {
+        CapitalCommand::from_json(&request).unwrap();
+        for id in [1, 2, 3] {
+            call(&mut sim.rt, id, request.clone(), false, "BLOCKED");
+        }
+    }
+    // A valid contract envelope still requires contract-use permission.
+    let definition = Json::object().set("instrument", Json::str("BTCUSDT"));
+    let activate = cmd("ACTIVATE_CONTRACT").set(
+        "contract",
+        Json::object()
+            .set("strategy_id", Json::str("A"))
+            .set("allocation_id", Json::str("desk-tickets"))
+            .set("contract_id", Json::str("t25"))
+            .set("generation", Json::int(1))
+            .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
+            .set("program_digest", Json::str(Digest::of(b"program").hex()))
+            .set(
+                "config_digest",
+                Json::str(Digest::of_json(&definition).hex()),
+            )
+            .set("definition", definition)
+            .set("kind", Json::str("SINGLE_EXECUTION"))
+            .set("execution_id", Json::str("once"))
+            .set(
+                "expires_at_ms",
+                Json::int(jsonutil::now_ns() / 1_000_000 + 30000),
+            ),
+    );
+    CapitalCommand::from_json(&activate).unwrap();
+    for request in [cmd("PREFLIGHT").set("command", activate.clone()), activate] {
+        for id in [1, 2, 3] {
+            let reply = call(&mut sim.rt, id, request.clone(), false, "BLOCKED");
+            let reason = match id {
+                1 => "CAPITAL_CAPABILITY_SCOPE_DENIED",
+                2 => "RISK_ONLY_CAPABILITY",
+                _ => "CAPITAL_CONTROL_AUTHORITY_REQUIRED",
+            };
+            assert!(reply.str_field("reason").unwrap().contains(reason));
+        }
+    }
+    let mut grant = sim.rt.core().capital().grant().unwrap().clone();
+    grant.grant.generation += 1;
+    propose(
+        &mut sim.rt,
+        CapitalCommand {
+            command_id: "renew-peer".into(),
+            action: CapitalAction::Authorize(grant),
+        }
+        .to_json(),
+    );
+    call(&mut sim.rt, 1, cmd("STATUS"), false, "BLOCKED");
+    sim.ack_events();
+    for generation in [1, 2] {
+        call(
+            &mut sim.rt,
+            1,
+            cmd("STATUS").set("grant_generation", Json::int(generation)),
+            false,
+            "BLOCKED",
+        );
+        call(
+            &mut sim.rt,
+            2,
+            status
+                .clone()
+                .set("grant_generation", Json::int(generation)),
+            false,
+            "BLOCKED",
+        );
+    }
+    propose(
+        &mut sim.rt,
+        cmd("REVOKE").set("grant_generation", Json::int(2)),
+    );
+    sim.ack_events();
+    call(&mut sim.rt, 1, cmd("STATUS"), false, "BLOCKED");
+    assert!(sim.wire.try_recv().is_err());
+}
+
+#[test]
+fn t25_initial_risk_preview_uses_disposable_strategy_valuation() {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim_grant(&mut sim, false);
+    allocate_for_risk(&mut sim);
+    sim.ack_events();
+    let status = cmd("RISK_STATUS").set("scope", Json::str("strategy:A"));
+    let candidate = Json::object().set("metric", Json::str("daily_loss")).set("value", Json::str("1"));
+    let preview = status.clone().set("initial_limit", candidate.clone());
+    let read = |rt: &mut Runtime, request: &Json| {
+        protection::loss::command(rt, PRINCIPAL, None, request).unwrap()
+    };
+    let before = sim.rt.core().semantic_digest();
+    assert!(read(&mut sim.rt, &status).get("initial_trigger").is_none());
+    let view = read(&mut sim.rt, &preview);
+    assert_eq!(view.bool_field("initial_trigger"), Ok(false), "{view:?}");
+    assert_eq!(view.get("policy"), Some(&Json::Null));
+    let drawdown = status.clone().set("initial_limit", candidate.clone().set("metric", Json::str("drawdown_bps")));
+    assert_eq!(read(&mut sim.rt, &drawdown).bool_field("initial_trigger"), Ok(false));
+    let invalid = status.clone().set("initial_limit", candidate.set("value", Json::str("0")));
+    assert!(read(&mut sim.rt, &invalid).bool_field("initial_trigger").is_err());
+    let missing = preview.clone().set("scope", Json::str("strategy:missing"));
+    assert!(read(&mut sim.rt, &missing).bool_field("initial_trigger").is_err());
+    let cap = simulated_capability(&delegation().set("risk_select", Json::Bool(true))).unwrap();
+    let delegated = protection::loss::command(&mut sim.rt, PRINCIPAL, Some(&cap), &preview).unwrap();
+    assert!(delegated.get("initial_trigger").is_none());
+    assert_eq!(sim.rt.core().semantic_digest(), before);
+    let apply = cmd("RISK_SET").set("scope", Json::str("strategy:A"))
+        .set("metric", Json::str("daily_loss")).set("value", Json::str("1"))
+        .set("reason", Json::str("fixture")).set("expected_revision", Json::int(0));
+    protection::loss::command(&mut sim.rt, PRINCIPAL, None, &apply).unwrap();
+    sim.ack_events();
+    let applied = read(&mut sim.rt, &preview);
+    assert!(applied.get("initial_trigger").is_none());
+    let policy = applied.get("policy").unwrap();
+    assert_eq!(policy.bool_field("durable"), Ok(true));
+    assert_eq!(policy.bool_field("loss_latched"), view.bool_field("initial_trigger"));
+    assert!(sim.wire.try_recv().is_err());
+}

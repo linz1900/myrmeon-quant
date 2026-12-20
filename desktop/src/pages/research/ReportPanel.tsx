@@ -46,6 +46,9 @@ function CancelBacktest({taskId, task, zh}: {
     {task.backtest_service==="OFFLINE" && (zh?" 回测服务未运行，尚未确认停止。":" Backtest service offline. Stop unconfirmed.")}
     {task.backtest_service==="UNKNOWN" && (zh?" 无法核实回测服务状态。":" Backtest service status unknown.")}
   </p>;
+  if (task.backtest_service_owned !== true) return <p role="status">
+    {zh?"无法确认本地回测服务已接管此任务，不能在此取消。":"Local backtest service ownership unverified. Cancellation unavailable."}
+  </p>;
   const code = cancel.error instanceof FaultError ? cancel.error.code : "UNKNOWN";
   return <>
     {cancel.isError && <p role="alert">{zh?"取消未确认，请核对任务状态。":"Cancellation unconfirmed. Check task status."} {code}</p>}
@@ -116,11 +119,14 @@ export function ReportPanel({
           {t(language, "loading")}
         </p>
       ) : null}
-      {report.error ? <p className="error">{String(report.error)}</p> : null}
+      {report.error ? <p role="alert" className="error">{report.error instanceof FaultError && report.error.code==="TASK_NOT_FOUND"
+        ? (zh?"任务不存在或不属于当前用户，无法在此取消。":"Task not found or unavailable to this user. Cancellation unavailable.")
+        : String(report.error)}</p> : null}
       {report.data && <p role="status">{String(report.data.task.state)} · {String(report.data.task.detail ?? "")}</p>}
       {!report.error && report.data?.task.task_id===taskId && report.data.task.task_type==="BACKTEST"
-        && ["QUEUED","RUNNING"].includes(String(report.data.task.state)) &&
-        <CancelBacktest key={taskId} taskId={taskId} task={report.data.task} zh={zh}/>}
+        && (["QUEUED","RUNNING"].includes(String(report.data.task.state))
+          ? <CancelBacktest key={taskId} taskId={taskId} task={report.data.task} zh={zh}/>
+          : <p className="muted small">{zh?"仅排队中或运行中的回测可以请求取消。":"Only queued or running backtests can be canceled."}</p>)}
       {report.data?.report ? (
         <>
           <p>{outcome} · {report.data.report.venue_dispositions?.join(" · ")}</p>

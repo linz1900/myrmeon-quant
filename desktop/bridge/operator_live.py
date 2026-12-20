@@ -706,65 +706,84 @@ class PersonalOperator(Operator):
                         for asset in (defaults["base"], defaults["quote"]))
                 and defaults["instrument"] == defaults["base"] + defaults["quote"]
                 and defaults["base"] != defaults["quote"])
-            try:
-                status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
-                                    "--action", "status", timeout=3)
-            except subprocess.TimeoutExpired:
-                summary["service_status"] = "control_unavailable"
-                summary["allowed_actions"] = ["retry"]
-                summary["detail"] = "CONTROL_QUERY_TIMEOUT"
+            self._service_summary(cli, lane, watch_required, summary)
+            if summary["service_control"] is None:
                 continue
-            except (OSError, ValueError, subprocess.SubprocessError):
-                summary["service_status"] = "control_unavailable"
-                summary["allowed_actions"] = ["retry"]
-                summary["detail"] = "CONTROL_QUERY_UNVERIFIED"
-                continue
-            responsibilities = status.get("responsibilities") if isinstance(status.get("responsibilities"), dict) else {}
-            risk = responsibilities.get("risk")
-            risk = risk if isinstance(risk, dict) else {}
-            runtime = risk.get("account_runtime")
-            runtime = runtime if isinstance(runtime, dict) else {}
-            watch = risk.get("account_watch")
-            watch = watch if isinstance(watch, dict) else {}
-            # as_of_ns describes the local report, even if the venue query failed.
-            summary["last_sync_at_ns"] = watch.get("last_match_ns")
-            summary["service_control"] = {
-                "send_control": status.get("send_control"),
-                "stopped": status.get("stopped"),
-                "gateway_stopped": status.get("gateway_stopped"),
-                "restore_epoch": status.get("restore_epoch"),
-                "restore_reason": status.get("restore_reason"),
-                "journal_durable": responsibilities.get("journal_durable"),
-                "writer_instance_id": status.get("writer_instance_id"),
-            }
-            reason = status.get("stop_reason")
-            if status.get("economic_restore_complete") is not True:
-                summary["service_status"] = "needs_review"
-                summary["detail"] = status.get("restore_reason") or "ECONOMIC_RESTORE_INCOMPLETE"
-                summary["missing_evidence"] = cli._missing_recovery_evidence(
-                    lane, status.get("restore_epoch"), status.get("writer_instance_id"))
-            elif (status.get("stopped") is True or status.get("gateway_stopped") is True
-                  or status.get("send_control") != "AUTHORIZED"):
-                if isinstance(reason, str) and reason.startswith("maintenance-upgrade-"):
-                    summary["service_status"] = "maintenance_stopped"
-                    summary["allowed_actions"] = ["resume"]
-                    summary["detail"] = "MAINTENANCE_STOP"
-                elif isinstance(reason, str) and "emergency" in reason.lower():
-                    summary["service_status"] = "emergency_stopped"
-                    summary["detail"] = "USER_EMERGENCY_STOP"
-                else:
-                    summary["service_status"] = "stopped"
-                    summary["detail"] = "MANUAL_OR_UNDOCUMENTED_STOP"
-            elif (runtime.get("sync_ready") is not True or risk.get("conflict") is True
-                  or ((watch_required or watch) and watch.get("trusted") is not True)):
-                summary["service_status"] = "sync_unverified"
-                summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
-            else:
-                summary["service_status"] = "available"
             defaults["spot_pair_review"] = defaults["spot_pair_scope"] and summary["service_status"] == "available"
             if summary["allowed_actions"] and summary["service_status"] == "available":
                 summary["allowed_actions"] = []
         return {"schema": "myrmeon-personal-accounts/1", "accounts": sorted(rows, key=lambda r: r["account_id"])}
+
+    @staticmethod
+    def _service_summary(cli, lane, watch_required, summary, *, expected_scope=None):
+        """Read a single owner. A confirmed STOP and account sync are independent facts."""
+        try:
+            status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
+                                "--action", "status", timeout=3)
+        except subprocess.TimeoutExpired:
+            summary["service_status"] = "control_unavailable"
+            summary["allowed_actions"] = ["retry"]
+            summary["detail"] = "CONTROL_QUERY_TIMEOUT"
+            return None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            summary["service_status"] = "control_unavailable"
+            summary["allowed_actions"] = ["retry"]
+            summary["detail"] = "CONTROL_QUERY_UNVERIFIED"
+            return None
+        if expected_scope is not None and (not isinstance(status, dict)
+                or status.get("mode") != "LIVE" or status.get("scope") != expected_scope
+                or not status.get("writer_instance_id")):
+            summary["service_status"] = "control_unavailable"
+            return None
+        responsibilities = status.get("responsibilities") if isinstance(status.get("responsibilities"), dict) else {}
+        risk = responsibilities.get("risk")
+        risk = risk if isinstance(risk, dict) else {}
+        runtime = risk.get("account_runtime")
+        runtime = runtime if isinstance(runtime, dict) else {}
+        watch = risk.get("account_watch")
+        watch = watch if isinstance(watch, dict) else {}
+        if expected_scope is not None:
+            # Internal evidence for a desktop funding review. Never add private
+            # watch or account identifiers to the public account projection.
+            summary["watch"] = {k: watch.get(k) for k in ("account", "epoch", "remaining_ns")}
+            summary["watch"].update(risk_domain=status.get("risk_domain"), conflict=risk.get("conflict"))
+        # as_of_ns describes the local report, even if the venue query failed.
+        summary["last_sync_at_ns"] = watch.get("last_match_ns")
+        summary["service_control"] = {
+            "send_control": status.get("send_control"),
+            "stopped": status.get("stopped"),
+            "gateway_stopped": status.get("gateway_stopped"),
+            "restore_epoch": status.get("restore_epoch"),
+            "restore_reason": status.get("restore_reason"),
+            "journal_durable": responsibilities.get("journal_durable"),
+            "writer_instance_id": status.get("writer_instance_id"),
+        }
+        synced = (runtime.get("sync_ready") is True and risk.get("conflict") is not True
+                  and (not (watch_required or watch) or watch.get("trusted") is True))
+        reason = status.get("stop_reason")
+        if status.get("economic_restore_complete") is not True:
+            summary["service_status"] = "needs_review"
+            summary["detail"] = status.get("restore_reason") or "ECONOMIC_RESTORE_INCOMPLETE"
+            summary["missing_evidence"] = cli._missing_recovery_evidence(
+                lane, status.get("restore_epoch"), status.get("writer_instance_id"))
+        elif (status.get("stopped") is True or status.get("gateway_stopped") is True
+              or status.get("send_control") != "AUTHORIZED"):
+            if isinstance(reason, str) and reason.startswith("maintenance-upgrade-"):
+                summary["service_status"] = "maintenance_stopped"
+                summary["allowed_actions"] = ["resume"]
+                summary["detail"] = "MAINTENANCE_STOP"
+            elif isinstance(reason, str) and "emergency" in reason.lower():
+                summary["service_status"] = "emergency_stopped"
+                summary["detail"] = "USER_EMERGENCY_STOP"
+            else:
+                summary["service_status"] = "stopped"
+                summary["detail"] = "MANUAL_OR_UNDOCUMENTED_STOP"
+        elif not synced:
+            summary["service_status"] = "sync_unverified"
+            summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
+        else:
+            summary["service_status"] = "available"
+        return synced
 
     def resume_account(self, account_id, *, deadline=None):
         """Explicit recovery for the verified current account, never receipt authority."""

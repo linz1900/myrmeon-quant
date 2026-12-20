@@ -1,6 +1,8 @@
-// Private stdio bridge host. The renderer sees four typed commands, each with its
+// Private stdio bridge host. The renderer sees typed commands, each with its
 // own validated payload; it can never name a method, program, path, environment,
 // SQL statement or credential (tauri-architecture / tauri-security).
+mod funding;
+
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -1035,6 +1037,26 @@ async fn manual_live_confirm(id: String, review_sha256: String) -> Result<Value,
 }
 
 #[tauri::command]
+async fn funding_view(request: Value, pool: tauri::State<'_, funding::FundingBridges>) -> Result<Value, BridgeError> {
+    funding::Command::View.run(request, pool).await
+}
+
+#[tauri::command]
+async fn funding_preview(request: Value, pool: tauri::State<'_, funding::FundingBridges>) -> Result<Value, BridgeError> {
+    funding::Command::Preview.run(request, pool).await
+}
+
+#[tauri::command]
+async fn funding_confirm(request: Value, pool: tauri::State<'_, funding::FundingBridges>) -> Result<Value, BridgeError> {
+    funding::Command::Confirm.run(request, pool).await
+}
+
+#[tauri::command]
+async fn funding_status(request: Value, pool: tauri::State<'_, funding::FundingBridges>) -> Result<Value, BridgeError> {
+    funding::Command::Status.run(request, pool).await
+}
+
+#[tauri::command]
 async fn personal_accounts() -> Result<Value, BridgeError> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
@@ -1270,6 +1292,7 @@ pub fn run() {
                         .build(),
                 )?;
             }
+            app.manage(funding::FundingBridges::new());
             app.manage(BridgeState(Mutex::new(None)));
             app.manage(ExportState(Mutex::new(None)));
             app.manage(WorkbenchOpenState::default());
@@ -1339,6 +1362,10 @@ pub fn run() {
             accounts_setup_start,
             manual_live_contract,
             contract_inbox,
+            funding_view,
+            funding_preview,
+            funding_confirm,
+            funding_status,
             personal_accounts,
             personal_activity,
             manual_strategy_import,

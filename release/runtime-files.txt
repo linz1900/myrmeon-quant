@@ -183,6 +183,11 @@ tools/research/polymarket/replay_segments.py
 tools/research/polymarket/stream.py
 
 desktop/bridge/operator_live.py => desktop/bridge/operator_live.py
+desktop/bridge/funding_bridge.py => desktop/bridge/funding_bridge.py
+desktop/bridge/funding_actions.py => desktop/bridge/funding_actions.py
+desktop/bridge/funding_paper.py => desktop/bridge/funding_paper.py
+desktop/bridge/funding_risk.py => desktop/bridge/funding_risk.py
+desktop/bridge/funding_view.py => desktop/bridge/funding_view.py
 release/runtime/Initialize-OperatorWorkspace.ps1 => scripts/Initialize-OperatorWorkspace.ps1
 release/runtime/Start-OperatorWorkbench.ps1 => scripts/Start-OperatorWorkbench.ps1
 docs/manual-live.md => docs/manual-live.md

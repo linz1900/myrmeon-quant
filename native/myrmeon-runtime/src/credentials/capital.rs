@@ -26,10 +26,16 @@ struct Identity {
     owner: Digest,
     binding: Digest,
     venue_account: Digest,
-    revision: i64,
+    revision: Option<i64>,
 }
 
 fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identity> {
+    if lane.mode == Mode::Paper {
+        let binding = lane.paper_service_digest.ok_or_else(|| error("PAPER_CAPITAL_OWNER_REQUIRED"))?;
+        let owner = Digest::of_json(&Json::array(vec![Json::str("PAPER"), Json::str(&lane.timeline),
+            Json::str(&lane.risk_domain), Json::str(&lane.account)]));
+        return Ok(Identity { owner, binding, venue_account: owner, revision: None });
+    }
     if lane.opening_book.is_none() {
         return Err(error("CAPITAL_ACCOUNT_OWNER_REQUIRED"));
     }
@@ -41,7 +47,7 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
             Some(_) => return Err(error("CREDENTIAL_ACCOUNT_MISMATCH")),
             None => 1, // Legacy loopback fixtures may have only fixture_credentials.
         };
-        return Ok(Identity { owner: Reference::live_owner(lane), binding: *binding, revision,
+        return Ok(Identity { owner: Reference::live_owner(lane), binding: *binding, revision: Some(revision),
             venue_account: Digest::of_json(&Json::array(vec![Json::str(&lane.venue_name), Json::str(lane.product.as_str()), Json::str(&lane.account)])) });
     }
     if lane.mode != Mode::Live {
@@ -74,6 +80,8 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
         || string(binding, "product")? != lane.product.as_str()
         || row.str_field("owner") != Ok(owner.hex().as_str())
         || row.str_field("live_origin").is_err()
+        || lane.live_desk_owner() && (slot.bool_field("used") != Ok(true)
+            || lane.live_opening_digest.is_none_or(|d| row.str_field("live_origin") != Ok(d.hex().as_str())))
         || slot.str_field("approved_lane_sha256") != Ok(baseline.hex().as_str())
         || slot.int_field("last_verified_at_ns").is_err()
         || (!revoke
@@ -84,7 +92,7 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
     }
     Ok(Identity {
         owner,
-        revision: reference.revision,
+        revision: Some(reference.revision),
         venue_account: Digest::of_json(&Json::array(vec![
             Json::str(&lane.venue_name),
             Json::str(lane.product.as_str()),
@@ -186,32 +194,41 @@ struct Member {
 }
 
 fn member(store: &Store, entry: &Json, expected: &str) -> Result<Member> {
-    fields(
-        entry,
-        &[
-            "service_config",
-            "control_config",
-            "account_id",
-            "credential_revision",
-            "venue",
-            "product",
-            "instrument",
-            "asset",
-            "principal",
-            "request",
-        ],
-    )?;
+    let paper_review = entry.get("paper_service_sha256").is_some();
+    let mut names = vec!["service_config", "control_config", "account_id",
+        if paper_review { "paper_service_sha256" } else { "credential_revision" },
+        "venue", "product", "instrument", "asset", "principal", "request"];
+    let reviewed = entry.get("reviewed_desk_binding");
+    if reviewed.is_some() {
+        names.push("reviewed_desk_binding");
+    }
+    fields(entry, &names)?;
     let service = Path::new(string(entry, "service_config")?);
     let control = Path::new(string(entry, "control_config")?);
     if !service.is_absolute() || !control.is_absolute() {
         return Err(error("CAPITAL_ABSOLUTE_CONFIG_PATHS_REQUIRED"));
     }
     let lane = ServiceConfig::load(service)?;
-    let client = ControlClientConfig::load(control)?;
     let control_doc = jsonutil::load(control)?;
+    let client = ControlClientConfig::from_document(&control_doc)?;
     let identity = identity(store, &lane, expected == "REVOKE")?;
+    if paper_review != (lane.mode == Mode::Paper) {
+        return Err(error("CAPITAL_REVIEW_LANE_BINDING_MISMATCH"));
+    }
+    if paper_review {
+        let principal = entry.str_field("principal")?;
+        if std::env::var_os("MYRMEON_AGENT_CONTROL").is_some()
+            || std::env::var_os("MYRMEON_MCP_CAPITAL_CAPABILITY_FILE").is_some()
+            || !matches!(expected, "AUTHORIZE" | "REVOKE")
+            || entry.str_field("paper_service_sha256")? != identity.binding.hex()
+            || control_doc.str_field("principal")? != principal
+            || lane.strategy_management.as_ref().is_none_or(|m| m.str_field("principal") != Ok(principal))
+        {
+            return Err(error("PAPER_CAPITAL_OPERATOR_REQUIRED"));
+        }
+    }
     if string(entry, "account_id")? != lane.account
-        || revision(entry, "credential_revision")? != identity.revision
+        || !paper_review && Some(revision(entry, "credential_revision")?) != identity.revision
         || string(entry, "venue")? != lane.venue_name
         || string(entry, "product")? != lane.product.as_str()
         || string(entry, "instrument")? != lane.instrument
@@ -259,16 +276,33 @@ fn member(store: &Store, entry: &Json, expected: &str) -> Result<Member> {
         }
     }
     let command = CapitalCommand::from_json(&request)?;
+    // Require the original private owner's evidence again under the review lock.
+    // It is a comparison only. The native catalogue supplies the actual binding.
+    let live_desk = lane.live_desk_owner();
+    if live_desk && (reviewed.and_then(Json::as_str) != Some(identity.binding.hex().as_str())
+        || principal != "private-operator" || control_doc.str_field("principal")? != principal
+        || std::env::var_os("MYRMEON_AGENT_CONTROL").is_some()
+        || std::env::var_os("MYRMEON_MCP_CAPITAL_CAPABILITY_FILE").is_some()
+        || std::env::var_os("MYRMEON_OPERATOR_ROOT").is_some())
+        || !live_desk && reviewed.is_some()
+    {
+        return Err(error("DESK_CAPITAL_OPERATOR_REVIEW_REQUIRED"));
+    }
     if matches!(command.action, CapitalAction::ExitPrincipal { .. })
         && (command.to_json() != request || principal != "private-operator"
-            || lane.mode != Mode::LiveControlled || !lane.personal_order_owner()
+            || !(lane.mode == Mode::LiveControlled || live_desk) || !lane.personal_order_owner()
             || lane.opening_book != Some(OpeningBook::DeskTickets) || lane.live_credential_ref().is_none())
     {
         return Err(error("DESK_CAPITAL_EXIT_REVIEW_REQUIRED"));
     }
     if let CapitalAction::Authorize(grant) = &command.action {
+        if paper_review && (grant.generation != 1 || grant.desk_source.is_some()
+            || grant.max_reinvest_bps != 0 || grant.task_limits.values().any(|task| task.allow_additional_principal))
+        {
+            return Err(error("PAPER_CAPITAL_INITIAL_GRANT_REQUIRED"));
+        }
         if grant.desk_source.is_some()
-            && (!lane.accepts_desk_grant(grant) || lane.live_credential_ref().is_none())
+            && (!lane.accepts_principal_grant(grant) || lane.live_credential_ref().is_none())
         {
             return Err(error("DESK_CAPITAL_NOT_ENABLED"));
         }
@@ -325,6 +359,14 @@ fn validate_batch(entries: &[Member], limits: &Json, batch_id: &str) -> Result<(
         .ok_or_else(|| error("CAPITAL_REVIEW_LANES_REQUIRED"))?;
     let generation = first.request.int_field("grant_generation")?;
     for entry in entries {
+        if entry.client.mode == Mode::Paper && entries.len() != 1 {
+            return Err(error("PAPER_CAPITAL_SINGLE_ACCOUNT_REQUIRED"));
+        }
+        if entry.client.mode == Mode::Live && entry.request.get("principal_source").is_some()
+            && entries.len() != 1
+        {
+            return Err(error("DESK_CAPITAL_SINGLE_ACCOUNT_REQUIRED"));
+        }
         if !accounts.insert(entry.identity.venue_account)
             || entry.request.str_field("grant_id")? != batch_id
         {
@@ -518,6 +560,18 @@ fn validate_renewal(entry: &Member, status: &Json) -> Result<()> {
         }
     }
     if next.desk_source.is_some() {
+        if entry.client.mode == Mode::Live {
+            // Live renewals may extend the original terms, never replace them.
+            let extended = current.clone()
+                .set("expires_at_ms", Json::int(next.expires_at_ms as i64))
+                .set("grant_generation", Json::int(next.generation as i64));
+            if status.str_field("desk_binding")? != entry.identity.binding.hex()
+                || next.expires_at_ms <= current.uint_field::<u64>("expires_at_ms")?
+                || extended != next.to_json()
+            {
+                return Err(denied());
+            }
+        }
         let prior = current.get("task_limits").and_then(Json::as_object).ok_or_else(denied)?;
         for (task, limit) in &next.task_limits {
             if limit.allow_additional_principal
@@ -567,6 +621,7 @@ fn inspect_exit(store: &Store, document: &Json) -> Result<Vec<Json>> {
     let current = capital.get("grant").ok_or_else(denied)?;
     let balance = capital.get("source_balance").ok_or_else(denied)?;
     if status.str_field("status")? != "OK" || capital.str_field("projection")? != "DURABLE"
+        || entry.client.mode == Mode::Live && status.str_field("desk_binding")? != entry.identity.binding.hex()
         || capital.get("pending") != Some(&Json::Null)
         || current.str_field("grant_id")? != grant.grant_id
         || current.uint_field::<u64>("grant_generation")? != grant.generation
@@ -597,6 +652,21 @@ fn inspect_exit(store: &Store, document: &Json) -> Result<Vec<Json>> {
     Ok(vec![proof(entry.identity.binding, request)])
 }
 
+fn validate_live_desk_opening(entry: &Member, status: &Json) -> Result<()> {
+    let denied = || error("DESK_CAPITAL_OPENING_REVIEW_REQUIRED");
+    let balance = status.get("source_balance").ok_or_else(denied)?;
+    if status.str_field("status")? != "UNBOUND"
+        || status.str_field("desk_binding")? != entry.identity.binding.hex()
+        || balance.str_field("book")? != "desk-tickets" || balance.str_field("asset")? != entry.asset
+        || !balance.bool_field("funding_evidence_ready")? || balance.bool_field("exit_evidence_ready")?
+        || balance.int_field("financial_revision")? < 0
+        || entry.request.int_field("expires_at_ms")? <= jsonutil::now_ns() / 1_000_000
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 // Return the exact requests checked outside the edit lock. A concurrent file
 // change cannot authorize a different command when members are loaded again.
 fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option<Replacement>)> {
@@ -611,7 +681,8 @@ fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option
     let mut replacement = None;
     for lane in lanes {
         let request = lane.get("request").ok_or_else(|| error("CAPITAL_REVIEW_COMMAND_REQUIRED"))?;
-        if request.int_field("grant_generation")? == 1 && expired.is_none() { continue; }
+        let initial = request.int_field("grant_generation")? == 1 && expired.is_none();
+        if initial && lane.get("reviewed_desk_binding").is_none() { continue; }
         let entry = member(store, lane, "AUTHORIZE")?;
         let reviewed = reviews(store)?;
         if exact_review(&reviewed, &entry.identity, entry.request.str_field("command_id")?, &entry.request) {
@@ -628,6 +699,15 @@ fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option
                     return Err(error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN"));
                 }
             }
+            continue;
+        }
+        if initial {
+            let boot = boot_namespace(&entry.client.boot_file)
+                .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
+            let query = Json::object().set("action", Json::str("STATUS"));
+            let status = control_client::capital(&entry.client, &boot, &entry.principal, &query)?;
+            validate_live_desk_opening(&entry, &status)?;
+            checked.push(proof(entry.identity.binding, &entry.request));
             continue;
         }
         let status = owner_status(&entry, entry.request.int_field("grant_generation")? - 1)?;
@@ -674,7 +754,8 @@ fn record_reviews(
 ) -> Result<()> {
     let mut reviewed = reviews(store)?;
     if batch.is_some_and(|(_, generation, _)| generation > 1)
-        || entries.iter().any(|entry| entry.request.str_field("action") == Ok("EXIT_PRINCIPAL"))
+        || entries.iter().any(|entry| entry.request.str_field("action") == Ok("EXIT_PRINCIPAL")
+            || entry.client.mode == Mode::Live && entry.request.get("principal_source").is_some())
     {
         for entry in entries {
             if !checked.contains(&proof(entry.identity.binding, &entry.request))
@@ -682,6 +763,8 @@ fn record_reviews(
             {
                 return Err(error(if entry.request.str_field("action") == Ok("EXIT_PRINCIPAL") {
                     "DESK_CAPITAL_EXIT_REVIEW_REQUIRED"
+                } else if entry.request.int_field("grant_generation") == Ok(1) {
+                    "DESK_CAPITAL_OPENING_REVIEW_REQUIRED"
                 } else { "CAPITAL_RENEWAL_REVIEW_REQUIRED" }));
             }
         }
@@ -825,6 +908,95 @@ pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_desk_requires_the_approved_opening_and_independent_private_binding() {
+        use crate::credentials::{authorize_live, tests::account_compatibility::{fixture, load, personal}};
+        // Same catalogue path as a real Live review, with synthetic material only.
+        // No native transport, service process, connection or account read.
+        let (store, request) = fixture();
+        let service = personal();
+        let lane = load(&store, &service).unwrap();
+        assert!(identity(&store, &lane, false).is_err());
+        authorize_live(&store, &request, &lane).unwrap();
+        let digest = Digest::of_json(&service);
+        let lease = lane.live_credential_ref().unwrap().load_in(
+            &store, "binance", Product::Spot, Reference::live_owner(&lane).hex(), Some(digest),
+        ).unwrap();
+        lease.confirm("44").unwrap();
+        assert!(identity(&store, &lane, false).is_err());
+        lease.bind_live_origin(true, lane.live_opening_digest.unwrap()).unwrap();
+        drop(lease);
+        let binding = identity(&store, &lane, false).unwrap().binding;
+        assert_ne!(binding, digest);
+        let control = store.path.join("control.json");
+        jsonutil::save(&control, &Json::parse(r#"{"control_addr":"127.0.0.1:1111","token":"fixture",
+            "control_token":"separate","boot_file":"boot","mode":"LIVE","scope":"binance-BTCUSDT",
+            "timeline":"timeline","principal":"private-operator"}"#).unwrap()).unwrap();
+        let grant = Json::parse(r#"{"action":"AUTHORIZE","command_id":"first","grant_id":"owner",
+            "grant_generation":1,"principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+            "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}},
+            "principal_source":{"schema":"myrmeon-desk-principal/1","book":"desk-tickets","venue":"binance",
+            "product":"SPOT","mode":"LIVE","account":"example","settlement_asset":"USDT","rule":"REVOLVING",
+            "rotation_tasks":[],"strategies_by_task":{"desktop":["A"]}}}"#).unwrap()
+            .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 60000));
+        let entry = Json::parse(r#"{"account_id":"example","credential_revision":1,"venue":"binance",
+            "product":"SPOT","instrument":"BTCUSDT","asset":"USDT","principal":"private-operator"}"#).unwrap()
+            .set("service_config", request.get("service_config").unwrap().clone())
+            .set("control_config", Json::str(control.to_str().unwrap()))
+            .set("request", grant.clone());
+        assert!(member(&store, &entry, "AUTHORIZE").is_err());
+        let entry = entry.set("reviewed_desk_binding", Json::str(binding.hex()));
+        for wrong in [
+            entry.clone().set("reviewed_desk_binding", Json::str(digest.hex())),
+            entry.clone().set("principal", Json::str("other")),
+            entry.clone().set("credential_revision", Json::int(2)),
+            entry.clone().set("request", grant.clone().set("max_reinvest_bps", Json::int(1))),
+            entry.clone().set("request", grant.clone().set("principal_source",
+                grant.get("principal_source").unwrap().clone().set("mode", Json::str("LIVE_CONTROLLED")))),
+            entry.clone().set("request", grant.clone().set("credential_binding", Json::str(binding.hex()))),
+        ] {
+            assert!(member(&store, &wrong, "AUTHORIZE").is_err());
+        }
+        let original = member(&store, &entry, "AUTHORIZE").unwrap();
+        assert_eq!(original.request.str_field("credential_binding").unwrap(), binding.hex());
+        let CapitalAction::Authorize(current) = CapitalCommand::from_json(&original.request).unwrap().action
+            else { panic!("expected initial grant") };
+        let status = Json::parse(r#"{"status":"OK"}"#).unwrap().set("desk_binding", Json::str(binding.hex()))
+            .set("capital", Json::parse(r#"{"projection":"DURABLE","pending":null,
+                "allocated_principal":"0","task_committed":{}}"#).unwrap().set("grant", current.to_json()));
+        let renewal = grant.set("command_id", Json::str("renew")).set("grant_generation", Json::int(2))
+            .set("expires_at_ms", Json::int(i64::MAX));
+        let renew = |request| member(&store, &entry.clone().set("request", request), "AUTHORIZE").unwrap();
+        validate_renewal(&renew(renewal.clone()), &status).unwrap();
+        assert!(validate_renewal(&renew(renewal.set("task_limits", Json::parse(
+            r#"{"desktop":{"max_principal":"40","allow_additional_principal":false}}"#).unwrap())), &status).is_err());
+        let revoke = Json::parse(r#"{"action":"REVOKE","command_id":"revoke","grant_id":"owner",
+            "grant_generation":1}"#).unwrap();
+        member(&store, &entry.clone().set("request", revoke), "REVOKE").unwrap();
+        let exit = Json::parse(r#"{"action":"EXIT_PRINCIPAL","command_id":"exit","grant_id":"owner",
+            "grant_generation":1,"allocation_id":"a","amount":"50","financial_revision":4}"#).unwrap()
+            .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000));
+        let exit = member(&store, &entry.clone().set("request", exit), "EXIT_PRINCIPAL").unwrap();
+        // A valid member alone never authorizes exit. Require the owner's inactive-grant evidence.
+        assert!(record_reviews(&store, &[exit], None, &[], None).is_err());
+        assert!(!store.path.join("capital-reviews.sec").exists());
+        let entries = [original];
+        let limits = Json::object().set("USDT", Json::str("50"));
+        let (generation, envelope) = validate_batch(&entries, &limits, "owner").unwrap();
+        assert!(record_reviews(&store, &entries, Some(("owner", generation, envelope)), &[], None).is_err());
+        let opening = Json::parse(r#"{"status":"UNBOUND","source_balance":{"financial_revision":1,
+            "book":"desk-tickets","asset":"USDT","funding_evidence_ready":true,"exit_evidence_ready":false}}"#)
+            .unwrap().set("desk_binding", Json::str(binding.hex()));
+        validate_live_desk_opening(&entries[0], &opening).unwrap();
+        assert!(validate_live_desk_opening(&entries[0], &opening.clone().set("source_balance",
+            opening.get("source_balance").unwrap().clone().set("funding_evidence_ready", Json::Bool(false)))).is_err());
+        let checked = [proof(binding, &entries[0].request)];
+        record_reviews(&store, &entries, Some(("owner", generation, envelope)), &checked, None).unwrap();
+        assert!(exact_review(&reviews(&store).unwrap(), &entries[0].identity, "first", &entries[0].request));
+        load(&store, &service.set("order_deadline_ns", Json::int(500001))).unwrap();
+        assert!(member(&store, &entry, "AUTHORIZE").is_err());
+    }
+
     fn sample_member(account: &str, asset: &str, share: &str) -> Member {
         let account_key = Digest::of(account.as_bytes());
         Member {
@@ -840,7 +1012,7 @@ mod tests {
                 owner: account_key,
                 binding: account_key,
                 venue_account: account_key,
-                revision: 1,
+                revision: Some(1),
             },
             account: account.into(),
             asset: asset.into(),
@@ -1135,7 +1307,7 @@ mod controlled_reviews {
     #[test]
     fn controlled_desk_uses_the_declared_account_and_revision() {
         let (store, lane, entry) = fixture("revision");
-        assert_eq!(member(&store, &entry, "AUTHORIZE").unwrap().identity.revision, 2);
+        assert_eq!(member(&store, &entry, "AUTHORIZE").unwrap().identity.revision, Some(2));
         let stale = entry.clone().set("credential_revision", Json::int(1));
         assert!(member(&store, &stale, "AUTHORIZE").is_err());
         let path = store.path.join("lane.json");
@@ -1147,7 +1319,7 @@ mod controlled_reviews {
         let fixture = venue.set("fixture_credentials", Json::str("not-opened"));
         jsonutil::save(&path, &lane.set("venue", fixture)).unwrap();
         let legacy = ServiceConfig::load(&path).unwrap();
-        assert_eq!(identity(&store, &legacy, false).unwrap().revision, 1);
+        assert_eq!(identity(&store, &legacy, false).unwrap().revision, Some(1));
         assert!(member(&store, &stale, "AUTHORIZE").is_err());
     }
 }

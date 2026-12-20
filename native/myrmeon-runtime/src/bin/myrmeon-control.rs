@@ -104,6 +104,10 @@ fn run() -> Result<Json> {
             if matches!(request.str_field("action")?, "AUTHORIZE" | "REVOKE" | "EXIT_PRINCIPAL") {
                 return Err(EconError::Unsupported("use the matching local capital operator command"));
             }
+            if agent && config.mode == myrmeon_core::ids::Mode::Paper
+                && matches!(request.str_field("action")?, "ALLOCATE" | "PREFLIGHT" | "ACTIVATE_CONTRACT") {
+                return Err(EconError::Unsupported("Paper capital requires local operator review"));
+            }
             return control_client::capital(&config, &boot, principal, &request);
         }
         "recover" => {

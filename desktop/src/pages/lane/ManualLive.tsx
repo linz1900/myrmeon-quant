@@ -1,4 +1,6 @@
-import { AccountActivity } from "./OrderActivity";
+import { useEconomicRefresh } from "../../refresh";
+import { AccountActivity, activityOptions } from "./OrderActivity";
+import { FundingPage } from "./FundingPage";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ticketMarket, listProposals, readProposal, archiveProposal } from "../../api";
@@ -189,7 +191,7 @@ function ProposalInbox({zh,load}:{zh:boolean;load:(text:string,source:string)=>v
   }
   return <section className="panel proposal-inbox">
     <div><h2>{t("待确认提案","Pending proposals")}</h2><button disabled={busy} onClick={refresh}>{t("刷新","Refresh")}</button></div>
-    <p>{t("打开只会将提案复制到导入页。确认后归你个人管理。归档仅移出列表，不影响已提交的合同。","Opening copies a draft to Import. Confirmed contracts belong to you. Archiving only removes the draft from this list.")}</p>
+    <p>{t("打开提案后，你可以先核对草稿，确认后才会提交。已提交的合同可在“我的合同”中管理。归档只会从列表中移除草稿，不影响已提交的合同。","Open a proposal to review the draft. Nothing is submitted until you confirm. You can manage submitted contracts under My contracts. Archiving a draft removes it from this list without affecting any submitted contracts.")}</p>
     {error?<p role="alert">{error}</p>:busy?<p role="status">{t("读取中…","Loading…")}</p>:!rows.length&&<p>{t("暂无提案","No pending proposals")}</p>}
     {rows.map(row=><div key={row.id}>
       <code title={row.id}>{row.id.slice(0,12)}</code><time>{new Date(row.received*1000).toLocaleString()}</time>
@@ -209,7 +211,7 @@ function useTicketSelection(){
   return {accountsQuery,accountRows,accountId,chooseAccount,selectedAccount,activeAccount,ticketDefaults};
 }
 
-export function ManualLive({ language, initialPage }: { language: Language; initialPage?: ManualLivePage }) {
+export function ManualLive({ language, initialPage, fundingTarget }: { language: Language; initialPage?: ManualLivePage; fundingTarget?: string }) {
   const [page,setPage]=useState<string>(initialPage??"order");
   const selection=useTicketSelection();
   const {activeAccount:a,ticketDefaults:d}=selection;
@@ -230,11 +232,11 @@ export function ManualLive({ language, initialPage }: { language: Language; init
   const revision=previous.revision+Number(replaced);
   if(account!==previous.account || market!==previous.market)setPrevious({account,market,revision});
   const receipts=useRef(new Map<string,string>());
-  return <ScopedManualLive key={revision} {...{language,page,setPage,selection,account,market,activation,receipts:receipts.current}}/>;
+  return <ScopedManualLive key={revision} {...{language,page,setPage,fundingTarget,selection,account,market,activation,receipts:receipts.current}}/>;
 }
 
-function ScopedManualLive({language,page,setPage,selection,account,market,activation,receipts}:{
-  language:Language;page:string;setPage:(page:string)=>void;selection:ReturnType<typeof useTicketSelection>;
+function ScopedManualLive({language,page,setPage,fundingTarget,selection,account,market,activation,receipts}:{
+  language:Language;fundingTarget?:string;page:string;setPage:(page:string)=>void;selection:ReturnType<typeof useTicketSelection>;
   account:string;market:string|null;activation:{current:string|null};receipts:Map<string,string>;
 }){
   const zh=language==="zh";
@@ -253,6 +255,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
   const [staged,setStaged]=useState("");
   const [orderId,setOrderId]=useState(()=>crypto.randomUUID());
   const queryClient=useQueryClient();
+  const refreshEconomic=useEconomicRefresh();
   const {accountsQuery,accountRows,accountId,chooseAccount,selectedAccount,activeAccount,ticketDefaults}=selection;
   const mounted=useRef(true);
   useLayoutEffect(()=>{
@@ -337,12 +340,8 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     try{
       await operatorContract({id:account,operation:"RESUME_OWNER"});
       setRecoveryNotice(t("已核对原账户状态。","Original account state checked."));
-      await Promise.all([
-        queryClient.invalidateQueries({queryKey:["personal-accounts"]}),
-        queryClient.invalidateQueries({queryKey:["accounts"]}),
-      ]);
     }catch(e){setRecoveryNotice(faultMessage(e));}
-    finally{setRecovering(false);}
+    finally{void refreshEconomic();setRecovering(false);}
   }
   function update(key:string,value:string){
     clear();
@@ -396,6 +395,8 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       if(!chosen)throw Error(accountRows.length
         ?t("请先在页面上方的「交易账户」中按别名选择账户。","Choose an account by alias in Trading account at the top of this page.")
         :t("尚未找到可选账户，请先核对账户列表。","No account available. Check the account list first."));
+      if(activeAccount.environment!=="LIVE" && activeAccount.environment!=="LIVE_CONTROLLED")
+        throw Error(t("此账户不属于实盘环境，请切换账户。","Choose a live account to review this order."));
       if(activeAccount?.service_status==="control_unavailable")throw Error(
         t("账户状态未确认，请先在上方点击「重试查询」。","Account status unconfirmed. Select Retry query above."));
       if (!ticket&&!parsed) throw Error(parseError||t("请先选择或粘贴合同","Select or paste a contract first"));
@@ -445,6 +446,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     receipts.set(account,review.id);
     setConfirmedTicket(false);
     setBusy(true);setAttempted(true);
+    let economic=true;
     try {
       const reply=await manualLiveConfirm(review.id,review.review_sha256);
       if (reply.status==="PERSONAL_ACCOUNT_ENABLED") {
@@ -455,6 +457,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
         // against the now-enabled owner, so the user confirms one economic order
         // without re-entering or manually asking for another preview.
         setAttempted(false);setReview(undefined);submitting.current="";
+        economic=false;
         await Promise.all([
           queryClient.invalidateQueries({queryKey:["personal-accounts"]}),
           queryClient.invalidateQueries({queryKey:["accounts"]}),
@@ -488,11 +491,23 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       setMessage([label,reply.execution_id].filter(Boolean).join(" · "));
     } catch(e){
       if (String(e).includes("PREFLIGHT_NOT_SUBMITTED")) {
+        economic=false;
         if(receipts.get(account)===review.id)receipts.delete(account);
         setAttempted(false);setReview(undefined);setMessage(t("未提交，可直接修改草稿。","Not submitted. Edit this draft. ")+String(e).split("PREFLIGHT_NOT_SUBMITTED").pop());
       } else setMessage(String(e)+" · "+t("请核查原回执，勿重复提交","Check the original receipt. Do not resubmit."));
     }
-    finally{setBusy(false);}
+    finally{
+      if(economic){
+        void refreshEconomic();
+        if(ticket && !review.account_only && activeAccount){
+          const options=activityOptions(activeAccount.account_id,[account,market]);
+          // Read only page one. Activity reuses this request and its normal freshness window.
+          if(mounted.current)void queryClient.prefetchInfiniteQuery({...options,staleTime:0,pages:1});
+          else void queryClient.invalidateQueries({queryKey:options.queryKey,exact:true});
+        }
+      }
+      setBusy(false);
+    }
   }
   async function stage(){
     setBusy(true);clear();
@@ -553,12 +568,12 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
         <p className="muted small">{t("尚未添加交易账户。请到“设置 → 交易账户”添加。","No trading account yet. Add one in Settings → Accounts.")}</p>:<>
         {accountRows.length>0?<label>{t("交易账户","Trading account")}<select value={accountId??""} disabled={busy||recovering||(attempted&&!confirmedTicket)} onChange={e=>chooseAccount(e.target.value||null)}>
           <option value="">{t("按别名选择账户","Choose an account by alias")}</option>
-          {accountRows.map(row=><option key={row.account_id} value={row.account_id}>{row.alias} · {row.venue==="binance"?"Binance":"Polymarket"} · {row.product}</option>)}
+          {accountRows.map(row=><option key={row.account_id} value={row.account_id}>{row.environment==="LIVE_CONTROLLED"?t("受控实盘 · ","Controlled live · "):""}{row.alias} · {row.venue==="binance"?"Binance":"Polymarket"} · {row.product}</option>)}
         </select></label>:null}
         {activeAccount?<div className="toolbar">
           <span className="muted small">{activeAccount.venue==="binance"?"Binance":"Polymarket"} · {activeAccount.product==="PREDICTION_CLAIM"?"Prediction":activeAccount.product} · <strong>{activeAccount.alias}</strong></span>
           <span className={`dot ${accountStatusTone(activeAccount)}`} aria-hidden/>
-          <strong>{accountStatusLabel(activeAccount,language)}</strong>
+          <strong>{page==="funding" && t("下单状态 · ","Order status · ")}{accountStatusLabel(activeAccount,language)}</strong>
           {activeAccount.allowed_actions.includes("resume")?<button disabled={recovering||busy} onClick={()=>void recoverAccount()}>{recovering?t("正在恢复…","Connecting…"):t("连接 / 恢复账户","Connect / restore account")}</button>:null}
           {activeAccount.service_status==="control_unavailable"?<button className="ghost" disabled={accountsQuery.isFetching||busy} onClick={()=>void accountsQuery.refetch()}>{t("重试查询","Retry query")}</button>:null}
         </div>:accountRows.length>0?<p className="muted small">{t("请在上方「交易账户」中按别名选择本次交易账户。","Choose an account by alias in Trading account above.")}</p>:null}
@@ -571,10 +586,12 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       </>}
     </section>
     <nav aria-label={t("交易操作","Trading actions")}>
-    {Object.entries({order:t("普通下单","Order"),import:t("导入合同","Import contract"),inbox:t("Agent 提案","Agent proposals"),manage:t("我的合同","My contracts"),history:t("交易记录","Activity")}).map(([key,name])=>
+    {Object.entries({order:t("普通下单","Order"),funding:t("资金与风控","Funds & risk"),import:t("导入合同","Import contract"),inbox:t("Agent 提案","Agent proposals"),manage:t("我的合同","My contracts"),history:t("交易记录","Activity")}).map(([key,name])=>
       <button key={key} disabled={busy} aria-pressed={page===key} onClick={()=>{if(page!==key){setChange(undefined);setPage(key);if(!attempted)clear();}}}>{name}</button>)}
     </nav>
-    {page==="inbox"&&!attempted?<ProposalInbox zh={zh} load={(data,origin)=>{
+    {page==="funding" ? activeAccount && <FundingPage language={language} strategyId={fundingTarget}
+      controlled={activeAccount.environment==="LIVE_CONTROLLED"} scope={{environment:"live",account_id:activeAccount.account_id}}
+      onActivity={()=>setPage("history")} onManage={()=>{setChange(undefined);setPage("manage");}}/> : page==="inbox"&&!attempted?<ProposalInbox zh={zh} load={(data,origin)=>{
       const proposal=JSON.parse(data);
       if(proposal.schema==="myrmeon-operation-proposal/1"){
         setChange({...proposal,origin});setPage("manage");return;

@@ -489,8 +489,8 @@ def prepare(args):
         raise ValueError(RETIRED_OPTION)
     grant = spec.get("live_grant", {})
     single_id = getattr(args, "single_execution_id", None)
-    if single_id is not None and (mode not in NATIVE_MODE or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", single_id)):
-        raise ValueError("--single-execution-id requires a native lane and a stable ID of 1–96 letters, digits, dots, underscores or hyphens")
+    if single_id is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", single_id):
+        raise ValueError("--single-execution-id requires a stable ID of 1–96 letters, digits, dots, underscores or hyphens")
     expiry_override = getattr(args, "strategy_authorization_expires_at_ns", None)
     if expiry_override is not None:
         grant = {**grant, "expires_at_ns": expiry_override}
@@ -539,8 +539,9 @@ def prepare(args):
     principal = spec["principal"]
     worker_request = args.strategy_request or spec.get("worker_request")
     if single_id is not None and not worker_request:
-        raise ValueError("Single execution requires a composed native contract")
-    if mode == "PAPER" and worker_request:
+        raise ValueError("Single execution requires a composed contract")
+    if mode == "PAPER" and (any("single_execution" in g for g in service.get("execution_authorizations", []))
+                            or worker_request and (single_id is None or service.get("execution_authorizations"))):
         raise ValueError("Paper workers require a scoped installation through submit_strategy_plan")
     personal = getattr(args,"personal_account",False)
     if personal and (not getattr(args,"manual_operator",False) or worker_request or grant
@@ -623,7 +624,27 @@ def prepare(args):
             data = "fixture-depth.jsonl"
             fixture_book(stage / data, reader["instrument"])
             reader["dataset"] = str(lane / data)
-        if worker_request:
+        if mode == "PAPER" and single_id is not None:
+            # Pin only. The ordinary scoped install and activation must still
+            # create the managed Worker and supply its independent approval.
+            request = (json.load(sys.stdin) if worker_request == "-" else
+                       document((source_dir / worker_request).resolve(strict=True)))
+            request = request.get("request", request)
+            validation = native("examples/validate_strategy_manifest", request=request)
+            manifest = request["manifest"]
+            if (grant or not validation.get("ok") or "PAPER" not in manifest["mode_compat"]
+                    or not manifest.get("order_deadline_ns") or request["execution_scope"] != market
+                    or spec["managed_strategies"] != [manifest["strategy_id"]]):
+                raise ValueError("Paper single execution requires one validated scoped Paper strategy with a deadline")
+            scope_difference(manifest["source_bindings"], allowed_sources)
+            digests = {row["name"]: row["sha256"] for row in validation["digests"]["values"]}
+            result = dict(manifest_digest=digests["manifest"], program_digest=digests["program"])
+            service["execution_authorizations"] = [dict(result,
+                schema="myrmeon-strategy-execution-authorization/1", authorization_ref="paper-pin-" + uid,
+                strategy_id=manifest["strategy_id"], strategy_version=manifest["strategy_version"],
+                auth_generation=1, max_order_deadline_ns=manifest["order_deadline_ns"],
+                single_execution=dict(id=single_id, principal=principal, paper_program=request["program"]))]
+        elif worker_request:
             request = (json.load(sys.stdin) if worker_request == "-" else
                        document((source_dir / worker_request).resolve(strict=True)))
             if mode == "LIVE":
@@ -742,7 +763,7 @@ def prepare(args):
         output["single_contract"] = {"execution_id": single_id, "manifest_digest": result["manifest_digest"],
                                      "program_digest": result["program_digest"]}
         output["single_contract_grant"] = {**output["single_contract"], "lane": control["timeline"]}
-    if mode == "PAPER" and "spot-depth" == spec["reader"].get("fixture"):
+    if mode == "PAPER" and single_id is None and spec["managed_strategies"] and "spot-depth" == spec["reader"].get("fixture"):
         source = next(binding for binding in parsed["reader_bindings"] if binding["channel"] == "BOOK_DELTA")
         output["paper_compose"] = compose(spec["managed_strategies"][0], market, source,
                 [rule("target-one", compare({"kind": "BASE_FREE"}, "EQ", "0"), "1")])
@@ -800,6 +821,10 @@ def approve_paper(args):
         raise ValueError("Strategy outside the configured Paper scope")
     digest = result["validation_digest"]
     manifest_sha = next(row["sha256"] for row in result["digests"]["values"] if row["name"] == "manifest")
+    for pin in service.get("execution_authorizations", []):
+        if pin.get("single_execution") and (pin["manifest_digest"] != manifest_sha
+                or pin["program_digest"] != next(r["sha256"] for r in result["digests"]["values"] if r["name"] == "program")):
+            raise ValueError("Paper strategy differs from the prepared single execution")
     status_args = ("myrmeon-control", "--config", str(lane / "control.json"), "--action", "status")
     if args.delegated_only and (args.principal != management["principal"] or not (lane / "paper-delegation.json").is_file()):
         raise ValueError("No Paper delegation for the connected principal")
@@ -2014,20 +2039,38 @@ def _desk_set(rows):
 def _desk_source(svc):
     domain, venue, risk = svc["domain"], svc["venue"], svc["execution_risk"]
     account, quote = _desk_id(domain["account"]), _desk_id(svc["quote"])
-    if (svc["mode"] != "LIVE_CONTROLLED" or domain["venue"] != "binance" or domain["product"] != "SPOT"
-            or venue["adapter"] != "BINANCE_NATIVE_LOOPBACK" or not svc.get("capital_fixture_authority_dir")
+    if svc["mode"] == "LIVE_CONTROLLED":
+        if venue["adapter"] != "BINANCE_NATIVE_LOOPBACK" or not svc.get("capital_fixture_authority_dir"):
+            raise ValueError("Expected a controlled desk fixture")
+        local_addr(venue["addr"])
+    elif (svc["mode"] != "LIVE" or venue["adapter"] != "BINANCE_NATIVE_LIVE"
+          or "capital_fixture_authority_dir" in svc
+          or venue.keys() - {"adapter", "credential_ref", "credential_revision", "timeout_ms", "recv_window_ms"}):
+        raise ValueError("Expected the original native Binance spot desk")
+    if (domain["venue"] != "binance" or domain["product"] != "SPOT"
             or venue["credential_ref"] != account or type(venue["credential_revision"]) is not int
             or not 0 < venue["credential_revision"] < 2**63 or svc["execution_authorizations"] != []
             or risk["manual_operator"] != "personal-order-v1" or risk["account_watch"] is not True
             or "manual_exit" in risk or not svc.get("recovery")
             or any(row.get("spot_fees", {"basis":"QUOTE"})["basis"] != "QUOTE" for row in (domain, svc))):
-        raise ValueError("Expected a controlled Binance spot personal account with quote fees")
-    local_addr(venue["addr"])
+        raise ValueError("Expected a Binance spot personal account with quote fees")
     book, = svc["allocations"]
     if book["strategy"] != "desk-tickets" or book["asset"] != quote:
         raise ValueError("Expected the original personal settlement book")
     return dict(schema="myrmeon-desk-principal/1", book="desk-tickets", rule="REVOLVING",
                 venue="binance", product="SPOT", mode=svc["mode"], account=account, settlement_asset=quote)
+
+
+def _desk_binding(svc, status):
+    """Only the private native owner can attest the approved Live credential and opening."""
+    if svc["mode"] == "LIVE_CONTROLLED" and "desk_binding" not in status:
+        return _desk_digest(svc)
+    binding = status.get("desk_binding")
+    if (svc["mode"] != "LIVE" or status.get("type") != "CAPITAL_RESULT"
+            or not isinstance(binding, str) or not re.fullmatch(r"[0-9a-f]{64}", binding)
+            or binding in ("0" * 64, _desk_digest(svc))):
+        raise ValueError("Missing independent native desk binding")
+    return binding
 
 
 def _desk_first_terms(terms, source):
@@ -2050,7 +2093,8 @@ def _desk_check_terms(svc, source, request):
     _desk_label(request["grant_id"])
     limit = decimal_cash(request["principal_limit"])
     if (not 0 < limit <= decimal_cash(svc["capital"]["cap"]) or limit >= decimal_cash(PERSONAL_UNBOUNDED)
-            or type(request["max_reinvest_bps"]) is not int or not 0 <= request["max_reinvest_bps"] <= 10000):
+            or type(request["max_reinvest_bps"]) is not int or not 0 <= request["max_reinvest_bps"] <= 10000
+            or svc["mode"] == "LIVE" and request["max_reinvest_bps"] != 0):
         raise ValueError("Invalid grant ceiling or reinvestment percentage")
     routes = _desk_set(request["instruments"])
     if routes != request["instruments"] or not set(routes).issubset(desk_routes(svc)):
@@ -2107,9 +2151,18 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
         if status.get("type", "CAPITAL_RESULT") != "CAPITAL_RESULT":
             raise ValueError("Expected native capital status")
         source = _desk_source(svc)
-        binding = _desk_digest(svc)
+        binding = _desk_binding(svc, status)
         if terms is not None:
-            if status.get("status") != "UNBOUND" or set(status) - {"type","status"}:
+            fields = {"type", "status"}
+            if svc["mode"] == "LIVE":
+                fields.update(("desk_binding", "source_balance"))
+                balance = status["source_balance"]
+                if (balance["funding_evidence_ready"] is not True or balance["exit_evidence_ready"] is not False
+                        or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
+                        or type(balance["financial_revision"]) is not int
+                        or not 0 <= balance["financial_revision"] < 2**63):
+                    raise ValueError("Unverified native Live desk opening")
+            if status.get("status") != "UNBOUND" or set(status) - fields:
                 raise ValueError("An initial authorization requires an unbound account")
             operation = "AUTHORIZE"
             request = _desk_first_terms(terms, source)
@@ -2123,8 +2176,10 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
             request["grant_generation"] += 1
         _desk_check_terms(svc, source, request)
         request.update(action="AUTHORIZE", command_id=_desk_label(command_id), expires_at_ms=expires_at_ms)
-        plan = dict(operation=operation, principal="private-operator", service_sha256=binding,
+        plan = dict(operation=operation, principal="private-operator", service_sha256=_desk_digest(svc),
                     credential_revision=svc["venue"]["credential_revision"], request=request)
+        if svc["mode"] == "LIVE":
+            plan["desk_binding"] = binding
         return dict(plan, review_sha256=_desk_digest(plan))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("Incomplete desk authorization or native status") from error
@@ -2220,7 +2275,7 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount=No
             raise ValueError("Expected a finite positive principal amount")
     try:
         source = _desk_source(svc)
-        binding = _desk_digest(svc)
+        binding = _desk_binding(svc, status)
         grant = _confirmed_desk_grant(status, binding, exit_at_ms=now_ms if action == "EXIT_PRINCIPAL" else None)
         _desk_check_terms(svc, source, grant)
         capital = status["capital"]
@@ -2296,7 +2351,7 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount=No
                 raise ValueError("Existing allocation disallows additional principal")
             if value > min(free, remaining, task_remaining, decimal_cash(task["max_principal"])):
                 raise ValueError("Insufficient source cash or approved principal")
-        plan = dict(operation=action, principal=grant["principal"], service_sha256=binding,
+        plan = dict(operation=action, principal=grant["principal"], service_sha256=_desk_digest(svc),
                     credential_revision=svc["venue"]["credential_revision"], task_id=task_id, strategy_id=strategy_id,
                     grant=deepcopy(grant), source_balance=deepcopy(balance), allocation=deepcopy(book),
                     remaining_principal=capital["remaining_principal"], task_remaining=capital["task_remaining"][task_id],
@@ -2318,6 +2373,8 @@ def desk_principal_confirmation(plan, review_sha256):
 
 def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
     """Bind a legacy unallocated-cash request to the exact scope shown for review."""
+    if "principal_source" in (state.get("grant") or {}):
+        raise ValueError("A desk grant cannot authorize a legacy funding or activation request")
     amount = intent["capital"]
     value = decimal_cash(amount)
     ceiling = decimal_cash(svc["capital"]["cap"])
@@ -2515,6 +2572,8 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
     except (ValueError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"Check My contracts → original service / recovery. No new service created. {exc}") from exc
     grant = state.get('grant')
+    if grant and "principal_source" in grant:
+        raise ValueError("A desk grant cannot authorize a legacy funding or activation request")
     if grant and (grant['grant_id']!=pool or grant['revoked']):
         raise ValueError('Original account grant is revoked or belongs to another owner')
     previous = next((c for c in state.get('contracts',[]) if c['strategy_id']==strategy),None)
@@ -2678,8 +2737,8 @@ def additional_contract(args, lane, intent, account, expires):
     svc = document(lane/"service.json")
     risk = svc.get("execution_risk")
     if isinstance(risk, dict) and risk.get("manual_operator") == "personal-order-v1":
-        raise ValueError("个人账策略拨款和激活尚未开放，仍可按原单核账。 / "
-                         "Strategy funding and activation are unavailable for personal accounts. "
+        raise ValueError("在此合同入口，个人账策略拨款和激活尚未开放，仍可按原单核账。 / "
+                         "This contract workflow cannot fund or activate strategies on a personal account. "
                          "You can still reconcile existing orders.")
     try:
         original_grant = static_operator_grant(svc)
@@ -4132,7 +4191,7 @@ def main():
         lane.add_argument("--" + key, required=True, type=Path)
     lane.add_argument("--account", help="Select the configured account if multiple Live accounts match")
     lane.add_argument("--strategy-request", help="Composed strategy file, or - to read JSON on stdin")
-    lane.add_argument("--single-execution-id", help="Bind the prepared native strategy to one explicitly submitted execution")
+    lane.add_argument("--single-execution-id", help="Pin one explicitly submitted execution. Paper requires a fixed Spot target and separate scoped installation")
     lane.add_argument("--price-band-bps", type=int, help="Price-band width in basis points (0–10000)")
     lane.add_argument("--rate-capacity", type=int, help="Maximum burst tokens for this Gateway writer")
     lane.add_argument("--rate-refill-per-second", type=int, help="Token refill per second for this Gateway writer")

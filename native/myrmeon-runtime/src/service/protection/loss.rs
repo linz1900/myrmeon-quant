@@ -1261,6 +1261,43 @@ use crate::credentials::capital_access::Capability;
 fn response(status: &str) -> Json {
     protocol::message("CAPITAL_RESULT").set("status", Json::str(status))
 }
+fn command_digest(principal: &str, operator: bool, req: &Json) -> Digest {
+    Digest::of_json(
+        &Json::object()
+            .set("actor", Json::str(principal))
+            .set("operator", Json::Bool(operator))
+            .set("request", req.clone()),
+    )
+}
+
+// A policy revision alone cannot attribute a lost acknowledgment. Only match
+// the original private command and expose its durability, never the policy.
+fn reviewed_status(
+    scope: &str,
+    original: &Json,
+    stored: Option<&Json>,
+    durable: u64,
+) -> Result<Json> {
+    if original.str_field("action")? != "RISK_SET"
+        || original.str_field("scope")? != scope
+        || owner(scope)?.is_none()
+        || original.canonical_bytes().len() > 8192
+    {
+        return Err(invalid());
+    }
+    let id = original.str_field("command_id")?;
+    let digest = command_digest("private-operator", true, original);
+    let Some(row) = stored.filter(|row| {
+        row.str_field("request") == Ok(digest.hex().as_str())
+            && row.str_field("scope") == Ok(format!("{PREFIX}{scope}").as_str())
+    }) else {
+        return Ok(response("UNKNOWN").set("command_id", Json::str(id)));
+    };
+    let sequence = row.uint_field::<u64>("sequence")?;
+    Ok(response(if sequence <= durable { "DURABLE" } else { "AWAITING_JOURNAL" })
+        .set("command_id", Json::str(id))
+        .set("receipt", Json::object().set("sequence", Json::int(sequence as i64))))
+}
 fn receipt(rt: &Runtime, id: &str, digest: Digest) -> Result<Option<Json>> {
     let Some(row) = rt.core().risk_receipt(id) else {
         return Ok(None);
@@ -1294,6 +1331,70 @@ fn check_bounds(grant: &Json, metric: &str, value: &str) -> Result<()> {
     }
     Ok(())
 }
+// Build the same disposable valuation for a private preview and a policy change.
+// Only control() can journal it or install it in the live limits.
+fn evaluated_book(
+    rt: &Runtime,
+    p: &Protection,
+    scope: &str,
+    target: Option<StrategyId>,
+    mut state: State,
+    now: Cut,
+    req: &Json,
+) -> Result<Book> {
+    let action = req.str_field("action")?;
+    state.explicitly_set = true;
+    if state.policy.enabled()
+        && rt.config.product == Product::Perpetual
+        && p.watch.as_ref().is_none_or(|w| w.interval >= p.limits.ttl)
+    {
+        return Err(invalid());
+    }
+    let mut b = Book {
+        state,
+        owner: target,
+        ..Default::default()
+    };
+    let mut cache = Inventory::default();
+    cache.reset(rt)?;
+    b.exposure.book(
+        rt,
+        &cache,
+        b.owner.as_ref(),
+        b.state.closed_flow.is_some(),
+        p.watch.as_ref(),
+        now,
+        p.limits.ttl,
+    )?;
+    for id in b.exposure.amounts.keys().cloned().collect::<Vec<_>>() {
+        b.exposure.reprice(&id, now, p.limits.ttl, rt)?;
+    }
+    if b.owner.is_none() {
+        b.exposure.flow = b.exposure.flow.checked_add(b.state.movements(rt)?)?;
+    }
+    if let Some(prior) = p.limits.books.get(scope) {
+        b.latest = prior.latest;
+        b.last_seen = prior.last_seen;
+    }
+    if action == "RISK_VERIFY_BASIS"
+        && req
+            .config_array("transfers")?
+            .is_some_and(|v| !v.is_empty())
+    {
+        b.state.attest_units(req, b.exposure.flow)?;
+    } else if action == "RISK_VERIFY_BASIS" && req.get("day_open").is_some() {
+        let base = b.state.basis.as_mut().ok_or_else(invalid)?;
+        // day_open is today's flow-adjusted opening value. observe()
+        // will still adjust total units for all intervening flows.
+        base.day_open = base
+            .day_open
+            .checked_sub(b.exposure.flow.checked_sub(base.flow)?)?;
+    }
+    b.valid = true;
+    b.observe(now)?;
+    Ok(b)
+}
+
 fn control(
     rt: &mut Runtime,
     p: &mut Protection,
@@ -1309,6 +1410,14 @@ fn control(
     let grant_key = format!("risk-select/{scope}");
     let at_ms = u64::try_from(now.wall / 1_000_000).map_err(|_| invalid())?;
     let denied = || EconError::Unsupported("RISK_AUTHORITY_OR_SCOPE");
+    // A Live desk draw creates a cash ledger only. It must not introduce a
+    // strategy policy target. Existing personal and account controls continue.
+    if action != "RISK_STATUS" && rt.config.mode == Mode::Live
+        && rt.core().capital().grant().is_some_and(|g| g.desk_source.is_some())
+        && target.as_ref().is_some_and(|id| id.as_str() != "desk-tickets")
+    {
+        return Err(denied());
+    }
     if let Some(cap) = cap {
         let strategy = target.as_ref().ok_or_else(denied)?;
         let book = rt
@@ -1331,6 +1440,13 @@ fn control(
     }
     let durable = rt.journal.durable_prefix();
     if action == "RISK_STATUS" {
+        if let Some(original) = req.get("reviewed_command") {
+            if cap.is_some() || principal != "private-operator" {
+                return Err(denied());
+            }
+            let stored = rt.core().risk_receipt(original.str_field("command_id")?);
+            return reviewed_status(scope, original, stored, durable);
+        }
         let sync = if p.watch.is_some() || p.blocked || rt.config.personal_order_owner() {
             p.account_sync_reason(rt)
         } else { None };
@@ -1354,6 +1470,24 @@ fn control(
                 Json::int(revision(rt, &grant_key) as i64),
             );
         if cap.is_none() {
+            if principal == "private-operator"
+                && target.is_some()
+                && !p.limits.books.contains_key(scope)
+                && revision(rt, &key) == 0
+                && out.str_field("risk_increase") == Ok("REQUIRES_ORDER_CHECKS")
+                && !p.blocked
+                && now.sequence <= durable
+            {
+                if let Some(candidate) = req.get("initial_limit") {
+                    let preview = (|| -> Result<Json> {
+                        let mut state = State::default();
+                        state.policy.set(candidate.str_field("metric")?, candidate.str_field("value")?, false)?;
+                        let b = evaluated_book(rt, p, scope, target, state, now, req)?;
+                        Ok(Json::Bool(b.latest.ok_or_else(invalid)?.breach.is_some()))
+                    })();
+                    out = out.set("initial_trigger", preview.unwrap_or(Json::Null));
+                }
+            }
             out = out
                 .set("observer", p.status(rt))
                 .set("evidence_sequence", Json::int(now.sequence as i64))
@@ -1386,12 +1520,7 @@ fn control(
     {
         return Err(invalid());
     }
-    let digest = Digest::of_json(
-        &Json::object()
-            .set("actor", Json::str(principal))
-            .set("operator", Json::Bool(cap.is_none()))
-            .set("request", req.clone()),
-    );
+    let digest = command_digest(principal, cap.is_none(), req);
     if let Some(existing) = receipt(rt, id, digest)? {
         return Ok(existing);
     }
@@ -1575,55 +1704,7 @@ fn control(
                     cap.is_some(),
                 )?,
             }
-            state.explicitly_set = true;
-            if state.policy.enabled()
-                && rt.config.product == Product::Perpetual
-                && p.watch.as_ref().is_none_or(|w| w.interval >= p.limits.ttl)
-            {
-                return Err(invalid());
-            }
-            let mut b = Book {
-                state,
-                owner: target,
-                ..Default::default()
-            };
-            let mut cache = Inventory::default();
-            cache.reset(rt)?;
-            b.exposure.book(
-                rt,
-                &cache,
-                b.owner.as_ref(),
-                b.state.closed_flow.is_some(),
-                p.watch.as_ref(),
-                now,
-                p.limits.ttl,
-            )?;
-            for id in b.exposure.amounts.keys().cloned().collect::<Vec<_>>() {
-                b.exposure.reprice(&id, now, p.limits.ttl, rt)?;
-            }
-            if b.owner.is_none() {
-                b.exposure.flow = b.exposure.flow.checked_add(b.state.movements(rt)?)?;
-            }
-            if let Some(prior) = p.limits.books.get(scope) {
-                b.latest = prior.latest;
-                b.last_seen = prior.last_seen;
-            }
-            if action == "RISK_VERIFY_BASIS"
-                && req
-                    .config_array("transfers")?
-                    .is_some_and(|v| !v.is_empty())
-            {
-                b.state.attest_units(req, b.exposure.flow)?;
-            } else if action == "RISK_VERIFY_BASIS" && req.get("day_open").is_some() {
-                let base = b.state.basis.as_mut().ok_or_else(invalid)?;
-                // day_open is today's flow-adjusted opening value. observe()
-                // will still adjust total units for all intervening flows.
-                base.day_open = base
-                    .day_open
-                    .checked_sub(b.exposure.flow.checked_sub(base.flow)?)?;
-            }
-            b.valid = true;
-            b.observe(now)?;
+            let mut b = evaluated_book(rt, p, scope, target, state, now, req)?;
             if action == "RISK_RESUME" {
                 if b.state.latched.is_none()
                     || b.latest.is_none_or(|r| r.breach.is_some())
@@ -1679,6 +1760,36 @@ pub(in crate::service) fn command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reviewed_risk_status_matches_only_the_exact_private_strategy_command() {
+        let scope = "strategy:A";
+        let original = Json::object()
+            .set("action", Json::str("RISK_SET"))
+            .set("scope", Json::str(scope))
+            .set("command_id", Json::str("set-1"))
+            .set("value", Json::str("10"));
+        let stored = Json::object()
+            .set("scope", Json::str("loss/strategy:A"))
+            .set("sequence", Json::int(9))
+            .set("after", Json::str("private"))
+            .set("request", Json::str(command_digest("private-operator", true, &original).hex()));
+        let lookup = |row: &Json, n| reviewed_status(scope, &original, Some(row), n).unwrap();
+        assert_eq!(lookup(&stored, 8).str_field("status"), Ok("AWAITING_JOURNAL"));
+        let ack = lookup(&stored, 9);
+        assert_eq!(ack.str_field("status"), Ok("DURABLE"));
+        assert!(ack.get("receipt").unwrap().get("after").is_none());
+        for digest in [
+            command_digest("local-operator", true, &original),
+            command_digest("private-operator", false, &original),
+            command_digest("private-operator", true, &original.clone().set("value", Json::str("9"))),
+        ] {
+            let row = stored.clone().set("request", Json::str(digest.hex()));
+            assert_eq!(lookup(&row, 9).str_field("status"), Ok("UNKNOWN"));
+            assert!(lookup(&row, 9).get("receipt").is_none());
+        }
+        assert!(reviewed_status("strategy:B", &original, Some(&stored), 9).is_err());
+        assert_eq!(reviewed_status(scope, &original, None, 9).unwrap().str_field("status"), Ok("UNKNOWN"));
+    }
     fn n(a: i64) -> Cash {
         Cash::from_raw(a as i128 * ONE)
     }

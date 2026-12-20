@@ -108,6 +108,10 @@ function observationMatches(account: AccountStatus, observation?: AccountObserva
     && observation.credential_revision === account.revision;
 }
 
+function balanceCurrent(account: AccountStatus, observation: AccountObservation) {
+  return account.venue === "polymarket" ? observation.collateral?.current === true : observation.balances.current;
+}
+
 export function SettingsPage({ language, onTheme }: { language: Language; onTheme: (theme: string) => void }) {
   const [section, setSection] = useState<Section>("general");
   const [proxyDraft, setProxyDraft] = useState("");
@@ -184,6 +188,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     mutationFn: (account: string) => operatorContract({ id: account, operation: "RESUME_OWNER" }),
     onSuccess: () => {
       setRecoveryNotice(language === "zh" ? "已确认原账户服务状态。" : "Original account service state confirmed.");
+    },
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
       queryClient.invalidateQueries({ queryKey: ["accounts"] });
     },
@@ -405,7 +411,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             const state = !observation ? ["muted", t(language, "neverRead")]
                               : !observationMatches(account, observation) ? ["bad", language==="zh"?"身份待核对":"Verify identity"]
                               : observation.last_error ? ["bad", t(language, "readFailed")]
-                              : observation.balances.current || observation.collateral?.current
+                              : balanceCurrent(account, observation) && (account.product === "SPOT" || observation.positions?.complete === true)
                                 ? ["ok", t(language, "connected")]
                                 : ["muted", language==="zh"?"读数不完整":"Incomplete reading"];
                             return (
@@ -431,7 +437,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     const verifiedAt = latest?.credential_revision === account.revision
                       ? latest?.last_matched_at_ns ?? account.last_verified_at_ns : account.last_verified_at_ns;
                     const futures = account.product === "PERP";
-                    const incomplete = !observation?.positions?.complete;
+                    const incomplete = observation?.positions?.complete !== true;
+                    const summary = observation && balanceCurrent(account, observation) ? observation.summary : null;
                     const live = personalByAccount.get(account.account_id);
                     return (
                       <section className="account-detail">
@@ -502,20 +509,26 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                           {language==="zh"?"账户身份或凭证版本未核实，已隐藏资产读数。":"Account identity or credential revision unverified. Asset readings hidden."}
                           {latest.last_error ? " · "+latest.last_error : ""}
                         </p>}
+                        {latest?.last_attempt_at_ns && <p className="muted small">
+                          {language==="zh"?"上次读取尝试":"Last read attempt"} · {utcText(latest.last_attempt_at_ns)}
+                        </p>}
+                        {observation && !balanceCurrent(account, observation) && <p role="alert" className="warn-block">
+                          {language==="zh"?"当前余额缺失或已过期，无法显示当前资产汇总。":"Balance missing or stale. Current summary unavailable."}
+                        </p>}
                         {observation?.last_error ? (
                           <p className="warn-block">{t(language, "retainedWarning")} · {observation.last_error}</p>
                         ) : null}
-                        {observation?.summary ? (
+                        {summary ? (
                           <div className="metrics">
-                            {observation.summary.portfolio !== null ? (
+                            {!incomplete && summary.portfolio != null ? (
                               <div className="metric">
                                 <span>{t(language, "portfolioMetric")}</span>
-                                <strong>{observation.summary.portfolio} <em>{observation.summary.asset}</em></strong>
+                                <strong>{summary.portfolio} <em>{summary.asset}</em></strong>
                               </div>
                             ) : null}
                             <div className="metric">
                               <span>{futures ? (language==="zh"?"钱包余额":"Wallet balance") : t(language, "cashMetric")}</span>
-                              <strong>{observation.summary.cash} <em>{observation.summary.asset}</em></strong>
+                              <strong>{summary.cash} <em>{summary.asset}</em></strong>
                             </div>
                           </div>
                         ) : (
@@ -529,6 +542,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             </div>
                             {incomplete && <p className="warn-block" role="status">
                               {language==="zh"?"持仓缺页或读数已过期，无法计算总资产。":"Positions incomplete or stale. Portfolio total unavailable."}
+                              {observation.positions?.error && " · "+observation.positions.error}
                               {observation.positions?.status === "PARTIAL" && observation.positions.observed_at_ns
                                 ? (language==="zh" ? " · 部分读取 " : " · Partial read ") + utcText(observation.positions.observed_at_ns) : ""}
                               {language==="zh" ? " · 上次完整读取 " : " · Last complete read "}
@@ -588,6 +602,10 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             </div>
                           </>
                         ) : null}
+                        {futures && observation && incomplete && <p role="status" className="warn-block">
+                          {language==="zh"?"合约持仓缺失或已过期，请重新读取。":"Futures positions missing or stale. Refresh the account."}
+                          {observation.positions?.error && " · "+observation.positions.error}
+                        </p>}
                         {futures && observation?.positions && <div className="table-wrap">
                           <h4>{observation.positions.complete ? t(language, "currentPositions")
                             : (language==="zh"?"持仓记录不完整":"Incomplete position records")}</h4>
@@ -607,8 +625,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                           {rows([
                             [t(language, "credentialState"), account.state === "CONFIGURED" ? t(language, "configuredShort") : String(account.state)],
                             [language==="zh"?"上次核实身份":"Last identity match", verifiedAt ? utcText(verifiedAt) : t(language, "neverRead")],
-                            [t(language, "lockedByOrders"), observation?.summary?.locked != null ? `${observation.summary.locked} ${observation.summary.asset}` : "—"],
-                            [futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "availableToTrade"), observation?.summary?.available != null ? `${observation.summary.available} ${observation.summary.asset}` : "—"],
+                            [t(language, "lockedByOrders"), summary?.locked != null ? `${summary.locked} ${summary.asset}` : "—"],
+                            [futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "availableToTrade"), summary?.available != null ? `${summary.available} ${summary.asset}` : "—"],
                           ])}
                           <p className="muted small">{futures ? (language==="zh"?"钱包余额与可用余额均来自交易所，两者差额可能包含仓位保证金及未实现盈亏。":"Wallet and available balances come from the venue. Their difference may include margin and unrealized P&L.") : t(language, account.venue === "polymarket" ? "summaryNotePoly" : "summaryNoteSpot")}</p>
                         </details>

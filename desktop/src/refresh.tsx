@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQueryClient, type QueryKey } from "@tanstack/react-query";
 
 /// Shared refresh *preference* only: each page keeps its own queries, keys and lifecycle.
 /// 0 means "off": no periodic polling and no refresh on window restore. The default is off
@@ -139,4 +139,14 @@ export function useAutoQuery(active: boolean): {
     }),
     [active, intervalMs, suspended],
   );
+}
+
+// Only affected read models opt in. Inactive pages become stale without IO.
+// A pre-command read cannot establish the result of a later submission.
+export function useEconomicRefresh() {
+  const client = useQueryClient();
+  return useCallback((alreadyRead?: QueryKey) => client.invalidateQueries({
+    predicate: query => query.meta?.economic === true && (!alreadyRead || query.queryHash !== hashKey(alreadyRead)),
+    refetchType: "active",
+  }), [client]);
 }

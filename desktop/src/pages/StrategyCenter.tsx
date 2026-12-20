@@ -36,6 +36,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
   initialLivePage?: ManualLivePage;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
+  const [fundingTarget, setFundingTarget] = useState<string>();
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
   const [reportId, setReportId] = useState<string | null>(null);
@@ -128,7 +129,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
       <div className="tabs" role="tablist" aria-label={t(language, "strategies")}>
         {(["strategies", "experiments", "reports", "paper", "live"] as Tab[]).map((name) => (
           <button key={name} role="tab" aria-selected={tab === name} className={tab === name ? "tab on" : "tab"}
-                  onClick={() => setTab(name)}>
+                  onClick={() => { if (tab !== name) setFundingTarget(undefined); setTab(name); }}>
             {t(language, name === "strategies" ? "tabStrategies" : name === "experiments" ? "tabExperiments"
               : name === "reports" ? "tabReports" : name === "paper" ? "tabPaper" : "tabLive")}
           </button>
@@ -169,7 +170,12 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
               <p className="muted small">{t(language, "pickStrategy")}</p>
             ) : (
               <>
-                <h3>{selectedStrategy}</h3>
+                <div className="toolbar">
+                  <h3>{selectedStrategy}</h3>
+                  <button onClick={() => { setFundingTarget(selectedStrategy); setTab("live"); }}>
+                    {language === "zh" ? "给策略分配资金" : "Allocate funds to strategy"}
+                  </button>
+                </div>
                 <p className="muted small">{t(language, "strategyLifecycleHint")}</p>
                 <h4>{t(language, "versionHistory")}</h4>
                 <div className="table-wrap">
@@ -252,7 +258,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
       ) : null}
 
       {tab === "paper" ? <TradingRecords language={language} mode="PAPER" /> : null}
-      {tab === "live" ? <ManualLive language={language} initialPage={initialLivePage} /> : null}
+      {tab === "live" ? <ManualLive language={language} initialPage={fundingTarget ? "funding" : initialLivePage} fundingTarget={fundingTarget} /> : null}
 
       {tab === "reports" ? (
         <div className="split">

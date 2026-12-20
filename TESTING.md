@@ -2,6 +2,20 @@
 
 **English** · [简体中文](TESTING_CN.md)
 
+Use [ADR 0009](docs/adr/0009-ledger-forward-recovery.md) for post-write recovery. Repeat the controlled lifecycle with tools/check_desk_funding.py and verify original receipts and balances across cold recovery. New LIVE service recovery and fault injection remain open.
+
+## Paper receipts and strategy stops
+
+Run one prepared contract in an isolated Paper lane. Count bridge methods and native control calls. Check that the post-confirmation view includes the original operation ID and receipt without a separate status request in that round. Verify one fill. Stop the strategy without clicking refresh and check the title, acknowledgement, worker exit and position.
+
+## Refresh after submission
+
+Run `python tools/check_funding_scope.py` and `python tools/check_personal_scope.py`. Count submissions, receipts and balance reads with synthetic IPC. Check terminal receipt reuse, follow-up by original ID on partial completion and immediate Activity reuse after a manual order. Separately test default-off, manual and optional timed refresh on an isolated Paper desktop.
+
+## Paper recovery in the desktop
+
+In a disposable stopped Paper lane, vary matching approvals from zero to one to two. Verify disabled, preselected and explicit selection states respectively. Recheck by original ID and compare approval use, STOP, send generation and send count.
+
 ## Choosing a check
 
 Start with a test that exercises the changed behavior. For ledger changes, run the Core suite. For routing or recovery changes, include the gateway and replay tests. For changes that span processes, check the service binaries and run the relevant restart scenarios. Record the revision, toolchain, filters and exit codes. Keep pass, failure, ignored and filtered counts separate.
@@ -59,3 +73,13 @@ foreach ($risk in 'account','statistics') {
 ```
 
 Check each scenario's PASS lines and exit code. After an interruption, verify that the child processes and temporary database have stopped before removing the test directories. Redact local paths, temporary credentials and account details before sharing logs.
+
+## Desktop funding and risk
+
+With the controlled binaries and disposable PostgreSQL setup above, run `python tools/check_desktop_funding_bridge.py $bins $pg --policies`. Verify original receipts, no posting on out-of-scope or excessive requests, a final balance of 10,000 and zero submitted orders. This script covers the bridge and services only.
+
+For window acceptance, use a separate application identifier, empty configuration and synthetic account. Open Strategy center → Live → Funds & risk. Verify the alias, environment, three amounts and restrictions. Cancel a preview, then check a valid operation, an excessive amount and retrieval by original ID. Record post-restart results. Also test Paper, disconnection, account changes, both languages and narrow windows. Recheck isolation before each confirmation.
+
+Match the runtime script, desktop, bridge and native binaries. Mixed versions may show a receipt without verified balances. In a test environment with Playwright and Chrome, run `python tools/check_funding_scope.py` and `python tools/check_personal_scope.py`. These exercise real components with synthetic IPC. Test Live authority separately with the native `live_desk` filter.
+
+For Paper integration, also build `myrmeon-sim-venue`, `myrmeon-paper-exit` and the Core example `validate_strategy_manifest`. Run `python desktop/bridge/tests/check_paper_funding.py --bin-dir $bins --pg-bin $pg` in the isolated setup above. Check three contract modes, recovery, the original approvals and receipts after restart. See [Paper approvals](docs/adr/0008-paper-capital-approvals.md).

@@ -281,9 +281,7 @@ impl EconomicCore {
             self.capital
                 .books
                 .insert(allocation.strategy.clone(), id.clone());
-            let due = allocation
-                .profit_policy
-                .and_then(|policy| policy.next_due_ms);
+            let due = self.capital.scheduled_settlement(&allocation);
             if let Some(old_due) = self
                 .capital
                 .allocations
@@ -554,7 +552,7 @@ impl EconomicCore {
                 // This one-shot approval is independent of the revoked or expired
                 // grant. Its financial revision is consumed by this very posting.
                 if !desk
-                    || self.config.descriptor.mode != Mode::LiveControlled
+                    || !matches!(self.config.descriptor.mode, Mode::LiveControlled | Mode::Live)
                     || current_grant.expect("validated grant").contains_time(now_ms)
                     || *financial_revision != self.financial_revision
                     || now_ms >= *expires_at_ms

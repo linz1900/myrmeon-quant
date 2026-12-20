@@ -496,11 +496,11 @@ fn registered_polymarket_wallet_reopens_with_separate_public_and_private_reads()
 }
 
 // Only synthetic documents and a disposable catalogue. Never open an exchange connection.
-mod account_compatibility {
+pub(super) mod account_compatibility {
     use super::*;
     use crate::service::ServiceConfig;
 
-    fn personal() -> Json {
+    pub(in crate::credentials) fn personal() -> Json {
         Json::parse(r#"{
             "mode":"LIVE","bind":"127.0.0.1:1111","token":"fixture","control_token":"separate",
             "boot_file":"boot","logical_run":"run","timeline":"timeline","order_deadline_ns":500000,
@@ -523,7 +523,7 @@ mod account_compatibility {
             .set("allocations", Json::array(vec![])).set("execution_risk", Json::object())
     }
 
-    fn fixture() -> (Store, Json) {
+    pub(in crate::credentials) fn fixture() -> (Store, Json) {
         let store = test_store("account-compat");
         apply(&store, &put("example","create",0,"44","LIVE")).unwrap();
         let request = Json::object().set("account_id", Json::str("example"))
@@ -533,7 +533,7 @@ mod account_compatibility {
         (store, request)
     }
 
-    fn load(store: &Store, doc: &Json) -> Result<ServiceConfig> {
+    pub(in crate::credentials) fn load(store: &Store, doc: &Json) -> Result<ServiceConfig> {
         let path = store.path.join("fixture.json");
         jsonutil::save(&path, doc)?;
         ServiceConfig::load(&path)

@@ -1,4 +1,5 @@
-import { label as orderLabel } from "./OrderActivity";
+import { useEconomicRefresh } from "../../refresh";
+import { label as orderLabel, liabilityText, orderProgress } from "./OrderActivity";
 import { useEffect, useRef, useState } from "react";
 import { operatorContract, submittedContracts, type OperatorOrder, type OperatorReceipt, type OperatorStatus } from "../../api";
 import type { Language } from "../../i18n";
@@ -10,6 +11,7 @@ export type OperationDraft = { id:string; operation:Operation; revision:string; 
 
 export function ContractManagement({ language, submitted, draft }: { language: Language; submitted?: string; draft?:OperationDraft }) {
   const t = (cn: string, en: string) => language === "zh" ? cn : en;
+  const refreshEconomic = useEconomicRefresh();
   const [receipts, setReceipts] = useState<OperatorReceipt[]>();
   const [state, setState] = useState<OperatorStatus>();
   const [selected, setSelected] = useState("");
@@ -35,7 +37,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
       if(!current)return;
       const order=row.orders?.find(o=>o.id===draft.order);
       if(row.id!==draft.id || row.revision!==draft.revision || row.stopped ||
-        (draft.operation==="CANCEL" && (!order?.cancelable || order.revision!==draft.order_revision)) ||
+        (draft.operation==="CANCEL" && (!order || !orderProgress(order,language==="zh").canCancel || order.revision!==draft.order_revision)) ||
         (draft.operation==="REDUCE_ONLY" && row.reducing) ||
         (draft.operation==="CLOSE_AND_STOP" && (!row.exit_supported || row.draining || !row.lease_active)) ||
         (!row.restored && draft.operation!=="EMERGENCY_STOP")) {
@@ -89,7 +91,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
         t(" 未确认，已中断后续请求。原有限制仍保留。请先核对各合同，勿盲目重发。",
           " unconfirmed. Further requests stopped. Existing restrictions remain. Reconcile each contract before proceeding."));
       if (!controller.signal.aborted) setChecks(await inspectRetirements(group, operatorContract));
-    } finally { running.current = null; setBusy(false); }
+    } finally { void refreshEconomic(); running.current = null; setBusy(false); }
   }
   const labels: Record<Operation, string> = {
     WITHDRAW: t("撤回请求","Withdraw request"),
@@ -126,7 +128,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
       setState(next);
     } catch (e) {
       setError(t("当前状态未知。请刷新原合同核对，勿重复提交。", "Status unknown. Refresh the original contract before taking further action.") + " " + String(e));
-    } finally { setBusy(false); }
+    } finally { if (change) void refreshEconomic(); setBusy(false); }
   }
   // Personal account activation and personal order receipts belong to Accounts
   // and Activity respectively. Keep the original receipt store intact for
@@ -152,7 +154,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
         try {
           const row=await operatorContract({id:r.id,operation:"RESUME_OWNER"});
           if(row.id===r.id)setState(row);
-        } catch(e){setError(String(e));} finally{setBusy(false);}
+        } catch(e){setError(String(e));} finally{void refreshEconomic();setBusy(false);}
       }}>{t("重新连接并恢复原服务","Reconnect and restore service")}</button>}
     </div>)}
     {strategyReceipts.length > 1 && <p>
@@ -210,7 +212,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
       <details><summary>{t("提供给 Agent 的操作引用","Action references to share with an Agent")}</summary>
         <p>{t("只复制需要的引用。分享引用不会授权执行。","Share only the needed references. No execution authority is granted.")}</p>
         <code style={{overflowWrap:"anywhere"}}>{JSON.stringify({id:state.id,revision:state.revision})}</code>
-        {state.orders?.filter(o=>o.cancelable).map(o=><p key={o.id} style={{overflowWrap:"anywhere"}}>{o.side} · {o.price} <code>{JSON.stringify({order:o.id,order_revision:o.revision})}</code></p>)}
+        {state.orders?.filter(o=>orderProgress(o,language==="zh").canCancel).map(o=><p key={o.id} style={{overflowWrap:"anywhere"}}>{o.side} · {o.price} <code>{JSON.stringify({order:o.id,order_revision:o.revision})}</code></p>)}
       </details>
       <p>{state.instrument} · {t("授权截止", "Authorized until")} {state.expires_at}</p>
       {state.personal ? <section role="status">
@@ -229,7 +231,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
           state.personal.write==="CONFIRMED"?t("已发送","Sent"):state.personal.request}</strong>
         <p>{state.personal.phase} · {state.personal.reason==="AWAITING_ACCOUNT_SYNC"?t("账户同步中","Account sync in progress"):orderLabel(state.personal.reason,language)} · {orderLabel(state.personal.order,language)}</p>
         {state.personal.detail != null && <p>{JSON.stringify(state.personal.detail)}</p>}
-        <p>{t("写出","Dispatch")} {state.personal.write} · {t("未决责任","Liabilities")} {state.personal.liability} · Journal {state.personal.journal_sequence ?? "—"}</p>
+        <p>{t("写出","Dispatch")} {state.personal.write} · {t("未决责任","Liabilities")} {liabilityText(state.personal.liability,language==="zh")} · Journal {state.personal.journal_sequence ?? "—"}</p>
         {state.personal.withdraw && <button disabled={busy} onClick={()=>setPending({operation:"WITHDRAW"})}>{labels.WITHDRAW}</button>}
         <button disabled={busy} onClick={()=>refresh(state.id)}>{t("核对原请求","Refresh request")}</button>
       </section> : <>
@@ -257,11 +259,15 @@ export function ContractManagement({ language, submitted, draft }: { language: L
       </p>
       {!state.exit_supported && <small>{t("合同未批准退场流程，不自动卖出。", "No managed exit approved. No automatic liquidation.")}</small>}
       </>}
-      {state.orders?.map(o => <div key={o.id} style={{overflowWrap:"anywhere"}}>
-        <p>{o.side} {o.order_type} {o.time_in_force} {o.position_side} {o.reduce_only && t("只减仓","Reduce only")} · {o.price} · {t("已成交", "Filled")} {o.filled}{o.quantity !== null && " / " + o.quantity} · {o.state} {o.cancel_state && " · " + o.cancel_state}</p>
+      {state.orders?.map(o => {
+        const {progress,canCancel}=orderProgress(o,language==="zh");
+        return <div key={o.id} style={{overflowWrap:"anywhere"}}>
+        <p>{o.side} {o.order_type} {o.time_in_force} {o.position_side} {o.reduce_only && t("只减仓","Reduce only")} · {o.price} · {t("已成交", "Filled")} {o.filled}{o.quantity !== null && " / " + o.quantity} · {orderLabel(o.state,language)}</p>
+        {progress && <p>{progress}</p>}
+        <p>{liabilityText(o.liability,language==="zh")} · {t("预留资金 / 数量","Reserved cash / quantity")} {o.reserved_cash??"—"} / {o.reserved_qty??"—"} · {t("单独预留手续费","Separate fee hold")} {o.reserved_fee??"—"} · {t("已释放","Released")} {o.released??"—"}</p>
         <code>{o.id}</code>{" "}
-        {o.cancelable && <button disabled={busy} onClick={() => setPending({operation:"CANCEL", order:o})}>{labels.CANCEL}</button>}
-      </div>)}
+        {canCancel && <button disabled={busy} onClick={() => setPending({operation:"CANCEL", order:o})}>{labels.CANCEL}</button>}
+      </div>})}
       {state.truncated && <p>{t("仅展示部分订单。","Partial order list.")}</p>}
       {pending && <div role="group">
         {pending.origin&&<p>{t("Agent 变更提案，确认前不会执行","Agent proposal awaiting your confirmation")} · <bdi>{pending.origin}</bdi></p>}

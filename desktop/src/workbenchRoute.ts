@@ -16,7 +16,7 @@ export const WORKBENCH_PAGES = [
 export type WorkbenchPage = (typeof WORKBENCH_PAGES)[number];
 export type TopPage = "capture" | "strategies" | "settings";
 export type StrategyTab = "strategies" | "experiments" | "reports" | "paper" | "live";
-export type ManualLivePage = "order" | "import" | "inbox" | "manage" | "history";
+export type ManualLivePage = "order" | "import" | "inbox" | "manage" | "history" | "funding";
 
 export type WorkbenchRoute = {
   page: TopPage;

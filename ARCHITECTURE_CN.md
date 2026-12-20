@@ -15,7 +15,7 @@ flowchart TB
     M --> R["myrmeon-replay 研究入口"]
     M --> C["myrmeon-control"]
     U["桌面工作台"] --> T["Tauri 与 Python 桥接"]
-    T -->|状态查询等| C
+    T -->|状态查询与已审核操作| C
     C -->|控制命令| S
     D["行情 Reader"] -->|行情切片| W["策略 Worker"]
     W -->|提案| S
@@ -39,6 +39,10 @@ flowchart TB
 1. **研究与回测**。[产品工具](mcp/myrmeon_mcp_product.py) 可通过 `myrmeon-replay --research` 调用原生研究功能。[进程内回测驱动](native/myrmeon-runtime/src/backtest.rs) 用虚拟时间推进历史数据、策略计算和模拟撮合，复用经济内核。这条回测路径无需运行图中的网络服务或 PostgreSQL。
 2. **管理与操作**。MCP 侧通过[策略与授权检查](mcp/myrmeon_mcp_policy.py)、[持久命令账本](mcp/myrmeon_mcp_ledger.py)及 [Rust 桥接](mcp/myrmeon_mcp_rustbridge.py)处理受控请求。桌面则由 [Tauri](desktop/src-tauri/src/lib.rs) 调用[工作台桥接](desktop/bridge/workbench_bridge.py)，部分操作经 [operator_live](desktop/bridge/operator_live.py) 调用同一个原生控制客户端。两条入口有各自的处理逻辑，修改一侧时应单独检查另一侧。
 3. **行情到执行**。[Reader](native/myrmeon-runtime/src/reader.rs) 发布固定版本的行情切片，原始数据另行归档。[Worker](native/myrmeon-runtime/src/worker.rs) 在组件计划模式下先更新声明的组件，命中决策通道才可能生成提案。[Service](native/myrmeon-runtime/src/service.rs) 持有风险域的经济状态并决定能否发送。[Gateway](native/myrmeon-runtime/src/gateway.rs) 在实际写出前复核授权，通过[适配器](native/myrmeon-runtime/src/adapter.rs)访问场所，再把传输事实交回服务处理。MCP 不参与逐单发送。
+
+### 桌面资金与风控
+
+[资金桥接](desktop/bridge/funding_bridge.py)核对选定账户与原服务。通过核验的币安现货个人实盘账户可授权本金并在本账户分账之间划拨。这不会授予交易、合同、利润管理、风控或委派权限。其他个人实盘账户仍只读展示账户状态。受控币安现货回环环境与模拟环境分别核验允许的操作。桌面保留审核过的原计划，分派前记录尝试，结果不确定时按原命令号核对。经济变更只能由原服务记账。[ADR 0007](docs/adr/0007-desktop-funding-reviews_CN.md) 说明权限范围、副作用和回执处理。
 
 ## 源码分层与依赖边界
 
@@ -66,3 +70,5 @@ flowchart TB
 3. 分别检查经济恢复完成、持久 STOP 状态和可信恢复批准。重放完成本身不授予发送权限。Worker 私有状态另按[检查点逻辑](native/myrmeon-runtime/src/worker_checkpoint.rs)处理，不能从经济序号推断策略已恢复。
 
 可结合[网关重启与重复重放测试](native/myrmeon-runtime/src/recovery_gateway_tests.rs)和[日志归档重启测试](native/myrmeon-runtime/src/journal_archive_restart_pg_tests.rs)核对边界条件。架构取舍及其演进见[架构决策记录](docs/adr/README_CN.md)。
+
+[ADR 0009 · LIVE 本金写入后的前向恢复](docs/adr/0009-ledger-forward-recovery_CN.md)

@@ -101,6 +101,17 @@ class CancelTests(TestCase):
             self.assertEqual(receipt["task"]["state"], "CANCELLED")
             self.assertTrue(server.dispatch_tool("cancel_backtest", args).structured_content["idempotent_replay"])
 
+    def test_local_task_reports_service_ownership_only_to_the_same_principal(self):
+        instance = object.__new__(server.ManagementFacade)
+        instance.ledger, instance.local_workbench = self.ledger, True
+        args = {"task_id": self.key}
+        for owned in (True, False, None):
+            self.ledger.update_task(self.key, backtest_service_owned=owned)
+            task = instance.tool_get_task(args).structured_content["task"]
+            self.assertIs(task["backtest_service_owned"], owned is True)
+        self.ledger.update_task(self.key, principal="another")
+        self.assertEqual(instance.tool_get_task(args).structured_content["error"], "TASK_NOT_FOUND")
+
     def test_ownership_rechecked(self):
         begin = self.ledger.begin
 

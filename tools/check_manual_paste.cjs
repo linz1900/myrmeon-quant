@@ -79,7 +79,7 @@ async function ticketFlow() {
     async importStrategyFile(language,digest){calls.push('stage');assert.equal(language,'RUST_PROCESS');return {imported:true,digest}}
   };
   const ui={}, jsx=(type,props)=>({type,props});
-  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{accountStatusLabel:()=>"ready",accountStatusTone:()=>"ok",usePersonalAccounts:()=>({data:{accounts:[{account_id:"synthetic",allowed_actions:[]}]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
+  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{accountStatusLabel:()=>"ready",accountStatusTone:()=>"ok",usePersonalAccounts:()=>({data:{accounts:[{account_id:"synthetic",environment:"LIVE",allowed_actions:[]}]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
   function render(language='zh'){
     index=0;
     const elements=[];

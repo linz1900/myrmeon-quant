@@ -2597,7 +2597,17 @@ fn desk_allocation(amount: &str) -> Json {
 }
 
 fn funded_desk() -> (Sim, EconomicCore, Vec<DomainEvent>) {
+    let (mut sim, opening, grant) = desk_setup(Mode::LiveControlled);
+    propose(&mut sim.rt, grant);
+    let mut log = sim.ack_events();
+    propose(&mut sim.rt, desk_allocation("80"));
+    log.extend(sim.ack_events());
+    (sim, opening, log)
+}
+
+fn desk_setup(mode: Mode) -> (Sim, EconomicCore, Json) {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim.rt.config.mode = mode;
     sim.rt.config.allocations[0].0 = "desk-tickets".into();
     sim.rt.config.execution_authorizations.clear();
     let opening = prepare_core(&sim.rt.config, &sim.rt.timeline);
@@ -2611,17 +2621,153 @@ fn funded_desk() -> (Sim, EconomicCore, Vec<DomainEvent>) {
         .set("rule", Json::str("REVOLVING"))
         .set("rotation_tasks", Json::array(vec![Json::str("desktop")]))
         .set("strategies_by_task", Json::object().set("desktop", Json::array(vec![Json::str("A"), Json::str("B"), Json::str("C")])));
-    propose(&mut sim.rt, cmd("AUTHORIZE").set("principal", Json::str("private-operator"))
+    let grant = cmd("AUTHORIZE").set("principal", Json::str("private-operator"))
         .set("credential_binding", Json::str(binding.hex())).set("principal_source", source)
         .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
         .set("expires_at_ms", Json::int(jsonutil::now_ns()/1_000_000+60000))
         .set("principal_limit", Json::str("100")).set("max_reinvest_bps", Json::int(0))
         .set("task_limits", Json::object().set("desktop", Json::object()
-            .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(true)))));
-    let mut log = sim.ack_events();
-    propose(&mut sim.rt, desk_allocation("80"));
-    log.extend(sim.ack_events());
-    (sim, opening, log)
+            .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(true))));
+    (sim, opening, grant)
+}
+
+#[test]
+fn live_desk_status_and_principal_only_require_the_original_verified_owner() {
+    // Same in-memory gateway and verified-event boundary as the controlled
+    // tests. No production adapter, credential store or socket is opened.
+    let (mut sim, _, grant) = desk_setup(Mode::Live);
+    let config = &mut sim.rt.config;
+    config.execution_risk = Some(Json::object()
+        .set("manual_operator", Json::str("personal-order-v1"))
+        .set("account_watch", Json::Bool(true)));
+    config.recovery = Some(Json::object());
+    config.opening_book = Some(OpeningBook::DeskTickets);
+    config.live_config_digest = Some(Digest::of(b"service"));
+    config.live_opening_digest = Some(Digest::of(b"opening"));
+    config.binance.as_mut().unwrap().credential = crate::credentials::Reference::parse(
+        &Json::object().set("credential_ref", Json::str("synthetic")).set("credential_revision", Json::int(1))
+    ).unwrap();
+    let binding = Digest::of(b"test credential revision");
+    let status = |rt: &Runtime| capital::query(rt, "private-operator", &cmd("STATUS"), None);
+    assert!(capital::query(&sim.rt, "other", &cmd("STATUS"), None).get("desk_binding").is_none());
+    assert!(capital::simulate_redelivery(&mut sim.rt, &grant).is_err());
+    observe(&mut sim.rt, "10000", Cash::ZERO);
+    await_match(&mut sim.rt);
+    let initial = status(&sim.rt);
+    assert_eq!(initial.str_field("status"), Ok("UNBOUND"));
+    assert_eq!(initial.str_field("desk_binding").unwrap(), binding.hex());
+    let balance = initial.get("source_balance").unwrap();
+    assert_eq!(balance.str_field("free"), Ok("5000"));
+    assert_eq!(balance.bool_field("funding_evidence_ready"), Ok(true));
+    assert_eq!(balance.bool_field("exit_evidence_ready"), Ok(false));
+    let verified_owner = sim.rt.capital_owner.take();
+    sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, false, None,
+        Some(binding), None));
+    assert_eq!(status(&sim.rt).get("source_balance").unwrap()
+        .bool_field("funding_evidence_ready"), Ok(false));
+    assert!(capital::simulate_redelivery(&mut sim.rt, &grant).is_err());
+    sim.rt.capital_owner = verified_owner;
+    assert!(capital::simulate_redelivery(&mut sim.rt, &grant.clone().set("max_reinvest_bps", Json::int(1))).is_err());
+    assert!(capital::simulate_redelivery(&mut sim.rt, &grant).unwrap().is_none());
+    sim.ack();
+    observe(&mut sim.rt, "10000", Cash::ZERO);
+    await_match(&mut sim.rt);
+    let draw = desk_allocation("80");
+    assert!(capital::simulate_redelivery(&mut sim.rt, &draw).is_err());
+    assert!(capital::simulate_verified(&mut sim.rt, &draw, Some(&draw)).unwrap().is_none());
+    sim.ack();
+    let query = cmd("STATUS").set("desktop_commands", Json::array(vec![draw]));
+    let reply = capital::query(&sim.rt, "private-operator", &query, None);
+    assert_eq!(reply.str_field("desk_binding").unwrap(), binding.hex());
+    assert_eq!(reply.get("receipts").unwrap().as_array().unwrap()[0].str_field("status"), Ok("DURABLE"));
+    for action in [
+        desk_activation("A", "denied"),
+        cmd("SET_PROFIT_POLICY").set("allocation_id", Json::str("A")).set("reinvest_bps", Json::int(0)),
+        cmd("SETTLE_PROFIT").set("allocation_id", Json::str("A")),
+    ] {
+        assert!(capital::simulate_redelivery(&mut sim.rt, &action).unwrap_err().to_string()
+            .contains("DESK_CAPITAL_ACTION_NOT_ENABLED"));
+    }
+    for action in ["RISK_SET", "RISK_DELEGATE", "RISK_SELECT"] {
+        let request = cmd(action).set("scope", Json::str("strategy:A"));
+        assert!(protection::loss::command(&mut sim.rt, "private-operator", None, &request)
+            .unwrap_err().to_string().contains("RISK_AUTHORITY_OR_SCOPE"));
+    }
+    sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None,
+        Some(Digest::of(b"wrong revision")), None));
+    assert!(status(&sim.rt).get("desk_binding").is_none());
+    assert!(capital::simulate_redelivery(&mut sim.rt, &cmd("REVOKE")).is_err());
+    assert!(sim.rt.core().capital().contracts().next().is_none());
+    assert!(sim.wire.try_recv().is_err());
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn desk_profit_requires_exact_owner_review_and_stored_policy() {
+    let (mut sim, _, _) = funded_desk();
+    let config = &mut sim.rt.config;
+    config.execution_risk = Some(Json::object()
+        .set("manual_operator", Json::str("personal-order-v1"))
+        .set("account_watch", Json::Bool(true)));
+    config.recovery = Some(Json::object());
+    config.capital_fixture = Some((Digest::of(b"test credential revision"), sim._scratch.0.clone()));
+    config.opening_book = Some(OpeningBook::DeskTickets);
+    config.binance.as_mut().unwrap().credential = crate::credentials::Reference::parse(
+        &Json::object().set("credential_ref", Json::str("synthetic")).set("credential_revision", Json::int(1))
+    ).unwrap();
+    observe(&mut sim.rt, "10000", Cash::ZERO);
+    await_match(&mut sim.rt);
+    let policy = cmd("SET_PROFIT_POLICY").set("allocation_id", Json::str("A"))
+        .set("reinvest_bps", Json::int(0)).set("period_ms", Json::int(1));
+    let settle = cmd("SETTLE_PROFIT").set("allocation_id", Json::str("A"));
+    let changed = policy.clone().set("reinvest_bps", Json::int(1));
+    assert!(capital::simulate_verified(&mut sim.rt, &settle, Some(&settle)).is_err());
+    assert!(capital::simulate_redelivery(&mut sim.rt, &policy).unwrap_err().to_string()
+        .contains("DESK_PRINCIPAL_REVIEW_CHANGED"));
+    assert!(capital::simulate_verified(&mut sim.rt, &policy, Some(&changed)).unwrap_err().to_string()
+        .contains("DESK_PRINCIPAL_REVIEW_CHANGED"));
+    assert!(capital::simulate_verified(&mut sim.rt, &changed, Some(&changed)).is_err());
+    assert!(capital::simulate_verified(&mut sim.rt, &policy, Some(&policy)).unwrap().is_none());
+    sim.ack();
+    observe(&mut sim.rt, "10000", Cash::ZERO);
+    await_match(&mut sim.rt);
+    for key in ["reinvest_bps", "due_at_ms"] {
+        let override_row = settle.clone().set(key, Json::int(1));
+        assert!(capital::simulate_verified(&mut sim.rt, &override_row, Some(&override_row))
+            .unwrap_err().to_string().contains("DESK_CAPITAL_ACTION_NOT_ENABLED"));
+    }
+    assert!(capital::simulate_verified(&mut sim.rt, &settle, Some(&settle)).unwrap().is_none());
+    sim.ack();
+    let a = sim.rt.core().capital().allocation("A").unwrap();
+    assert_eq!(a.profit_policy.unwrap().reinvest_bps, 0);
+    assert!(a.settlement_sequence > 0);
+    assert_eq!(a.principal, Cash::parse("80").unwrap());
+    let manual = a.settlement_sequence;
+    let due = a.profit_policy.unwrap().next_due_ms.unwrap();
+    observe(&mut sim.rt, "10000", Cash::ZERO);
+    await_match(&mut sim.rt);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while jsonutil::now_ns() / 1_000_000 < due as i64 {
+        assert!(Instant::now() < deadline, "simulated settlement never became due");
+        thread::sleep(Duration::from_millis(1));
+    }
+    capital::maintenance(&mut sim.rt);
+    let pending = sim.rt.core().pending_capital_receipt().unwrap();
+    assert!(pending.sequence > manual && pending.command_id.starts_with("scheduled-profit-"));
+    let scheduled = pending.sequence;
+    let status = |rt: &Runtime| capital::query(rt, "private-operator", &cmd("STATUS"), None);
+    assert_eq!(status(&sim.rt).get("capital").unwrap().str_field("projection"), Ok("AWAITING_JOURNAL"));
+    sim.ack();
+    let reply = status(&sim.rt);
+    let projection = reply.get("capital").unwrap();
+    assert_eq!(projection.str_field("projection"), Ok("DURABLE"));
+    let book = &projection.get("allocations").unwrap().as_array().unwrap()[0];
+    assert_eq!(book.uint_field::<u64>("settlement_sequence"), Ok(scheduled));
+    assert!(book.get("profit_policy").unwrap().uint_field::<u64>("next_due_ms").unwrap() > due);
+    assert_eq!(capital::query(&sim.rt, "other", &cmd("STATUS"), None).str_field("status"), Ok("BLOCKED"));
+    sim.rt.config.mode = Mode::Live;
+    assert!(capital::simulate_redelivery(&mut sim.rt, &settle).unwrap_err().to_string()
+        .contains("DESK_CAPITAL_NOT_ENABLED"));
 }
 
 fn desk_return_replay(redeploy: bool) {

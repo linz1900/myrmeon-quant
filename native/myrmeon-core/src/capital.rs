@@ -504,6 +504,21 @@ impl CapitalCommand {
     /// Maximum remaining lifetime of a one-shot inactive-grant exit.
     pub const MAX_EXIT_REVIEW_MS: u64 = 60_000;
 
+    /// Shared by Live desk intake and replay. Never stage symbol registration,
+    /// contract activation or profit scheduling on a principal-only grant.
+    pub fn is_desk_principal_action(&self) -> bool {
+        match &self.action {
+            CapitalAction::Authorize(grant) => grant.max_reinvest_bps == 0 && grant.desk_source.is_some(),
+            CapitalAction::Revoke(_) | CapitalAction::AddPrincipal { .. }
+            | CapitalAction::ExitPrincipal { .. } => true,
+            CapitalAction::Allocate { allocation, .. } => allocation.pending_symbol.is_none(),
+            CapitalAction::ReturnPrincipal { other_cash, .. } => other_cash.is_zero(),
+            CapitalAction::Split { allocations, .. } => allocations.len() == 2
+                && allocations.iter().all(|a| a.pending_symbol.is_none() && a.strategy.as_str() != DESK),
+            _ => false,
+        }
+    }
+
     pub fn grant_ref(&self) -> &CapitalGrantRef {
         match &self.action {
             CapitalAction::Authorize(grant) => &grant.grant,
@@ -972,6 +987,31 @@ pub struct CapitalState {
 }
 
 impl CapitalState {
+    /// Only a desk return or split can remove the last principal unit. Both
+    /// require a flat, reconciled book and close its contract generation.
+    /// Preserve the durable policy and phase. A later deposit reindexes the
+    /// original due time, so the usual single overdue settlement can advance it.
+    pub(crate) fn scheduled_settlement(&self, book: &CapitalAllocation) -> Option<u64> {
+        let due = book.profit_policy?.next_due_ms?;
+        if let (Some(r), Some(src)) = (&book.revolving, &book.principal_sources) {
+            if book.principal.is_zero()
+                && (r.returned.is_positive() || src.split_out.is_positive())
+                && r.loss.is_zero()
+                && r.deficit.is_zero()
+                && r.protected_recovery.is_zero()
+                && r.used_reinvestment.is_zero()
+                && book.reinvested_profit == r.returned_reinvestment
+                && book.retained_profit.is_zero()
+                && r.net == book.profit_high_water
+                && self.contract(&book.strategy).map_or(0, |c| c.generation)
+                    == r.closed_contract_generation
+            {
+                return None;
+            }
+        }
+        Some(due)
+    }
+
     pub fn grant(&self) -> Option<&CapitalGrant> {
         self.grant.as_ref()
     }
@@ -1252,14 +1292,6 @@ impl CapitalState {
         }
         for row in rows(value, "allocations")? {
             let allocation = CapitalAllocation::from_json(row)?;
-            if let Some(due) = allocation
-                .profit_policy
-                .and_then(|policy| policy.next_due_ms)
-            {
-                state
-                    .settlement_due
-                    .insert((due, allocation.allocation_id.clone()));
-            }
             if state
                 .books
                 .insert(
@@ -1293,6 +1325,12 @@ impl CapitalState {
                 return Err(EconError::Conflict {
                     what: "duplicate capital contract",
                 });
+            }
+        }
+        // Restore the same derived queue only after contract generations are known.
+        for allocation in state.allocations.values() {
+            if let Some(due) = state.scheduled_settlement(allocation) {
+                state.settlement_due.insert((due, allocation.allocation_id.clone()));
             }
         }
         let contract_books = field(value, "contract_books")?.as_object().ok_or_else(|| {

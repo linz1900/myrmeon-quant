@@ -281,7 +281,8 @@ pub struct ServiceConfig {
     pub venue_addr: String,
     pub venue_token: String,
     pub(crate) live_config_digest: Option<Digest>,
-    live_opening_digest: Option<Digest>,
+    pub(crate) paper_service_digest: Option<Digest>,
+    pub(crate) live_opening_digest: Option<Digest>,
     live_programs: BTreeMap<StrategyId, Digest>,
     live_strategy_expiries: BTreeMap<StrategyId, i64>,
     single_contract: Option<SingleContract>,
@@ -368,18 +369,33 @@ impl ServiceConfig {
                 && r.bool_field("account_watch")==Ok(true) && r.get("manual_exit").is_none())
     }
 
-    // A desk grant cannot select a different account, product or source. Only
-    // personal_order_owner can recognize a controlled, authenticated fixture.
-    pub(crate) fn accepts_desk_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
-        self.mode == Mode::LiveControlled
-            && self.opening_book == Some(OpeningBook::DeskTickets)
+    fn spot_desk_owner(&self) -> bool {
+        self.opening_book == Some(OpeningBook::DeskTickets)
             && self.personal_order_owner()
             && self.binance.is_some() && self.venue_name == "binance"
             && self.product == Product::Spot
             && self.spot_fees == myrmeon_core::event::SpotFeePolicy::Quote
+    }
+
+    // Configuration scope only. The authenticated owner and each submission
+    // must independently match the approved credential revision and service.
+    pub(crate) fn live_desk_owner(&self) -> bool {
+        self.mode == Mode::Live && self.spot_desk_owner()
+            && self.live_config_digest.is_some() && self.live_opening_digest.is_some()
+            && self.live_credential_ref().is_some()
+    }
+
+    pub(crate) fn accepts_principal_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
+        (self.mode == Mode::LiveControlled && self.spot_desk_owner()
+            || self.live_desk_owner() && grant.max_reinvest_bps == 0)
             && grant.principal == "private-operator"
             && grant.desk_source.as_ref().is_some_and(|source|
                 source.matches_account(self.mode, &self.account, &self.quote))
+    }
+
+    // Strategy and profit operations remain exclusive to controlled fixtures.
+    pub(crate) fn accepts_desk_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
+        self.mode == Mode::LiveControlled && self.accepts_principal_grant(grant)
     }
 
     // Watch and recovery must select the same narrow resource policy. This is
@@ -685,8 +701,9 @@ impl ServiceConfig {
                     live_strategy_expiries.insert(StrategyId::new(grant.str_field("strategy_id")?)?, expiry);
                 }
                 if let Some(execution) = grant.get("single_execution") {
-                    if !matches!(mode, Mode::Live | Mode::LiveControlled) || single_contract.is_some() {
-                        return Err(EconError::InvalidInput("one single-execution contract per native lane is supported".into()));
+                    if !matches!(mode, Mode::Live | Mode::LiveControlled | Mode::Paper) || single_contract.is_some()
+                        || (mode == Mode::Paper) != execution.get("paper_program").is_some() {
+                        return Err(EconError::InvalidInput("one single-execution contract per eligible lane is supported".into()));
                     }
                     let id = execution.str_field("id")?;
                     let principal = execution.str_field("principal")?;
@@ -695,6 +712,9 @@ impl ServiceConfig {
                         return Err(EconError::InvalidInput("invalid single-execution identity or principal".into()));
                     }
                     single_contract = Some(SingleContract {
+                        paper_qty: if mode == Mode::Paper {
+                            Some(paper_single_quantity(execution, Digest::parse_hex(grant.str_field("program_digest")?)?)?)
+                        } else { None },
                         id: id.into(), principal: principal.into(),
                         strategy: StrategyId::new(grant.str_field("strategy_id")?)?,
                         version: grant.str_field("strategy_version")?.into(),
@@ -806,6 +826,7 @@ impl ServiceConfig {
             live_strategy_expiries,
             single_contract,
             live_config_digest: official.map(|_| lane_identity),
+            paper_service_digest: None,
             live_opening_digest: official.map(|_| Digest::of_json(&Json::array(["logical_run","timeline","domain","base","quote","balances","allocations","inventory","client_namespace"]
                 .iter().map(|key| value.get(key).cloned().unwrap_or(Json::Null)).collect()))),
             venue_token: if binance.is_some() || polymarket.is_some() { String::new() } else { jsonutil::string(venue, "token")? },
@@ -825,6 +846,11 @@ impl ServiceConfig {
             market_sources,
             personal_wallet_cash: false,
         };
+        if capital::paper::eligible(&parsed) && requested_adapter.is_none()
+            && value.get("interval_paper").is_none() && value.get("series_authority").is_none()
+        {
+            parsed.paper_service_digest = Some(lane_identity);
+        }
         parsed.opening_book = if legacy_pool {
             Some(OpeningBook::Unallocated)
         } else if parsed.personal_order_owner() {
@@ -854,6 +880,30 @@ impl ServiceConfig {
                     && sources.str_field("capital.cap")==Ok("DEFAULT")
                     && value.get("capital").and_then(|v|v.str_field("cap").ok())==Some("999999999999999999.99999999")
                     && matches!(parsed.allocations.as_slice(), [(_,asset,_)] if asset==&parsed.quote);
+            }
+        }
+        if let Some(contract) = parsed.single_contract.as_ref().filter(|c| c.paper_qty.is_some()) {
+            let local = |addr: &str| addr.parse::<std::net::SocketAddr>().is_ok_and(|s| s.ip().is_loopback());
+            let recovery = jsonutil::object(&value, "recovery")?;
+            let management = jsonutil::object(&value, "strategy_management")?;
+            if parsed.product != Product::Spot || requested_adapter.is_some() || parsed.execution_risk.is_some()
+                || !local(&parsed.bind) || !local(&parsed.venue_addr) || !local(&parsed.journal_addr)
+                || parsed.token.is_empty() || parsed.control_token.is_empty() || parsed.token == parsed.control_token
+                || parsed.journal_token != parsed.token || parsed.venue_token != parsed.token
+                || !jsonutil::object(recovery, "pg")?.str_field("host")?.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                || recovery.str_field("venue_tape")?.is_empty() || recovery.get("account_witness").is_some()
+                || recovery.get("account_witness_sha256").is_some()
+                || recovery.config_str("account_authority")?.is_some_and(|a| a != "CLOSED_LOCAL_SIMULATOR")
+                || value.get("interval_paper").is_some() || value.get("series_authority").is_some()
+                || parsed.logical_run.is_empty() || parsed.logical_run != parsed.timeline || !parsed.spot_instruments.is_empty()
+                || !parsed.inventory.is_empty() || parsed.balances.iter().any(|(a, q)| a == &parsed.base && *q != Cash::ZERO)
+                || !matches!(parsed.allocations.as_slice(), [(id, asset, amount)]
+                    if id == contract.strategy.as_str() && asset == &parsed.quote && amount.is_positive())
+                || !parsed.sole_execution_grant().is_some_and(|g| g.auth_generation == 1 && g.max_order_deadline_ns <= parsed.order_deadline_ns)
+                || management.str_field("principal")? != contract.principal
+                || !matches!(jsonutil::array(management, "managed_strategies")?.as_slice(), [id] if id.as_str() == Some(contract.strategy.as_str()))
+            {
+                return Err(EconError::Unsupported("Paper single execution requires an exclusive managed local Spot simulator"));
             }
         }
         Ok(parsed)
@@ -3987,6 +4037,7 @@ struct GroupState {
 struct ExecutionPrice {
     instrument: InstrumentId,
     price: Price,
+    paper_best_ask: Option<Price>,
     cut: myrmeon_core::event::ExactCutRef,
     market: Option<MarketTicket>,
     book: Option<MarketCut>,
@@ -4036,6 +4087,7 @@ impl ExecutionPriceCache {
 
 #[derive(Clone, Debug)]
 struct SingleContract {
+    paper_qty: Option<Qty>,
     id: String,
     principal: String,
     strategy: StrategyId,
@@ -4046,8 +4098,42 @@ struct SingleContract {
 
 struct SingleExecution {
     armed_until_ns: Option<i64>,
+    paper_deadline_mono_ns: Option<i64>,
     receipt: Option<DecisionReceipt>,
     pending: Option<(myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>)>,
+}
+
+fn paper_single_quantity(execution: &Json, pin: Digest) -> Result<Qty> {
+    execution.config_fields("Paper single execution", &["id", "principal", "paper_program"])?;
+    paper_single_target(jsonutil::object(execution, "paper_program")?, pin)
+}
+
+fn paper_single_target(raw: &Json, pin: Digest) -> Result<Qty> {
+    use myrmeon_core::strategy::{Expr, Operand, Program, RuleAction};
+    let invalid = || EconError::Unsupported("Paper single execution requires one pinned positive constant Spot IOC target at best ask");
+    let program = Program::from_json(raw)?;
+    let [rule] = program.rules.as_slice() else { return Err(invalid()); };
+    let RuleAction::TargetPosition { quantity: Operand::Const(raw), price_offset_bps: 0 } = &rule.action
+        else { return Err(invalid()); };
+    let qty = myrmeon_core::ledger::cash_to_qty(Cash(*raw))?;
+    if !qty.is_positive() || rule.when != Expr::Always || program.digest() != pin {
+        return Err(invalid());
+    }
+    Ok(qty)
+}
+
+// A static Paper pin never replaces lifecycle approval. A restarted writer
+// can report an existing decision, but cannot arm a new placement.
+fn paper_single_ready(rt: &Runtime, contract: &SingleContract) -> bool {
+    let id = &contract.strategy;
+    rt.restore.epoch == 1 && rt.economic_restore_complete && !rt.stopped && !rt.core().is_stopped()
+        && rt.send_control == "AUTHORIZED" && !rt.stopped_strategies.contains(id)
+        && !rt.backpressure && !rt.gateway_disconnected && !rt.gateway.is_stopped()
+        && !rt.gateway.is_strategy_stopped(id) && !rt.gateway.identity_conflicted(id)
+        && lifecycle::managed(rt, id.as_str())
+        && rt.worker_by_strategy.get(id).is_some_and(|sid| lifecycle::admit(rt, id, *sid)
+            && rt.sessions.get(sid).is_some_and(|s| s.manifest_digest == Some(contract.manifest)
+                && s.program_digest == Some(contract.program)))
 }
 
 fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
@@ -4057,12 +4143,16 @@ fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
     }
     let contract = runtime.config.single_contract.as_ref().ok_or_else(|| deny("SINGLE_CONTRACT_UNAVAILABLE"))?;
     let request = message.get("request").ok_or_else(|| deny("SINGLE_CONTRACT_IDENTITY_REQUIRED"))?;
+    if contract.paper_qty.is_some() {
+        request.config_fields("prepared Paper request", &["execution_id", "manifest_digest", "program_digest", "expires_at_ns"])?;
+    }
     if message.str_field("principal")? != contract.principal || request.str_field("execution_id")? != contract.id
         || Digest::parse_hex(request.str_field("manifest_digest")?)? != contract.manifest
         || Digest::parse_hex(request.str_field("program_digest")?)? != contract.program {
         return Err(deny("SINGLE_CONTRACT_IDENTITY_MISMATCH"));
     }
-    let can_arm = runtime.economic_restore_complete && !runtime.stopped && !runtime.core().is_stopped()
+    let can_arm = (contract.paper_qty.is_none() || paper_single_ready(runtime, contract))
+        && runtime.economic_restore_complete && !runtime.stopped && !runtime.core().is_stopped()
         && !runtime.stopped_strategies.contains(&contract.strategy)
         && matches!(runtime.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
         && (!runtime.config.live_strategy_expiries.contains_key(&contract.strategy)
@@ -4078,21 +4168,34 @@ fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
         if until <= jsonutil::now_ns() {
             return Err(deny("SINGLE_CONTRACT_AUTHORIZATION_EXPIRED"));
         }
-        let lease = Digest::of_json(&Json::object().set("id", Json::str(&contract.id))
-            .set("manifest", Json::str(contract.manifest.hex())).set("expires_at_ns", Json::int(until)));
-        runtime.gateway.bind_strategy_lease(&contract.strategy, lease, until);
+        if contract.paper_qty.is_some() {
+            // Never rebind or extend the managed installation's lease. The
+            // one-shot authority independently caps the sealed order deadline.
+            state.paper_deadline_mono_ns = Some(runtime.authority.now().ticks_ns
+                .saturating_add(until.saturating_sub(jsonutil::now_ns())));
+        } else {
+            let lease = Digest::of_json(&Json::object().set("id", Json::str(&contract.id))
+                .set("manifest", Json::str(contract.manifest.hex())).set("expires_at_ns", Json::int(until)));
+            runtime.gateway.bind_strategy_lease(&contract.strategy, lease, until);
+        }
         state.armed_until_ns = Some(until);
     }
+    Ok(single_execution_view(contract, state, runtime.journal.durable_prefix()))
+}
+
+fn single_execution_view(contract: &SingleContract, state: &SingleExecution, durable: u64) -> Json {
     let status = if state.pending.is_some() { "AWAITING_JOURNAL" }
+        else if contract.paper_qty.is_some() && state.receipt.as_ref().is_some_and(|r| r.accepted_cursor > durable) { "AWAITING_JOURNAL" }
         else if state.receipt.is_some() { "DECIDED" }
+        else if state.armed_until_ns.is_none() { "PREPARED" }
         else { "ARMED" };
-    Ok(Json::object().set("status", Json::str("OK"))
+    Json::object().set("status", Json::str("OK"))
         .set("state", Json::str(status)).set("execution_id", Json::str(&contract.id))
         .set("strategy_id", Json::str(contract.strategy.as_str()))
         .set("manifest_digest", Json::str(contract.manifest.hex()))
         .set("program_digest", Json::str(contract.program.hex()))
         .set("armed_until_ns", state.armed_until_ns.map_or(Json::Null, Json::int))
-        .set("receipt", state.receipt.as_ref().map_or(Json::Null, DecisionReceipt::to_json)))
+        .set("receipt", state.receipt.as_ref().map_or(Json::Null, DecisionReceipt::to_json))
 }
 
 mod operator;
@@ -5609,6 +5712,12 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
             // The management status reply carries the same per-session backlog and market
             // dispatch observability as the status file, read without blocking delivery.
             let status = attach_observability(runtime, status);
+            let status = if let Some((pin, state)) = runtime.config.single_contract.as_ref()
+                .filter(|pin| pin.paper_qty.is_some()).zip(runtime.single_execution.as_ref()) {
+                let ready = state.receipt.is_none() && state.armed_until_ns.is_none() && paper_single_ready(runtime, pin);
+                status.set("single_execution", single_execution_view(pin, state, runtime.journal.durable_prefix())
+                    .set("ready_to_arm", Json::Bool(ready)))
+            } else { status };
             // Native execution has no Paper lifecycle registry. Project the actual
             // strategy sub-accounts for this authenticated operator query only.
             let status = if runtime.config.mode.uses_native_venue() && runtime.economic_restore_complete {
@@ -6344,6 +6453,14 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         use myrmeon_core::strategy::{Expr, Operand, Program, RuleAction};
         let valid = manifest.digest() == contract.manifest && message.get("program").is_some_and(|raw| {
             Digest::of_json(raw) == contract.program && Program::from_json(raw).ok().is_some_and(|program| {
+                if contract.paper_qty.is_some() {
+                    return runtime.config.mode == Mode::Paper && lifecycle::managed(runtime, strategy.as_str())
+                        && manifest.mode_compat.iter().any(|m| m == "PAPER")
+                        && manifest.order_deadline_ns.is_some() && manifest.native_program_digest.is_none()
+                        && runtime.config.sole_execution_grant().is_some_and(|g| g.validate(&manifest).is_ok()
+                            && g.auth_generation == runtime.core().auth_generation())
+                        && program.digest() == contract.program && program.verify(&manifest).is_ok();
+                }
                 let [rule] = program.rules.as_slice() else { return false; };
                 let RuleAction::PlaceNative { dynamic:None, price, quantity, total_pusd, native_order, .. } = &rule.action else { return false; };
                 rule.when == Expr::Always && native_order.exchange_order_count() == 1 && price.iter().chain(quantity).chain(total_pusd)
@@ -6352,7 +6469,7 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         });
         if !valid {
             send_to_id(&runtime.sessions, session_id,
-                &protocol::error_message("SINGLE_CONTRACT_MISMATCH", "Expected the approved fixed native contract"));
+                &protocol::error_message("SINGLE_CONTRACT_MISMATCH", "Expected the approved fixed contract"));
             return true;
         }
     }
@@ -7308,7 +7425,22 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         if single && !runtime.gateway.strategy_lease_active(&proposal.strategy_instance) {
             return refuse_proposal(runtime, session_id, &proposal, "SINGLE_CONTRACT_AUTHORIZATION_EXPIRED");
         }
-        let exact = match (proposal.actions.as_slice(), runtime.sessions[&session_id].native_rules.as_slice()) {
+        let exact = if runtime.config.mode == Mode::Paper {
+            let target = if capital_single {
+                capital::paper_single_qty(runtime, &proposal.strategy_instance)
+            } else {
+                let state = runtime.single_execution.as_ref().expect("configured Paper contract");
+                let Some(end) = state.paper_deadline_mono_ns.filter(|end| *end > mono.ticks_ns
+                    && state.armed_until_ns.is_some_and(|until| until > jsonutil::now_ns())) else {
+                    return refuse_proposal(runtime, session_id, &proposal, "SINGLE_CONTRACT_AUTHORIZATION_EXPIRED");
+                };
+                deadline = deadline.map(|d| d.min(end));
+                runtime.config.single_contract.as_ref().and_then(|c| c.paper_qty)
+            };
+            matches!(proposal.actions.as_slice(), [Action::PlaceIoc { venue, instrument, product: Product::Spot,
+                side: myrmeon_core::ids::Side::Buy, qty, .. }]
+                if Some(*qty) == target && venue.as_str() == runtime.config.venue_name && instrument.as_str() == runtime.config.instrument)
+        } else { match (proposal.actions.as_slice(), runtime.sessions[&session_id].native_rules.as_slice()) {
             ([Action::PlaceNative { price, qty, total_pusd, .. }],
              [RuleAction::PlaceNative { price: fixed_price, quantity, total_pusd: fixed_budget, .. }]) => {
                 let price_matches = fixed_price.as_ref().is_none_or(|operand| matches!(operand,
@@ -7326,7 +7458,7 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 price_matches && qty_matches && budget_matches
             }
             _ => false,
-        };
+        }};
         if !exact {
             return refuse_proposal(runtime, session_id, &proposal, "SINGLE_CONTRACT_MISMATCH");
         }
@@ -7350,6 +7482,10 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             let Some(basis) = bases.next() else { return refuse_proposal(runtime,session_id,&proposal,"EXACT_EXECUTION_PRICE_REQUIRED"); };
             if bases.next().is_some() {
                 return refuse_proposal(runtime,session_id,&proposal,"AMBIGUOUS_EXECUTION_PRICE");
+            }
+            if (single || capital_single) && runtime.config.mode == Mode::Paper && !matches!(action,
+                Action::PlaceIoc { price, .. } if basis.paper_best_ask == Some(*price)) {
+                return refuse_proposal(runtime, session_id, &proposal, "SINGLE_CONTRACT_MISMATCH");
             }
             // This is the authenticated execution book, not a worker-provided
             // or exchange timestamp. Cancels never enter this placement branch.
@@ -7974,6 +8110,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
                 price,
                 cut: cut.cut_ref.clone(),
                 market: ticket,
+                paper_best_ask: if runtime.config.mode == Mode::Paper { cut.asks.first().map(|ask| ask.price) } else { None },
                 book: (runtime.config.product == Product::Perpetual && !runtime.config.perp_execution_policies.is_empty()
                     && (runtime.config.mode != Mode::Live || binance_public_book)).then(|| cut.clone()),
             };
@@ -9768,10 +9905,18 @@ fn run_lane(
             if let Some(binding) = &venue.execution_binding {
                 config.verify_venue_binding(binding)?;
             }
+            if config.single_contract.as_ref().is_some_and(|c| c.paper_qty.is_some())
+                && (venue.execution_binding.is_none() || venue.fee_schedule.is_none()) {
+                return Err(EconError::Unsupported("Paper single execution requires bound simulator and fee schedule"));
+            }
             let received_policy = venue.fee_schedule.as_ref().map(|(_, basis)| basis)
                 .unwrap_or(&myrmeon_core::event::SpotFeePolicy::Quote);
             if received_policy != &config.spot_fees || venue.fee_schedule.as_ref().is_some_and(|(rate, _)| rate.raw() > config.fee_bps.raw()) {
                 return Err(EconError::InvalidInput("simulated venue fees outside the configured reservation policy".into()));
+            }
+            if config.paper_service_digest.is_some() {
+                capital_venue_funding_verified = venue.execution_binding.is_some()
+                    && venue.fee_schedule.is_some() && writer_lease.is_some();
             }
             if config.product == Product::Perpetual && !venue.perp_reduce_ioc {
                 return Err(EconError::Unsupported("venue did not negotiate perpetual IOC constraints"));
@@ -10040,7 +10185,7 @@ fn run_lane(
             .map(|record| record.receipt.clone());
         // Recovery has durable evidence of consumption. Only the running epoch that first
         // takes a placement may release it on ACK; recovery reconciles existing responsibility.
-        SingleExecution { armed_until_ns: None, receipt, pending: None }
+        SingleExecution { armed_until_ns: None, paper_deadline_mono_ns: None, receipt, pending: None }
     });
     let mut runtime = Runtime {
         #[cfg(all(feature="interval",feature="polymarket-native"))]
@@ -10057,7 +10202,8 @@ fn run_lane(
         journal_wait_since: None,
         margin_read_only,
         lifecycle: lifecycle::Manager::open(&config,local_addr.to_string())?,
-        capital_owner: config.opening_book.as_ref().map(|_| capital::Owner::new(
+        capital_owner: (config.opening_book.is_some()
+            || config.paper_service_digest.is_some() && capital_venue_funding_verified).then(|| capital::Owner::new(
             local_addr.to_string(), tx.clone(), capital_venue_funding_verified, capital_usdm_scope,
             capital::owner_credential_binding(&config), capital_usdm_transport)),
         diagnostics:Diagnostics::new(),
@@ -11273,6 +11419,7 @@ mod i05_merge_tests {
             )],
             inventory: Vec::new(),
             live_config_digest: None,
+            paper_service_digest: None,
             live_opening_digest: None,
             live_programs: BTreeMap::new(),
             live_strategy_expiries: BTreeMap::new(),
@@ -11395,7 +11542,7 @@ mod i05_merge_tests {
             let mut cut = cut_ref("sim-BTCUSDT", 1, &timeline).unwrap();
             cut.original_deadline_ns = deadline;
             ExecutionPrice { instrument: instrument.clone(), price: Price::parse("1").unwrap(),
-                cut, market: None, book: None }
+                cut, market: None, book: None, paper_best_ask: None }
         };
         let mut cache = ExecutionPriceCache::default();
         let mut old = BTreeMap::new();

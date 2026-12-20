@@ -1,4 +1,4 @@
-"""Private stdio bridge for the Myrmeon desktop UI (workbench-api/1, D1 read-only).
+"""Private stdio bridge for the Myrmeon desktop UI (workbench-api/1).
 
 One JSON object per line on stdout; diagnostics go to stderr. The renderer never
 supplies filesystem paths, programs, SQL, tokens or MCP tool names: every method is
@@ -878,7 +878,8 @@ def _responsibility_snapshot(directory, service, principal):
         if (not source.is_absolute() or source.is_symlink() or source.resolve().parent != directory.resolve()
                 or source.stat().st_size > 2_000_000):
             return None
-        row = json.loads(source.read_text(encoding="utf-8-sig"))["responsibilities"]
+        status = json.loads(source.read_text(encoding="utf-8-sig"))
+        row = status["responsibilities"]
         if row.get("schema") != "myrmeon-responsibilities/1":
             return None
         at = row["as_of_ns"]
@@ -888,7 +889,18 @@ def _responsibility_snapshot(directory, service, principal):
                    "order_count", "position_count", "terminal_missing", "pending_fills", "pending_installations",
                    "reserved", "orders", "positions", "strategy_position_limit", "account_position_limit",
                    "journal_durable", "economic_sequence", "risk", "settlement_pending", "recovery")
-        return {**{k: row.get(k) for k in allowed}, "fresh": True, "as_of_ms": at // 1_000_000}
+        empty = (status.get("mode") == service.get("mode") == "PAPER"
+                 and status.get("economic_restore_complete") is True
+                 and status.get("unresolved_settlement") is False
+                 and status.get("journal_backpressure") is False
+                 and all(type(status.get(k)) is int and status[k] == 0 for k in (
+                     "journal_received", "journal_durable", "pending_events", "open_orders", "fills"))
+                 and all(type(row.get(k)) is int and row[k] == 0 for k in (
+                     "economic_sequence", "journal_durable", "position_count", "order_count",
+                     "unknown_count", "pending_fills", "pending_installations"))
+                 and row.get("orders_state") == row.get("economic_state") == "CLEAR")
+        return {**{k: row.get(k) for k in allowed}, "fresh": True, "as_of_ms": at // 1_000_000,
+                "empty_paper_history": empty}
     except (OSError, KeyError, AttributeError, ValueError, TypeError, BridgeFault, ImportError):
         return None
 
@@ -1355,8 +1367,10 @@ def paper_stop(params):
             command_id = "desktop-stop-" + uuid4().hex
         if not isinstance(command_id, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command_id):
             raise BridgeFault("PAPER_COMMAND_ID_INVALID")
-        reason = params.get("reason", "desktop operator stop")
-        if not isinstance(reason, str) or not reason or len(reason) > 240:
+        reason = params.get("reason")
+        if reason is None:
+            reason = "desktop operator stop"
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 240:
             raise BridgeFault("PAPER_REASON_INVALID")
         reply = _control("--config", str(control), "--action", "stop",
                          "--command-id", command_id, "--reason", reason, timeout=20)
@@ -1408,8 +1422,10 @@ def paper_strategy_stop(params):
         command_id = params.get("command_id") or ("desktop-strategy-stop-" + uuid4().hex)
         if not isinstance(command_id, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command_id):
             raise BridgeFault("PAPER_COMMAND_ID_INVALID")
-        reason = params.get("reason", "desktop operator strategy stop")
-        if not isinstance(reason, str) or not reason or len(reason) > 240:
+        reason = params.get("reason")
+        if reason is None:
+            reason = "desktop operator strategy stop"
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 240:
             raise BridgeFault("PAPER_REASON_INVALID")
         document = _paper_mcp("request_stop", {
             "command_id": command_id, "strategy": strategy, "reason": reason,
@@ -2246,7 +2262,16 @@ def personal_activity(params):
     return handle(ROOT, "activity", params)
 
 
+def _funding(method, params):
+    from funding_bridge import dispatch
+    return dispatch(sys.modules[__name__], method, params)
+
+
 METHODS = {
+    "funding_view": lambda params: _funding("funding_view", params),
+    "funding_preview": lambda params: _funding("funding_preview", params),
+    "funding_confirm": lambda params: _funding("funding_confirm", params),
+    "funding_status": lambda params: _funding("funding_status", params),
     "personal.accounts": personal_accounts,
     "personal.activity": personal_activity,
     "manual_live.import": manual_strategy_import,
@@ -2360,7 +2385,7 @@ def main():
                 continue
             print(json.dumps(handle(line), ensure_ascii=False), flush=True)
     except (BrokenPipeError, OSError):
-        # The window closed. Queries are read-only, so no product effect is pending.
+        # Never retry after a disconnect. Submitted actions have their own receipts.
         return
 
 

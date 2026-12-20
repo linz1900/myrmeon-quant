@@ -1,5 +1,5 @@
 //! Desk-sourced postings share the existing owner, staged balances, Journal and ACK.
-//! Only isolated spot fixtures are supported until the service can prove approvals.
+//! Live desk authority is limited to internal principal transfers.
 use super::*;
 use crate::capital::{RevolvingBook, DESK};
 
@@ -23,7 +23,13 @@ impl EconomicCore {
     fn check_desk_origin(&self, grant: &CapitalGrant) -> Result<()> {
         let d = &self.config.descriptor;
         let desk = StrategyId::new(DESK)?;
-        if !matches!(d.mode, Mode::Paper | Mode::LiveControlled)
+        if !matches!(d.mode, Mode::Paper | Mode::LiveControlled | Mode::Live)
+            || d.mode == Mode::Live && (grant.max_reinvest_bps != 0
+                || !self.capital.contracts.is_empty()
+                || !self.capital.contract_books.is_empty()
+                || !self.capital.executions.is_empty()
+                || !self.capital.order_owners.is_empty()
+                || !self.capital.settlement_due.is_empty())
             || d.product != Product::Spot
             || d.venue.as_str() != "binance"
             || d.spot_fees != SpotFeePolicy::Quote
@@ -119,6 +125,9 @@ impl EconomicCore {
             _ => self.capital_grant(command.grant_ref())?,
         };
         self.check_desk_origin(grant)?;
+        if self.config.descriptor.mode == Mode::Live && !command.is_desk_principal_action() {
+            return Err(EconError::Unsupported("Live desk authority covers principal only"));
+        }
         if !self.desk_source_active() {
             self.check_desk_history()?;
         }
@@ -366,6 +375,11 @@ impl EconomicCore {
             let mut split_in = Cash::ZERO;
             let mut split_out = Cash::ZERO;
             for a in self.capital.allocations() {
+                if self.config.descriptor.mode == Mode::Live && (a.profit_policy.is_some()
+                    || a.bound_instrument.is_some() || a.settlement_sequence != 0)
+                {
+                    return Err(EconError::Conflict { what: "unexpected Live desk strategy state" });
+                }
                 let r = a
                     .revolving
                     .as_ref()

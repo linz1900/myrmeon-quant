@@ -1,4 +1,4 @@
-//! Service-owned Live capital management projection. All economic state and command
+//! Service-owned capital management projection. All economic state and command
 //! receipts are replayed by Core from the same verified Journal as orders and fills.
 use super::*;
 use crate::credentials::capital_access::Capability;
@@ -14,6 +14,7 @@ use myrmeon_core::strategy::{
 use std::process::Child;
 
 #[path="capital/personal_market.rs"] pub(super) mod personal_market;
+#[path="capital/paper.rs"] pub(super) mod paper;
 
 pub(super) struct Owner {
     market_probe: Option<personal_market::Probe>,
@@ -54,6 +55,7 @@ struct ContractPreflight {
     expiry: u64,
     deadline: Instant,
     desk: Option<DeskPreflight>,
+    paper_review: Option<Digest>,
 }
 
 struct DeskPreflight {
@@ -69,6 +71,7 @@ struct Worker {
     child: Option<Child>,
     ready: Option<u64>,
     single: bool,
+    paper_qty: Option<Qty>,
     receipt: Option<DecisionReceipt>,
     restart_release: bool,
     resume_allowed: bool,
@@ -127,6 +130,7 @@ pub(super) struct Verified {
     preflight: bool,
     review: Option<Digest>,
     binding: Result<Digest>,
+    paper: Option<paper::Approval>,
     capability: Option<Capability>,
 }
 
@@ -172,6 +176,9 @@ impl Owner {
 }
 
 pub(super) fn owner_credential_binding(config: &ServiceConfig) -> Option<Digest> {
+    if config.mode == Mode::Paper {
+        return config.paper_service_digest;
+    }
     #[cfg(feature = "capital-controlled-fixtures")]
     if config.mode == Mode::LiveControlled {
         return config.capital_fixture.as_ref().map(|(digest, _)| *digest);
@@ -427,6 +434,12 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         send_error(rt, sid, invalid("PERSONAL_OWNER_REQUIRED"));
         return true;
     }
+    if rt.config.paper_service_digest.is_some() && (capability.is_some() || !operator
+        || rt.config.strategy_management.as_ref().is_none_or(|m| m.str_field("principal") != Ok(principal)))
+    {
+        send_error(rt, sid, invalid("PAPER_CAPITAL_PRINCIPAL_REQUIRED"));
+        return true;
+    }
     if rt.capital_owner.is_none() {
         send_error(rt, sid, invalid("CAPITAL_MANAGEMENT_UNAVAILABLE"));
         return true;
@@ -436,6 +449,10 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         return send_to_id(&rt.sessions, sid, &reply);
     }
     let preflight = action == Ok("PREFLIGHT");
+    if preflight && rt.config.mode == Mode::Paper && raw.as_object().is_none_or(|o| o.len() != 2) {
+        send_error(rt, sid, invalid("PAPER_CAPITAL_PREFLIGHT_INVALID"));
+        return true;
+    }
     let confirm_principal = action == Ok("CONFIRM_PRINCIPAL");
     let confirm_contract = action == Ok("CONFIRM_CONTRACT");
     let confirm = confirm_principal || confirm_contract;
@@ -520,7 +537,15 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
     let principal = principal.to_owned();
     let raw = raw.clone();
     thread::spawn(move || {
-        let binding = verified_binding(&config, &request, &raw, desk).and_then(|binding| {
+        let mut approval = None;
+        let binding = if config.mode == Mode::Paper && !request.is_operator_command() {
+            paper::verify(&config, &principal, &request, &raw).map(|(binding, checked)| {
+                approval = Some(checked);
+                binding
+            })
+        } else {
+            verified_binding(&config, &request, &raw, desk)
+        }.and_then(|binding| {
             if let CapitalAction::ActivateContract { contract, .. } = &request.action {
                 check_definition(&config, contract)?;
                 if let Some(row)=contract.definition.get("personal_symbol_v1") {
@@ -543,6 +568,7 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
             preflight,
             review,
             binding,
+            paper: approval,
             capability,
         }));
     });
@@ -753,6 +779,9 @@ fn publish_ticket(rt: &mut Runtime, contract: &CapitalContract) -> Result<()> {
 }
 
 fn has_venue_funding_proof(config: &ServiceConfig) -> bool {
+    if config.mode == Mode::Paper {
+        return config.paper_service_digest.is_some() && paper::eligible(config);
+    }
     match config.product {
         Product::Spot => {
             config.binance.is_some()
@@ -897,6 +926,19 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     if validation.bool_field("ok") != Ok(true) {
         return Err(invalid("CAPITAL_NATIVE_MANIFEST_VALIDATION_FAILED"));
     }
+    if config.mode == Mode::Paper {
+        if program.requires_external_strategy() || manifest.requires_managed_ordered_candle()
+            || manifest.native_program_digest.is_some()
+            || !manifest.authorized_capabilities.iter().any(|c| c == "SPOT_IOC")
+            || manifest.authorized_capabilities.iter().any(|c| !matches!(c.as_str(), "READ_MARKET" | "SPOT_IOC"))
+        {
+            return Err(invalid("PAPER_CAPITAL_SPOT_IOC_REQUIRED"));
+        }
+        if contract.kind == CapitalContractKind::SingleExecution {
+            paper_single_target(program_doc, contract.program_digest)?;
+        }
+        return Ok(());
+    }
     if contract.kind == CapitalContractKind::SingleExecution {
         let [rule] = program.rules.as_slice() else {
             return Err(invalid("CAPITAL_SINGLE_FIXED_INTENT_REQUIRED"));
@@ -1011,8 +1053,36 @@ pub(super) fn ticket_wait(rt: &Runtime, owner: &StrategyId, id: &str) -> Option<
     Some(rt.protection.wait_reason(rt))
 }
 
+fn live_desk_binding(rt: &Runtime) -> Option<Digest> {
+    if !rt.config.live_desk_owner() {
+        return None;
+    }
+    let binding = rt.capital_owner.as_ref()?.credential_binding?;
+    if rt.core().capital().grant().is_some_and(|grant|
+        !rt.config.accepts_principal_grant(grant) || grant.credential_binding != binding)
+    {
+        return None;
+    }
+    Some(binding)
+}
+
 pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capability>) -> Json {
     let capital = rt.core().capital();
+    let owner_reply = |status| {
+        let reply = result(status);
+        if principal == "private-operator" && capability.is_none() {
+            if let Some(binding) = live_desk_binding(rt) {
+                let reply = reply.set("desk_binding", Json::str(binding.hex()));
+                if status == "UNBOUND" {
+                    if let Ok(balance) = desk_source_balance(rt, true, true) {
+                        return reply.set("source_balance", balance);
+                    }
+                }
+                return reply;
+            }
+        }
+        reply
+    };
     match rt.core().capital().grant() {
         Some(grant)
             if grant.principal == principal
@@ -1027,7 +1097,7 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
                         generation.as_i64() == Some(grant.generation as i64)
                     })) => {}
         Some(_) => return result("BLOCKED").set("reason", Json::str("CAPITAL_PRINCIPAL_MISMATCH")),
-        None => return result("UNBOUND"),
+        None => return owner_reply("UNBOUND"),
     }
     // The private review may check a proposed ID against the owner's
     // existing receipts, including pending entries. This read reserves
@@ -1095,11 +1165,11 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
             }
         }
         if historical {
-            return result("OK").set("receipts", Json::array(receipts))
+            return owner_reply("OK").set("receipts", Json::array(receipts))
                 .set("current_contracts", Json::array(Vec::new())).set("workers", Json::array(Vec::new()));
         }
         let active = capital.contracts().map(|c| Json::str(&c.contract_id)).collect();
-        return result("OK").set("receipts", Json::array(receipts))
+        return owner_reply("OK").set("receipts", Json::array(receipts))
             .set("current_contracts", Json::array(active)).set("workers", worker_status(rt));
     }
     if let Some(execution) = request.get("execution_id").and_then(Json::as_str) {
@@ -1268,7 +1338,7 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         };
         projection = projection.set("source_balance", balance);
     }
-    let reply = result("OK").set("capital", projection).set("workers", worker_status(rt));
+    let reply = owner_reply("OK").set("capital", projection).set("workers", worker_status(rt));
     match available_id {
         Some(id) => reply.set("available_command_id", Json::str(id)),
         None => reply,
@@ -1327,14 +1397,18 @@ fn dispatch_verified(rt: &mut Runtime, verified: Verified) {
 }
 
 fn desk_balance(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> Result<Json> {
+    let bound = rt.config.accepts_principal_grant(grant)
+        && (rt.config.mode != Mode::Live || live_desk_binding(rt) == Some(grant.credential_binding));
+    desk_source_balance(rt, bound, grant.contains_time(now_ms()))
+}
+
+fn desk_source_balance(rt: &Runtime, bound: bool, funding: bool) -> Result<Json> {
     let desk = StrategyId::new("desk-tickets").expect("fixed desk id");
     let Some(book) = rt.core().ledger().strategy(&desk) else {
         return Err(invalid("DESK_CAPITAL_BOOK_UNAVAILABLE"));
     };
     let balance = book.assets.balance(&rt.core().config().quote);
-    let active = grant.contains_time(now_ms());
-    let ready = rt.config.accepts_desk_grant(grant)
-        && desk_funding_ready(rt, &desk)
+    let ready = bound && desk_funding_ready(rt, &desk)
         && rt.core().pending_capital_receipt().is_none() && !journal_admission_blocked(rt)
         && rt.core().desk_evidence_clear();
     Ok(Json::object()
@@ -1344,8 +1418,8 @@ fn desk_balance(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> Re
         .set("free", Json::str(balance.free.to_canonical()))
         .set("reserved", Json::str(balance.reserved.to_canonical()))
         .set("settlement_due", Json::str(balance.settlement_due.to_canonical()))
-        .set("funding_evidence_ready", Json::Bool(ready && active))
-        .set("exit_evidence_ready", Json::Bool(ready && !active && desk_exit_idle(rt))))
+        .set("funding_evidence_ready", Json::Bool(ready && funding))
+        .set("exit_evidence_ready", Json::Bool(ready && !funding && desk_exit_idle(rt))))
 }
 
 // Grant revocation can hide an unexpired contract. Check the Worker lifecycle too.
@@ -1366,6 +1440,8 @@ fn principal_review(rt: &Runtime, request: &CapitalCommand) -> Result<Digest> {
     let (task, strategy, book) = match &request.action {
         CapitalAction::Allocate { task_id, allocation, .. } => (task_id, &allocation.strategy, Json::Null),
         CapitalAction::AddPrincipal { allocation_id, .. } | CapitalAction::ReturnPrincipal { allocation_id, .. }
+        | CapitalAction::SetProfitPolicy { allocation_id, .. }
+        | CapitalAction::SettleProfit { allocation_id, .. }
         | CapitalAction::Split { source_allocation_id: allocation_id, .. } => {
             let book = capital.allocation(allocation_id).ok_or_else(|| invalid("DESK_ALLOCATION_REQUIRED"))?;
             let (bids, asks) = inventory_exit_quotes(rt);
@@ -1375,11 +1451,14 @@ fn principal_review(rt: &Runtime, request: &CapitalCommand) -> Result<Digest> {
         _ => return Err(invalid("DESK_PRINCIPAL_ACTION_REQUIRED")),
     };
     let remaining = capital.remaining_task_principal(task).ok_or_else(|| invalid("DESK_TASK_REQUIRED"))?;
+    let service = if rt.config.mode == Mode::Live {
+        rt.config.live_config_digest.ok_or_else(|| invalid("DESK_REFERENCE_REQUIRED"))?
+    } else { grant.credential_binding };
     let command = request.to_json();
     let plan = Json::object()
         .set("operation", Json::str(command.str_field("action")?))
         .set("principal", Json::str(&grant.principal))
-        .set("service_sha256", Json::str(grant.credential_binding.hex()))
+        .set("service_sha256", Json::str(service.hex()))
         .set("credential_revision", Json::int(credential.revision()))
         .set("task_id", Json::str(task))
         .set("strategy_id", Json::str(strategy.as_str()))
@@ -1403,8 +1482,11 @@ fn desk_funding_ready(rt: &Runtime, desk: &StrategyId) -> bool {
         && super::protection::loss::funding_allowed(rt, desk)
 }
 
-fn desk_targets_ready(rt: &Runtime, action: &CapitalAction) -> bool {
+fn desk_posting_ready(rt: &Runtime, action: &CapitalAction) -> bool {
     use CapitalAction::*;
+    if !desk_funding_ready(rt, &StrategyId::new("desk-tickets").expect("fixed desk id")) {
+        return false;
+    }
     let ready = |owner| super::protection::loss::funding_allowed(rt, owner);
     match action {
         Authorize(_) | Revoke(_) => true,
@@ -1415,7 +1497,7 @@ fn desk_targets_ready(rt: &Runtime, action: &CapitalAction) -> bool {
         AddPrincipal { allocation_id, .. } | ReturnPrincipal { allocation_id, .. }
         | ExitPrincipal { allocation_id, .. } | SetProfitPolicy { allocation_id, .. }
         | SettleProfit { allocation_id, .. } => rt.core().capital().allocation(allocation_id)
-            .is_some_and(|a| ready(&a.strategy)),
+            .is_some_and(|a| a.revolving.is_some() && ready(&a.strategy)),
     }
 }
 
@@ -1456,12 +1538,25 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
             Ok(false)
         };
     };
+    if rt.config.mode == Mode::Live {
+        if !rt.config.accepts_principal_grant(grant)
+            || live_desk_binding(rt) != Some(grant.credential_binding)
+        {
+            return Err(invalid("DESK_CAPITAL_NOT_ENABLED"));
+        }
+        return if request.is_desk_principal_action() { Ok(true) }
+            else { Err(invalid("DESK_CAPITAL_ACTION_NOT_ENABLED")) };
+    }
     if !rt.config.accepts_desk_grant(grant) {
         return Err(invalid("DESK_CAPITAL_NOT_ENABLED"));
     }
     match &request.action {
         CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
         | CapitalAction::AddPrincipal { .. } | CapitalAction::ExitPrincipal { .. } => Ok(true),
+        // Only the owner scheduler can submit a due cursor. A manual settlement
+        // always reads the stored policy, never a caller-supplied rate.
+        CapitalAction::SetProfitPolicy { .. }
+        | CapitalAction::SettleProfit { legacy_reinvest_bps: None, due_at_ms: None, .. } => Ok(true),
         CapitalAction::ReturnPrincipal { other_cash, .. } if other_cash.is_zero() => Ok(true),
         CapitalAction::Allocate { allocation, .. } if allocation.pending_symbol.is_none() => Ok(true),
         CapitalAction::Split { allocations, .. } if allocations.len() == 2
@@ -1487,9 +1582,17 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         preflight,
         review,
         binding,
+        paper,
         capability,
     } = verified;
     let binding = binding?;
+    if rt.config.mode == Mode::Paper && (!request.is_operator_command() && paper.is_none_or(|a| a.expires_at_ns <= jsonutil::now_ns())
+        || rt.config.paper_service_digest != Some(binding) || capability.is_some()
+        || rt.capital_owner.as_ref().is_none_or(|owner| owner.credential_binding != Some(binding)
+            || !owner.venue_funding_verified))
+    {
+        return Err(invalid("PAPER_CAPITAL_APPROVAL_REQUIRED"));
+    }
     let desk = desk_operation(rt, &request)?;
     if desk && (principal != "private-operator" || capability.is_some()) {
         return Err(invalid("PERSONAL_OWNER_REQUIRED"));
@@ -1507,6 +1610,8 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             CapitalAction::AddPrincipal { allocation_id, .. }
             | CapitalAction::Split { source_allocation_id: allocation_id, .. }
             | CapitalAction::ReturnPrincipal { allocation_id, .. }
+            | CapitalAction::SetProfitPolicy { allocation_id, .. }
+            | CapitalAction::SettleProfit { allocation_id, .. }
             | CapitalAction::ExitPrincipal { allocation_id, .. }
                 if desk && rt.core().capital().allocation(allocation_id)
                     .is_some_and(|book| book.strategy != *original && book.revolving.is_some()) => {}
@@ -1548,8 +1653,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         return Err(invalid("CAPITAL_ECONOMIC_RESTORE_REQUIRED"));
     }
     if desk && !matches!(request.action, CapitalAction::Revoke(_))
-        && (!desk_funding_ready(rt, &StrategyId::new("desk-tickets")?)
-            || !desk_targets_ready(rt, &request.action))
+        && !desk_posting_ready(rt, &request.action)
     {
         return Err(invalid("DESK_CAPITAL_ACCOUNT_EVIDENCE_REQUIRED"));
     }
@@ -1614,6 +1718,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             preflight,
             review: None,
             binding: Ok(binding),
+            paper,
             capability: None,
         });
         for contract in rt.core().capital().contracts() {
@@ -1622,6 +1727,15 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         return Ok(None);
     }
     if let CapitalAction::ActivateContract { contract, .. } = &request.action {
+        if paper.is_some() && (!sends_open(rt) || rt.gateway.is_stopped()
+            || rt.gateway.is_strategy_stopped(&contract.strategy)
+            || rt.durable_fences.contains_key(&contract.strategy)
+            || rt.core().capital().contract(&contract.strategy).is_some()
+            || lifecycle::managed(rt, contract.strategy.as_str())
+            || rt.capital_owner.as_ref().is_none_or(|owner| owner.risk_blocked || owner.deferred_revoke.is_some()))
+        {
+            return Err(invalid("PAPER_CONTRACT_NOT_READY"));
+        }
         if desk {
             let capital = rt.core().capital();
             let owner = rt.capital_owner.as_ref().expect("enabled owner");
@@ -1689,11 +1803,19 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             return Err(invalid("CAPITAL_STABLE_BOOK_ROUTE_MISMATCH"));
         }
     }
+    let paper_review = match (paper, &request.action) {
+        (Some(approval), CapitalAction::ActivateContract { .. }) =>
+            Some(contract_review(rt, Digest::of_json(&request.to_json()), approval.digest)?),
+        _ => None,
+    };
     if preflight {
         let now = now_ms();
         rt.core().preflight_capital_command(&request, now)?;
         let digest = Digest::of_json(&request.to_json());
         let mut expiry = now.saturating_add(60_000);
+        if let (Some(a), CapitalAction::ActivateContract { contract, .. }) = (paper, &request.action) {
+            expiry = expiry.min(a.expires_at_ns as u64 / 1_000_000).min(contract.expires_at_ms);
+        }
         let mut reply = result("PREFLIGHTED")
             .set("command_id", Json::str(&request.command_id))
             .set("command_digest", Json::str(digest.hex()));
@@ -1721,6 +1843,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             return Err(invalid("CAPITAL_PREFLIGHT_CAPACITY"));
         }
         preflights.insert(digest, ContractPreflight {
+            paper_review,
             expiry, deadline: at + Duration::from_millis(expiry.saturating_sub(now)), desk: desk_review,
         });
         return Ok(Some(reply.set("expires_at_ms", Json::int(expiry as i64))));
@@ -1732,6 +1855,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             .as_ref()
             .and_then(|owner| owner.preflights.get(&digest))
             .filter(|entry| entry.expiry > now_ms() && entry.deadline > Instant::now()
+                && entry.paper_review == paper_review
                 && entry.desk.is_some() == desk)
             .ok_or_else(|| invalid("CAPITAL_MATCHING_PREFLIGHT_REQUIRED"))?;
         if let Some(checked) = &entry.desk {
@@ -1796,7 +1920,7 @@ pub(super) fn simulate_revoke_during_activation(rt: &mut Runtime, strategy: Stra
     let grant = rt.core().capital().grant().unwrap();
     let verified = Verified {
         session: 42, principal: grant.principal.clone(), request, preflight: false,
-        review: None, binding: Ok(grant.credential_binding), capability: None,
+        review: None, binding: Ok(grant.credential_binding), paper: None, capability: None,
     };
     assert!(apply(rt, verified).unwrap().is_none());
     assert!(rt.capital_owner.as_ref().unwrap().deferred_revoke.is_some());
@@ -1970,7 +2094,7 @@ fn lease_id(contract: &CapitalContract) -> Digest {
 pub(super) fn restore_workers(rt: &mut Runtime) {
     // Restoring an account recovers its receipts. A desk-funded strategy
     // needs an independent review before any new execution after a restart.
-    if rt.capital_owner.is_none()
+    if rt.capital_owner.is_none() || rt.config.mode == Mode::Paper
         || rt.core().capital().grant().is_some_and(|grant| grant.desk_source.is_some())
     {
         return;
@@ -2137,6 +2261,9 @@ fn launch(
         child: None,
         ready: None,
         single: contract.kind == CapitalContractKind::SingleExecution,
+        paper_qty: if rt.config.mode == Mode::Paper && contract.kind == CapitalContractKind::SingleExecution {
+            Some(paper_single_target(jsonutil::object(&contract.definition, "program")?, contract.program_digest)?)
+        } else { None },
         receipt,
         restart_release,
         resume_allowed,
@@ -2392,6 +2519,11 @@ fn schedule_profit_settlement(rt: &mut Runtime) {
     let digest = Digest::of_json(&command.to_json());
     if owner.settlement_refusals.get(allocation_id) == Some(&(digest, revision)) {
         return;
+    }
+    if let Some(grant) = core.capital().grant().filter(|g| g.desk_source.is_some()) {
+        if !rt.config.accepts_desk_grant(grant) || !desk_posting_ready(rt, &command.action) {
+            return;
+        }
     }
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
@@ -2922,6 +3054,10 @@ pub(super) fn single(rt: &Runtime, strategy: &StrategyId) -> Option<bool> {
     worker.single.then_some(worker.receipt.is_some())
 }
 
+pub(super) fn paper_single_qty(rt: &Runtime, strategy: &StrategyId) -> Option<Qty> {
+    rt.capital_owner.as_ref()?.workers.get(strategy)?.paper_qty
+}
+
 pub(super) fn single_decided(
     rt: &mut Runtime,
     strategy: &StrategyId,
@@ -3256,7 +3392,7 @@ pub(super) fn simulate_worker_row(rt: &mut Runtime, id: StrategyId) {
     authorization.strategy_id = id.clone();
     rt.capital_owner.as_mut().unwrap().workers.insert(id, Worker {
         lease: Digest::of(b"lease"), send_lease: Digest::of(b"send"), authorization,
-        ticket: String::new(), child: None, ready: None, single: true, receipt: None,
+        ticket: String::new(), child: None, ready: None, single: true, paper_qty: None, receipt: None,
         restart_release: false, resume_allowed: false, ordered: false, ordered_ready: false,
         recovery: None, error: None,
     });
@@ -3264,9 +3400,15 @@ pub(super) fn simulate_worker_row(rt: &mut Runtime, id: StrategyId) {
 
 #[cfg(test)]
 pub(super) fn simulate_redelivery(rt: &mut Runtime, row: &Json) -> Result<Option<Json>> {
+    simulate_verified(rt, row, None)
+}
+
+#[cfg(test)]
+pub(super) fn simulate_verified(rt: &mut Runtime, row: &Json, reviewed: Option<&Json>) -> Result<Option<Json>> {
+    let review = reviewed.map(|original| principal_review(rt, &CapitalCommand::from_json(original)?)).transpose()?;
     apply(rt, Verified {
         session: 0, principal: "private-operator".into(),
-        request: CapitalCommand::from_json(row)?, preflight: false, review: None,
-        binding: Ok(Digest::of(b"test credential revision")), capability: None,
+        request: CapitalCommand::from_json(row)?, preflight: false, review,
+        binding: Ok(Digest::of(b"test credential revision")), paper: None, capability: None,
     })
 }

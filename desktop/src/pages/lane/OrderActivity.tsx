@@ -1,5 +1,6 @@
+import { useEconomicRefresh } from "../../refresh";
 import {useState} from "react";
-import {useInfiniteQuery, useQuery, useQueryClient} from "@tanstack/react-query";
+import {infiniteQueryOptions, useInfiniteQuery, useQuery, useQueryClient} from "@tanstack/react-query";
 import {operatorContract, operatorHistory, personalActivity, submittedContracts, type OperatorOrder} from "../../api";
 import type {Language} from "../../i18n";
 import {faultMessage} from "../../personalAccounts";
@@ -41,11 +42,12 @@ export function label(key:unknown,lang:Language){
  return lang==="zh"?names[value]??value:value.replaceAll("_"," ").toLowerCase();
 }
 
-function liabilityText(value:unknown,zh:boolean){
+export function liabilityText(value:unknown,zh:boolean){
   switch(value){
     case "NONE":return zh?"本单无剩余预留或待补成交":"No remaining order hold or missing fills";
     case "BOOK_SETTLEMENT_DUE":return zh?"所属分账有待结算欠款，请核对":"Outstanding balance due on this book";
     case "SETTLEMENT_PENDING":return zh?"待结算，仍需核对":"Settlement pending";
+    case "FEE_PENDING":return zh?"结算费用待补证":"Settlement fees pending";
     case "PARTIAL_AND_RESERVED":return zh?"部分成交，仍有预留":"Partial fill, funds still reserved";
     case "RESERVED":return zh?"资金仍预留":"Funds reserved";
     default:return zh?"结算状态待核对":"Settlement unverified";
@@ -61,6 +63,15 @@ function cancelText(value:string,zh:boolean){
     case "CANCEL_PROVEN_NOT_SENT":return zh?"撤单确认未发送":"Cancellation confirmed unsent";
     default:return zh?"撤单状态待核对":"Cancellation unverified";
   }
+}
+
+export function orderProgress(o:Row, zh:boolean) {
+  const cancel=String(o.cancel_state??o.cancel_transport??(o.cancel_attempt?"PENDING":""));
+  const unresolvedCancel=!!cancel && cancel!=="CANCEL_PROVEN_NOT_SENT";
+  const terminal=["FILLED","CANCELED","EXPIRED","PROVEN_NOT_SENT","REJECTED"].includes(String(o.state));
+  const progress=cancel?(terminal?(zh?"撤单记录 · ":"Cancellation history · "):"")+cancelText(cancel,zh):"";
+  const canCancel=o.cancelable===true && !unresolvedCancel && !terminal && o.state!=="UNKNOWN";
+  return {terminal,unresolvedCancel,progress,canCancel};
 }
 
 function Cancel({id,order,zh,onChanged,account,requestId,revision,nativeRow}: {
@@ -103,11 +114,11 @@ function Cancel({id,order,zh,onChanged,account,requestId,revision,nativeRow}: {
      const s=await operatorContract(request);
      const row=s.orders?.find(o=>o.id===order);
      if(s.id!==id || !s.restored)throw Error();
-      if(confirm){setNote(zh?"撤单请求已处理，请刷新核对终态。":"Request processed. Refresh to verify final status.");onChanged?.();}
-     else if(row?.cancelable)setPending({revision:s.revision,row});
+      if(confirm){setNote(zh?"撤单请求已处理，请刷新核对终态。":"Request processed. Refresh to verify final status.");}
+     else if(row&&orderProgress(row,zh).canCancel)setPending({revision:s.revision,row});
      else setNote(zh?"当前不可撤，请核对原合同。":"Cancellation unavailable. Check the contract.");
    }catch{setNote(zh?"结果未确认，请先核对原合同，勿重复提交。":"Unconfirmed. Verify the contract before retrying.");}
-   finally{setBusy(false);}
+   finally{if(!native && confirm && pending)onChanged?.();setBusy(false);}
  }
  return <div>{pending?<><p>{pending.row.instrument} · {pending.row.side} @ {pending.row.price} · {zh?"已成交":"Filled"} {pending.row.filled}</p>
  <p>{zh?"仅撤销此单未成交部分。撤单期间仍可能成交。":"Cancel only the remainder. Fills can still arrive."}</p>
@@ -135,10 +146,7 @@ export function Orders({rows,language,contract,onChanged,account}:{rows:Row[];la
  const failure=o.failure as Row|undefined;
  const budget=(o.buy_budget as Row)?.total_pusd??(o.quote_budget as Row)?.total;
  const terms=o.native_order as Row|undefined;
- const cancel=String(o.cancel_state??o.cancel_transport??(o.cancel_attempt?"PENDING":""));
- const unresolvedCancel=!!cancel && cancel!=="CANCEL_PROVEN_NOT_SENT";
- const terminal=["FILLED","CANCELED","EXPIRED","PROVEN_NOT_SENT","REJECTED"].includes(state);
- const progress=cancel?(terminal?tr("撤单记录 · ","Cancellation history · "):"")+cancelText(cancel,zh):"";
+ const {terminal,unresolvedCancel,progress,canCancel}=orderProgress(o,zh);
  const resting=state==="ACKED" && !!o.venue_order_id && !unresolvedCancel &&
    ["GTC","GTD"].includes(String(terms?.time_in_force??terms?.order_type)) &&
    ["LIMIT","LIMIT_MAKER","GTC","GTD"].includes(String(terms?.order_type)) &&
@@ -168,7 +176,7 @@ export function Orders({rows,language,contract,onChanged,account}:{rows:Row[];la
    if(terminal||unresolvedCancel||state==="UNKNOWN")return null;
    const receipt=typeof o._receipt_id==="string"?o._receipt_id:contract;
    const requestId=typeof o._request_id==="string"?o._request_id:undefined;
-   if(account && requestId && o.cancelable===true && typeof o.revision==="string" && o.revision)
+   if(account && requestId && canCancel && typeof o.revision==="string" && o.revision)
      return <Cancel key={o.revision} account={account} requestId={requestId} revision={o.revision}
        nativeRow={o} order={id} zh={zh} onChanged={onChanged}/>;
    if(account)return null;
@@ -196,7 +204,7 @@ export function PrivateRecords({language,reuse}:{language:Language;reuse?:(id:st
  {reuse && <button className="ghost" onClick={()=>reuse(id)}>{zh?"复用市场与限额":"Reuse market and limits"}</button>}</>}</div>
  {contracts.isError&&<p>{zh?"请在个人工作台查看手工合同。":"Open the operator workbench for manual contracts."}</p>}
  {id&&(history.isError?<p role="alert">{zh?"无法核实合同记录，订单状态未知。":"Cannot verify history. Order status unknown."}</p>:history.data?<div key={id+section+offset}>
- {section==="orders"?<Orders rows={history.data.data} language={language} contract={id}/>:history.data.data.map((d,i)=>
+ {section==="orders"?<Orders rows={history.data.data} language={language} contract={id} onChanged={()=>void history.refetch()}/>:history.data.data.map((d,i)=>
  <p key={i}>{time(d.logical_ns)} UTC · <Decision row={d} language={language}/></p>)}
  <button className="ghost" disabled={!offset} onClick={()=>setOffset(offset-25)}>{zh?"上一页":"Previous"}</button>
  <button className="ghost" disabled={history.data.next_offset==null} onClick={()=>setOffset(history.data.next_offset??0)}>{zh?"下一页":"Next"}</button>
@@ -234,19 +242,27 @@ function activitySnapshot(pages:Awaited<ReturnType<typeof personalActivity>>[], 
  return {changed,requests,orders,unverified,partial,last:valid[valid.length-1]};
 }
 
+export function activityOptions(account:string|null,scope:(string|null)[]) {
+ return infiniteQueryOptions({
+   queryKey:["personal-activity",account,...scope],
+   queryFn:({pageParam})=>personalActivity(account as string,pageParam),
+   initialPageParam:null as string|null,getNextPageParam:last=>last.next_cursor??undefined,
+   enabled:!!account,retry:false,staleTime:3000,
+ });
+}
+
 export function AccountActivity({language,account,scope}:{language:Language;account:string|null;scope:(string|null)[]}){
  const zh=language==="zh",tr=(a:string,b:string)=>zh?a:b;
  const queryClient=useQueryClient();
+ const refreshEconomic=useEconomicRefresh();
+ function afterChange(){void refreshEconomic();return refresh();}
  const [busy,setBusy]=useState(false);
  const [note,setNote]=useState("");
- const view=useInfiniteQuery({queryKey:["personal-activity",account,...scope],
-   queryFn:({pageParam})=>personalActivity(account as string,pageParam as string|null),
-   initialPageParam:null as string|null,getNextPageParam:last=>last.next_cursor??undefined,
-   enabled:!!account,retry:false,staleTime:3000});
+ const view=useInfiniteQuery(activityOptions(account,scope));
  const {changed,requests,orders,unverified,partial,last}=activitySnapshot(view.data?.pages??[],account);
  const hasMore=!changed && view.hasNextPage===true;
  async function refresh(){
-   await queryClient.resetQueries({queryKey:["personal-activity",account,...scope],exact:true});
+   await queryClient.resetQueries({queryKey:activityOptions(account,scope).queryKey,exact:true});
  }
   async function withdraw(requestId:string){
     if(busy)return;
@@ -255,11 +271,11 @@ export function AccountActivity({language,account,scope}:{language:Language;acco
       await operatorContract({account:account as string,request_id:requestId,operation:"WITHDRAW"});
       setNote(tr("已请求撤回，正在核对原请求。","Withdrawal requested. Verifying the original request."));
     }catch(e){setNote(tr("撤回结果未确认，请刷新原请求核对，勿重复提交。","Withdrawal unconfirmed. Refresh the original request before retrying. ")+faultMessage(e));}
-    finally{setBusy(false);await refresh();}
+    finally{setBusy(false);await afterChange();}
  }
  if(!account)return <section className="panel"><p className="muted">{tr("先选择交易账户。","Choose a trading account first.")}</p></section>;
  return <section className="panel">
-   <div className="toolbar"><h3>{tr("当前账户的个人订单","Personal orders on this account")}</h3>
+   <div className="toolbar"><h3>{tr("当前账户的手动订单","Manual orders on this account")}</h3>
      <button className="ghost" disabled={view.isFetching||busy} onClick={()=>void refresh()}>{tr("刷新","Refresh")}</button></div>
    <p className="muted small">{tr("仅列出当前服务记录的个人请求和关联订单。策略订单和交易所其他订单不在此列。撤销只针对原请求或原订单。","Includes personal requests and linked orders from this service. Strategy orders and other exchange orders are excluded. Each cancellation targets the original order.")}</p>
    {note&&<p role="alert">{note}</p>}
@@ -274,7 +290,7 @@ export function AccountActivity({language,account,scope}:{language:Language;acco
           <>{label(row.write,language)} · {liabilityText(row.liability,zh)}</>}</span>
         {!unverified.has(row.request_id)&&row.available_actions?.includes("WITHDRAW")&&<button className="ghost" disabled={busy} onClick={()=>void withdraw(row.request_id)}>{tr("撤回请求","Withdraw request")}</button>}
       </div>)}
-      {orders.length>0?<Orders rows={orders} language={language} account={account} onChanged={()=>void refresh()}/>:!partial&&last?.complete===true&&!hasMore&&requests.length===0?<p className="muted">{tr("当前服务未记录个人下单请求。","No personal requests recorded by this service.")}</p>:null}
+      {orders.length>0?<Orders rows={orders} language={language} account={account} onChanged={()=>void afterChange()}/>:!partial&&last?.complete===true&&!hasMore&&requests.length===0?<p className="muted">{tr("当前服务未记录个人下单请求。","No personal requests recorded by this service.")}</p>:null}
       {hasMore&&<button className="ghost" disabled={view.isFetchingNextPage||busy} onClick={()=>void view.fetchNextPage()}>{view.isFetchingNextPage?tr("正在加载…","Loading…"):tr("加载更多","Load more")}</button>}
    </>:<p className="muted">{tr("无法判断订单状态。","Order state is unknown.")}</p>}
  </section>;

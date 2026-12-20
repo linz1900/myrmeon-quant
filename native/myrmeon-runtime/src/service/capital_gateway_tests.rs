@@ -518,3 +518,139 @@ fn account_proof_expiry_and_actual_reduction() {
     f.conflict=true;
     assert!(f.order(&order,13));
 }
+
+// Simulate the approved targets at the shared writer boundary. No venue socket.
+#[test]
+fn t26_scoped_resume_order_and_stop_at_first_write() {
+    for case in [
+        "manual",
+        "strategy",
+        "manual-first",
+        "strategy-first",
+        "concurrent",
+    ] {
+        let manual = StrategyId::new("desk-tickets").unwrap();
+        let a = StrategyId::new("A").unwrap();
+        let b = StrategyId::new("B").unwrap();
+        let (paused_tx, paused) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let mut racing = approved(&a, "racing");
+        racing.auth_generation = 2;
+        let config = GatewayWriterConfig::new(
+            "gw-scoped-restart",
+            Mode::LiveControlled,
+            "acct",
+            "controlled-writer",
+        )
+        .with_test_barrier(Arc::new(PauseFirst {
+            id: racing.logical_order_id,
+            paused: paused_tx,
+            release: Mutex::new(release_rx),
+        }));
+        let venue = Arc::new(CountWrites(AtomicUsize::new(0)));
+        let (tx, rx) = mpsc::channel();
+        let writer = GatewayWriter::spawn(
+            config,
+            venue.clone(),
+            AuthorityClockHandle::new("scoped-restart"),
+            Box::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        );
+        let stale = writer.authority("old-epoch");
+        writer.stop();
+        writer.set_auth_generation(2);
+        // Account readiness and an individual sender's permission are independent.
+        writer.resume();
+        for target in [&manual, &a, &b] {
+            writer.stop_strategy(target, "awaiting-approval");
+        }
+        assert!(
+            writer
+                .resume_with_authority(StopTarget::strategy(&b), &stale)
+                .is_err()
+        );
+        let enable = |id: &StrategyId| {
+            let proof = writer.authority(id.as_str());
+            assert_eq!(
+                writer.resume_with_authority(StopTarget::strategy(id), &proof),
+                Ok(1)
+            );
+        };
+        let fetch = |order: &ApprovedOrderRef, kind| {
+            let GatewayEvent::Fact(fact) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected transport fact")
+            };
+            assert_eq!(
+                (fact.logical_order_id, fact.kind),
+                (order.logical_order_id, kind),
+                "{case}"
+            );
+        };
+        let enqueue = |order: &ApprovedOrderRef| {
+            assert_eq!(
+                writer.submit_with_capital_lease(order.clone(), None, 0, None),
+                SubmitAttemptOutcome::PendingHandoff
+            );
+        };
+        let check = |id: &StrategyId, name, allowed: bool| {
+            assert_eq!(writer.is_strategy_stopped(id), !allowed, "{case}");
+            let mut order = approved(id, name);
+            order.auth_generation = 2;
+            let before = venue.0.load(Ordering::SeqCst);
+            enqueue(&order);
+            if allowed {
+                fetch(&order, TransportKind::WriterStarted);
+                fetch(&order, TransportKind::HandedOff);
+            } else {
+                fetch(&order, TransportKind::ProvenNotSent);
+            }
+            assert_eq!(
+                venue.0.load(Ordering::SeqCst),
+                before + usize::from(allowed),
+                "{case}"
+            );
+        };
+        if case == "concurrent" {
+            std::thread::scope(|s| {
+                s.spawn(|| enable(&manual));
+                s.spawn(|| enable(&a));
+            });
+        } else {
+            let (first, second) = if case.starts_with("manual") {
+                (&manual, &a)
+            } else {
+                (&a, &manual)
+            };
+            enable(first);
+            check(first, "first", true);
+            check(second, "notyet", false);
+            check(&b, "excluded", false);
+            if case.ends_with("-first") {
+                enable(second);
+            }
+        }
+        check(&manual, "manual", case != "strategy");
+        check(&a, "strategy", case != "manual");
+        check(&b, "denied", false);
+        if case == "manual" {
+            continue;
+        }
+        let before = venue.0.load(Ordering::SeqCst);
+        enqueue(&racing);
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.stop();
+        release.send(()).unwrap();
+        fetch(&racing, TransportKind::ProvenNotSent);
+        assert_eq!(venue.0.load(Ordering::SeqCst), before);
+        assert_eq!(writer.auth_generation(), 2);
+        assert!(writer.is_stopped());
+        // Late sender approvals may release a scoped hold, never the lane STOP.
+        writer.stop_strategy(&a, "retiring");
+        enable(&a);
+        check(&a, "retired", false);
+        check(&manual, "manualstopped", false);
+        check(&b, "excludedstopped", false);
+        assert_eq!(venue.0.load(Ordering::SeqCst), before);
+    }
+}

@@ -560,7 +560,8 @@ export type LaneRow = {
   responsibilities?: {
     as_of_ms: number; fresh: boolean; sending_stopped?: boolean; stop_durable?: boolean | null;
     orders_state?: string; economic_state?: string; unknown_count?: number; position_count?: number;
-    journal_durable?: number; economic_sequence?: number;
+    journal_durable?: number; economic_sequence?: number; empty_paper_history?: boolean;
+    order_count?: number; pending_fills?: number; settlement_pending?: boolean;
   } | null;
   lane_id: string;
   mode: "PAPER" | "LIVE" | null;
@@ -706,6 +707,7 @@ export type OperatorOrder = {
   id: string; revision: string; instrument: string; side: string; order_type: string;
   state: string; price: string; filled: string; quantity: string | null;
   cancel_state: string | null; cancelable: boolean;
+  liability?: string; reserved_cash?: string; reserved_qty?: string; reserved_fee?: string; released?: string;
   time_in_force?: string | null; reduce_only?: boolean; position_side?: string | null;
 };
 export type OperatorStatus = {
@@ -763,3 +765,5 @@ export function manualLiveReview(intent: Record<string, unknown>, account: strin
 export function manualLiveConfirm(id: string, reviewSha256: string) {
   return invoke<{status: string; execution_id?: string; market_only?: boolean; request_id?: string}>("manual_live_confirm", { id, reviewSha256 }).catch(error => { throw normalise(error); });
 }
+
+export * from "./fundingApi";

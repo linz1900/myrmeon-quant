@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README_CN.md)
 
-These six records were reconstructed on 2026-12-20 from code, commits and tests. Numbers identify decisions without implying chronological order. Scope and exclusions form part of each decision.
+Records 0001–0006 were reconstructed on 2026-12-20 from code, commits and tests. Numbers identify decisions without implying chronological order. Scope and exclusions form part of each decision.
 
 | ID | Decision | Question |
 |---|---|---|
@@ -12,6 +12,9 @@ These six records were reconstructed on 2026-12-20 from code, commits and tests.
 | ADR-0004 | [Journal and recovery](0004-journal-as-economic-evidence.md) | Which facts are durable and what does a checkpoint restore? |
 | ADR-0005 | [Spot FIFO](0005-fifo-execution-order.md) | When can a late fill change lot order safely? |
 | ADR-0006 | [Zero equity](0006-zero-equity-valuation.md) | How do loss, drawdown and obligations survive an exit? |
+| ADR-0007 | [Desktop funding reviews](0007-desktop-funding-reviews.md) | Which service may act and how does the desktop reconcile a lost reply? |
+| ADR-0008 | [Paper capital approvals](0008-paper-capital-approvals.md) | How can a funded simulation use the existing operator and Journal without inheriting Live or prepared execution authority? |
+| ADR-0009 | [Forward recovery after LIVE principal writes](0009-ledger-forward-recovery.md) | How do we recover when an older release cannot replay new economic events? |
 
 ## Maintaining the record
 

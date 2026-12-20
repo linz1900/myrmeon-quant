@@ -2,6 +2,9 @@ use super::*;
 use myrmeon_core::event::DomainEvent;
 use myrmeon_core::{ids::VenueId, Mode};
 
+#[path = "desk_vectors.rs"]
+mod vectors;
+
 fn desk_fixture() -> Fixture {
     desk_mode(Mode::Paper)
 }
@@ -739,6 +742,79 @@ fn split_keeps_loss_and_proves_exit_before_reentry() {
 }
 
 #[test]
+fn desk_profit_uses_one_watermark_across_manual_due_and_lowered_grant() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    committed(&mut f, policy("periodic", "A", 3000).set("period_ms", Json::int(100)));
+    spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
+    assert!(submit(&mut f, settle("open", "A")).is_err());
+    spot_trade(&mut f, "A", 2, Side::Sell, "110", "0");
+    let first = committed(&mut f, settle("manual", "A"));
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.settlement_sequence, first.sequence);
+    assert_eq!(first.effect.str_field("increment"), Ok("60"));
+    assert_eq!(a.profit_high_water, cash("60"));
+    assert_eq!(a.reinvested_profit, cash("18"));
+    assert_eq!(a.retained_profit, cash("42"));
+    spot_trade(&mut f, "A", 3, Side::Buy, "50", "0");
+    spot_trade(&mut f, "A", 4, Side::Sell, "70", "0");
+
+    let due = f.core.due_capital_settlement(200).unwrap();
+    let CapitalSubmission::Pending(receipt) =
+        f.core.propose_capital_command(&due, 200, &f.logical, &f.mono).unwrap()
+    else { panic!("scheduled settlement must await ACK") };
+    let manual = CapitalCommand::from_json(&settle("concurrent", "A")).unwrap();
+    assert!(f.core.propose_capital_command(&manual, 200, &f.logical, &f.mono).is_err());
+    ack(&mut f, &receipt);
+    assert_eq!(receipt.effect.str_field("net_realized"), Ok("80"));
+    assert_eq!(receipt.effect.str_field("increment"), Ok("20"));
+    assert_eq!(receipt.effect.str_field("reinvested"), Ok("6"));
+    assert_eq!(receipt.effect.str_field("retained"), Ok("14"));
+    let mut history = f.core.drain_events();
+    let restored = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+    assert_eq!(restored.capital().receipt("manual"), Some(&first));
+    assert_eq!(restored.capital().receipt(&due.command_id), Some(&receipt));
+    let book = restored.capital().allocation("A").unwrap();
+    assert_eq!(book.settlement_sequence, receipt.sequence);
+    assert_eq!(book.profit_policy.unwrap().next_due_ms, Some(300));
+    assert_eq!(f.core.propose_capital_command(&due, 201, &f.logical, &f.mono).unwrap(),
+        CapitalSubmission::Durable(receipt));
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.profit_high_water, cash("80"));
+    assert_eq!(a.reinvested_profit, cash("24"));
+    assert_eq!(a.retained_profit, cash("56"));
+    assert_eq!(a.profit_policy.unwrap().next_due_ms, Some(300));
+    check_desk(&f, "9900", "100", "0", "0");
+
+    let renewed = |f: &mut Fixture, row: Json| -> myrmeon_core::Result<()> {
+        let cmd = CapitalCommand::from_json(&row.set("grant_generation", Json::int(2)))?;
+        let CapitalSubmission::Pending(receipt) =
+            f.core.propose_capital_command(&cmd, 301, &f.logical, &f.mono)?
+        else { panic!("renewed command must await ACK") };
+        ack(f, &receipt);
+        Ok(())
+    };
+    renewed(&mut f, desk_grant("100", "100", true)
+        .set("command_id", Json::str("lower"))
+        .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
+        .set("max_reinvest_bps", Json::int(0))).unwrap();
+    let over = f.core.due_capital_settlement(301).unwrap();
+    assert!(f.core.propose_capital_command(&over, 301, &f.logical, &f.mono).is_err());
+    assert!(renewed(&mut f, settle("too-high", "A")).is_err());
+    assert!(renewed(&mut f, policy("over", "A", 1)).is_err());
+    renewed(&mut f, policy("retain-all", "A", 0)).unwrap();
+    renewed(&mut f, settle("after-reset", "A")).unwrap();
+    assert!(f.core.due_capital_settlement(301).is_none());
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.profit_high_water, cash("80"));
+    assert_eq!(a.available_reinvestment().unwrap(), cash("24"));
+    assert_eq!(a.retained_profit, cash("56"));
+    history.extend(f.core.drain_events());
+    replay_history(&f, &opening, &history);
+}
+
+#[test]
 fn profit_settlement_order_changes_loss_and_never_revives_spent_reinvestment() {
     for settle_first in [false, true] {
         let mut f = desk_fixture();
@@ -794,7 +870,7 @@ fn buy_and_sell_fees_reduce_available_profits_then_principal_exactly_once() {
 }
 
 #[test]
-fn origin_cannot_be_inferred_or_switched_and_never_authorizes_live() {
+fn origin_cannot_be_inferred_or_switched_and_live_rejects_profit_authority() {
     let mut f = desk_fixture();
     let approval = desk_grant("3000", "3000", true);
     for (key, value) in [
@@ -1108,6 +1184,99 @@ fn settled_reinvestment_is_other_cash_on_exit_and_cannot_be_reused() {
 }
 
 #[test]
+fn periodic_desk_split_and_return_leave_only_active_books_in_the_round() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant_mode("300", "300", true, Mode::LiveControlled));
+    committed(&mut f, allocate("start", "A", "300", "main-task"));
+    committed(&mut f, policy("policy-A", "A", 3000).set("period_ms", Json::int(100)));
+    committed(&mut f, activate("A-1", "A", 1, None));
+    let original = f.core.due_capital_settlement(250).unwrap();
+    committed(&mut f, split(&[("B", "100"), ("C", "200")]));
+    assert!(f.core.due_capital_settlement(250).is_none());
+    for book in ["B", "C"] {
+        committed(&mut f, policy(book, book, 3000).set("period_ms", Json::int(100)));
+    }
+    committed(&mut f, give_back("partial-B", "B", "50"));
+    assert_eq!(f.core.due_capital_settlement(250).unwrap().to_json().str_field("allocation_id"), Ok("B"));
+    let pending = pending(&mut f, give_back("rest-B", "B", "50"));
+    assert!(f.core.due_capital_settlement(250).is_none());
+    ack(&mut f, &pending);
+    let mut cursor = myrmeon_core::capital::CapitalSettlementCursor::default();
+    let next = cursor.next_due(&f.core, 250).unwrap();
+    assert_eq!(next.to_json().str_field("allocation_id"), Ok("C"));
+    let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    assert_eq!(restored.due_capital_settlement(250), Some(next));
+    // A historical scheduler could already have submitted the old A command.
+    // It must still replay with the original event effect and identifier.
+    let CapitalSubmission::Pending(old) =
+        f.core.propose_capital_command(&original, 250, &f.logical, &f.mono).unwrap()
+    else { panic!("historical scheduled settlement must replay") };
+    ack(&mut f, &old);
+    assert_eq!(f.core.capital_command_receipt(&original).unwrap(), Some(CapitalSubmission::Durable(old)));
+    assert!(f.core.due_capital_settlement_after(350, Some((200, "C"))).is_none());
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn periodic_desk_books_keep_reinvestment_and_wake_once_on_refunding() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    committed(&mut f, policy("period", "A", 10_000).set("period_ms", Json::int(100)));
+    spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "60", "0");
+    committed(&mut f, settle("settle", "A"));
+    let due = f.core.due_capital_settlement(200).unwrap();
+    exit(&mut f, give_back("principal", "A", "100"));
+    assert_eq!(free(&f, "A"), cash("10"));
+    assert_eq!(f.core.due_capital_settlement(600), Some(due.clone()));
+    exit(&mut f, give_back("other", "A", "0").set("other_cash", Json::str("10")));
+    assert!(f.core.due_capital_settlement(850).is_none());
+    let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    assert!(restored.due_capital_settlement(850).is_none());
+    let a = restored.capital().allocation("A").unwrap();
+    assert_eq!(a.profit_high_water, cash("10"));
+    assert_eq!(a.profit_policy.unwrap().next_due_ms, Some(200));
+    let add = CapitalCommand::from_json(&transfer("wake", "ADD_PRINCIPAL", "A", "50")).unwrap();
+    let CapitalSubmission::Pending(deposit) =
+        f.core.propose_capital_command(&add, 850, &f.logical, &f.mono).unwrap()
+    else { panic!("deposit must await ACK") };
+    assert!(f.core.due_capital_settlement(850).is_none());
+    ack(&mut f, &deposit);
+    assert!(f.core.capital().confirmed_contract(&strategy("A")).is_none());
+    assert_eq!(f.core.due_capital_settlement(850), Some(due.clone()));
+    let CapitalSubmission::Pending(receipt) =
+        f.core.propose_capital_command(&due, 850, &f.logical, &f.mono).unwrap()
+    else { panic!("settlement must await ACK") };
+    ack(&mut f, &receipt);
+    assert!(f.core.due_capital_settlement(899).is_none());
+    assert!(f.core.due_capital_settlement(900).is_some());
+    assert_eq!(f.core.capital().allocation("A").unwrap().profit_high_water, cash("10"));
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn periodic_desk_keeps_a_zero_principal_book_with_retained_profit() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    committed(&mut f, policy("retain", "A", 0).set("period_ms", Json::int(100)));
+    spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "60", "0");
+    committed(&mut f, settle("retained", "A"));
+    exit(&mut f, give_back("principal", "A", "100"));
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.principal, Cash::ZERO);
+    assert_eq!(free(&f, "A"), Cash::ZERO);
+    assert_eq!(a.retained_profit, cash("10"));
+    let due = f.core.due_capital_settlement(600).unwrap();
+    let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    assert_eq!(restored.due_capital_settlement(600), Some(due));
+    replay(&mut f, &opening);
+}
+
+#[test]
 fn total_loss_closes_the_contract_until_a_fresh_generation() {
     let mut f = desk_fixture();
     let opening = f.core.to_state_json();
@@ -1167,6 +1336,9 @@ fn filled_manual_before_grant(f: &mut Fixture) -> ApprovedOrderRef {
         "BTCUSDT",
     );
     report.venue = order.venue.clone();
+    if order.mode.requires_native_consideration(Product::Spot) {
+        report.gross_quote = Some(cash("99"));
+    }
     f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
     assert_eq!(
         f.core.order(&order.logical_order_id).unwrap().state,
@@ -1175,6 +1347,49 @@ fn filled_manual_before_grant(f: &mut Fixture) -> ApprovedOrderRef {
     assert_eq!(f.core.personal_order_ref("manual-origin"), Some(&order));
     assert!(f.core.historical_decision_keys(None, 1).is_empty());
     order
+}
+
+#[test]
+fn live_desk_only_moves_reviewed_principal_without_strategy_or_profit_authority() {
+    let mut f = desk_mode(Mode::Live);
+    let opening = f.core.to_state_json();
+    let personal = filled_manual_before_grant(&mut f);
+    let approval = grant_mode("3000", "2000", true, Mode::Live).set("max_reinvest_bps", Json::int(0));
+    committed(&mut f, approval.clone());
+    let draw = pending(&mut f, allocate("first-draw", "A", "800", "main-task"));
+    assert_eq!(free(&f, "A"), Cash::ZERO);
+    assert_eq!(free(&f, "desk-tickets"), cash("9100.95"));
+    ack(&mut f, &draw);
+    assert!(submit(&mut f, activate("no-worker", "A", 1, None)).is_err());
+    let denied = admit_spot(&mut f, "A", 1, Side::Buy, "99");
+    assert_eq!(denied.disposition.code(), Some("CAPITAL_CONTRACT_AUTHORITY"));
+    assert!(denied.order_refs.is_empty());
+    deny_at(&mut f, policy("no-policy", "A", 0), 100);
+    deny_at(&mut f, settle("no-settle", "A"), 100);
+    assert!(submit(&mut f, transfer("too-large", "ADD_PRINCIPAL", "A", "1201")).is_err());
+    committed(&mut f, transfer("add", "ADD_PRINCIPAL", "A", "200"));
+    committed(&mut f, split(&[("B", "300"), ("C", "100")]));
+    committed(&mut f, give_back("part", "B", "300"));
+    assert_eq!(free(&f, "desk-tickets"), cash("9200.95"));
+    assert_eq!(f.core.capital().remaining_principal(), cash("2300"));
+    assert_eq!(f.core.capital().remaining_task_principal("main-task"), Some(cash("1300")));
+    let renew = approval.set("command_id", Json::str("renew")).set("grant_generation", Json::int(2));
+    assert!(submit(&mut f, renew.clone().set("max_reinvest_bps", Json::int(1))).is_err());
+    committed(&mut f, renew);
+    committed(&mut f, command("stop", "REVOKE").set("grant_generation", Json::int(2)));
+    assert!(submit(&mut f, give_back("after", "A", "600").set("grant_generation", Json::int(2))).is_err());
+    let review = reviewed_exit(&f, "600").set("grant_generation", Json::int(2));
+    committed(&mut f, review);
+    assert_eq!(free(&f, "desk-tickets"), cash("9800.95"));
+    assert_eq!(free(&f, "C"), cash("100"));
+    let mut events = f.core.drain_events();
+    f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+    assert_eq!(f.core.personal_order_ref("manual-origin"), Some(&personal));
+    assert_eq!(f.core.ledger().strategy(&f.strategy).unwrap().assets.balance(&asset("BTC")).free, cash("1"));
+    assert!(f.core.capital().contracts().next().is_none());
+    assert!(manual(&mut f, "manual-after", "100").is_some());
+    events.extend(f.core.drain_events());
+    replay_history(&f, &opening, &events);
 }
 
 #[test]

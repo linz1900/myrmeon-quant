@@ -4,7 +4,9 @@
 
 The [release notes](RELEASE-NOTES.md) list Windows x64 2.3.1 as an unreleased local candidate. Priorities indicate the proposed order of work. No delivery dates or target releases are assigned.
 
-## M1 · P0 · Desktop 2B Funding and Risk (UI-01, pending)
+Use [ADR 0009](docs/adr/0009-ledger-forward-recovery.md) for post-write recovery. Repeat the controlled lifecycle with tools/check_desk_funding.py and verify original receipts and balances across cold recovery. New LIVE service recovery and fault injection remain open.
+
+## M1 · P0 · Desktop 2B Funding and Risk (UI-01, in progress)
 
 [UI-01](defect.md) is the highest priority. G01 fixed backend funding and valuation behavior in controlled Spot tests. Desktop acceptance remains incomplete across F01–F12 and U01–U08.
 
@@ -14,6 +16,10 @@ The [release notes](RELEASE-NOTES.md) list Windows x64 2.3.1 as an unreleased lo
 - After reconnecting, users can retrieve receipts and verify the outcome of each funding operation.
 - Simulation and Live permissions remain separate. Simulation access grants no Live authority.
 - Record passing results for all desktop acceptance cases F01–F12 and U01–U08.
+
+### PAPER-01 · Planned · Restart an unchanged Paper strategy from the desktop
+
+After stopping a strategy, the user should be able to choose Start strategy and confirm locally when the version, code, settings and Paper account are unchanged. Require neither Agent resubmission nor a separate manual grant. Resume only the selected strategy, preserve its Paper ledger and leave Live unchanged. See [current limitations and acceptance criteria](defect.md#paper-01).
 
 ## M2 · P1 · Per-instrument precision and quantity limits (PREC-01, pending)
 

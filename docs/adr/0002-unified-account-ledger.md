@@ -4,6 +4,8 @@
 
 **Status** Accepted. Retrospective for the 2.3.1 local candidate.
 
+**Subsequent decision** — [ADR 0007](0007-desktop-funding-reviews.md) revises the restriction on personal Live transfers below for principal movements on verified private Binance Spot accounts. Contract activation and trading authority remain separate.
+
 ## Context and decision
 
 Different API keys, aliases or instruments can refer to the same wallet. If the personal book and each strategy treat the entire wallet balance as available, they can commit the same funds twice. After a restart, responsibility for open orders may also be unclear.

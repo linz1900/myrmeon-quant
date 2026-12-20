@@ -7,6 +7,7 @@ import {
 import { t, type Language } from "../../i18n";
 import { useAutoQuery, useRefreshVisible } from "../../refresh";
 import { FillsChart, LaneReport, Metric } from "./LaneReport";
+import { FundingPage } from "./FundingPage";
 import { PaperOperations } from "./PaperOperations";
 
 type Mode = "PAPER" | "LIVE";
@@ -15,6 +16,7 @@ const PAPER_SECTIONS: LaneSection[] = ["performance", "positions", "orders", "fi
 const LIVE_SECTIONS: LaneSection[] = ["performance", "positions", "orders", "fills", "decisions"];
 
 function money(value: unknown, digits = 2): string {
+  if (value == null || value === "") return "—";
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return "—";
   return parsed.toLocaleString(undefined, { maximumFractionDigits: digits });
@@ -32,39 +34,54 @@ function stageLabel(stage: string | null | undefined, language: Language): { tex
   if (!stage) return { text: "", running: false };
   const running = ["ACTIVE", "WORKER_READY", "RUNNING"].includes(stage);
   if (running) return { text: t(language, "laneRunning"), running: true };
-  if (["STOPPED", "INSTALLED", "WORKER_READY", "STOPPING"].includes(stage)) return { text: t(language, "laneStopped"), running: false };
+  if (stage === "STOPPING") return { text: language === "zh" ? "正在停止" : "Stopping", running: false };
+  if (stage === "INSTALLED") return { text: language === "zh" ? "已安装" : "Installed", running: false };
+  if (stage === "STOPPED") return { text: t(language, "laneStopped"), running: false };
   return { text: stage, running: false };
 }
 
-function ResponsibilityView({ lane, language, failed }: { lane: LaneRow; language: Language; failed: boolean }) {
-  const row = lane.responsibilities;
+function ResponsibilityView({ lane, language, failed, missing }: {
+  lane: LaneRow; language: Language; failed: boolean; missing: string[];
+}) {
   const zh = language === "zh";
+  const row = lane.responsibilities;
   const [, refresh] = useState(0);
   useEffect(() => {
     if (!row?.fresh) return;
     const timer = setTimeout(() => refresh(n => n + 1), Math.max(0, row.as_of_ms + 3001 - Date.now()));
     return () => clearTimeout(timer);
   }, [row]);
-  if (!row) return null;
-  const time = new Date(row.as_of_ms).toLocaleTimeString();
-  if (failed || !row.fresh || Date.now() - row.as_of_ms > 3000 || Date.now() < row.as_of_ms)
-    return <p className="readonly-strip">{zh ? "责任状态未知 · 上次核对 " : "Obligations unknown · Last observed "}{time}</p>;
+  const time = row && new Date(row.as_of_ms).toLocaleTimeString();
+  const fresh = !failed && row?.fresh && Date.now() - row.as_of_ms <= 3000 && Date.now() >= row.as_of_ms;
+  const history = missing.length > 0 && (!failed && row?.fresh && row.empty_paper_history && missing.length === 3
+    ? <p className="muted">{zh ? `截至 ${time}，模拟通道暂无交易记录。` : `No simulated trades recorded as of ${time}.`}</p>
+    : <details className="readonly-strip"><summary>{zh
+        ? "暂时无法核对交易历史，请刷新。若仍无记录，请检查日志服务。"
+        : "Trading history is unverified. Refresh and check the journal service if it remains unavailable."}</summary>
+        {missing.join(" · ")} · HISTORY_DURABLE_PREFIX_UNAVAILABLE</details>);
+  if (!row?.fresh || failed) return <><p className="readonly-strip">{zh
+    ? "挂单、持仓与结算状态待核对" : "Orders, positions and settlement unverified"}
+    {time && (zh ? " · 上次核对 " : " · Last checked ")}{time}</p>{history}</>;
   const flag = (v: boolean | null | undefined) => v == null ? "—" : v ? (zh ? "是" : "Yes") : (zh ? "否" : "No");
   const state = (v?: string) => zh ? (v === "CLEAR" ? "已核清" : v === "PENDING" ? "待处理" : "未知") : v ?? "UNKNOWN";
-  return <details className="readonly-strip">
-    <summary>{zh ? "停止发送 " : "Sending stopped "}{flag(row.sending_stopped)}
-      {" · "}{zh ? "停机持久确认 " : "STOP durable "}{flag(row.stop_durable)}
-      {" · "}{zh ? "订单 " : "Orders "}{state(row.orders_state)}
-      {" · "}{zh ? "经济责任 " : "Obligations "}{state(row.economic_state)}
-      {" · "}{zh ? "持仓 " : "Positions "}{row.position_count}
-      {" · UNKNOWN "}{row.unknown_count}{" · "}{time}</summary>
+  return <><details className="readonly-strip">
+    <summary>{!fresh && (zh ? `历史快照 ${time} · 刷新以核对当前状态 · ` : `Snapshot at ${time} · Refresh to verify current state · `)}{zh ? "挂单 " : "Open orders "}{row.order_count ?? "—"}
+      {" · "}{zh ? "持仓 " : "Positions "}{row.position_count ?? "—"}
+      {" · "}{zh ? "待确认成交 " : "Pending fills "}{row.pending_fills ?? "—"}
+      {" · "}{zh ? "待结算 " : "Settlement pending "}{flag(row.settlement_pending)}
+      {" · "}{zh ? "未核实 " : "Unverified "}{row.unknown_count ?? "—"}
+      {" · "}{zh ? "停止发送 " : "Sending stopped "}{flag(row.sending_stopped)}{fresh && " · "}{fresh && time}</summary>
+    <p>{zh ? "订单 " : "Orders "}{state(row.orders_state)}
+      {" · "}{zh ? "资金与持仓 " : "Funds and positions "}{state(row.economic_state)}
+      {" · "}{zh ? "停机持久确认 " : "STOP durable "}{flag(row.stop_durable)}</p>
     <p>{zh ? "停机不会撤单或平仓。先核对挂单、成交、账本及持久化进度，再按授权恢复。" :
       "STOP leaves orders and positions intact. Reconcile obligations and confirm the durable prefix before authorized recovery."}</p>
     <pre style={{ maxHeight: 320, overflow: "auto", whiteSpace: "pre-wrap" }}>{JSON.stringify(row, null, 2)}</pre>
-  </details>;
+  </details>{history}</>;
 }
 
 export function TradingRecords({ language, mode }: { language: Language; mode: Mode }) {
+  const [fundingLane, setFundingLane] = useState<string>();
   const [selectedLaneId, setSelectedLaneId] = useState<string | null>(null);
   const [selectedInstallId, setSelectedInstallId] = useState<string | null>(null);
   const [currentStrategy, setCurrentStrategy] = useState<string | null>(null);
@@ -79,7 +96,7 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
   const viewAuto = useAutoQuery(true);
   const refreshVisible = useRefreshVisible();
   const lanes = useQuery({
-    queryKey: ["lanes"], queryFn: lanesList, retry: false, ...lanesAuto,
+    queryKey: ["lanes"], queryFn: lanesList, retry: false, ...lanesAuto, meta: {...lanesAuto.meta, economic: true},
   });
   const laneRows = (lanes.data?.lanes ?? []).filter((lane) => lane.mode === mode);
   const filteredLanes = useMemo(() => {
@@ -97,23 +114,24 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
     retry: false,
     ...viewAuto,
   });
-  const installations: SavedInstallation[] = mode === "PAPER" ? installationsQuery.data?.installations ?? [] : [];
+  const zh = language === "zh";
+  const installationsUnavailable = mode === "PAPER" && (installationsQuery.isError ||
+    (installationsQuery.isSuccess && (!installationsQuery.data?.available || !Array.isArray(installationsQuery.data.installations))));
+  const installations: SavedInstallation[] = mode === "PAPER" && !installationsUnavailable
+    ? installationsQuery.data?.installations ?? [] : [];
   const installation = mode !== "PAPER" || currentStrategy ? undefined
     : installations.find((row) => row.install_id === selectedInstallId) ?? installations[0];
-  const versionStrategy = currentStrategy ?? activeLane?.strategies[0] ?? null;
+  const confirmedNoInstallations = Boolean(installationsQuery.data?.available && installations.length === 0);
+  const strategyId = mode === "PAPER" && installation ? undefined
+    : currentStrategy ?? (mode !== "PAPER" || confirmedNoInstallations || installationsQuery.data?.available === false
+      ? activeLane?.strategies[0] : undefined);
   const versionsQuery = useQuery({
-    queryKey: ["lane-versions", activeLane?.lane_id, versionStrategy, mode],
-    queryFn: () => laneVersions(activeLane?.lane_id as string, versionStrategy as string),
-    enabled: mode === "PAPER" && Boolean(activeLane && versionStrategy && !installation),
+    queryKey: ["lane-versions", activeLane?.lane_id, strategyId, mode],
+    queryFn: () => laneVersions(activeLane?.lane_id as string, strategyId as string),
+    enabled: mode === "PAPER" && Boolean(activeLane && strategyId && !installation),
     retry: false,
     ...viewAuto,
   });
-  const installationsUnavailable = Boolean(installationsQuery.data && !installationsQuery.data.available);
-  const confirmedNoInstallations = Boolean(installationsQuery.data?.available && installations.length === 0);
-  const strategyId = mode === "PAPER" && installation ? undefined
-    : currentStrategy ?? (mode !== "PAPER" || confirmedNoInstallations || installationsUnavailable
-      ? activeLane?.strategies[0] : undefined);
-
   const sections = installation ? PAPER_SECTIONS : LIVE_SECTIONS;
   const section = sections.includes(selectedSection) ? selectedSection : "performance";
   const pageOffset = pageOffsets[pageOffsets.length - 1];
@@ -131,7 +149,7 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
         : laneStrategy(activeLane?.lane_id as string, strategyId as string, target, offset),
     enabled: enabled && Boolean(installation || (mode === "LIVE" && activeLane) || strategyId),
     retry: false,
-    ...viewAuto,
+    ...viewAuto, meta: {...viewAuto.meta, economic: true},
   });
 
   const performanceRecord = useQuery(recordQuery("performance"));
@@ -139,23 +157,49 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
   const fillsRecord = useQuery(recordQuery("fills"));
   const sectionRecord = useQuery(recordQuery(section, pageOffset, section !== "performance"));
 
-  const performance = rowData(performanceRecord.data?.data);
-  const assets = rowData(assetsRecord.data?.data);
+  // A disabled query is pending but has no reader. Only an active fetch merits a spinner.
+  const sourceLoading = mode === "PAPER" && installationsQuery.isLoading && !currentStrategy;
+  const missingSource = mode === "PAPER" && !sourceLoading && !installation && !strategyId;
+  const failures: string[] = [];
+  const awaitingHistory: string[] = [];
+  const versionFailed = mode === "PAPER" && strategyId && (versionsQuery.isError || versionsQuery.data?.available === false);
+  if (versionFailed) {
+    failures.push([zh ? "策略版本" : "Strategy version", versionsQuery.error?.message ?? versionsQuery.data?.error,
+      versionsQuery.data?.detail].filter(Boolean).join(" · "));
+  }
+  function readRecord(label: string, result: typeof performanceRecord) {
+    if (result.isError || (result.isSuccess && (!result.data?.available || result.data.data == null))) {
+      if (mode === "PAPER" && !result.isError && result.data?.error === "HISTORY_DURABLE_PREFIX_UNAVAILABLE") {
+        awaitingHistory.push(label);
+        return undefined;
+      }
+      failures.push([label, result.error?.message ?? result.data?.error, result.data?.detail].filter(Boolean).join(" · "));
+      return undefined;
+    }
+    return result.data;
+  }
+  const performanceData = readRecord(t(language, "laneSection_performance"), performanceRecord);
+  const assetData = readRecord(t(language, "laneSection_assets"), assetsRecord);
+  const fillData = readRecord(t(language, "laneSection_fills"), fillsRecord);
+  const performance = rowData(performanceData?.data);
+  const assets = rowData(assetData?.data);
   const balances = arrayData(assets?.balances);
-  const quote = String(performance?.quote_asset ?? "USDT");
+  const quote = String(performance?.quote_asset ?? assets?.quote_asset ?? "");
   const cash = balances.find((row) => row.asset === quote)?.free;
-  const fills = arrayData(fillsRecord.data?.data);
-  const activeRecord: LaneRecord | undefined = section === "performance" ? performanceRecord.data : sectionRecord.data;
-  const recordLoading = section === "performance"
-    ? performanceRecord.isPending || assetsRecord.isPending
-    : sectionRecord.isPending || performanceRecord.isPending || assetsRecord.isPending;
-  const versionRows = ((versionsQuery.data?.data as { strategies?: Record<string, unknown>[] } | undefined)?.strategies ?? []);
-  const currentVersionRow = versionRows.find((row) => row.strategy_id === strategyId) ?? versionRows[0];
+  const fills = arrayData(fillData?.data);
+  const activeRecord: LaneRecord | undefined = section === "performance" ? performanceData
+    : section === "fills" && !pageOffset ? fillData : readRecord(t(language, `laneSection_${section}`), sectionRecord);
+  const recordLoading = sourceLoading || (section === "performance" ? performanceRecord.isLoading : sectionRecord.isLoading);
+  const installationError = installationsQuery.error?.message ??
+    [installationsQuery.data?.error, installationsQuery.data?.detail].filter(Boolean).join(" · ");
+  const versionRows = versionFailed ? [] : ((versionsQuery.data?.data as { strategies?: Record<string, unknown>[] } | undefined)?.strategies ?? []);
+  const currentVersionRow = versionRows.find((row) => row.strategy_id === strategyId);
   const currentStage = typeof currentVersionRow?.stage === "string" ? currentVersionRow.stage : null;
   const liveView = (activeRecord?.view ?? sectionRecord.data?.view) as Record<string, unknown> | undefined;
   const liveStrategy = typeof liveView?.strategy_id === "string" ? liveView.strategy_id : undefined;
   const liveVersion = typeof liveView?.strategy_version === "string" ? liveView.strategy_version : undefined;
-  const stage = stageLabel(installation?.stage ?? (mode === "PAPER" ? currentStage : null), language);
+  const selectedStage = installation?.stage ?? (mode === "PAPER" ? currentStage : null);
+  const stage = stageLabel(selectedStage, language);
   const title = installation?.strategy_id ?? liveStrategy ?? strategyId ?? activeLane?.lane_id ?? "";
   const version = installation?.strategy_version
     ?? (mode === "LIVE" ? liveVersion : (typeof currentVersionRow?.strategy_version === "string" ? currentVersionRow.strategy_version : ""))
@@ -226,21 +270,44 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
               </div>
               <div className="trading-actions">
                 {mode === "PAPER" ? (
-                  <PaperOperations language={language} laneId={activeLane.lane_id}
+                  <PaperOperations key={JSON.stringify([activeLane.lane_id, title, installation?.install_id])} language={language}
+                                   stage={selectedStage}
+                                   fundingOpen={fundingLane === activeLane.lane_id}
+                                   toggleFunding={() => setFundingLane(id => id === activeLane.lane_id ? undefined : activeLane.lane_id)} laneId={activeLane.lane_id}
                                    strategyId={installation?.strategy_id ?? strategyId ?? activeLane.strategies[0] ?? null}
-                                   onChanged={refresh} />
+                                   onChanged={refreshVisible} />
                 ) : null}
                 <button className="ghost" onClick={refresh}>{t(language, "refresh")}</button>
               </div>
             </div>
-            <ResponsibilityView lane={activeLane} language={language} failed={lanes.isError} />
+            {mode === "PAPER" && fundingLane === activeLane.lane_id &&
+              <FundingPage key={activeLane.lane_id} language={language}
+                scope={{environment:"paper",account_id:activeLane.lane_id}}
+                strategyId={installation?.strategy_id ?? strategyId ?? undefined}/>}
+            <ResponsibilityView key={JSON.stringify([mode,activeLane.lane_id,activeLane.account])} missing={awaitingHistory} lane={activeLane} language={language} failed={lanes.isError} />
             {mode === "LIVE" ? <p className="readonly-strip">{t(language, "liveRecordsReadOnly")}</p> : null}
+            {installationsUnavailable && <div role="alert" className="warn-block">
+              {zh ? "无法读取模拟安装记录，请检查研究目录和通道读取权限后刷新。"
+                : "Cannot read paper installations. Check the research catalog and lane read access, then refresh."}
+              {installationError && <div className="small">{installationError}</div>}
+            </div>}
+            {missingSource && <p className="muted" role="status">
+              {activeLane.strategies.length === 0
+                ? (zh ? "当前通道没有可读取的策略或历史安装记录。请核对策略安装后刷新。" :
+                  "No readable strategy or saved installation for this lane. Verify the installation and refresh.")
+                : (zh ? "请选择策略查看当前服务记录。" : "Select a strategy to read current service records.")}
+            </p>}
+            {failures.length > 0 && <div role="alert" className="warn-block">
+              {zh ? "以下记录读取失败，请检查服务和读取权限后刷新。" :
+                "Could not read these records. Check the service and read access, then refresh."}
+              {failures.map((failure) => <div key={failure} className="small">{failure}</div>)}
+            </div>}
             <div className="kpi-grid">
-              <Metric label={t(language, "kpiCash")} value={assetsRecord.isPending ? "…" : cash == null ? "—" : `${money(cash, 2)} ${quote}`} />
-              <Metric label={t(language, "kpiNetPnl")} value={performanceRecord.isPending ? "…" : performance?.net_realized_pnl == null ? "—" : `${money(performance.net_realized_pnl, 2)} ${quote}`}
+              <Metric label={t(language, "kpiCash")} value={assetsRecord.isLoading ? "…" : cash == null ? "—" : `${money(cash, 2)} ${quote}`} />
+              <Metric label={t(language, "kpiNetPnl")} value={performanceRecord.isLoading ? "…" : performance?.net_realized_pnl == null ? "—" : `${money(performance.net_realized_pnl, 2)} ${quote}`}
                       tone={Number(performance?.net_realized_pnl) < 0 ? "lane-warn" : ""} />
-              <Metric label={t(language, "kpiFills")} value={performanceRecord.isPending ? "…" : money(rowData(performance?.execution_metrics)?.fills, 0)} />
-              <Metric label={t(language, "kpiFees")} value={performanceRecord.isPending ? "…" : performance?.fees_paid == null ? "—" : `${money(performance.fees_paid, 4)} ${quote}`} />
+              <Metric label={t(language, "kpiFills")} value={performanceRecord.isLoading ? "…" : money(rowData(performance?.execution_metrics)?.fills, 0)} />
+              <Metric label={t(language, "kpiFees")} value={performanceRecord.isLoading ? "…" : performance?.fees_paid == null ? "—" : `${money(performance.fees_paid, 4)} ${quote}`} />
             </div>
             {mode === "PAPER" && installations.length > 0 ? (
               <div className="source-row">
@@ -256,7 +323,7 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
                           }
                           setPageOffsets([0]);
                         }}>
-                  <option value="current">{t(language, "laneRealtime")}</option>
+                  <option value="current" disabled={!activeLane.strategies.length}>{t(language, "laneRealtime")}</option>
                   {installations.map((row) => (
                     <option key={row.install_id} value={row.install_id}>
                       {[row.strategy_id, row.strategy_version, row.stage].filter(Boolean).join(" · ")}
@@ -265,16 +332,10 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
                 </select>
               </div>
             ) : null}
-            {installationsUnavailable ? (
-              <details className="account-details">
-                <summary>{t(language, "laneDiagnostics")}</summary>
-                <p className="error">{installationsQuery.data?.error ?? "HISTORY_UNAVAILABLE"}</p>
-              </details>
-            ) : null}
             {!installation && activeLane.strategies.length > 1 && !currentStrategy ? (
               <p className="muted small">{t(language, "lanePickSavedRun")}</p>
             ) : null}
-            {!installation && strategyId ? (
+            {!installation && (strategyId || (missingSource && activeLane.strategies.length)) ? (
               <div className="toolbar strategy-chips">
                 {activeLane.strategies.map((strategy) => (
                   <button key={strategy} className={currentStrategy === strategy ? "ghost on" : "ghost"}
@@ -301,7 +362,9 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
                   </p>
                   <div className="performance-overview">
                     <div className="performance-chart">
-                      {fills.length >= 2 ? <FillsChart fills={fills} /> : <p className="muted small">{t(language, "laneNoChart")}</p>}
+                      {fillsRecord.isLoading ? <p className="muted small">{t(language, "loading")}</p>
+                        : !fillData ? <p className="muted small">{t(language, "laneRecordsUnavailable")}</p>
+                        : fills.length >= 2 ? <FillsChart fills={fills} /> : <p className="muted small">{t(language, "laneNoChart")}</p>}
                     </div>
                     <div className="performance-key">
                       <h4>{t(language, "laneKeyMetrics")}</h4>
@@ -344,21 +407,9 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
               )
             ) : recordLoading ? (
               <p role="status" className="muted">{t(language, "loading")}</p>
-            ) : (
-              <div className="lane-unavailable">
-                <p className="muted">{t(language, "laneRecordsUnavailable")}</p>
-                {activeRecord?.error || activeRecord?.detail || sectionRecord.error || performanceRecord.error ? (
-                  <details className="account-details">
-                    <summary>{t(language, "laneDiagnostics")}</summary>
-                    <p className="error">
-                      {activeRecord?.error ?? ""} {activeRecord?.detail ?? ""}
-                      {sectionRecord.error ? String(sectionRecord.error) : ""}
-                      {performanceRecord.error ? String(performanceRecord.error) : ""}
-                    </p>
-                  </details>
-                ) : null}
-              </div>
-            )}
+            ) : !missingSource && !failures.length && !awaitingHistory.length ? (
+              <p className="muted">{t(language, "laneRecordsUnavailable")}</p>
+            ) : null}
             <details className="account-details trading-technical">
               <summary>{t(language, "laneTechnicalInfo")}</summary>
               <p className="mono small">{activeLane.lane_id}</p>

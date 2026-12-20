@@ -98,6 +98,17 @@ class FundingReviewTests(unittest.TestCase):
         self.intent["capital"] = "800"
         return grant
 
+    def test_legacy_activation_cannot_consume_a_revolving_grant_even_under_the_same_id(self):
+        grant = self.existing()
+        grant["principal_source"] = dict(book="desk-tickets", rule="REVOLVING")
+        for identity in (grant["grant_id"], "another"):
+            grant["grant_id"] = identity
+            with self.assertRaisesRegex(ValueError, "desk grant"):
+                cli.desktop_funding_plan(self.svc, self.intent, "A", self.state)
+            with self.assertRaisesRegex(ValueError, "desk grant"):
+                self.book()
+            self.assertFalse(self.writes)
+
     def test_personal_account_never_uses_static_grants_for_strategy_funding(self):
         self.svc.update(execution_risk=dict(manual_operator="personal-order-v1", account_watch=True),
                         allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")])
