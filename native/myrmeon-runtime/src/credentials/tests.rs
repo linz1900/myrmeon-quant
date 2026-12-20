@@ -319,11 +319,19 @@ fn seed_unused_owner_fixture() {
             data.insert("owner".into(),Json::str(Reference::live_owner(&lane).hex()));
             data.insert("live_origin".into(),Json::str(Digest::of_json(&origin).hex()));
         } else {
-            data.insert("owner".into(),Json::str("fixture-owner"));
-            data.insert("live_origin".into(),Json::str("fixture-origin"));
+            data.insert("owner".into(),Json::str(Digest::of(b"fixture-owner").hex()));
+            data.insert("live_origin".into(),Json::str(Digest::of(b"fixture-origin").hex()));
         }
         let Some(Json::Array(slots))=data.get_mut("slots") else {panic!()};
         object(&mut slots[0]).unwrap().insert("used".into(),Json::Bool(true));
+        if std::env::var("MYRMEON_TEST_APPROVED_ORIGINAL").as_deref() != Ok("1") {
+            let binding = unused::ticket_binding(row, 1, &Digest::of_json(&old).hex(), "mock").unwrap();
+            let events = refused_events(binding);
+            if old.get("execution_authorizations").and_then(Json::as_array).is_some_and(|items| !items.is_empty()) {
+                unused::rejected_ticket(&old, binding, &events, jsonutil::now_ns()).unwrap();
+            }
+            jsonutil::save(&root.join("rejected.json"), &Json::array(events)).unwrap();
+        }
         store.save(&catalogue).unwrap();
     }
 }
@@ -707,4 +715,120 @@ mod account_compatibility {
         assert!(!open(&original).unwrap().can_write);
         assert!(open(&personal()).is_err());
     }
+}
+
+fn refused_events(binding: Digest) -> Vec<Json> {
+    use myrmeon_core::{
+        core::{cut_ref,proposal_for},
+        event::{Action,DecisionReceipt,Disposition,DomainEvent,DomainEventType::*},
+        ids::{ChannelId,DecisionKey,DecisionSlot,InstrumentId,LogicalRunId,Mode,RiskDomainId,ScopeId,StrategyId,TriggerKey,VenueId},
+        strategy::StrategyManifest,
+        time::{LogicalTime,MonoTime,TimelineId},
+        Cash,Price,
+    };
+    use serde_json::json;
+    let encode = |v: serde_json::Value| Json::parse(&v.to_string()).unwrap();
+    let timeline = TimelineId::new("unused").unwrap();
+    let run = LogicalRunId::new("demo").unwrap();
+    let desk = StrategyId::new("desk-tickets").unwrap();
+    let mut manifest = StrategyManifest::with_defaults("desk-tickets").unwrap();
+    manifest.strategy_version = format!("v{}", &Digest::of(b"single").hex()[..24]);
+    manifest.mode_compat = vec!["LIVE".into()];
+    manifest.product_compat = vec![Product::PredictionClaim];
+    let program = Json::object().set("fixture",Json::Bool(true));
+    let definition = Json::object().set("instrument",Json::str("claim"))
+        .set("manifest",manifest.to_json()).set("program",program.clone());
+    let row = json!({"allocation_id":"original","strategy_id":"desk-tickets","task_id":"desktop","principal":"0.05",
+        "allow_additional_principal":false,"reinvested_profit":"0","retained_profit":"0","profit_high_water":"0","settlement_sequence":0});
+    let effect = json!({"remaining_principal":"0","affected_allocations":[row]});
+    let posting = |command: Json, effect: Json| {
+        encode(json!({"schema":"myrmeon-capital-management/1","account":"mock","venue":"polymarket",
+            "product":"PREDICTION_CLAIM","settlement_asset":"pUSD","authority_time_ms":1}))
+            .set("command", command.set("grant_id",Json::str("old")).set("grant_generation",Json::int(1)))
+            .set("effect",effect)
+    };
+    let auth = posting(encode(json!({"command_id":"authorize","action":"AUTHORIZE","principal":"private-operator",
+        "credential_binding":binding.hex(),"principal_limit":"0.05","expires_at_ms":2,"max_reinvest_bps":0,
+        "instruments":["claim"],"task_limits":{"desktop":{"max_principal":"0.05","allow_additional_principal":false}}})),
+        encode(json!({"remaining_principal":"0.05","affected_allocations":[]})));
+    let alloc = posting(encode(json!({"command_id":"allocate","action":"ALLOCATE","task_id":"desktop",
+        "allocation_id":"original","strategy_id":"desk-tickets","amount":"0.05","allow_additional_principal":false})),
+        encode(effect.clone()));
+    let contract = encode(json!({"allocation_id":"original","strategy_id":"desk-tickets","contract_id":"one","generation":1,
+        "kind":"SINGLE_EXECUTION","execution_id":"single","expires_at_ms":2,"manifest_digest":manifest.digest().hex(),
+        "program_digest":Digest::of_json(&program).hex(),"config_digest":Digest::of_json(&definition).hex()})).set("definition",definition);
+    let activation = posting(encode(json!({"command_id":"activate","action":"ACTIVATE_CONTRACT"})).set("contract",contract),
+        encode(effect).set("contract_id",Json::str("one")).set("contract_generation",Json::int(1)).set("execution_id",Json::str("single")));
+    let trigger = TriggerKey {mode:Mode::Live,logical_run:run.clone(),scope:ScopeId::new("polymarket-claim").unwrap(),
+        schedule_digest:Digest::of(b"schedule"),channel:ChannelId::new("book").unwrap(),canonical_occurrence_key:"cut".into()};
+    let key = DecisionKey {strategy_id:desk.clone(),strategy_version:manifest.strategy_version,
+        trigger_digest:trigger.digest(),predecessor_revision:0,decision_slot:DecisionSlot(0)};
+    let receipt = DecisionReceipt {decision_key:key.as_string(),disposition:Disposition::Rejected {code:"LIMIT".into()},
+        accepted_cursor:3,economic_revision:3,order_refs:vec![]};
+    let proposal = proposal_for(key,trigger,cut_ref("polymarket-claim",1,&timeline).unwrap(),desk.clone(),run.clone(),1,0,
+        vec![Action::BuyFakBudget {venue:VenueId::new("polymarket").unwrap(),instrument:InstrumentId::new("claim").unwrap(),
+            product:Product::PredictionClaim,price:Price::parse("0.5").unwrap(),total:Cash::parse("0.05").unwrap()}]);
+    let rejection = Json::object().set("code",Json::str("LIMIT")).set("decision_key",Json::str(&receipt.decision_key))
+        .set("payload_digest",Json::str(proposal.payload_digest().hex())).set("receipt",receipt.to_json())
+        .set("original_proposal",proposal.to_json());
+    let stop = Json::object().set("reason",Json::str("closed")).set("auth_generation",Json::int(1));
+    [auth,alloc,activation,rejection,stop].into_iter().enumerate().map(|(i,payload)| {
+        let kind = match i { 3=>DecisionRejected,4=>StopEffective,_=>CapitalManagementInstalled };
+        DomainEvent::issue(RiskDomainId::new("unused").unwrap(),1,i as u64+1,kind,payload,None,None,None,
+            (i==3).then(||desk.clone()),run.clone(),1,(i as u64+1).min(3),vec![],
+            LogicalTime::new(timeline.clone(),i as i64),MonoTime::new("fixture",i as i64),"economic-core").to_json()
+    }).collect()
+}
+
+#[test]
+fn a_different_rejection_cannot_retire_an_unactivated_book() {
+    use myrmeon_core::event::DomainEvent;
+    let grant = Json::parse(r#"{"schema":"myrmeon-strategy-execution-authorization/1","strategy_id":"single-order",
+        "strategy_version":"v1","authorization_ref":"operator-test","auth_generation":1,"max_order_deadline_ns":100,
+        "single_execution":{"principal":"private-operator","id":"single"},"expires_at_ns":2000000}"#).unwrap()
+        .set("manifest_digest",Json::str(Digest::of(b"static").hex())).set("program_digest",Json::str(Digest::of(b"code").hex()));
+    let service = Json::parse(r#"{"domain":{"account":"mock","risk_domain":"unused","venue":"polymarket",
+        "product":"PREDICTION_CLAIM","instrument":"claim"},"quote":"pUSD","timeline":"unused","logical_run":"demo",
+        "allocations":[],"execution_risk":{"account_watch":true,"manual_operator":"operator-test"}}"#).unwrap()
+        .set("execution_authorizations",Json::array(vec![grant.clone()]));
+    let binding = Digest::of(b"binding");
+    let rows = refused_events(binding);
+    let check = |events: &[Json]| unused::rejected_ticket(&service,binding,events,3_000_000);
+    check(&rows).unwrap();
+    assert!(unused::rejected_ticket(&service,Digest::ZERO,&rows,3_000_000).is_err());
+    assert!(unused::rejected_ticket(&service,binding,&rows,1_999_999).is_err());
+    for i in 0..5 {
+        let mut incomplete = rows.clone();
+        incomplete.remove(i);
+        assert!(check(&incomplete).is_err());
+    }
+    let mut extra = rows.clone();
+    extra.insert(2,rows[1].clone());
+    assert!(check(&extra).is_err());
+    let change = |i:usize, f:fn(&mut DomainEvent)| {
+        let mut altered = rows.clone();
+        let mut event = DomainEvent::from_json(&altered[i]).unwrap();
+        f(&mut event);
+        event.payload_digest = Digest::of_json(&event.payload);
+        event.event_id = event.compute_event_id();
+        altered[i] = event.to_json();
+        assert!(check(&altered).is_err());
+    };
+    change(0,|e| {object(object(&mut e.payload).unwrap().get_mut("command").unwrap()).unwrap()
+        .insert("expires_at_ms".into(),Json::int(4));});
+    change(1,|e| {
+        let p=object(&mut e.payload).unwrap();
+        object(p.get_mut("command").unwrap()).unwrap().insert("allocation_id".into(),Json::str("A"));
+        let Json::Array(books)=object(p.get_mut("effect").unwrap()).unwrap().get_mut("affected_allocations").unwrap() else {panic!()};
+        object(&mut books[0]).unwrap().insert("allocation_id".into(),Json::str("A"));
+    });
+    change(2,|e| {
+        let command=object(object(&mut e.payload).unwrap().get_mut("command").unwrap()).unwrap();
+        object(command.get_mut("contract").unwrap()).unwrap().insert("expires_at_ms".into(),Json::int(4));
+    });
+    change(3,|e| e.strategy_instance=Some(myrmeon_core::ids::StrategyId::new("other").unwrap()));
+    change(3,|e| e.payload=Json::object());
+    change(4,|e| e.payload=Json::object());
+    let active = service.clone().set("execution_authorizations",Json::array(vec![grant.set("expires_at_ns",Json::int(4_000_000))]));
+    assert!(unused::rejected_ticket(&active,binding,&rows,3_000_000).is_err());
 }

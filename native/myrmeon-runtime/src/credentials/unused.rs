@@ -2,6 +2,9 @@
 //! The catalogue, not a launcher sentinel or a PID, is authoritative.
 use super::*;
 use crate::recovery::RecoveryConfig;
+use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+use myrmeon_core::event::{DecisionProposal, DecisionReceipt, Disposition, DomainEvent, DomainEventType};
+use myrmeon_core::fixed::Cash;
 use myrmeon_platform::pg::{self, PgConnection};
 use std::time::Duration;
 
@@ -21,9 +24,7 @@ pub(super) fn unused(row: &Json, expected: i64, previous: &str) -> Result<()> {
 
 // Only the historical one-sided postings belong to an expired single
 // order. New transfers must never qualify by reusing an action name.
-pub(super) fn legacy_refusal_event(event: &Json, domain: &Json) -> Result<()> {
-    use myrmeon_core::capital::{CapitalAction, CapitalCommand};
-    use myrmeon_core::fixed::Cash;
+pub(super) fn legacy_refusal_event(event: &Json, domain: &Json) -> Result<CapitalCommand> {
     let fail = || error("LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED");
     fields(event, &["schema","account","venue","product","settlement_asset","authority_time_ms","command","effect"])?;
     if !matches!(event.str_field("schema")?, "myrmeon-capital-management/1" |
@@ -44,7 +45,7 @@ pub(super) fn legacy_refusal_event(event: &Json, domain: &Json) -> Result<()> {
     if command.to_json() != *raw || Cash::parse(effect.str_field("remaining_principal")?)?.is_negative() {
         return Err(fail());
     }
-    match command.action {
+    match &command.action {
         CapitalAction::Authorize(grant) if grant.principal == "private-operator" => {
             fields(effect, &["remaining_principal","affected_allocations"])?;
             if !affected.is_empty() { return Err(fail()); }
@@ -55,7 +56,7 @@ pub(super) fn legacy_refusal_event(event: &Json, domain: &Json) -> Result<()> {
             raw.config_fields("historical allocation", &["grant_id","grant_generation","command_id","action",
                 "task_id","allocation_id","strategy_id","amount","allow_additional_principal","pending_symbol"])?;
             if !allocation.amount.is_positive() || row.str_field("allocation_id")? != allocation.allocation_id
-                || row.str_field("strategy_id")? != allocation.strategy.as_str() || row.str_field("task_id")? != task_id
+                || row.str_field("strategy_id")? != allocation.strategy.as_str() || row.str_field("task_id")? != task_id.as_str()
                 || Cash::parse(row.str_field("principal")?)? != allocation.amount
             {
                 return Err(fail());
@@ -86,10 +87,139 @@ pub(super) fn legacy_refusal_event(event: &Json, domain: &Json) -> Result<()> {
             return Err(fail());
         }
     }
+    Ok(command)
+}
+
+enum History {
+    Unused,
+    Personal,
+    Ticket(Digest),
+}
+
+// Reconstruct the original credential proof from the locked approved slot.
+// No new lane or replacement credential can supply this proof.
+pub(super) fn ticket_binding(row: &Json, revision: i64, digest: &str, account: &str) -> Result<Digest> {
+    let owner = Digest::parse_hex(row.str_field("owner")?)?;
+    let origin = Digest::parse_hex(row.str_field("live_origin")?)?;
+    Ok(Digest::of_json(&Json::array(vec![
+        Json::str(account), Json::int(revision), jsonutil::object(row,"binding")?.clone(),
+        Json::str(owner.hex()), Json::str(digest), Json::str(origin.hex()),
+    ])))
+}
+
+// One historical ticket, one placement, one durable business refusal.
+// Anything else (even a second apparently harmless book) needs recovery.
+pub(super) fn rejected_ticket(service: &Json, binding: Digest, rows: &[Json], now_ns: i64) -> Result<()> {
+    use myrmeon_core::strategy::{ExecutionAuthorization, StrategyManifest};
+    let fail = || error("LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED");
+    let domain = jsonutil::object(service, "domain")?;
+    let [original] = jsonutil::array(service, "execution_authorizations")?.as_slice() else { return Err(fail()); };
+    let reviewed = ExecutionAuthorization::from_json(original)?;
+    let single = jsonutil::object(original,"single_execution")?;
+    let expiry = original.int_field("expires_at_ns")?;
+    if reviewed.strategy_id.as_str() != "single-order" || single.str_field("principal")? != "private-operator"
+        || !reviewed.authorization_ref.starts_with("operator-") || !(1..=now_ns).contains(&expiry)
+        || Digest::parse_hex(original.str_field("program_digest")?)? == Digest::ZERO
+        || reviewed.manifest_digest == Digest::ZERO || !jsonutil::array(service,"allocations")?.is_empty()
+        || !jsonutil::object(service,"execution_risk")?.bool_field("account_watch")?
+        || rows.len() != 5
+    {
+        return Err(fail());
+    }
+    let mut commands = Vec::new();
+    let mut command_ids = std::collections::BTreeSet::new();
+    let mut times = [0u64; 3];
+    let mut effects = Vec::new();
+    let mut events = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let event = DomainEvent::from_json(row)?;
+        if event.to_json() != *row || event.payload_digest != Digest::of_json(&event.payload)
+            || event.domain_id.as_str() != domain.str_field("risk_domain")?
+            || event.logical_run.as_str() != service.str_field("logical_run")?
+            || event.logical_time.timeline_id.as_str() != service.str_field("timeline")?
+            || event.sequence != (i+1) as u64 || event.stream_epoch != 1 || event.provenance != "economic-core"
+            || event.order_ref.is_some() || event.attempt_ref.is_some() || event.fill_ref.is_some()
+            || event.strategy_instance.as_ref().map(|id| id.as_str()) != (i == 3).then_some("desk-tickets")
+        {
+            return Err(fail());
+        }
+        if i < 3 {
+            if event.event_type != DomainEventType::CapitalManagementInstalled
+                || event.payload.str_field("settlement_asset")? != service.str_field("quote")?
+            {
+                return Err(fail());
+            }
+            let command = legacy_refusal_event(&event.payload, domain)?;
+            if !command_ids.insert(command.command_id.clone()) { return Err(fail()); }
+            commands.push(command);
+            times[i] = event.payload.uint_field("authority_time_ms")?;
+            effects.push(jsonutil::object(&event.payload,"effect")?.clone());
+        }
+        events.push(event);
+    }
+    let CapitalAction::Authorize(grant) = &commands[0].action else { return Err(fail()); };
+    let CapitalAction::Allocate { allocation, task_id, .. } = &commands[1].action else { return Err(fail()); };
+    let CapitalAction::ActivateContract { contract, .. } = &commands[2].action else { return Err(fail()); };
+    let execution = single.str_field("id")?;
+    let instrument = domain.str_field("instrument")?;
+    let task = grant.task_limits.get("desktop").ok_or_else(fail)?;
+    let now_ms = (now_ns / 1_000_000) as u64;
+    if grant.credential_binding != binding || grant.generation != 1 || grant.task_limits.len() != 1
+        || commands.iter().any(|command| command.grant_ref() != &grant.grant)
+        || !times.is_sorted() || times[2] >= contract.expires_at_ms || times[2] >= grant.expires_at_ms
+        || contract.expires_at_ms > grant.expires_at_ms || grant.expires_at_ms > now_ms
+        || contract.expires_at_ms > now_ms || contract.expires_at_ms > (expiry / 1_000_000) as u64
+        || grant.instruments.len() != 1 || !grant.instruments.iter().any(|id| id.as_str() == instrument)
+        || task_id != "desktop" || allocation.strategy.as_str() != "desk-tickets" || allocation.pending_symbol.is_some()
+        || allocation.amount > task.max_principal || allocation.amount > grant.principal_limit
+        || contract.allocation_id != allocation.allocation_id || contract.strategy != allocation.strategy
+        || contract.generation != 1 || contract.execution_id.as_deref() != Some(execution)
+        || contract.definition.str_field("instrument")? != instrument
+        || effects[1].get("affected_allocations") != effects[2].get("affected_allocations")
+        || Cash::parse(effects[0].str_field("remaining_principal")?)? != grant.principal_limit
+        || Cash::parse(effects[1].str_field("remaining_principal")?)? != grant.principal_limit.checked_sub(allocation.amount)?
+        || effects[1].get("remaining_principal") != effects[2].get("remaining_principal")
+    {
+        return Err(fail());
+    }
+
+    fields(&events[4].payload, &["reason","auth_generation"])?;
+    if events[4].payload.str_field("reason")?.is_empty()
+        || events[4].payload.uint_field::<u64>("auth_generation")? != events[4].auth_generation
+        || events.iter().any(|event| event.auth_generation != reviewed.auth_generation)
+    {
+        return Err(fail());
+    }
+    let rejected = &events[3];
+    let payload = &rejected.payload;
+    let manifest = StrategyManifest::from_json(jsonutil::object(&contract.definition,"manifest")?)?;
+    let proposal = DecisionProposal::from_json(jsonutil::object(payload,"original_proposal")?)?;
+    let receipt = DecisionReceipt::from_json(jsonutil::object(payload,"receipt")?)?;
+    let key = &proposal.decision_key;
+    let [action] = proposal.actions.as_slice() else { return Err(fail()); };
+    let order = action.to_json();
+    if rejected.event_type != DomainEventType::DecisionRejected || events[4].event_type != DomainEventType::StopEffective
+        || manifest.digest() != contract.manifest_digest || manifest.strategy_id != contract.strategy
+        || Digest::of_json(jsonutil::object(&contract.definition,"program")?) != contract.program_digest
+        || manifest.strategy_version != format!("v{}", &Digest::of(execution.as_bytes()).hex()[..24])
+        || proposal.strategy_instance != contract.strategy || key.strategy_id != contract.strategy
+        || key.strategy_version != manifest.strategy_version || proposal.logical_run != rejected.logical_run
+        || proposal.trigger_key.logical_run != rejected.logical_run || proposal.auth_generation != rejected.auth_generation
+        || proposal.trigger_key.mode != myrmeon_core::ids::Mode::Live || key.trigger_digest != proposal.trigger_key.digest()
+        || !action.is_placement() || order.str_field("instrument")? != instrument
+        || order.str_field("venue")? != domain.str_field("venue")? || order.str_field("product")? != domain.str_field("product")?
+        || payload.get("original_proposal") != Some(&proposal.to_json()) || payload.get("receipt") != Some(&receipt.to_json())
+        || payload.str_field("payload_digest")? != proposal.payload_digest().hex()
+        || payload.str_field("decision_key")? != key.as_string() || receipt.decision_key != key.as_string()
+        || !matches!(&receipt.disposition, Disposition::Rejected { code } if !code.is_empty() && payload.str_field("code") == Ok(code.as_str()))
+        || !receipt.order_refs.is_empty() || receipt.accepted_cursor != rejected.sequence - 1
+    {
+        return Err(fail());
+    }
     Ok(())
 }
 
-fn check_stream(service: &Json, domain: &Json, rejected: bool) -> Result<()> {
+fn check_stream(service: &Json, domain: &Json, history: History) -> Result<()> {
     let stream = RecoveryConfig::stream_id_for_risk_domain(string(domain, "risk_domain")?);
     let cfg = RecoveryConfig::from_json(
         &jsonutil::object(service, "recovery")?
@@ -112,10 +242,14 @@ fn check_stream(service: &Json, domain: &Json, rejected: bool) -> Result<()> {
     conn.set_query_timeout(Duration::from_secs(3))
         .map_err(unavailable)?;
     let key = pg::quote_literal(&stream);
-    if rejected {
+    if !matches!(history, History::Unused) {
         let run=pg::quote_literal(string(service,"logical_run")?);
-        let domain_id=pg::quote_literal(string(domain,"domain_id")?);
-        let personal = jsonutil::object(service,"execution_risk")?.str_field("manual_operator")==Ok("personal-order-v1");
+        let personal = matches!(history, History::Personal);
+        let domain_id=pg::quote_literal(string(domain,if personal { "domain_id" } else { "risk_domain" })?);
+        let evidence = if personal { "'[]'::text" } else {
+            "(SELECT jsonb_agg(payload ORDER BY sequence)::text
+                FROM (SELECT payload, sequence FROM events LIMIT 6) ticket HAVING count(*) = 5)"
+        };
         let allowed = if personal {
             "event_type='PERSONAL_REQUEST_CHANGED'
              AND payload#>>'{payload,request}' IN ('WAITING','REJECTED','EXPIRED','WITHDRAWN')
@@ -132,8 +266,6 @@ fn check_stream(service: &Json, domain: &Json, rejected: bool) -> Result<()> {
                 FROM events WHERE event_type='PERSONAL_REQUEST_CHANGED'
                 ORDER BY payload#>>'{{payload,terms,request_id}}',sequence DESC)
              SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM latest WHERE state='WAITING')
-               AND NOT EXISTS(SELECT 1 FROM events c WHERE c.event_type='CAPITAL_MANAGEMENT_INSTALLED'
-                  AND NOT EXISTS(SELECT 1 FROM events r WHERE r.event_type='DECISION_REJECTED' AND r.sequence>c.sequence))
                AND (SELECT count(*)=1 AND min(epoch)=1 AND min(durable_prefix)=(SELECT count(*) FROM events)
                     FROM myrmeon_journal.journal_streams WHERE stream_id={key})
                AND (SELECT min(sequence)=1 AND max(sequence)=count(*) AND count(DISTINCT sequence)=count(*)
@@ -142,16 +274,16 @@ fn check_stream(service: &Json, domain: &Json, rejected: bool) -> Result<()> {
                        AND CASE WHEN sequence=(SELECT max(sequence) FROM events) THEN event_type='STOP_EFFECTIVE'
                                 ELSE ({allowed}) END) IS TRUE) FROM events)
                THEN 'clear' ELSE 'blocked' END,
-               (SELECT coalesce(jsonb_agg(payload->'payload' ORDER BY sequence),'[]'::jsonb)::text
-                  FROM events WHERE event_type='CAPITAL_MANAGEMENT_INSTALLED')"
+               {evidence}"
         )).map_err(unavailable)?;
         let fail = || error("LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED");
         let [row] = rows.as_slice() else { return Err(fail()); };
         let [Some(status), Some(payloads)] = row.as_slice() else { return Err(fail()); };
         if status != "clear" { return Err(fail()); }
-        let events = Json::parse(payloads).map_err(|_| fail())?;
-        for event in events.as_array().ok_or_else(fail)? {
-            legacy_refusal_event(event,domain).map_err(|_| fail())?;
+        if let History::Ticket(binding) = history {
+            let events = Json::parse(payloads).map_err(|_| fail())?;
+            rejected_ticket(service, binding, events.as_array().ok_or_else(fail)?, jsonutil::now_ns())
+                .map_err(|_| fail())?;
         }
         return Ok(());
     }
@@ -192,7 +324,10 @@ pub(super) fn rejected_only(row:&Json, expected:i64, prior:&str, service:&Json)-
         }
         || risk.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"manual_operator"|"account_watch")))
     {return Err(fail());}
-    check_stream(service,domain,true)
+    let history = if personal { History::Personal } else {
+        History::Ticket(ticket_binding(row,expected,prior,domain.str_field("account")?)?)
+    };
+    check_stream(service,domain,history)
 }
 
 pub(super) fn inspect(store: &Store, account: &str, expected: i64, path: &str) -> Result<Json> {
@@ -248,7 +383,7 @@ pub(super) fn inspect(store: &Store, account: &str, expected: i64, path: &str) -
         && matches!(service.get("capital_management"), None | Some(Json::Bool(false)))
         && service.get("execution_risk").is_some_and(|risk| risk.str_field("manual_operator")==Ok("personal-order-v1")) {
         let _lease=store.account_lock(account)?;
-        check_stream(service,domain,false)?;
+        check_stream(service,domain,History::Unused)?;
         return Ok(state("EXPIRED_UNUSED").set("previous_sha256",Json::str(previous)));
     }
     if grants.len() != 1
@@ -259,7 +394,7 @@ pub(super) fn inspect(store: &Store, account: &str, expected: i64, path: &str) -
         return Ok(state("RESERVED"));
     }
     let _lease = store.account_lock(account)?;
-    check_stream(service, domain,false)?;
+    check_stream(service, domain,History::Unused)?;
     Ok(state("EXPIRED_UNUSED").set("previous_sha256", Json::str(previous)))
 }
 

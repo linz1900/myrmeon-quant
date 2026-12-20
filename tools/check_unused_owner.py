@@ -3,7 +3,7 @@ Args: program directory, control exe, postgres bin, runtime unit-test exe.
 The synthetic LIVE profile is never started. Only its reviewed strategy runs
 under LIVE_CONTROLLED on the independent local TLS peer.
 """
-import hashlib, json, os, sys, tempfile, subprocess
+import json, os, sys, tempfile, subprocess
 from pathlib import Path
 from unittest.mock import patch
 from check_live_connect import cli, installed, control, operator_module, real
@@ -18,33 +18,6 @@ def rejected(fn, reason):
         return
     raise AssertionError(reason)
 
-def legacy_postings():
-    """One-sided events for a historic, expired single-execution refusal."""
-    book = dict(allocation_id="original", strategy_id="desk-tickets")
-    grant = dict(grant_id="old", grant_generation=1)
-    limit = dict(max_principal="0.05", allow_additional_principal=False)
-    authorize = dict(grant, command_id="authorize", action="AUTHORIZE", principal="private-operator",
-                     credential_binding="1"*64, principal_limit="0.05", expires_at_ms=2,
-                     max_reinvest_bps=0, task_limits=dict(desktop=limit))
-    allocate = dict(grant, **book, command_id="allocate", action="ALLOCATE", task_id="desktop",
-                    amount="0.05", allow_additional_principal=False)
-    contract = dict(book, contract_id="one", generation=1, kind="SINGLE_EXECUTION",
-                    execution_id="single", expires_at_ms=2, manifest_digest="2"*64, program_digest="3"*64,
-                    definition={}, config_digest=hashlib.sha256(b"{}").hexdigest())
-    activate = dict(grant, command_id="activate", action="ACTIVATE_CONTRACT", contract=contract)
-    row = dict(book, task_id="desktop", principal="0.05", allow_additional_principal=False,
-               retained_profit="0", reinvested_profit="0", profit_high_water="0", settlement_sequence=0)
-    effect = dict(remaining_principal="0", affected_allocations=[row])
-    for command, posting in [
-        (authorize, dict(remaining_principal="0.05", affected_allocations=[])),
-        (allocate, effect),
-        (activate, dict(effect, contract_id="one", contract_generation=1, execution_id="single")),
-    ]:
-        yield dict(schema="myrmeon-capital-management/1", account="mock", venue="polymarket",
-                   product="PREDICTION_CLAIM", settlement_asset="pUSD", authority_time_ms=1,
-                   command=command, effect=posting)
-
-
 def migration(root, db, tester):
     pg=read(root/'test.json')['pg']
     cursor=db.cursor()
@@ -57,9 +30,14 @@ def migration(root, db, tester):
     retired="--refused" in sys.argv
     wallet="--wallet" in sys.argv
     if retired:
-        old["domain"]["domain_id"]="test"
+        old["domain"].update(domain_id="unused", instrument="claim")
+        old.update(quote="pUSD", allocations=[])
         old.update(logical_run="demo",inventory=[],capital=dict(cap="0.05"),limits=dict(min_order_notional="0",max_order_notional="0.05",max_in_flight_notional="0.05",price_band_bps=500,max_open_orders=1),
-            execution_risk=dict(manual_operator="test"),execution_authorizations=[dict(strategy_id="single-order",single_execution=dict(principal="private-operator"),authorization_ref="test",expires_at_ns=1)])
+            execution_risk=dict(manual_operator="operator-test", account_watch=True),
+            execution_authorizations=[dict(schema="myrmeon-strategy-execution-authorization/1",
+                strategy_id="single-order", strategy_version="v1", auth_generation=1, max_order_deadline_ns=100,
+                single_execution=dict(principal="private-operator",id="single"), manifest_digest="1"*64,
+                program_digest="2"*64, authorization_ref="operator-test", expires_at_ns=2000000)])
         if wallet:
             # Legacy explicit-false identity. Removing this key changes the original approval.
             old.update(execution_authorizations=[],allocations=[dict(strategy="desk-tickets",amount="20",asset="pUSD")],
@@ -124,10 +102,9 @@ def migration(root, db, tester):
         assert cli.live_account(old['domain'],'mock')["live_enabled"]
         if retired:
             cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',5)")
-            events = [("CAPITAL_MANAGEMENT_INSTALLED", event) for event in legacy_postings()]
-            events.extend([("DECISION_REJECTED", {}), ("STOP_EFFECTIVE", {})])
-            for n, (kind, event) in enumerate(events, 1):
-                payload = dict(domain_id="test", sequence=n, type=kind, payload=event)
+            events = json.loads((root / "rejected.json").read_text(encoding="utf-8"))
+            for n, payload in enumerate(events, 1):
+                kind = payload["type"]
                 cursor.execute("""INSERT INTO myrmeon_journal.journal_events(stream_id,sequence,event_type,payload)
                     VALUES ('domain:unused',%s,%s,%s::jsonb)""", (n, kind, json.dumps(payload)))
             if wallet:
@@ -141,13 +118,13 @@ def migration(root, db, tester):
                                 request=dict(account_id="mock", expected_revision=1, service_config=str(previous)))["state"]
                 assert binding() == "EXPIRED_REJECTED"
                 for change in (dict(schema="myrmeon-capital-management/4"), dict(command=dict(action="ALLOCATE")),
-                               dict(effect=dict(events[1][1]["effect"], source_debit="0.05"))):
-                    updated = dict(events[1][1], **change)
+                               dict(effect=dict(events[1]["payload"]["effect"], source_debit="0.05"))):
+                    updated = dict(events[1]["payload"], **change)
                     cursor.execute("""UPDATE myrmeon_journal.journal_events SET payload=jsonb_set(payload,
                         '{payload}', %s::jsonb) WHERE sequence=2""", (json.dumps(updated),))
                     assert binding() == "OWNED"
                 cursor.execute("""UPDATE myrmeon_journal.journal_events SET payload=jsonb_set(payload,
-                    '{payload}', %s::jsonb) WHERE sequence=2""", (json.dumps(events[1][1]),))
+                    '{payload}', %s::jsonb) WHERE sequence=2""", (json.dumps(events[1]["payload"]),))
             r=review()
             cursor.execute("UPDATE myrmeon_journal.journal_events SET event_type='ORDER_SENT' WHERE sequence=1")
             rejected(lambda:confirm(r),'Original owner retained')
