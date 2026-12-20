@@ -4,20 +4,27 @@
 
 Review an existing account in place. Match the environment, venue, verified wallet, product and responsibility scope, then check the credential revision, approved Service digest, Journal and current writer generation. Another API key, nickname or instrument can refer to that same wallet. If ownership conflicts or verification is incomplete, suspend new risk for that wallet and reconcile the discrepancy before proceeding.
 
-Keep the original approval bytes and digest. Historical files can contain an explicit false or true setting, or omit it. Changing even an explicit false to an omitted field can change the approved digest. Never edit an approved file to qualify it for a new review. Use a matching launcher and native build together.
+Use one recovery owner and Journal per wallet and responsibility scope. Inspect `manual_operator`, `funding_source`, `strategy_grants` and `required_components` together. Use the rows below to verify evidence on that owner.
+
+New preparations and new Live approvals must omit `capital_management`. Keep the original approval bytes and digest for an already approved Service. Its historical configuration may contain `"capital_management": true`, `"capital_management": false` or no field. Changing even an explicit false to an omitted field can change the approved digest. Never edit an approved file to qualify it for a new review. Use a matching launcher and native build together.
 
 | Reviewed account | What to verify |
 |---|---|
 | Personal | The desktop account review binds the manual operator, manual book, account watch and recovery configuration. Empty static grants alone prove nothing. |
 | Fixed strategy | Match each original grant, strategy, program, funding limits and required Worker. Preserve the original recovery obligations. |
-| Legacy dedicated pool | Keep its original unallocated funding source, approval and scoped delegation. Do not create a manual balance or use the old configuration to authorize another account. |
+| Legacy dedicated pool | Verify the original approved `UNALLOCATED` source and keep its funding records, approval and scoped delegation. Do not create a manual balance or use the old configuration to authorize another account. |
+
+The economic checkpoint also uses the key `capital_management` for persisted ledger state. Preserve that object and the Journal's `CAPITAL_MANAGEMENT_INSTALLED` records. Neither supplies a configuration option or grants authority to another wallet.
 
 For a new personal account use desktop account activation. Review strategy limits, task scope, reinvestment and expiry separately. Keep existing cumulative limits. A connection, restart or return of funds grants no additional spending authority. Do not assume automatic migration, revolving credit, permission to withdraw funds or simultaneous independent USD-M positions. Resolve product-specific restrictions before enabling a new operation.
+
+The personal book (`desk-tickets`) remains under local operator control. Separate principal allocation, addition and return from that book are limited to the isolated Binance Spot `LIVE_CONTROLLED` fixture with quote-currency fees. A fixture receipt grants no Live authority. Existing fixed programs retain their reviewed limits. Only the original approved pool can use the [legacy Live grant procedure](lane-operations.md#set-up-a-capital-managed-live-owner).
 
 ## Decide whether the previous build can resume
 
 1. Reconcile opening balances, deposits to each book, actual returns, fees, losses, reinvestment, protection levels, open contracts and in-flight orders with the original Journal. Preserve command IDs and receipts. Record the last durable event and verify the previous writer has exited before replacing it.
 2. In an isolated read-only rehearsal compare full replay with checkpoint plus all later events. Repeat after a second restart. Compare balances, outstanding principal, task totals, protection state, order ownership and receipt uniqueness. Stop on missing evidence or any mismatch.
-3. Use the previous build only if it reads every persisted format and reproduces the complete current state. If a later event is incompatible, use a compatible build or fix forward. Never replace later funding or fill records with an earlier snapshot, repeat a settlement or resend an old order.
+3. Check Spot settlement order across the checkpoint boundary. A late purchase can carry the versioned `spot_fifo_before_v1` insertion anchor. Preserve the anchor where recorded and leave older events without it unchanged. Compare the ordered lots, remaining cost basis and realized profit after sales. An older reader that silently ignores the anchor can produce the same quantity with a different cost basis. Block rollback if the reader cannot honor these events.
+4. Use the previous build only if it reads every persisted format and reproduces the complete current state. If a later event is incompatible, use a compatible build or fix forward. Never replace later funding or fill records with an earlier snapshot, repeat a settlement or resend an old order.
 
 Keep reconciliation, report intake and eligible cancellation available while new risk is suspended. A program rollback cannot reverse transactions. These checks describe operator review and do not perform a migration.

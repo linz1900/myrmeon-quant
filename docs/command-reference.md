@@ -30,7 +30,11 @@ In the tables, required and optional are top-level argument names from the adver
 | `request_stop` | Stop one strategy, or the lane if strategy is omitted · 停指定策略或整个通道 | — | `strategy`, `reason`, `command_id` | `control` | STOP |
 | `request_recovery` | Request approved economic recovery · 按已有审批申请恢复 | `command_id` | `approval_ref`, `reason` | `control` | Request recovery |
 
-## Capital-managed Live · Live 本金管理
+<a id="capital-managed-live--live-本金管理"></a>
+
+## Existing pool commands · 旧资金池命令
+
+Ordinary MCP exposes `propose_contract` under `live_proposal` for desktop review. The capital tools below describe an internal compatibility interface. For Live, the local grant and task commands apply only to an existing approved `UNALLOCATED` source. They cannot draw from a personal book or a fixed strategy.
 
 Every managed request binds `grant_id` and `grant_generation` on the configured lane. Mutations also use a stable `command_id`. The local operator issues or revokes the upper grant through `Myrmeon.py capital grant` or `capital revoke`, and issues a private task capability with `capital delegate`. [Setup and exact input examples](lane-operations.md#set-up-a-capital-managed-live-owner)
 
@@ -43,7 +47,6 @@ Every managed request binds `grant_id` and `grant_generation` on the configured 
 | `capital_set_profit_policy` | Set the allocation's profit policy · 设置资金簿利润政策 | `allocation_id`, `reinvest_bps`, optional `period_ms` | `capital_manage` |
 | `capital_settle_profit` | Settle eligible realized profit under its policy · 按政策结算已实现利润 | `allocation_id` | `capital_manage` |
 | `capital_preflight_contract` | Check and bind an exact candidate with an existing allocation · 合同预审 | `allocation_id`, `contract_id`, `generation`, `expires_at_ms`, `kind`, `strategy_request`, `execution_id` for single execution | `capital_use` |
-| `propose_contract` | Deliver an order, strategy or change for user confirmation · 提交实盘提案 | `contract` | `research` |
 | `capital_activate_contract` | Simulation only · 仅模拟 · Activate the exact continuous contract returned by preflight · 启用持续合同 | `contract` | `capital_use` |
 | `submit_single_contract` | Simulation only · 仅模拟 · Submit the exact single contract returned by preflight · 提交一次合同 | `contract`. Standalone prepared contracts use `execution_id`, `manifest_digest` and `program_digest` in their original form. | `capital_use` for managed, `execute_once` for standalone |
 
@@ -107,7 +110,7 @@ Use the executable in the installation’s `bin/` directory or its full path in 
 
 | Executable | Common entry points | Purpose |
 | --- | --- | --- |
-| `myrmeon-control` | `credentials setup`, `credentials status`, `capital grant`, `capital revoke`, `capital delegate`, `--config FILE --action status` | Open the private local credential window, manage reviewed capital authority and task capabilities, or inspect redacted account and Service status. |
+| `myrmeon-control` | `credentials setup`, `credentials status`, `capital grant`, `capital revoke`, `capital delegate`, `--config FILE --action status` | Open the private local credential window, manage legacy pool grants and task capabilities, or inspect redacted account and Service status. |
 | `myrmeon-reader` | `--market-catalog`, `--config FILE`, `--polymarket-claims`, `--polymarket-receipt`, `--polymarket-resolution`, `--polymarket-redemption-receipt` | Discover market capabilities, run a Reader or inspect Polymarket claims, receipts, finalized payout weights and redemption transactions. |
 | `myrmeon-replay` | `--config FILE --out REPORT`, `--research` | Run a native Backtest or handle a structured research request. |
 | `myrmeon-strategy-worker` | `--config FILE` | Run the configured strategy calculation and inference process. |

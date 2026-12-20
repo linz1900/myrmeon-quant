@@ -4,7 +4,7 @@ Use the CLI for public Shadow, local series Paper and bounded authority previews
 
 Begin with [installation](../INSTALL.md), the [capability manual](../CAPABILITIES.md) and the [agent guide](../AGENTS.md) to find tools, run a backtest, interpret results or look up a Paper strategy.
 
-An MCP host can discover markets, compose a strategy, run historical research, manage approved Paper strategies and use a scoped capital grant through the local stdio server. It uses the official MCP Python SDK and the same Rust manifest validator, component registry, replay engine and Worker as the native product.
+An MCP host can discover markets, compose a strategy, run historical research, manage approved Paper strategies and submit enabled Live proposals for desktop review through the local stdio server. It uses the official MCP Python SDK and the same Rust manifest validator, component registry, replay engine and Worker as the native product.
 
 ## AI access model (current)
 
@@ -54,6 +54,8 @@ For first-time research setup, use `Use-Myrmeon.ps1 -EnableLocalResearch` after 
 
 ### Connect an agent to an operator-issued capital grant
 
+This section documents internal compatibility only. Ordinary MCP switches cannot expose these tools. Live delegation requires the original approved owner with `UNALLOCATED` funds. Personal books and fixed strategy grants cannot issue this capability.
+
 Use local `capital delegate` for a private task capability and set `MYRMEON_MCP_CAPITAL_CAPABILITY_FILE` to its path. Keep the operator's `control.json` outside this connection. Set `MYRMEON_MCP_PRINCIPAL` to the approved principal recorded by the capability. The operator supplies an unexpired entry like this in that principal's grant file using the exact timeline, grant ID, generation and task from the capability receipt.
 
 ```json
@@ -83,7 +85,7 @@ For REDUCE_ONLY, CLOSE_AND_STOP or EMERGENCY_STOP omit both order fields. Each d
 
 Use `propose_contract` for all Live order requests, including changes. Existing grants do not replace desktop confirmation. Once approved, the native strategy operates independently of MCP.
 
-`capital_use` permits contract preflight. MCP activation and managed `submit_single_contract` are for simulation only. `capital_manage` permits allocating, splitting, topping up and managing profit. Both permit status within the task and allowed books. Each operation requires the matching capability permission as well as the host scope. The operator issues and revokes the economic grant locally. Host access expiry leaves already installed contracts subject to their own deadlines and native STOP gates. Call `get_local_activity` to inspect trusted host scopes and `capital_status` to verify native authority and allocations. Use the exact preflight `activation_arguments` for execution and verify actual Worker and venue status independently. Use one configured scope per host connection. [Capital-managed Live procedure](../docs/lane-operations.md#set-up-a-capital-managed-live-owner)
+`capital_use` permits contract preflight. MCP activation and managed `submit_single_contract` are for simulation only. `capital_manage` permits allocating, splitting, topping up and managing profit. Both permit status within the task and allowed books. Each operation requires the matching capability permission as well as the host scope. The operator issues and revokes the economic grant locally. Host access expiry leaves already installed contracts subject to their own deadlines and native STOP gates. Call `get_local_activity` to inspect trusted host scopes and `capital_status` to verify native authority and allocations. Use the exact preflight `activation_arguments` for execution and verify actual Worker and venue status independently. Use one configured scope per host connection. [Existing pool procedure](../docs/lane-operations.md#set-up-a-capital-managed-live-owner)
 
 For Binance USD-M, `capital_status` exposes the operator's account-liability scope alongside the task's trading limit. `FULL_USD_M_WALLET` includes subsequent deposits and retained gains in the one covered wallet. The separately approved principal still caps trading. The operator grants this authority locally for a dedicated account. [USD-M authorization](../docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 
