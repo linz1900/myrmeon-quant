@@ -1007,6 +1007,25 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         Some(_) => return result("BLOCKED").set("reason", Json::str("CAPITAL_PRINCIPAL_MISMATCH")),
         None => return result("UNBOUND"),
     }
+    // The private review may check a proposed ID against the owner's
+    // existing receipts, including pending entries. This read reserves
+    // nothing. A racing posting is still checked by the single writer.
+    let available_id = if let Some(raw) = request.get("review_command_id") {
+        let grant = capital.grant().expect("checked grant");
+        let Some(id) = raw.as_str() else { return result("BLOCKED"); };
+        if capability.is_some() || request.get("grant_id").is_none()
+            || request.get("grant_generation").is_none() || request.get("desktop_commands").is_some()
+            || request.get("execution_id").is_some()
+            || rt.capital_owner.as_ref().and_then(|o| o.credential_binding) != Some(grant.credential_binding)
+            || id.is_empty() || id.len() > 128 || id.trim() != id || id.chars().any(char::is_control)
+        {
+            return result("BLOCKED");
+        }
+        if capital.receipt(id).is_some() {
+            return result("BLOCKED").set("reason", Json::str("CAPITAL_COMMAND_ID_ALREADY_USED"));
+        }
+        Some(id)
+    } else { None };
     // Only the authenticated owner may inspect command metadata.
     // Keep this read independent of command dispatch and Worker lifecycle.
     if let Some(rows) = request.get("desktop_commands") {
@@ -1227,7 +1246,11 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         };
         projection = projection.set("source_balance", balance);
     }
-    result("OK").set("capital", projection).set("workers", worker_status(rt))
+    let reply = result("OK").set("capital", projection).set("workers", worker_status(rt));
+    match available_id {
+        Some(id) => reply.set("available_command_id", Json::str(id)),
+        None => reply,
+    }
 }
 
 pub(super) fn worker_status(rt: &Runtime) -> Json {

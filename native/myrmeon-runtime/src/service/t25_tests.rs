@@ -28,6 +28,30 @@ fn delegation() -> Json {
 }
 
 #[test]
+fn t25_command_availability_is_private_and_includes_pending_postings() {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim_grant(&mut sim, false);
+    let cap = simulated_capability(&delegation()).unwrap();
+    let request = cmd("STATUS").set("review_command_id", Json::str("ALLOCATE"));
+    let private = |rt: &Runtime| capital::query(rt, PRINCIPAL, &request, None);
+    assert_eq!(private(&sim.rt).str_field("available_command_id"), Ok("ALLOCATE"));
+    assert!(capital::query(&sim.rt, PRINCIPAL, &cmd("STATUS"), None).get("available_command_id").is_none());
+    for denied in [
+        capital::query(&sim.rt, PRINCIPAL, &request, Some(&cap)),
+        capital::query(&sim.rt, "other", &request, None),
+        capital::query(&sim.rt, PRINCIPAL, &request.clone().set("grant_generation", Json::int(2)), None),
+    ] {
+        assert_eq!(denied.str_field("status"), Ok("BLOCKED"));
+        assert!(denied.get("available_command_id").is_none());
+    }
+    allocate_for_risk(&mut sim);
+    assert_eq!(private(&sim.rt).str_field("reason"), Ok("CAPITAL_COMMAND_ID_ALREADY_USED"));
+    sim.ack();
+    assert_eq!(private(&sim.rt).str_field("reason"), Ok("CAPITAL_COMMAND_ID_ALREADY_USED"));
+    assert!(sim.wire.try_recv().is_err());
+}
+
+#[test]
 fn t25_retained_session_requires_current_grant() {
     use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);

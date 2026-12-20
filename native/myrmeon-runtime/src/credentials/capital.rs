@@ -533,10 +533,20 @@ fn validate_renewal(entry: &Member, status: &Json) -> Result<()> {
 fn owner_status(entry: &Member, generation: i64) -> Result<Json> {
     let boot = boot_namespace(&entry.client.boot_file)
         .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
+    let id = entry.request.str_field("command_id")?;
     let query = Json::object().set("action", Json::str("STATUS"))
         .set("grant_id", Json::str(entry.request.str_field("grant_id")?))
-        .set("grant_generation", Json::int(generation));
-    control_client::capital(&entry.client, &boot, &entry.principal, &query)
+        .set("grant_generation", Json::int(generation))
+        .set("review_command_id", Json::str(id));
+    let status = control_client::capital(&entry.client, &boot, &entry.principal, &query)?;
+    if status.str_field("reason") == Ok("CAPITAL_COMMAND_ID_ALREADY_USED") {
+        return Err(error("CAPITAL_COMMAND_ID_ALREADY_USED"));
+    }
+    // An older owner may ignore the field. Absence is not a positive answer.
+    if status.str_field("available_command_id") != Ok(id) {
+        return Err(error("CAPITAL_COMMAND_ID_NOT_CONFIRMED"));
+    }
+    Ok(status)
 }
 
 // An exit has no new grant. Bind one command to the original account's

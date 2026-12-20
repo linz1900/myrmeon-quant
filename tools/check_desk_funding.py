@@ -207,6 +207,10 @@ def exercise(out, peer, proc, control, bins, scenario):
     renewal = cli["desk_authorization_plan"](svc, status(), command_id="renew",
                                              expires_at_ms=now + 900_000, now_ms=now)
     unsigned = renewal["request"]
+    # The ordinary funding ID does not appear in the private approval
+    # catalogue. The owner's receipt must stop it consuming generation 2.
+    must_reject(grant_call, dict(unsigned, command_id=original["command_id"]))
+    assert check(2000)["grant"] == empty["grant"]
     for wrong in ({k: v for k, v in unsigned.items() if k != "principal_source"},
                   dict(unsigned, task_limits=dict(trend=dict(unsigned["task_limits"]["trend"], max_principal="1999"))),
                   dict(unsigned, principal_source=dict(unsigned["principal_source"], rotation_tasks=[]))):
@@ -344,6 +348,7 @@ def exercise(out, peer, proc, control, bins, scenario):
             assert exit_request == dict(attempted, expires_at_ms=review_at + 60000,
                                         financial_revision=revoked["source_balance"]["financial_revision"])
             must_reject(call, exit_request)
+            must_reject(exit_call, dict(exit_request, command_id=original["command_id"]))
             must_reject(exit_call, exit_request, credential_revision=member["credential_revision"] + 1)
             must_reject(exit_call, exit_request, principal="other")
             assert call(dict(top, command=exit_request))["status"] == "BLOCKED"
