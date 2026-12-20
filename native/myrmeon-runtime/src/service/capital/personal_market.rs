@@ -155,13 +155,15 @@ fn verified(
     Ok(false)
 }
 
+pub(in crate::service) fn subscribed(rt: &Runtime, id: &InstrumentId) -> bool {
+    rt.capital_owner.as_ref().is_some_and(|owner| {
+        owner.symbol_readers.get(id.as_str())
+            .is_some_and(|stopped| !stopped.load(std::sync::atomic::Ordering::Acquire))
+    })
+}
+
 fn subscribe(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Digest) -> Result<()> {
-    if rt.config.mode != Mode::Live
-        || rt
-            .capital_owner
-            .as_ref()
-            .is_some_and(|o| o.symbol_readers.contains_key(id.as_str()))
-    {
+    if rt.config.mode != Mode::Live || subscribed(rt, id) {
         return Ok(());
     }
     #[cfg(feature = "polymarket-native")]
@@ -170,6 +172,32 @@ fn subscribe(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Digest) -> Re
     }
     let _ = row;
     subscribe_symbol_book(rt, id.as_str(), key)
+}
+
+/// A market review grants no permission to create an order. Reuse the
+/// normal route and account checks, without starting a probe during preview.
+pub(in crate::service) fn review(rt: &Runtime, terms: &Json) -> Result<Option<Digest>> {
+    let order = terms.get("order").ok_or_else(|| invalid("MISSING_ORDER"))?;
+    let id = InstrumentId::new(order.str_field("instrument")?)?;
+    let prior = rt.core().personal_markets().get(&id);
+    if terms.str_field("wait_policy")? != "NO_WAIT"
+        || (prior.is_none() && rt.core().instrument_base(&id).is_some())
+        || rt.config.product == Product::Perpetual
+        || !super::super::protection::watching(&rt.config)?
+        || rt.core().personal_terms(terms.str_field("request_id")?).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(spec) = order.get("market_spec") else { return Ok(None) };
+    let row = binding(rt, &id, spec)?;
+    if prior.is_some_and(|original| original != &row) {
+        return Err(invalid("MARKET_BINDING_CHANGED"));
+    }
+    ticket_source(&rt.config, id.as_str())?;
+    Ok(Some(Digest::of_json(&Json::array(vec![
+        Json::str("myrmeon-prepare-market/1"), Json::str(&rt.config.timeline),
+        Json::str(rt.config.mode.as_str()), terms.clone(), row,
+    ]))))
 }
 
 /// Only called for requests whose identity, account and authority were checked.

@@ -514,6 +514,11 @@ fn personal_risk_reason(rt: &Runtime, owner: &StrategyId, terms: &Json) -> Optio
     })
 }
 
+fn spot_payment_exceeds_cap(order: &Json, reference: Price, cap: Cash) -> Result<bool> {
+    // Fixed BASE market buys use the same rounded-up notional in core admission.
+    Ok(reference.is_positive() && reference.mul_qty_ceil(Qty::parse(order.str_field("quantity")?)?)? > cap)
+}
+
 fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     -> Result<(Json, Option<&'static str>)>
 {
@@ -537,6 +542,9 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     } else if !matches!(rt.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
         || rt.gateway.auth_generation() != rt.core().auth_generation() {
         Some("AUTHORITY_INVALIDATED")
+    } else if rt.personal.registration_seq.get(&symbol)
+        .is_some_and(|seq| *seq > rt.journal.durable_prefix()) {
+        Some("AWAITING_JOURNAL")
     } else if !capital::personal_ready(rt) {
         Some("AWAITING_ACCOUNT_READY")
     } else {
@@ -556,7 +564,8 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
             .set("reserve", Json::str(total.to_canonical()))
             .set("quote", Json::str(&rt.config.quote))
             .set("available", free.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null));
-        budget_reason = if principal > limits.max_order_notional
+        budget_reason = if spot_payment_exceeds_cap(order, reference, principal)?
+            || principal > limits.max_order_notional
             || principal > limits.max_in_flight_notional || principal < limits.min_order_notional
         {
             Some("RISK_LIMIT")
@@ -600,15 +609,55 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 .withdraw_personal_request(id, &logical, &mono)?;
             flush_core_events(rt);
         }
-        op @ ("PREVIEW" | "SUBMIT") => {
+        op @ ("PREVIEW" | "PREPARE_MARKET" | "SUBMIT") => {
             let terms = req.get("terms").ok_or_else(denied)?;
             let deadline = rt.core().validate_personal_terms(terms)?;
             let digest = Digest::of_json(terms).hex();
             if terms.str_field("request_id")? != id {
                 return Err(denied());
             }
+            if op == "PREPARE_MARKET" {
+                let expected = capital::personal_market::review(rt, terms)?.ok_or_else(denied)?;
+                if req.str_field("review_sha256")? != expected.hex() {
+                    return Err(denied());
+                }
+                let order = terms.get("order").ok_or_else(denied)?;
+                let symbol = InstrumentId::new(order.str_field("instrument")?)?;
+                let (_, reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let registered = rt.core().personal_markets().contains_key(&symbol);
+                let pending = |rt: &Runtime| rt.personal.registration_seq.get(&symbol)
+                    .is_some_and(|seq| *seq > rt.journal.durable_prefix());
+                let reply = |status: &str| Json::object().set("request_id", Json::str(id))
+                    .set("status", Json::str(status));
+                if registered && pending(rt) {
+                    return Ok(reply("MARKET_JOURNAL"));
+                }
+                if registered && capital::personal_market::subscribed(rt, &symbol) {
+                    // Subscription is not a quote or permission to place an order.
+                    return Ok(reply("MARKET_SUBSCRIBED"));
+                }
+                if reason != Some("EXECUTION_BOOK_SOURCE_PENDING") {
+                    return Err(EconError::Unsupported(reason.unwrap_or("REFRESH_ORDER_REVIEW")));
+                }
+                let before = rt.core().seq();
+                let prepared = prepare_market(rt, terms, &symbol, &logical, &mono);
+                if rt.core().seq() != before {
+                    flush_core_events(rt);
+                }
+                let done = prepared?;
+                return Ok(reply(if pending(rt) { "MARKET_JOURNAL" }
+                    else if done { "MARKET_SUBSCRIBED" } else { "MARKET_CHECKING" }));
+            }
             if op == "PREVIEW" {
-                let (preview, inventory_reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let (mut preview, inventory_reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                if inventory_reason == Some("EXECUTION_BOOK_SOURCE_PENDING") {
+                    let symbol = InstrumentId::new(terms.get("order").ok_or_else(denied)?.str_field("instrument")?)?;
+                    if !capital::personal_market::subscribed(rt, &symbol) {
+                        if let Some(key) = capital::personal_market::review(rt, terms)? {
+                            preview = preview.set("market_review_sha256", Json::str(key.hex()));
+                        }
+                    }
+                }
                 let verdict = readiness_verdict(terms, inventory_reason);
                 // The order-level verdict includes quantity, fee and capacity.
                 // Keep component readiness distinct from that full PREVIEW.
@@ -679,6 +728,18 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
     status(rt, id)
 }
 
+fn prepare_market(rt: &mut Runtime, terms: &Json, symbol: &InstrumentId,
+    logical: &LogicalTime, mono: &MonoTime) -> Result<bool> {
+    let owner = StrategyId::new("desk-tickets")?;
+    let before = rt.core().seq();
+    let prepared = capital::personal_market::prepare(rt, terms, &owner, logical, mono);
+    if rt.core().seq() > before {
+        let seq = rt.core().seq();
+        rt.personal.registration_seq.insert(symbol.clone(), seq);
+    }
+    prepared
+}
+
 fn step(
     rt: &mut Runtime,
     id: &str,
@@ -718,13 +779,7 @@ fn step(
             .ok_or_else(denied)?
             .str_field("instrument")?,
     )?;
-    let before = rt.core().seq();
-    let prepared = capital::personal_market::prepare(rt, &terms, &book, logical, mono);
-    if rt.core().seq() > before {
-        let seq = rt.core().seq();
-        rt.personal.registration_seq.insert(symbol.clone(), seq);
-    }
-    if !prepared? {
+    if !prepare_market(rt, &terms, &symbol, logical, mono)? {
         return Ok(Some("AWAITING_MARKET"));
     }
     if rt
@@ -888,6 +943,16 @@ mod tests {
                 .set("stop_sequence", Json::int(stop_sequence as i64)),
             auth_generation,
         )
+    }
+
+    #[test]
+    fn t07_market_preview_checks_rounded_up_payment_at_the_current_quote() {
+        let order = Json::object().set("quantity", Json::str("0.02"));
+        let cap = Cash::parse("50").unwrap();
+        assert!(!spot_payment_exceeds_cap(&order, Price::parse("2500").unwrap(), cap).unwrap());
+        for price in ["2500.00000001", "3000"] {
+            assert!(spot_payment_exceeds_cap(&order, Price::parse(price).unwrap(), cap).unwrap());
+        }
     }
 
     #[test]

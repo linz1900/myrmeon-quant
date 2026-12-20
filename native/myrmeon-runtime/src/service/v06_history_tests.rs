@@ -720,3 +720,67 @@ fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
         .set("principal", Json::str("scoped-task"))).is_err());
     assert_eq!(sim.rt.core().seq(), seq);
 }
+
+
+#[test]
+fn t16_prepare_market_is_separate_from_order_authority() {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let rt = &mut sim.rt;
+    rt.config.allocations[0].0 = "desk-tickets".into();
+    rt.config.execution_authorizations.clear();
+    rt.config.execution_risk = Some(Json::object()
+        .set("manual_operator", Json::str("personal-order-v1"))
+        .set("account_watch", Json::Bool(true))
+        .set("refresh_ms", Json::int(5000)).set("valid_ms", Json::int(20000)));
+    rt.config.recovery = Some(Json::object());
+    rt.config.capital_fixture = Some((Digest::of(b"t16"), sim._scratch.0.clone()));
+    rt.config.market_sources = vec![MarketSource {
+        venue: "binance".into(), product: Product::Spot, instrument: "BTCUSDT".into(),
+        authorized_scope: "data:controlled:read".into(), channels: vec![ChannelKind::BookDelta],
+    }];
+    let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
+    rt.domains = domains;
+    rt.risk_domain = lanes.pop().unwrap();
+    rt.gateway.authorize_strategy("desk-tickets");
+    rt.gateway.set_auth_generation(rt.core().auth_generation());
+    rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, None, None));
+    observe(rt, "10000", Cash::ZERO);
+    await_match(rt);
+
+    let spec = Json::object().set("base", Json::str("ETH")).set("quote", Json::str("USDT"))
+        .set("fee_upper_bps", Json::int(10));
+    let terms = Json::parse(r#"{"schema":"myrmeon-order-request/2","request_id":"spot-market","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"NO_WAIT","deadline_ns":"9223372036854775807","order":{"venue":"binance","product":"SPOT","instrument":"ETHUSDT","side":"BUY","order_type":"MARKET","quantity_kind":"BASE","quantity":"0.02","max_order":"50","fee_upper_bps":10}}"#).unwrap();
+    let order = terms.get("order").unwrap().clone().set("market_spec", spec.clone());
+    let terms = terms.set("order", order);
+    let call = |op: &str, digest: &str| command(0, Json::object()
+        .set("request_id", Json::str("spot-market")).set("operation", Json::str(op))
+        .set("review_sha256", Json::str(digest)).set("terms", terms.clone()));
+    let before = rt.core().semantic_digest();
+    let preview = personal::dispatch(rt, &call("PREVIEW", "")).unwrap();
+    assert_eq!(preview.str_field("reason"), Ok("EXECUTION_BOOK_SOURCE_PENDING"), "{preview:?}");
+    let key = preview.str_field("market_review_sha256").unwrap();
+    let order_key = preview.str_field("review_sha256").unwrap();
+    assert_ne!(key, order_key);
+    assert!(personal::dispatch(rt, &call("SUBMIT", key)).is_err());
+    assert!(personal::dispatch(rt, &call("PREPARE_MARKET", order_key)).is_err());
+    assert_eq!(rt.core().semantic_digest(), before);
+    // No transport is installed, so the async probe can only report pending or fail.
+    let pending = personal::dispatch(rt, &call("PREPARE_MARKET", key)).unwrap();
+    assert_eq!(pending.str_field("status"), Ok("MARKET_CHECKING"));
+    assert_eq!(rt.core().semantic_digest(), before);
+    // Rebuild a previously confirmed registration without starting a real reader.
+    let symbol = InstrumentId::new("ETHUSDT").unwrap();
+    let binding = spec.set("owner", Json::str("desk-tickets")).set("primary_owner", Json::str("desk-tickets"));
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    rt.core_mut().register_personal_market(&symbol, &binding, &logical, &mono).unwrap();
+    capital::add_binance_route(&mut rt.config, &symbol, &binding).unwrap();
+    flush_core_events(rt);
+    v06_ack_all(&mut sim);
+    let ready = personal::dispatch(&mut sim.rt, &call("PREPARE_MARKET", key)).unwrap();
+    assert_eq!(ready.str_field("status"), Ok("MARKET_SUBSCRIBED"));
+    assert!(personal::dispatch(&mut sim.rt, &call("SUBMIT", order_key)).is_err());
+    personal::advance(&mut sim.rt);
+    assert!(sim.rt.core().personal_request("spot-market").is_none());
+    assert_eq!(sim.rt.gateway.attempted_count(), 0);
+}
