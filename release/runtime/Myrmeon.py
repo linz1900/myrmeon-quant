@@ -975,22 +975,44 @@ def review_components(service, inspection):
     return expected
 
 
+def component_program(name):
+    return Path(binary(NATIVE_BINS["reader" if name.startswith("reader_route") else name]))
+
+
 def validate_supervisor(lane, cfg, expected):
     if (set(cfg["components"]) != expected or Path(cfg["work_dir"]) != lane
             or Path(cfg["report_path"]) != lane / "supervisor-report.json"):
         raise ValueError("Unexpected original supervisor configuration")
     for name, component in cfg["components"].items():
-        program = binary(NATIVE_BINS["reader" if name.startswith("reader_route") else name])
-        if Path(component["config"]) != lane / (name + ".json") or Path(component["program"]) != Path(program):
+        if (component["config"] != str(lane / (name + ".json"))
+                or component["program"] != str(component_program(name))):
             raise ValueError("Original component binding changed")
 
 
-def inspect_supervisor(lane, service, cfg):
+def recovery_supervisor(lane, cfg, expected):
+    """Rebind only the recovery copy. A previous program version need not exist."""
+    from copy import deepcopy
+    restored = deepcopy(cfg)
+    if set(cfg["components"]) != expected:
+        raise ValueError("Unexpected original supervisor components")
+    saved = Path(cfg["components"]["service"]["program"])
+    if saved != component_program("service"):
+        prior_bin = saved.parent
+        if not prior_bin.is_absolute() or prior_bin.name != "bin" or ".." in prior_bin.parts:
+            raise ValueError("Unexpected original program directory. Review the original account before recovery")
+        for name, component in restored["components"].items():
+            program = component_program(name)
+            if component["program"] != str(prior_bin / program.name):
+                raise ValueError("Mixed or unexpected original component paths. Review the original account before recovery")
+            component["program"] = str(program)
+    validate_supervisor(lane, restored, expected)
+    return restored
+
+
+def inspect_components(lane, service):
     inspection = native("myrmeon-control", "credentials", "inspect-live",
                         request={"service_config": str(lane / "service.json")})
-    expected = review_components(service, inspection)
-    validate_supervisor(lane, cfg, expected)
-    return expected
+    return review_components(service, inspection)
 
 
 def lane_command(args):
@@ -3276,7 +3298,8 @@ def resume_owner(lane):
                 raise ValueError("Previous process still present")
         cfg=document(lane/"supervisor.json")
         original = document(lane/"service.json")
-        expected = inspect_supervisor(lane, original, cfg)
+        expected = inspect_components(lane, original)
+        cfg = recovery_supervisor(lane, cfg, expected)
         # This action recovers the account, not strategy execution. A crashed
         # Worker cannot prove a clean cross-service checkpoint. Keep its
         # original files intact for separate, verified strategy recovery.
@@ -3382,7 +3405,9 @@ def supervisor_phase(lane, pid, *, expected=None, launch_id=None):
 
 
 def launch_components(lane):
-    return inspect_supervisor(lane, document(lane / "service.json"), document(lane / "supervisor.json"))
+    expected = inspect_components(lane, document(lane / "service.json"))
+    validate_supervisor(lane, document(lane / "supervisor.json"), expected)
+    return expected
 
 
 def launch_reviewed(lane, result, grant, *, callback_root=None):
