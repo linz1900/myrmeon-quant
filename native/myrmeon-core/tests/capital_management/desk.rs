@@ -1676,6 +1676,15 @@ fn confirmed_personal_cancel_preserves_audit_and_allows_desk_return() {
 
 #[test]
 fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
+    check_cancel_evidence(false);
+}
+
+#[test]
+fn managed_placement_after_personal_cancel_requires_bound_receipt_and_no_other_risk() {
+    check_cancel_evidence(true);
+}
+
+fn check_cancel_evidence(active: bool) {
     let mut f = desk_mode(Mode::LiveControlled);
     let opening = f.core.to_state_json();
     committed(
@@ -1683,11 +1692,37 @@ fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
         grant_mode("3000", "2000", true, Mode::LiveControlled),
     );
     committed(&mut f, allocate("initial", "A", "800", "main-task"));
+    if active {
+        committed(&mut f, activate("run-A", "A", 1, None));
+    }
     cancel_personal_gtc(&mut f, false, false);
     let body = f.core.semantic_snapshot();
     let risk = body.get("risk_protection").unwrap();
     let receipt = f.core.risk_receipt("cancel").unwrap();
     let exit = CapitalCommand::from_json(&give_back("exit", "A", "800")).unwrap();
+    let mut probe = desk_mode(Mode::LiveControlled);
+    probe.core = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    if active {
+        assert_eq!(
+            admit_spot(&mut probe, "A", 1, Side::Buy, "100").disposition,
+            Disposition::Accepted
+        );
+    } else {
+        assert!(probe.core.preflight_capital_command(&exit, 100).is_ok());
+    }
+    let assert_blocked = |fixture: &mut Fixture| {
+        assert!(!fixture.core.desk_evidence_clear());
+        if active {
+            assert_eq!(
+                admit_spot(fixture, "A", 1, Side::Buy, "100")
+                    .disposition
+                    .code(),
+                Some("CAPITAL_CONTRACT_AUTHORITY")
+            );
+        } else {
+            assert!(fixture.core.preflight_capital_command(&exit, 100).is_err());
+        }
+    };
     for receipts in [
         Json::object(),
         Json::object().set("different-command", receipt.clone()),
@@ -1702,11 +1737,10 @@ fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
             .clone()
             .set("risk_protection", risk.clone().set("receipts", receipts));
         let digest = Digest::of_json(&incomplete);
-        let restored =
+        probe.core =
             EconomicCore::from_state_json(&incomplete.set("digest", Json::str(digest.hex())))
                 .unwrap();
-        assert!(!restored.desk_evidence_clear());
-        assert!(restored.preflight_capital_command(&exit, 100).is_err());
+        assert_blocked(&mut probe);
     }
     f.core
         .change_risk(
@@ -1720,8 +1754,10 @@ fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
             &f.mono,
         )
         .unwrap();
-    assert!(!f.core.desk_evidence_clear());
-    assert!(submit(&mut f, give_back("exit", "A", "800")).is_err());
+    assert_blocked(&mut f);
+    if !active {
+        assert!(submit(&mut f, give_back("exit", "A", "800")).is_err());
+    }
     replay(&mut f, &opening);
 }
 

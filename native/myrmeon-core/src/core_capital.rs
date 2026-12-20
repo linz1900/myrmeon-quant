@@ -1561,7 +1561,7 @@ impl EconomicCore {
     }
 
     pub(super) fn managed_placement_open(&self, owner: &StrategyId) -> bool {
-        if self.desk_source_active() && (self.risk_states().next().is_some()
+        if self.desk_source_active() && (!self.desk_risk_clear()
             || self.account_observations.unattributed_cost_count() != 0) {
             return false;
         }
