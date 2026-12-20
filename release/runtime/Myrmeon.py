@@ -2162,6 +2162,45 @@ def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amoun
                               task_id, strategy_id, allow_additional_principal)
 
 
+def desk_split_plan(svc, status, *, command_id, source_allocation_id, allocations):
+    """Review one atomic split. Both destinations inherit the source task."""
+    return _desk_posting_plan(svc, status, command_id, "SPLIT", source_allocation_id, allocations=allocations)
+
+
+def _desk_split_targets(capital, book, allocations):
+    task_id = book["task_id"]
+    grant = capital["grant"]
+    scope = grant["principal_source"]
+    if (not isinstance(allocations, list) or len(allocations) != 2
+            or task_id not in scope["rotation_tasks"]):
+        raise ValueError("A split requires two new strategies and approved task rotation")
+    ids = {row["allocation_id"] for row in capital["allocations"]}
+    strategies = {row["strategy_id"] for row in capital["allocations"]}
+    targets = []
+    remaining = _desk_return_limit(capital, task_id, book)
+    for row in allocations:
+        if (not isinstance(row, dict)
+                or set(row) != {"allocation_id", "strategy_id", "amount", "allow_additional_principal"}):
+            raise ValueError("Specify only the new allocation, strategy, amount and top-up permission")
+        allocation = _desk_label(row["allocation_id"])
+        strategy = _desk_id(row["strategy_id"])
+        additional = row["allow_additional_principal"]
+        amount = decimal_cash(row["amount"])
+        if (allocation in ids or strategy in strategies or strategy not in scope["strategies_by_task"][task_id]
+                or type(additional) is not bool or additional and (
+                    book["allow_additional_principal"] is not True
+                    or not grant["task_limits"][task_id]["allow_additional_principal"])):
+            raise ValueError("Split destination conflicts with task, book or top-up permissions")
+        if not 0 < amount <= remaining:
+            raise ValueError("Split exceeds confirmed idle principal or has a nonpositive amount")
+        remaining -= amount
+        ids.add(allocation)
+        strategies.add(strategy)
+        text = row["amount"]
+        targets.append(dict(row, amount=text.rstrip("0").rstrip(".") if "." in text else text))
+    return targets
+
+
 def desk_exit_plan(svc, status, *, command_id, allocation_id, amount, now_ms, expires_at_ms):
     """Review one principal-only exit. This never renews the grant or submits a command."""
     if (type(now_ms) is not int or type(expires_at_ms) is not int
@@ -2171,12 +2210,14 @@ def desk_exit_plan(svc, status, *, command_id, allocation_id, amount, now_ms, ex
                               None, None, None, now_ms=now_ms, expires_at_ms=expires_at_ms)
 
 
-def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount,
-                       task_id, strategy_id, allow_additional_principal, *, now_ms=None, expires_at_ms=None):
+def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount=None,
+                       task_id=None, strategy_id=None, allow_additional_principal=None, *,
+                       now_ms=None, expires_at_ms=None, allocations=None):
     from copy import deepcopy
-    value = decimal_cash(amount)
-    if not 0 < value < decimal_cash(PERSONAL_UNBOUNDED):
-        raise ValueError("Expected a finite positive principal amount")
+    if action != "SPLIT":
+        value = decimal_cash(amount)
+        if not 0 < value < decimal_cash(PERSONAL_UNBOUNDED):
+            raise ValueError("Expected a finite positive principal amount")
     try:
         source = _desk_source(svc)
         binding = _desk_digest(svc)
@@ -2193,9 +2234,13 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount,
                 raise ValueError("Native exit evidence is unavailable or inconsistent")
         elif balance["funding_evidence_ready"] is not True or balance.get("exit_evidence_ready", False) is not False:
             raise ValueError("Unverified desk funding evidence")
-        request = dict(action=action, command_id=_desk_label(command_id), allocation_id=_desk_label(allocation_id),
-                       grant_id=grant["grant_id"], grant_generation=grant["grant_generation"],
-                       amount=amount.rstrip("0").rstrip(".") if "." in amount else amount)
+        request = dict(action=action, command_id=_desk_label(command_id),
+                       grant_id=grant["grant_id"], grant_generation=grant["grant_generation"])
+        if action == "SPLIT":
+            request["source_allocation_id"] = _desk_label(allocation_id)
+        else:
+            request.update(allocation_id=_desk_label(allocation_id),
+                           amount=amount.rstrip("0").rstrip(".") if "." in amount else amount)
         books = capital["allocations"]
         if not isinstance(books, list) or not isinstance(capital["task_committed"], dict):
             raise ValueError("Missing durable allocation history")
@@ -2233,7 +2278,9 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount,
         remaining = decimal_cash(capital["remaining_principal"])
         task_remaining = decimal_cash(capital["task_remaining"][task_id])
         free = decimal_cash(balance["free"])
-        if action in ("RETURN_PRINCIPAL", "EXIT_PRINCIPAL"):
+        if action == "SPLIT":
+            request["allocations"] = _desk_split_targets(capital, book, allocations)
+        elif action in ("RETURN_PRINCIPAL", "EXIT_PRINCIPAL"):
             if value > _desk_return_limit(capital, task_id, book):
                 raise ValueError("Return exceeds confirmed idle principal or requires settlement")
             if action == "EXIT_PRINCIPAL":
@@ -2263,7 +2310,7 @@ def desk_principal_confirmation(plan, review_sha256):
     """Confirm the original preview. The service reconstructs the same digest before posting."""
     from copy import deepcopy
     original = {key: value for key, value in plan.items() if key != "review_sha256"}
-    if (original.get("operation") not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL")
+    if (original.get("operation") not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL", "SPLIT")
             or plan.get("review_sha256") != review_sha256 or _desk_digest(original) != review_sha256):
         raise ValueError("Desk posting differs from the reviewed terms")
     return dict(action="CONFIRM_PRINCIPAL", command=deepcopy(original["request"]), review_sha256=review_sha256)
