@@ -32,9 +32,19 @@ The peer must observe zero order submissions throughout recovery.
 The funding probe uses the same SPOT directory. It checks the native grant
 review against a synthetic 10,000 USDT desk, a 3,000 grant, a 2,000 task limit
 and an 800 posting. It also checks a top-up, a return, a second allocation,
-renewal, two maintenance restarts and revocation. A changed settlement asset
-or account must be refused before review. Those two negative checks print
-DESK_CAPITAL_NOT_ENABLED. No strategy is activated and no orders are sent.
+renewal, two maintenance restarts and revocation. The owner reconstructs the
+review digest when it receives CONFIRM_PRINCIPAL. Inserting a second posting
+between preview and confirmation must invalidate the original preview. Direct
+unreviewed postings, a wrong settlement asset or account, an oversized task,
+and a missing source must all be refused.
+
+The second maintenance window leaves a reviewed renewal undelivered until it
+expires. After recovery the probe explicitly requests replacement by referencing
+the original command ID and expiry. Only an uninstalled, expired single-account
+renewal can be replaced this way. The grant, credential, generation and terms
+must match. Both the old command proof and its retirement link are retained.
+The probe expects diagnostic errors for attempted substitutions. No strategy
+is activated and no orders are sent.
 
 ## Safe flags
 

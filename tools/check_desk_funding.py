@@ -35,11 +35,13 @@ def exercise(out, peer, proc, control, bins):
     def status():
         return call(dict(action="STATUS"))
 
-    def approve(plan):
-        request = plan["request"]
+    def grant_call(request, **extra):
         bundle = dict(batch_id=request["grant_id"], asset_limits={"USDT": request["principal_limit"]},
-                      lanes=[dict(member, request=request)])
-        result = control("capital", "grant", data=bundle)
+                      lanes=[dict(member, request=request)], **extra)
+        return control("capital", "grant", data=bundle)
+
+    def approve(plan):
+        result = grant_call(plan["request"])
         assert result["status"] == "OK", result
         return result["members"][0]["reply"]["receipt"]
 
@@ -69,10 +71,14 @@ def exercise(out, peer, proc, control, bins):
         expires_at_ms=now + 600_000, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
             max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
                 max_principal="2000", allow_rotation=True, allow_additional_principal=True, strategies=["A", "B"]))))
-    for change in (dict(account="different-account"), dict(settlement_asset="BUSD")):
-        request = first["request"]
+    request = first["request"]
+    scope = request["principal_source"]
+    for wrong in (dict(request, principal_source=dict(scope, account="different-account")),
+                  dict(request, principal_source=dict(scope, settlement_asset="BUSD")),
+                  dict(request, task_limits=dict(trend=dict(request["task_limits"]["trend"], max_principal="3001"))),
+                  {k: v for k, v in request.items() if k != "principal_source"}):
         try:
-            approve(dict(first, request=dict(request, principal_source=dict(request["principal_source"], **change))))
+            grant_call(wrong)
         except subprocess.CalledProcessError:
             assert status()["status"] == "UNBOUND"
         else:
@@ -176,26 +182,58 @@ def exercise(out, peer, proc, control, bins):
         assert recovered == dict(renewed, allocations=books_after(restarts), source_balance=balance_after(restarts)), (
             restarts, [b["financial_revision"] for b in recovered["allocations"]])
 
+    next_review = cli["desk_authorization_plan"](svc, status(), command_id="renew-rechecked",
+                                                expires_at_ms=now + 1_200_000, now_ms=now)
+    pending = {}
+
     def restart(current, count):
+        def refresh():
+            if count == 1:
+                # Record a short-lived exact review with the owner offline.
+                # The owner must still be at generation 2 after recovery.
+                pending.update(command_id="offline-approval", expires_at_ms=time.time_ns() // 1_000_000 + 3000)
+                offline = grant_call(dict(next_review["request"], **pending))
+                assert offline["status"] == "INCOMPLETE" and offline["operator_review_recorded"]
+            write_feed(out, "SPOT", None, 250, lead=8, tail=240)
+
         def inspect(child):
             verify_renewal(3 - count)
             if count > 1:
                 restart(child, count - 1)
                 return
-            revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=2, action="REVOKE")
+            assert pending["expires_at_ms"] < time.time_ns() // 1_000_000
+            request = next_review["request"]
+            for changed, extra in ((request, {}),
+                                   (request, dict(replace_expired=dict(pending, command_id="not-the-original"))),
+                                   (dict(request, max_reinvest_bps=0), dict(replace_expired=pending))):
+                try:
+                    grant_call(changed, **extra)
+                except subprocess.CalledProcessError:
+                    verify_renewal(2)
+                else:
+                    raise AssertionError("replaced an unproven review or changed its terms")
+            replaced = grant_call(request, replace_expired=pending)
+            assert replaced["status"] == "OK" and replaced == grant_call(request), replaced
+            updated = check(2000)
+            assert updated["allocations"] == books_after(3)
+            assert updated["grant"] == dict(renewed["grant"], grant_generation=3,
+                                             expires_at_ms=request["expires_at_ms"])
+            assert updated["source_balance"] == balance_after(3)
+            print("PASS interrupted expired renewal, explicit same-terms review at the original generation", flush=True)
+            revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=3, action="REVOKE")
             result = control("capital", "revoke", data=dict(member, request=revoke))
             assert result["status"] == "OK", result
             assert control("capital", "revoke", data=dict(member, request=revoke)) == result
             revoked = state()
-            assert revoked["grant"] == dict(renewed["grant"], revoked=True)
-            assert revoked["source_balance"] == dict(balance_after(3), funding_evidence_ready=False)
-            assert revoked["allocations"] == books_after(3)
-            assert call(dict(top, command=dict(top["command"], command_id="revoked", grant_generation=2)))["status"] == "BLOCKED"
+            assert revoked["grant"] == dict(updated["grant"], revoked=True)
+            assert revoked["source_balance"] == dict(balance_after(4), funding_evidence_ready=False)
+            assert revoked["allocations"] == books_after(4)
+            assert call(dict(top, command=dict(top["command"], command_id="revoked", grant_generation=3)))["status"] == "BLOCKED"
             verify_history()
             assert state() == revoked and not peer.submitted
             print("PASS two cold recoveries, durable renewal receipt and exact revoke, no new order", flush=True)
 
-        cold_recovery(out, bins, current, control, lambda: write_feed(out, "SPOT", None, 250, lead=8, tail=240),
+        cold_recovery(out, bins, current, control, refresh,
                       lambda: peer.submitted, delayed=False, after_recovery=inspect)
 
     verify_renewal(0)

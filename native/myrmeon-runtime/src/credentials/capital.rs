@@ -148,7 +148,10 @@ fn proof(binding: Digest, request: &Json) -> Json {
 
 fn exact_review(reviewed: &Json, identity: &Identity, command_id: &str, request: &Json) -> bool {
     let key = review_key(identity.owner, command_id);
-    reviewed.get("commands").and_then(|commands| commands.get(&key))
+    let active = reviewed.get("retired").is_none_or(|rows| {
+        rows.as_object().is_some_and(|retired| !retired.contains_key(&key))
+    });
+    active && reviewed.get("commands").and_then(|commands| commands.get(&key))
         == Some(&proof(identity.binding, request))
 }
 
@@ -412,12 +415,93 @@ fn record_batch(
     )
 }
 
+// One explicit renewal review can replace an expired, uninstalled review.
+// Do not hold the catalogue lock over control IPC. Re-read the member under
+// the lock and bind this result to the same exact, credential-bound request.
+struct Replacement {
+    proposed: Json,
+    previous: Json,
+}
+
+fn check_replacement(entry: &Member, expired: &Json, status: &Json, now: i64) -> Result<Replacement> {
+    fields(expired, &["command_id", "expires_at_ms"])?;
+    let invalid = || error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN");
+    let original_id = expired.str_field("command_id")?;
+    let until = expired.int_field("expires_at_ms")?;
+    let next = CapitalCommand::from_json(&entry.request)?;
+    let CapitalAction::Authorize(mut prior) = next.action else { return Err(invalid()); };
+    if next.command_id == original_id || prior.generation < 2 || until <= 0 || until > now
+        || entry.request.int_field("expires_at_ms")? <= now || status.str_field("status")? != "OK"
+    {
+        return Err(invalid());
+    }
+    let capital = status.get("capital").ok_or_else(invalid)?;
+    let current = capital.get("grant").ok_or_else(invalid)?;
+    prior.grant.generation -= 1;
+    let expiry = current.uint_field("expires_at_ms")?;
+    if prior.expires_at_ms <= expiry { return Err(invalid()); }
+    prior.expires_at_ms = expiry;
+    if capital.str_field("projection")? != "DURABLE" || capital.get("pending") != Some(&Json::Null)
+        || current != &prior.to_json()
+    {
+        return Err(invalid());
+    }
+    let previous = entry.request.clone()
+        .set("command_id", Json::str(original_id))
+        .set("expires_at_ms", Json::int(until));
+    Ok(Replacement { proposed: proof(entry.identity.binding, &entry.request), previous })
+}
+
+fn inspect_replacement(store: &Store, document: &Json, expired: &Json) -> Result<Replacement> {
+    let Some([lane]) = document.get("lanes").and_then(Json::as_array).map(Vec::as_slice) else {
+        return Err(error("CAPITAL_SINGLE_RENEWAL_REQUIRED"));
+    };
+    let entry = member(store, lane, false)?;
+    let boot = boot_namespace(&entry.client.boot_file)
+        .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
+    let query = Json::object().set("action", Json::str("STATUS"))
+        .set("grant_id", Json::str(entry.request.str_field("grant_id")?))
+        .set("grant_generation", Json::int(entry.request.int_field("grant_generation")? - 1));
+    let status = control_client::capital(&entry.client, &boot, &entry.principal, &query)?;
+    check_replacement(&entry, expired, &status, jsonutil::now_ns() / 1_000_000)
+}
+
+fn retire_expired(reviewed: &mut Json, entries: &[Member], replacement: &Replacement) -> Result<()> {
+    let [entry] = entries else { return Err(error("CAPITAL_SINGLE_RENEWAL_REQUIRED")); };
+    let original_id = replacement.previous.str_field("command_id")?;
+    let key = generation_key(entry.request.str_field("grant_id")?, entry.request.int_field("grant_generation")?);
+    let original = proof(entry.identity.binding, &replacement.previous);
+    let old_generation = Json::str(Digest::of_json(&Json::array(vec![original])).hex());
+    if proof(entry.identity.binding, &entry.request) != replacement.proposed
+        || !exact_review(reviewed, &entry.identity, original_id, &replacement.previous)
+        || replacement.previous.int_field("expires_at_ms")? > jsonutil::now_ns() / 1_000_000
+    {
+        return Err(error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN"));
+    }
+    let data = object(reviewed)?;
+    let generations = object(data.get_mut("generations").ok_or_else(|| error("CAPITAL_OPERATOR_REVIEW_INVALID"))?)?;
+    if generations.get(&key) != Some(&old_generation) {
+        return Err(error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN"));
+    }
+    // The original command proof stays immutable. Keep an audit link and
+    // fence it off, even if the clock regresses. The replacement and both
+    // proofs are committed by one storage::replace after record_batch.
+    generations.remove(&key);
+    let retired = object(data.entry("retired".into()).or_insert_with(Json::object))?;
+    record_exact(retired, review_key(entry.identity.owner, original_id), replacement.proposed.clone())
+}
+
 fn record_reviews(
     store: &Store,
     entries: &[Member],
     batch: Option<(&str, i64, Digest)>,
+    replacement: Option<&Replacement>,
 ) -> Result<()> {
     let mut reviewed = reviews(store)?;
+    if let Some(prior) = replacement {
+        if batch.is_none() { return Err(error("CAPITAL_SINGLE_RENEWAL_REQUIRED")); }
+        retire_expired(&mut reviewed, entries, prior)?;
+    }
     let document = object(&mut reviewed)?;
     if let Some((batch_id, generation, envelope)) = batch {
         record_batch(document, entries, batch_id, generation, envelope)?;
@@ -466,11 +550,18 @@ pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> 
     }
     let entries = {
         let store = Store::local()?;
+        let replacement = if let Some(expired) = document.0.get("replace_expired") {
+            if revoke { return Err(error("CAPITAL_SINGLE_RENEWAL_REQUIRED")); }
+            fields(&document.0, &["batch_id", "asset_limits", "lanes", "replace_expired"])?;
+            Some(inspect_replacement(&store, &document.0, expired)?)
+        } else {
+            if !revoke { fields(&document.0, &["batch_id", "asset_limits", "lanes"])?; }
+            None
+        };
         let _edit = store.edit_lock()?;
         let entries = if revoke {
             vec![member(&store, &document.0, true)?]
         } else {
-            fields(&document.0, &["batch_id", "asset_limits", "lanes"])?;
             let rows = document
                 .0
                 .get("lanes")
@@ -492,7 +583,7 @@ pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> 
             let (generation, envelope) = validate_batch(&entries, limits, batch_id)?;
             Some((batch_id, generation, envelope))
         };
-        record_reviews(&store, &entries, batch)?;
+        record_reviews(&store, &entries, batch, replacement.as_ref())?;
         entries
     };
     let mut complete = true;
@@ -700,7 +791,7 @@ mod controlled_reviews {
         let limits = Json::object().set("USDT", Json::str("50"));
         let entries = [item];
         let (generation, envelope) = validate_batch(&entries, &limits, "owner")?;
-        record_reviews(store, &entries, Some(("owner", generation, envelope)))
+        record_reviews(store, &entries, Some(("owner", generation, envelope)), None)
     }
 
     #[test]
@@ -744,6 +835,55 @@ mod controlled_reviews {
         let changed = command.set("expires_at_ms", Json::int(i64::MAX - 1));
         assert!(member(&store, &entry.set("request", changed), false).is_err());
         assert_eq!(reviews(&store).unwrap(), before);
+    }
+
+    #[test]
+    fn replacing_an_expired_renewal_needs_a_durable_matching_predecessor() {
+        let (store, _, entry) = fixture("renewal");
+        let base = member(&store, &entry, false).unwrap();
+        let CapitalAction::Authorize(grant) = CapitalCommand::from_json(&base.request).unwrap().action else {
+            unreachable!()
+        };
+        let current = grant.to_json().set("expires_at_ms", Json::int(80));
+        let capital = Json::object().set("projection", Json::str("DURABLE"))
+            .set("pending", Json::Null).set("grant", current.clone());
+        let status = |row| Json::object().set("status", Json::str("OK")).set("capital", row);
+        let request = entry.get("request").unwrap().clone()
+            .set("command_id", Json::str("new"))
+            .set("grant_generation", Json::int(2));
+        let candidate = member(&store, &entry.set("request", request), false).unwrap();
+        let expired = Json::object().set("command_id", Json::str("old"))
+            .set("expires_at_ms", Json::int(100));
+        for other in [
+            capital.clone().set("projection", Json::str("AWAITING_JOURNAL")),
+            capital.clone().set("pending", Json::object()),
+            capital.clone().set("grant", current.clone().set("revoked", Json::Bool(true))),
+            capital.clone().set("grant", current.clone().set("grant_generation", Json::int(2))),
+            capital.clone().set("grant", current.clone().set("max_reinvest_bps", Json::int(12))),
+            capital.clone().set("grant", current.set("credential_binding", Json::str("other"))),
+        ] {
+            assert!(check_replacement(&candidate, &expired, &status(other), 100).is_err());
+        }
+        let snapshot = status(capital);
+        assert!(check_replacement(&candidate, &expired, &snapshot, 99).is_err());
+        let same_id = expired.clone().set("command_id", Json::str("new"));
+        assert!(check_replacement(&candidate, &same_id, &snapshot, 100).is_err());
+        let result = check_replacement(&candidate, &expired, &snapshot, 100).unwrap();
+        let original = proof(candidate.identity.binding, &result.previous);
+        let old_generation = Json::str(Digest::of_json(&Json::array(vec![original.clone()])).hex());
+        let key = review_key(candidate.identity.owner, "old");
+        let mut reviewed = reviews(&store).unwrap();
+        let entries = [candidate];
+        assert!(retire_expired(&mut reviewed, &entries, &result).is_err());
+        reviewed = reviewed.set("commands", Json::object().set(&key, original.clone()));
+        assert!(retire_expired(&mut reviewed, &entries, &result).is_err());
+        reviewed = reviewed.set("generations", Json::object()
+            .set(generation_key("owner", 2), old_generation));
+        assert!(exact_review(&reviewed, &entries[0].identity, "old", &result.previous));
+        retire_expired(&mut reviewed, &entries, &result).unwrap();
+        assert_eq!(reviewed.get("commands").unwrap().get(&key), Some(&original));
+        assert!(!exact_review(&reviewed, &entries[0].identity, "old", &result.previous));
+        assert!(retire_expired(&mut reviewed, &entries, &result).is_err());
     }
 
     #[test]
