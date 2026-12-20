@@ -1,10 +1,14 @@
 use super::*;
 
 fn test_store(label: &str) -> Store {
+    // Parallel cases with the same label can run on the same clock tick.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let folder = std::env::temp_dir().join(format!(
-        "myrmeon-{label}-{}-{}",
+        "myrmeon-{label}-{}-{}-{}",
         std::process::id(),
-        jsonutil::now_ns()
+        jsonutil::now_ns(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     Store { path: folder }
 }
