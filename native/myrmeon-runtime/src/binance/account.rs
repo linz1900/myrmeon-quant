@@ -300,6 +300,75 @@ pub(super) fn verify_opening(
     Ok(())
 }
 
+fn verify_margin_brackets(
+    rows: &[Json],
+    range: Cash,
+    economic: myrmeon_core::perp::PerpMarginParams,
+) -> Result<()> {
+    use myrmeon_core::fixed::SCALE;
+    let incomplete = || invalid("USD-M margin brackets do not cover authorized range");
+    if rows.is_empty() {
+        return Err(incomplete());
+    }
+    let mut intervals = Vec::new();
+    for row in rows {
+        let num = |key| -> Result<Cash> {
+            let v = row.get(key).ok_or_else(|| invalid("missing margin tier"))?;
+            Cash::parse(&v.as_str().map(str::to_owned).unwrap_or_else(|| v.canonical_string()))
+        };
+        if range.is_positive() {
+            let floor = num("notionalFloor")?;
+            if floor >= range {
+                continue;
+            }
+            let cap = num("notionalCap")?;
+            if floor.is_negative() || cap <= floor {
+                return Err(incomplete());
+            }
+            intervals.push((floor, cap));
+        }
+        if num("maintMarginRatio")?.raw() > i128::from(economic.maintenance_margin_bps.raw()) * (SCALE / 10_000)
+            || i128::from(row.int_field("initialLeverage")?) * i128::from(economic.initial_margin_bps.raw()) < 10_000
+        {
+            return Err(invalid("USD-M bracket exceeds authorized margin model"));
+        }
+    }
+    // A high last cap alone cannot prove coverage below it.
+    intervals.sort_unstable();
+    let mut covered = Cash::ZERO;
+    for (floor, cap) in intervals {
+        if floor > covered {
+            return Err(incomplete());
+        }
+        covered = covered.max(cap);
+    }
+    if covered < range {
+        return Err(incomplete());
+    }
+    Ok(())
+}
+
+#[test]
+fn t16_margin_brackets_must_cover_the_authorized_range() {
+    let row = |floor, cap| Json::object()
+        .set("notionalFloor", Json::int(floor))
+        .set("notionalCap", Json::int(cap))
+        .set("maintMarginRatio", Json::str("0.05"))
+        .set("initialLeverage", Json::int(10));
+    let check = |rows: &[Json], cap| {
+        verify_margin_brackets(rows, Cash::parse(cap).unwrap(), Default::default())
+    };
+    assert!(check(&[], "0").is_err());
+    assert!(check(&[], "100").is_err());
+    assert!(check(&[row(0, 100)], "100.00000001").is_err());
+    assert!(check(&[row(0, 49), row(50, 100)], "100").is_err());
+    assert!(check(&[row(50, 100), row(0, 50)], "100").is_ok());
+    let expensive = row(100, 200).set("initialLeverage", Json::int(9));
+    assert!(check(&[row(0, 100), expensive.clone()], "100").is_ok());
+    assert!(check(&[row(0, 100), expensive.clone()], "101").is_err());
+    assert!(check(&[row(0, 100), expensive], "0").is_err());
+}
+
 pub(super) fn risk_settings(client: &Client, config: &crate::service::ServiceConfig, rules_map:&mut std::collections::BTreeMap<InstrumentId,super::TradingRules>) -> Result<()> {
     use myrmeon_core::fixed::SCALE;
     let bound = i128::from(config.fee_bps.raw()) * (SCALE / 10_000);
@@ -351,16 +420,7 @@ pub(super) fn risk_settings(client: &Client, config: &crate::service::ServiceCon
                 let tiers = client.read_query(symbol_query("/fapi/v1/leverageBracket",symbol.as_str()))?;
                 let tier = tiers.as_array().and_then(|xs|xs.iter().find(|x|x.str_field("symbol")==Ok(symbol.as_str())))
                     .ok_or_else(||invalid("missing USD-M margin brackets"))?;
-                let range = config.limits.max_position_notional;
-                for row in balance_rows(tier,"brackets")? {
-                    let num = |k| -> Result<Cash> { let v=row.get(k).ok_or_else(||invalid("missing margin tier"))?;
-                        Cash::parse(&v.as_str().map(str::to_owned).unwrap_or_else(||v.canonical_string())) };
-                    if range.is_positive() && num("notionalFloor")? >= range { continue; }
-                    if num("maintMarginRatio")?.raw() > i128::from(economic.maintenance_margin_bps.raw()) * (SCALE / 10_000)
-                        || i128::from(row.int_field("initialLeverage")?) * i128::from(economic.initial_margin_bps.raw()) < 10_000 {
-                        return Err(invalid("USD-M bracket exceeds authorized margin model"));
-                    }
-                }
+                verify_margin_brackets(balance_rows(tier, "brackets")?, config.limits.max_position_notional, economic)?;
             }
             _ => return Err(invalid("unsupported Binance account")),
         }
