@@ -791,6 +791,9 @@ pub struct EconomicCore {
     perp_owners: std::collections::BTreeMap<InstrumentId, StrategyId>,
     config: EconomicCoreConfig,
     ledger: DomainLedger,
+    // Direct administrative edits may bypass FIFO change tracking. After
+    // exposing a mutable ledger use the authoritative ordered fold until restore.
+    untracked_lot_edits: bool,
     capital: CapitalState,
     /// Independent margin/position domain. Empty for spot-only cores.
     perp: PerpLedger,
@@ -977,6 +980,7 @@ impl EconomicCore {
             perp_owners: Default::default(),
             config,
             ledger: DomainLedger::new(),
+            untracked_lot_edits: false,
             capital: CapitalState::default(),
             perp: PerpLedger::new(),
             perp_params: PerpMarginParams::default(),
@@ -1201,6 +1205,7 @@ impl EconomicCore {
 
     pub fn ledger_mut(&mut self) -> &mut DomainLedger {
         // Direct administrative mutation invalidates the derived view.
+        self.untracked_lot_edits = true;
         if let Some(index)=self.position_inventory.as_mut(){index.invalid=true;}
         &mut self.ledger
     }
@@ -2665,7 +2670,8 @@ impl EconomicCore {
         if self.ledger.strategy(book_key).is_none() {
             self.ledger.ensure_strategy(book_key);
         }
-        if self.position_inventory.is_some() && self.config.descriptor.product==Product::PredictionClaim {
+        if (self.position_inventory.is_some() && self.config.descriptor.product == Product::PredictionClaim)
+            || (personal.is_some() && !self.is_perp()) {
             self.ledger.restore_managed_lot_basis(book_key)?;
         }
         // Prepare phase: every check that can fail runs before the first mutation, and
@@ -3710,10 +3716,7 @@ impl EconomicCore {
                         }
                     }
                 } else {
-                    deployed = book
-                        .lots
-                        .iter()
-                        .try_fold(deployed, |sum, lot| sum.checked_add(lot.cost))?;
+                    deployed = book.deployed_cost(deployed, !self.untracked_lot_edits)?;
                     if auth.policy == crate::risk::CapitalPolicy::ReinvestRealized
                         && auth.reinvest_realized_approved
                         && !book.has_unvalued_fees(&self.config.base)
@@ -6044,6 +6047,11 @@ impl EconomicCore {
         core.auth_generation = state.int_field("auth_generation")? as u64;
         if let Some(value) = state.get("personal_requests_v1") {
             core.restore_personal_requests(value)?;
+            if !core.is_perp() {
+                if let Some(owner) = &core.personal_book {
+                    core.ledger.restore_managed_lot_basis(owner)?;
+                }
+            }
         }
 
         if let Some(ids)=state.config_array("pending_order_installations")?{
@@ -7071,7 +7079,8 @@ impl EconomicCore {
             }
             }
             self.ledger.ensure_strategy(&order.strategy);
-            if self.position_inventory.is_some() && order.product==Product::PredictionClaim {
+            if (self.position_inventory.is_some() && order.product == Product::PredictionClaim)
+                || (self.personal_book.as_ref() == Some(&order.strategy) && !self.is_perp()) {
                 self.ledger.restore_managed_lot_basis(&order.strategy)?;
             }
             self.client_index
@@ -7487,6 +7496,19 @@ mod tests {
         timeline: TimelineId,
         logical: LogicalTime,
         mono: MonoTime,
+    }
+
+    #[test]
+    fn direct_lot_change_cannot_leave_a_stale_admission_limit() {
+        let mut f = fixture_in(Mode::LiveControlled, "binance");
+        f.core.config.capital = CapitalAuthorization::fixed(Cash::parse("1000").unwrap());
+        f.core.restore_managed_lot_basis(&f.strategy).unwrap();
+        let amount = Cash::parse("900").unwrap();
+        let check = |core: &EconomicCore| core.check_capital(
+            &f.strategy, amount, amount, Cash::ZERO, RiskView::default());
+        assert!(check(&f.core).is_ok());
+        f.core.ledger_mut().strategy_mut(&f.strategy).unwrap().lots[0].cost = Cash::parse("101").unwrap();
+        assert!(check(&f.core).is_err());
     }
 
     #[test]

@@ -335,7 +335,7 @@ pub struct StrategyBook {
     pub non_quote_fees: BTreeMap<AssetId, Cash>,
     pub lifetime_bought: Cash,
     pub lifetime_sold: Cash,
-    // Derived only for managed books. The ledger's FIFO lots remain authoritative.
+    // Derived for tracked books. The ledger's FIFO lots remain authoritative.
     managed_lot_basis: Option<Box<Result<BTreeMap<AssetId, (Cash, Cash)>>>>,
 }
 
@@ -350,6 +350,17 @@ impl StrategyBook {
     pub(crate) fn managed_lot_basis(&self) -> Result<&BTreeMap<AssetId, (Cash, Cash)>> {
         self.managed_lot_basis.as_deref().ok_or(EconError::NotFound { what: "managed inventory basis" })?
             .as_ref().map_err(Clone::clone)
+    }
+
+    /// Cost lots and reserved cash are nonnegative. Grouping by asset
+    /// preserves checked addition; the FIFO itself still determines sales.
+    pub(crate) fn deployed_cost(&self, reserved: Cash, tracked: bool) -> Result<Cash> {
+        if tracked && !reserved.is_negative() {
+            if let Ok(basis) = self.managed_lot_basis() {
+                return basis.values().try_fold(reserved, |sum, (_, cost)| sum.checked_add(*cost));
+            }
+        }
+        self.lots.iter().try_fold(reserved, |sum, lot| sum.checked_add(lot.cost))
     }
 
     fn apply_managed_lot_changes<'a>(tracked: &mut Option<Box<Result<BTreeMap<AssetId, (Cash, Cash)>>>>,
@@ -1436,6 +1447,15 @@ mod tests {
         ledger
             .allocate_inventory(&s1, &eth, Cash::parse("20").unwrap(), Cash::parse("40").unwrap())
             .unwrap();
+        let reserved = Cash::parse("0.12345678").unwrap();
+        let check = |ledger: &DomainLedger| {
+            let book = ledger.strategy(&s1).unwrap();
+            assert_eq!(book.deployed_cost(reserved, true), book.deployed_cost(reserved, false));
+            assert!(book.deployed_cost(Cash::from_raw(i128::MAX), true).is_err());
+        };
+        check(&ledger);
+        ledger.restore_managed_lot_basis(&s1).unwrap();
+        check(&ledger);
         // Sell 1 BTC at 150. FIFO must not touch the ETH queue.
         ledger
             .strategy_mut(&s1)
@@ -1463,6 +1483,10 @@ mod tests {
         assert_eq!(book.lot_cost(&btc).unwrap(), Cash::parse("100").unwrap());
         assert_eq!(book.lot_qty(&eth).unwrap(), Cash::parse("20").unwrap());
         assert_eq!(book.lot_cost(&eth).unwrap(), Cash::parse("40").unwrap());
+        check(&ledger);
+        let mut restored = DomainLedger::from_state_json(&ledger.to_state_json()).unwrap();
+        restored.restore_managed_lot_basis(&s1).unwrap();
+        check(&restored);
         ledger.check_lots(&s1, &btc).unwrap();
         ledger.check_lots(&s1, &eth).unwrap();
         ledger.check_lots_all().unwrap();
