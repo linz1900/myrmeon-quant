@@ -5,6 +5,10 @@ use std::{
     ops::Deref,
 };
 
+mod desk;
+pub use desk::{DeskPrincipal, RevolvingBook};
+pub(crate) use desk::DESK;
+
 /// Volatile scan state only. The durable schedule, authorization checks and
 /// idempotency key always come from the current Core. Bound a scan by the time
 /// of its first poll so that a fast sibling cannot extend the round forever.
@@ -166,6 +170,7 @@ pub struct CapitalGrant {
     pub instruments: BTreeSet<InstrumentId>,
     pub account_liability: CapitalAccountLiability,
     pub revoked: bool,
+    pub desk_source: Option<DeskPrincipal>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -225,6 +230,8 @@ impl CapitalGrant {
             credential_binding: Digest::parse_hex(row.str_field("credential_binding")?)?,
             principal_limit: cash(row, "principal_limit")?,
             expires_at_ms: row.uint_field("expires_at_ms")?,
+            desk_source: row.get("principal_source")
+                .map(|scope| DeskPrincipal::read(scope, &task_limits)).transpose()?,
             task_limits,
             max_reinvest_bps: read_bps(row, "max_reinvest_bps")?,
             instruments,
@@ -267,6 +274,10 @@ impl CapitalGrant {
                         .collect(),
                 ),
             );
+        let row = match &self.desk_source {
+            Some(source) => row.set("principal_source", source.to_json()),
+            None => row,
+        };
         let row = if self.account_liability == CapitalAccountLiability::FullUsdMWallet {
             row.set("account_liability", Json::str(self.account_liability.as_str()))
         } else { row };
@@ -445,6 +456,12 @@ pub enum CapitalAction {
         allocation_id: String,
         amount: Cash,
     },
+    ReturnPrincipal {
+        grant: CapitalGrantRef,
+        allocation_id: String,
+        amount: Cash,
+        other_cash: Cash,
+    },
     Split {
         grant: CapitalGrantRef,
         source_allocation_id: String,
@@ -481,6 +498,7 @@ impl CapitalCommand {
             CapitalAction::Revoke(grant)
             | CapitalAction::Allocate { grant, .. }
             | CapitalAction::AddPrincipal { grant, .. }
+            | CapitalAction::ReturnPrincipal { grant, .. }
             | CapitalAction::Split { grant, .. }
             | CapitalAction::ActivateContract { grant, .. }
             | CapitalAction::SetProfitPolicy { grant, .. }
@@ -509,6 +527,12 @@ impl CapitalCommand {
                 grant,
                 allocation_id: identifier(row.str_field("allocation_id")?)?,
                 amount: cash(row, "amount")?,
+            },
+            "RETURN_PRINCIPAL" => CapitalAction::ReturnPrincipal {
+                grant,
+                allocation_id: identifier(row.str_field("allocation_id")?)?,
+                amount: cash(row, "amount")?,
+                other_cash: cash(row, "other_cash")?,
             },
             "SPLIT" => CapitalAction::Split {
                 grant,
@@ -577,6 +601,11 @@ impl CapitalCommand {
                 .set("action", Json::str("ADD_PRINCIPAL"))
                 .set("allocation_id", Json::str(allocation_id))
                 .set("amount", cash_json(*amount)),
+            CapitalAction::ReturnPrincipal { allocation_id, amount, other_cash, .. } => row
+                .set("action", Json::str("RETURN_PRINCIPAL"))
+                .set("allocation_id", Json::str(allocation_id))
+                .set("amount", cash_json(*amount))
+                .set("other_cash", cash_json(*other_cash)),
             CapitalAction::Split {
                 source_allocation_id,
                 allocations,
@@ -688,6 +717,7 @@ pub struct CapitalAllocation {
     pub profit_high_water: Cash,
     pub settlement_sequence: u64,
     pub principal_sources: Option<CapitalPrincipalSources>,
+    pub revolving: Option<RevolvingBook>,
     pub profit_policy: Option<CapitalProfitPolicy>,
     pub bound_instrument: Option<InstrumentId>,
     pub(crate) unattributed_cost_cut: Option<u64>,
@@ -766,11 +796,17 @@ impl CapitalProfitPolicy {
 
 impl CapitalAllocation {
     pub fn trading_limit(&self) -> Result<Cash> {
-        self.principal.checked_add(self.reinvested_profit)
+        if self.revolving.as_ref().is_some_and(|r| r.deficit.is_positive()) {
+            return Ok(Cash::ZERO);
+        }
+        self.managed_principal()?.checked_add(self.available_reinvestment()?)
     }
 
     pub fn to_json(&self) -> Json {
         let mut row = self.legacy_json();
+        if let Some(book) = &self.revolving {
+            row = row.set("revolving", book.to_json());
+        }
         if let Some(sources) = &self.principal_sources {
             row = row.set("principal_sources", sources.to_json());
         }
@@ -816,6 +852,7 @@ impl CapitalAllocation {
             retained_profit: cash(row, "retained_profit")?,
             profit_high_water: cash(row, "profit_high_water")?,
             settlement_sequence: row.uint_field("settlement_sequence")?,
+            revolving: row.get("revolving").map(RevolvingBook::read).transpose()?,
             principal_sources: row
                 .get("principal_sources")
                 .map(CapitalPrincipalSources::from_json)
@@ -885,6 +922,8 @@ pub(crate) struct PendingCapital {
     pub command_id: String,
     pub affected_strategies: BTreeSet<StrategyId>,
     pub all_managed: bool,
+    pub credits: BTreeMap<StrategyId, Cash>,
+    pub returned: Option<(String, Cash)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -916,9 +955,23 @@ impl CapitalState {
                     .principal_limit
                     .raw()
                     .saturating_sub(self.committed_principal.raw())
+                    .saturating_sub(self.pending_return(None).raw())
                     .max(0),
             )
         })
+    }
+
+    fn pending_return(&self, task: Option<&str>) -> Cash {
+        self.pending.as_ref().and_then(|p| p.returned.as_ref())
+            .filter(|(id, _)| task.is_none_or(|t| id == t))
+            .map_or(Cash::ZERO, |(_, amount)| *amount)
+    }
+
+    pub fn remaining_task_principal(&self, id: &str) -> Option<Cash> {
+        let limit = self.grant()?.task_limits.get(id)?.max_principal;
+        let used = self.task_committed.get(id).copied().unwrap_or_default();
+        Some(Cash::from_raw(limit.raw().saturating_sub(used.raw())
+            .saturating_sub(self.pending_return(Some(id)).raw()).max(0)))
     }
 
     pub fn allocation(&self, id: &str) -> Option<&CapitalAllocation> {
@@ -979,6 +1032,10 @@ impl CapitalState {
         }
         let (bound_grant, contract) = self.contracts.get(strategy)?;
         let grant = self.grant.as_ref()?;
+        if self.allocation(&contract.allocation_id)?.revolving.as_ref()
+            .is_some_and(|r| r.closed_contract_generation >= contract.generation) {
+            return None;
+        }
         (!grant.revoked && &grant.grant == bound_grant).then_some(contract)
     }
 
@@ -1011,8 +1068,12 @@ impl CapitalState {
     }
 
     pub fn to_json(&self) -> Json {
-        Json::object()
-            .set(
+        let mut row = Json::object();
+        if let Some(grant) = self.grant().filter(|g| g.desk_source.is_some()) {
+            row = row.set("task_remaining", Json::Object(grant.task_limits.keys().map(|id|
+                (id.clone(), cash_json(self.remaining_task_principal(id).expect("approved task")))).collect()));
+        }
+        row.set(
                 "grant",
                 self.grant
                     .as_ref()
@@ -1077,7 +1138,9 @@ impl CapitalState {
             })
             .unwrap_or(Json::Null);
         self.to_json()
-            .set("schema", Json::str("myrmeon-capital-state/1"))
+            .set("schema", Json::str(if self.grant().is_some_and(|g| g.desk_source.is_some()) {
+                "myrmeon-capital-state/2"
+            } else { "myrmeon-capital-state/1" }))
             .set("pending", pending)
             .set(
                 "contract_books",
@@ -1123,7 +1186,8 @@ impl CapitalState {
     }
 
     pub(crate) fn from_state_json(value: &Json) -> Result<Self> {
-        if value.str_field("schema")? != "myrmeon-capital-state/1" {
+        let schema = value.str_field("schema")?;
+        if !matches!(schema, "myrmeon-capital-state/1" | "myrmeon-capital-state/2") {
             return Err(EconError::Unsupported("capital state schema"));
         }
         let mut state = Self {
@@ -1248,11 +1312,34 @@ impl CapitalState {
                         })?)
                     })
                     .collect::<Result<BTreeSet<_>>>()?;
+            let command_id = identifier(row.str_field("command_id")?)?;
+            let mut credits = BTreeMap::new();
+            let mut returned = None;
+            if schema == "myrmeon-capital-state/2" {
+                let effect = &state.receipt(&command_id)
+                    .ok_or(EconError::InvalidJson("unknown pending receipt".into()))?.effect;
+                for credit in rows(effect, "credits")? {
+                    let owner = StrategyId::new(credit.str_field("book")?)?;
+                    let amount = cash(credit, "amount")?;
+                    if !amount.is_positive() || credits.insert(owner, amount).is_some() {
+                        return Err(EconError::InvalidJson("invalid pending capital credit".into()));
+                    }
+                }
+                if effect.get("returned_principal").is_some() {
+                    returned = Some((identifier(effect.str_field("task_id")?)?, cash(effect,"returned_principal")?));
+                }
+            }
             state.pending = Some(PendingCapital {
-                command_id: identifier(row.str_field("command_id")?)?,
+                command_id,
+                credits,
+                returned,
                 affected_strategies,
                 all_managed: row.bool_field("all_managed")?,
             });
+        }
+        if state.grant().is_some_and(|g| g.desk_source.is_some()) != (schema == "myrmeon-capital-state/2")
+            || schema == "myrmeon-capital-state/2" && state.to_state_json() != *value {
+            return Err(EconError::InvalidJson("noncanonical revolving capital snapshot".into()));
         }
         Ok(state)
     }

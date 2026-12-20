@@ -418,6 +418,14 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         send_error(rt, sid, invalid("CAPITAL_COMMAND_REQUIRED"));
         return true;
     };
+    // The desk-funded prototype has no runtime approval, protection or migration path yet.
+    if raw.get("principal_source").is_some()
+        || raw.str_field("action") == Ok("RETURN_PRINCIPAL")
+        || rt.core().capital().grant().is_some_and(|g| g.desk_source.is_some())
+    {
+        send_error(rt, sid, invalid("DESK_CAPITAL_NOT_ENABLED"));
+        return true;
+    }
     let request = match CapitalCommand::from_json(raw) {
         Ok(request)
             if !preflight || matches!(&request.action, CapitalAction::ActivateContract { .. }) =>
@@ -916,7 +924,7 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
                     .str_field("instrument")
                     .is_ok_and(|instrument| cap.permits_instrument(instrument))
         }
-        CapitalAction::Authorize(_) | CapitalAction::Revoke(_) => false,
+        CapitalAction::Authorize(_) | CapitalAction::Revoke(_) | CapitalAction::ReturnPrincipal { .. } => false,
     }
 }
 

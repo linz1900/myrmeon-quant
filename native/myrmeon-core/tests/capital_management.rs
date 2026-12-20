@@ -1772,3 +1772,6 @@ fn exit_estimate_uses_bid_for_long_and_ask_for_short_without_changing_risk_marks
         assert_eq!(f.core.to_state_json(), before);
     }
 }
+
+#[path="capital_management/desk.rs"]
+mod desk;

@@ -8,6 +8,10 @@ use crate::capital::{
 use crate::ledger::CapitalCashPosting;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "core_desk_capital.rs"]
+mod desk;
+
+const DESK_SCHEMA: &str = "myrmeon-capital-management/4";
 const LEGACY_SCHEMA: &str = "myrmeon-capital-management/1";
 const PREVIOUS_SCHEMA: &str = "myrmeon-capital-management/2";
 const SCHEMA: &str = "myrmeon-capital-management/3";
@@ -19,6 +23,8 @@ struct CapitalPosting {
     allocations: BTreeMap<String, CapitalAllocation>,
     contract: Option<(CapitalGrantRef, CapitalContract)>,
     cash: CapitalCashPosting,
+    credits: BTreeMap<StrategyId, Cash>,
+    returned: Option<(String, Cash)>,
     effect: Json,
     affected: BTreeSet<StrategyId>,
     all_managed: bool,
@@ -70,7 +76,7 @@ impl EconomicCore {
             CapitalAction::Split { source_allocation_id, allocations, .. } => {
                 let a = self.capital_allocation(source_allocation_id)?;
                 let total = allocations.iter().try_fold(Cash::ZERO, |sum, leg| sum.checked_add(leg.amount))?;
-                if a.retained_profit.is_zero() {
+                if a.revolving.is_none() && a.retained_profit.is_zero() {
                     let (free, deployed) = self.capital_book_amounts(&a.strategy)?;
                     // A loss can leave less cash than principal. Emptying that cash
                     // without a verified closing flow strands the valuation scope.
@@ -117,7 +123,7 @@ impl EconomicCore {
             .seq
             .checked_add(1)
             .ok_or(EconError::Overflow("capital event sequence"))?;
-        self.stage_capital(command, now_ms, sequence, SCHEMA)
+        self.stage_capital(command, now_ms, sequence, self.capital_schema(command))
             .map(|_| ())
     }
 
@@ -159,8 +165,9 @@ impl EconomicCore {
             .financial_revision
             .checked_add(1)
             .ok_or(EconError::Overflow("capital financial revision"))?;
-        let posting = self.stage_capital(command, now_ms, sequence, SCHEMA)?;
-        let payload = self.capital_payload(SCHEMA, command_json, now_ms, &posting.effect);
+        let schema = self.capital_schema(command);
+        let posting = self.stage_capital(command, now_ms, sequence, schema)?;
+        let payload = self.capital_payload(schema, command_json, now_ms, &posting.effect);
         self.seq = sequence;
         self.financial_revision = revision;
         let event = self.issue_event(
@@ -195,6 +202,8 @@ impl EconomicCore {
             });
         }
         let receipt = pending.clone();
+        self.ledger.release_capital_credits(&self.config.quote,
+            &self.capital.pending.as_ref().expect("pending receipt").credits)?;
         self.capital.pending = None;
         Ok(Some(receipt))
     }
@@ -232,6 +241,8 @@ impl EconomicCore {
                 command_id: command.command_id.clone(),
                 affected_strategies: posting.affected,
                 all_managed: posting.all_managed,
+                credits: posting.credits,
+                returned: posting.returned,
             });
         }
         if let Some(grant) = posting.grant {
@@ -285,7 +296,7 @@ impl EconomicCore {
             .receipts
             .insert(command.command_id.clone(), receipt.clone());
         self.ledger
-            .commit_capital_cash(&self.config.quote, posting.cash);
+            .commit_capital_cash(&self.config.quote, posting.cash, self.capital.pending.as_ref().map(|p| &p.credits));
         receipt
     }
 
@@ -309,7 +320,7 @@ impl EconomicCore {
             });
         }
         let schema = event.payload.str_field("schema")?;
-        if !matches!(schema, LEGACY_SCHEMA | PREVIOUS_SCHEMA | SCHEMA) {
+        if !matches!(schema, LEGACY_SCHEMA | PREVIOUS_SCHEMA | SCHEMA | DESK_SCHEMA) {
             return Err(EconError::Unsupported("capital management event schema"));
         }
         let now_ms = event.payload.uint_field("authority_time_ms")?;
@@ -337,6 +348,13 @@ impl EconomicCore {
         schema: &str,
     ) -> Result<CapitalPosting> {
         let legacy = schema == LEGACY_SCHEMA;
+        let desk = schema == DESK_SCHEMA;
+        if desk != (self.capital_schema(command) == DESK_SCHEMA) {
+            return Err(EconError::Conflict { what: "capital source and Journal schema disagree" });
+        }
+        if desk {
+            self.check_desk_command(command)?;
+        }
         if !matches!(
             self.config.descriptor.mode,
             Mode::Paper | Mode::LiveControlled | Mode::Live
@@ -360,6 +378,8 @@ impl EconomicCore {
             allocations: BTreeMap::new(),
             contract: None,
             cash: CapitalCashPosting::default(),
+            credits: BTreeMap::new(),
+            returned: None,
             effect: Json::object(),
             affected: BTreeSet::new(),
             all_managed: false,
@@ -412,6 +432,8 @@ impl EconomicCore {
                     Some(previous) => {
                         if previous.grant_id != grant.grant_id
                             || previous.credential_binding != grant.credential_binding
+                            || previous.desk_source != grant.desk_source
+                            || desk && previous.principal != grant.principal
                         {
                             return Err(EconError::Conflict {
                                 what: "capital pool identity or credential binding changed",
@@ -435,7 +457,7 @@ impl EconomicCore {
                         observed: grant.generation,
                     });
                 }
-                if schema == SCHEMA && capital.task_committed.iter().any(|(task, committed)|
+                if (schema == SCHEMA || desk) && capital.task_committed.iter().any(|(task, committed)|
                     committed.is_positive() && grant.task_limits.get(task)
                         .is_none_or(|limit| limit.max_principal < *committed))
                 {
@@ -504,6 +526,10 @@ impl EconomicCore {
                 allocation.trading_limit()?;
                 posting.update_allocation(allocation);
             }
+            CapitalAction::ReturnPrincipal { allocation_id, amount, other_cash, .. } => {
+                self.stage_desk_return(&mut posting, allocation_id, *amount, *other_cash, now_ms)?;
+                remaining = remaining.checked_add(*amount)?;
+            }
             CapitalAction::Split {
                 source_allocation_id,
                 allocations,
@@ -516,7 +542,7 @@ impl EconomicCore {
                 }
                 let mut source = self.capital_allocation(source_allocation_id)?.clone();
                 let task = self.capital_task(&source.task_id)?;
-                self.require_capital_book_clear(&source.strategy, legacy)?;
+                self.require_capital_book_clear(&source.strategy, legacy || desk)?;
                 let total = allocations.iter().try_fold(Cash::ZERO, |sum, allocation| {
                     sum.checked_add(allocation.amount)
                 })?;
@@ -524,7 +550,9 @@ impl EconomicCore {
                 // Confirmed native reservations and inventory stay in the source book.
                 // Principal consumed by an existing position cannot be split, even if
                 // unrealized gains or historical reinvestment would otherwise cover it.
-                let movable = if legacy {
+                let movable = if desk {
+                    self.verified_desk_principal(&source, free)?
+                } else if legacy {
                     source.principal.min(free)
                 } else {
                     source
@@ -570,7 +598,7 @@ impl EconomicCore {
             CapitalAction::ActivateContract { grant, contract } => {
                 let mut allocation = self.capital_allocation(&contract.allocation_id)?.clone();
                 self.capital_task(&allocation.task_id)?;
-                if schema == SCHEMA && !capital.task_commitment_covered(&allocation.task_id) {
+                if (schema == SCHEMA || desk) && !capital.task_commitment_covered(&allocation.task_id) {
                     return Err(EconError::Conflict {
                         what: "capital task grant falls below historically committed principal",
                     });
@@ -838,6 +866,9 @@ impl EconomicCore {
                     .set("retained", cash_json(retained));
             }
         }
+        if desk {
+            self.finish_desk_posting(&mut posting)?;
+        }
         self.check_capital_cash_posting(&posting.cash)?;
         let rows = posting
             .affected
@@ -942,7 +973,9 @@ impl EconomicCore {
             .get(id)
             .copied()
             .unwrap_or_default();
-        if committed.is_positive() && !task.allow_additional_principal {
+        let previously_funded = committed.is_positive()
+            || self.desk_source_active() && self.capital.task_committed.contains_key(id);
+        if previously_funded && !task.allow_additional_principal {
             return Err(EconError::Conflict {
                 what: "capital task disallows additional principal",
             });
@@ -969,7 +1002,11 @@ impl EconomicCore {
         amount: Cash,
     ) -> Result<()> {
         let quote = &self.config.quote;
-        let available = self.ledger.available_unallocated(quote)?;
+        let desk = self.desk_source_active().then(|| StrategyId::new(crate::capital::DESK)).transpose()?;
+        let available = match &desk {
+            Some(owner) => self.capital_book_cash(owner),
+            None => self.ledger.available_unallocated(quote)?,
+        };
         if available < amount {
             return Err(EconError::InsufficientFunds {
                 asset: quote.as_str().to_owned(),
@@ -977,7 +1014,11 @@ impl EconomicCore {
                 available: available.to_canonical(),
             });
         }
-        posting.cash.unallocated = Some(self.ledger.unallocated(quote).checked_sub(amount)?);
+        if let Some(owner) = desk {
+            posting.cash.desk_cash = Some((owner, available.checked_sub(amount)?));
+        } else {
+            posting.cash.unallocated = Some(self.ledger.unallocated(quote).checked_sub(amount)?);
+        }
         posting.cash.strategy_cash.insert(
             strategy.clone(),
             self.capital_book_cash(strategy).checked_add(amount)?,
@@ -999,8 +1040,15 @@ impl EconomicCore {
         let retained = posting.retained.map_or(Ok(Cash::ZERO), |next| {
             next.checked_sub(self.ledger.retained_profit(quote))
         })?;
+        let desk = match &posting.desk_cash {
+            Some((owner, next)) if !next.is_negative() && owner.as_str() == crate::capital::DESK
+                && !posting.strategy_cash.contains_key(owner) && posting.unallocated.is_none()
+                && self.desk_source_active() => next.checked_sub(self.capital_book_cash(owner))?,
+            None => Cash::ZERO,
+            _ => return Err(EconError::Conflict { what: "invalid desk posting" }),
+        };
         let change = posting.strategy_cash.iter().try_fold(
-            unallocated.checked_add(retained)?,
+            unallocated.checked_add(retained)?.checked_add(desk)?,
             |total, (owner, next)| {
                 if next.is_negative() {
                     return Err(EconError::Conflict {
@@ -1099,9 +1147,10 @@ impl EconomicCore {
         // A separate cash proof catches unattested book movements. Account transfers
         // hit unallocated cash, while journaled principal transfers update principal
         // and free cash together. Protected profit still belongs to this book.
-        if free
+        if allocation.revolving.as_ref().is_some_and(|r| r.net != witnessed)
+            || free
             .checked_add(allocation.retained_profit)?
-            .checked_sub(allocation.principal)?
+            .checked_sub(allocation.net_inflow()?)?
             != witnessed
         {
             return Err(EconError::Conflict {
@@ -1568,6 +1617,7 @@ impl EconomicCore {
             }
             return Ok(());
         }
+        self.check_desk_state()?;
         let mut principal_by_task = BTreeMap::<String, Cash>::new();
         let mut retained = Cash::ZERO;
         for allocation in state.allocations() {
@@ -1599,6 +1649,7 @@ impl EconomicCore {
                         .checked_add(sources.added)?
                         .checked_add(sources.split_in)?
                         .checked_sub(sources.split_out)?
+                        .checked_sub(allocation.revolving.as_ref().map_or(Cash::ZERO, |r| r.returned))?
                         != allocation.principal
                     || sources.source_allocation_id.as_ref().is_some_and(|id| {
                         id == &allocation.allocation_id
@@ -1714,6 +1765,7 @@ impl CapitalPosting {
             profit_high_water: Cash::ZERO,
             settlement_sequence: 0,
             principal_sources: Some(sources),
+            revolving: None,
             profit_policy: None,
             bound_instrument: spec.pending_symbol.clone(),
             unattributed_cost_cut: Some(unattributed_cost_cut),

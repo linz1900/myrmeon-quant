@@ -2221,7 +2221,8 @@ impl EconomicCore {
             )));
         }
         self.validate_context(proposal, logical)?;
-        if self.personal_book.as_ref() == Some(&proposal.strategy_instance) {
+        if self.personal_book.as_ref() == Some(&proposal.strategy_instance)
+            || self.desk_source_active() && proposal.strategy_instance.as_str() == crate::capital::DESK {
             return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
         }
         if let Some(repeated) = self.repeated_decision(proposal, logical, mono)? {
@@ -2553,11 +2554,15 @@ impl EconomicCore {
             return Err(EconError::Unsupported("reduce-only intent on a spot domain"));
         }
         self.validate_context(proposal, logical)?;
-        if self.personal_book.as_ref() == Some(&proposal.strategy_instance) {
+        if self.personal_book.as_ref() == Some(&proposal.strategy_instance)
+            || self.desk_source_active() && proposal.strategy_instance.as_str() == crate::capital::DESK {
             return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
         }
         if let Some(repeated) = self.repeated_decision(proposal, logical, mono)? {
             return Ok(repeated);
+        }
+        if self.desk_source_active() && self.capital.allocation_for_strategy(&proposal.strategy_instance).is_none() {
+            return Err(EconError::Conflict { what: "desk account requires an approved strategy allocation" });
         }
         if let Some(allocation) = self.capital.allocation_for_strategy(&proposal.strategy_instance) {
             let placements = proposal.actions.iter().filter(|action| action.is_placement()).count();
@@ -4664,6 +4669,9 @@ impl EconomicCore {
         } else {
             self.settle_new_fill(&mut ledger, &mut staged, report, key)?
         };
+        let revolving = if self.desk_source_active() {
+            self.stage_revolving_fill(&staged, settlement)?
+        } else { None };
         let mut position_epoch = None;
         if staged.product == Product::Perpetual {
             let side = staged.perp_position_side()?;
@@ -4738,6 +4746,9 @@ impl EconomicCore {
             return Err(EconError::Conflict {
                 what: "replayed fill settlement mismatch",
             });
+        }
+        if let Some((id, counters)) = revolving {
+            self.capital.allocations.get_mut(&id).expect("staged book").revolving = Some(counters);
         }
         self.ledger.commit_fill(&order.strategy, ledger, lots);
         self.refresh_position_inventory(&order.strategy, &base);
@@ -5372,10 +5383,15 @@ impl EconomicCore {
         Ok(())
     }
 
-    /// Reserved balances are exactly explained by order and redemption reservations.
+    /// Every reserved balance has an order, redemption or unacknowledged capital credit.
     fn check_reservation_consistency(&self) -> Result<()> {
         let mut held = std::collections::BTreeMap::new();
         let mut redemptions = self.pending_redemption_reservations()?;
+        if let Some(pending) = &self.capital.pending {
+            for (owner, amount) in &pending.credits {
+                held.insert((owner, self.config.quote.clone()), *amount);
+            }
+        }
         for order in self.orders.values() {
             let mut add = |asset: &AssetId, amount: Cash| -> Result<()> {
                 if amount.is_positive() {
@@ -5462,7 +5478,8 @@ impl EconomicCore {
     }
 
     pub fn allocate(&mut self, strategy: &StrategyId, asset: &AssetId, amount: Cash) -> Result<()> {
-        if self.capital.allocation_for_strategy(strategy).is_some() {
+        if self.capital.allocation_for_strategy(strategy).is_some()
+            || self.desk_source_active() && strategy.as_str() != crate::capital::DESK {
             return Err(EconError::Conflict { what: "managed strategy requires a durable capital command" });
         }
         if self.is_perp() && self.orders.values().any(|order| &order.strategy != strategy
@@ -5482,7 +5499,8 @@ impl EconomicCore {
         qty: Cash,
         cost: Cash,
     ) -> Result<()> {
-        if self.capital.allocation_for_strategy(strategy).is_some() {
+        if self.capital.allocation_for_strategy(strategy).is_some()
+            || self.desk_source_active() && strategy.as_str() != crate::capital::DESK {
             return Err(EconError::Conflict { what: "managed strategy requires a durable capital command" });
         }
         if matches!(&self.config.descriptor.spot_fees, SpotFeePolicy::Third {asset: fee, ..} if fee == asset)

@@ -614,6 +614,7 @@ pub struct DomainLedger {
 #[derive(Default)]
 pub(crate) struct CapitalCashPosting {
     pub(crate) unallocated: Option<Cash>,
+    pub(crate) desk_cash: Option<(StrategyId, Cash)>,
     pub(crate) retained: Option<Cash>,
     pub(crate) strategy_cash: BTreeMap<StrategyId, Cash>,
 }
@@ -665,7 +666,13 @@ impl DomainLedger {
         self.retained_profit.get(asset).copied().unwrap_or_default()
     }
 
-    pub(crate) fn commit_capital_cash(&mut self, asset: &AssetId, posting: CapitalCashPosting) {
+    pub(crate) fn commit_capital_cash(&mut self, asset: &AssetId, posting: CapitalCashPosting,
+        credits: Option<&BTreeMap<StrategyId, Cash>>) {
+        if let Some((owner, cash)) = posting.desk_cash {
+            // A transfer must never change personal ownership or its tracking policy.
+            self.strategies.get_mut(&owner).expect("staged desk book")
+                .assets.balances.entry(asset.clone()).or_default().free = cash;
+        }
         if let Some(unallocated) = posting.unallocated {
             self.unallocated.insert(asset.clone(), unallocated);
         }
@@ -677,6 +684,30 @@ impl DomainLedger {
             book.enable_managed_lot_basis();
             book.assets.balances.entry(asset.clone()).or_default().free = cash;
         }
+        if let Some(credits) = credits {
+            for (owner, amount) in credits {
+                self.strategies.get_mut(owner).expect("staged destination")
+                    .assets.reserve(asset, *amount).expect("prechecked capital hold");
+            }
+        }
+    }
+
+    pub(crate) fn release_capital_credits(&mut self, asset: &AssetId,
+        credits: &BTreeMap<StrategyId, Cash>) -> Result<()> {
+        // Precheck the entire batch before releasing either leg of a split.
+        for (owner, amount) in credits {
+            let balance = self.strategy(owner).ok_or(EconError::NotFound {
+                what: "pending capital destination",
+            })?.assets.balance(asset);
+            if !amount.is_positive() || balance.reserved < *amount {
+                return Err(EconError::Conflict { what: "missing capital hold" });
+            }
+            balance.free.checked_add(*amount)?;
+        }
+        for (owner, amount) in credits {
+            self.strategy_mut(owner)?.assets.release(asset, *amount)?;
+        }
+        Ok(())
     }
 
     pub fn restore_managed_lot_basis(&mut self, owner: &StrategyId) -> Result<()> {
