@@ -58,7 +58,9 @@ impl Capability {
 
     pub(crate) fn covers(&self, grant: &CapitalGrant) -> bool {
         let now = (crate::jsonutil::now_ns().max(0) / 1_000_000) as u64;
-        now < self.expires_at_ms && grant.contains_time(now)
+        // A v1 bearer has no authority over a revolving desk, even if all
+        // identifiers on a replacement grant match the old pool.
+        grant.desk_source.is_none() && now < self.expires_at_ms && grant.contains_time(now)
             && self.grant == grant.grant && self.principal == grant.principal
             && self.credential_binding == grant.credential_binding && grant.task_limits.contains_key(&self.task_id)
     }
@@ -115,23 +117,34 @@ fn require_delegable_source(lane: &ServiceConfig) -> Result<()> {
 }
 
 pub(crate) fn authenticate(config: &ServiceConfig, token: &str) -> Result<Capability> {
+    authenticate_in(config, token, Store::local)
+}
+
+pub(super) fn authenticate_in(
+    config: &ServiceConfig, token: &str, open_store: impl FnOnce() -> Result<Store>,
+) -> Result<Capability> {
     require_delegable_source(config)?;
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(error("CAPITAL_CAPABILITY_REQUIRED"));
     }
-    let store = Store::local()?;
+    let store = open_store()?;
     let document = read_store(&store)?;
     let row = document.get("capabilities").and_then(|rows| rows.get(&key(token)))
         .ok_or_else(|| error("CAPITAL_CAPABILITY_REQUIRED"))?;
     let capability = Capability::parse(row)?;
-    if row.str_field("timeline")? != config.timeline || capability.credential_binding != capital::capital_credential_binding(config)? {
+    if row.str_field("timeline")? != config.timeline || capability.credential_binding != capital::capital_credential_binding_in(&store, config)? {
         return Err(error("CAPITAL_CAPABILITY_OWNER_MISMATCH"));
     }
     Ok(capability)
 }
 
-pub(super) fn issue(store: &Store, lane: &ServiceConfig, binding: Digest, request: &Json) -> Result<Json> {
+pub(super) fn issue(
+    lane: &ServiceConfig, request: &Json, open_store: impl FnOnce() -> Result<Store>,
+) -> Result<Json> {
     require_delegable_source(lane)?;
+    let store = open_store()?;
+    let _edit = store.edit_lock()?;
+    let binding = capital::capital_credential_binding_in(&store, lane)?;
     fields(request, &["principal", "grant_id", "grant_generation", "task_id", "allocation_ids", "instruments", "use_contracts", "manage", "risk_select", "expires_at_ms"])?;
     let row = request.clone().set("timeline", Json::str(&lane.timeline)).set("credential_binding", Json::str(binding.hex()));
     let capability = Capability::parse(&row)?;
@@ -143,7 +156,7 @@ pub(super) fn issue(store: &Store, lane: &ServiceConfig, binding: Digest, reques
     let token = Zeroizing::new(myrmeon_core::sha256::hex(random.as_ref()));
     let boot = myrmeon_platform::clock::boot_namespace(&lane.boot_file)
         .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
-    let mut document = read_store(store)?;
+    let mut document = read_store(&store)?;
     let rows = object(&mut document)?.get_mut("capabilities").ok_or_else(|| error("CAPITAL_CAPABILITY_STORE_INVALID"))?;
     let rows = object(rows)?;
     rows.retain(|_, row| row.uint_field("expires_at_ms").is_ok_and(live_time));

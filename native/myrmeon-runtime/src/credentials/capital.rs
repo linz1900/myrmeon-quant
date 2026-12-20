@@ -97,7 +97,11 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
 }
 
 pub(crate) fn capital_credential_binding(lane: &ServiceConfig) -> Result<Digest> {
-    Ok(identity(&Store::local()?, lane, false)?.binding)
+    capital_credential_binding_in(&Store::local()?, lane)
+}
+
+pub(super) fn capital_credential_binding_in(store: &Store, lane: &ServiceConfig) -> Result<Digest> {
+    Ok(identity(store, lane, false)?.binding)
 }
 
 fn reviews(store: &Store) -> Result<Json> {
@@ -434,11 +438,8 @@ pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> 
         let path = Path::new(document.0.str_field("service_config")?);
         if !path.is_absolute() { return Err(error("CAPITAL_ABSOLUTE_CONFIG_PATHS_REQUIRED")); }
         let lane = ServiceConfig::load(path)?;
-        let store = Store::local()?;
-        let _edit = store.edit_lock()?;
-        let identity = identity(&store, &lane, false)?;
         let requested = document.0.get("capability").ok_or_else(|| error("CAPITAL_CAPABILITY_REQUIRED"))?;
-        return super::capital_access::issue(&store, &lane, identity.binding, requested);
+        return super::capital_access::issue(&lane, requested, Store::local);
     }
     let entries = {
         let store = Store::local()?;

@@ -590,7 +590,7 @@ mod account_compatibility {
         assert_eq!(view.str_field("funding_source"), Ok("desk-tickets"));
         assert_eq!(private.required_components(), lane.required_components());
         assert!(authorize_live(&store, &request, &private).is_err());
-        assert!(capital_access::issue(&store, &private, Digest::ZERO, &Json::object())
+        assert!(capital_access::issue(&private, &Json::object(), || panic!("opened store"))
             .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
         assert!(capital_access::authenticate(&private, &"0".repeat(64))
             .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
@@ -689,13 +689,92 @@ mod account_compatibility {
             row.set("retained_profit",Json::str("1"))])))).is_err());
     }
 
+    fn delegation() -> Json {
+        Json::parse(r#"{"principal":"private-operator","grant_id":"owner","grant_generation":1,
+            "task_id":"desktop","manage":true,"use_contracts":false,"risk_select":false,
+            "allocation_ids":["desk-tickets"],"instruments":["BTCUSDT"]}"#).unwrap()
+            .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 120000))
+    }
+
+    #[test]
+    fn t25_only_the_bound_original_pool_can_delegate() {
+        let (store, request) = fixture();
+        let open = || Ok(Store { path: store.path.clone() });
+        let pool = pool().set("boot_file", Json::str(store.path.join("boot").to_str().unwrap()));
+        let lane = load(&store, &pool).unwrap();
+        let digest = Digest::of_json(&pool);
+        assert!(capital_access::issue(&lane, &delegation(), open).is_err());
+        approve_lane(&store,"example",1,"binance",Product::Spot,digest,true).unwrap();
+        let owner = Reference::live_owner(&lane).hex();
+        let lease = lane.live_credential_ref().unwrap()
+            .load_in(&store,"binance",Product::Spot,owner,Some(digest)).unwrap();
+        lease.confirm("44").unwrap();
+        lease.bind_live_origin(true, Digest::of(b"pool-opening")).unwrap();
+        drop(lease);
+        let issued = capital_access::issue(&lane, &delegation(), open).unwrap();
+        let token = issued.str_field("token").unwrap();
+        assert!(capital_access::authenticate_in(&lane, token, open).is_ok());
+        let changed = load(&store, &pool.set("order_deadline_ns", Json::int(500001))).unwrap();
+        assert!(capital_access::issue(&changed, &delegation(), open).is_err());
+        assert!(capital_access::authenticate_in(&changed, token, open).is_err());
+        for doc in [personal(), personal().set("capital_management", Json::Bool(false))] {
+            let private = load(&store, &doc).unwrap();
+            let input = Json::object().set("capability", delegation())
+                .set("service_config", request.get("service_config").unwrap().clone()).canonical_bytes();
+            assert!(capital_operator_command("delegate", input.as_slice())
+                .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
+            assert!(capital_access::authenticate(&private, token)
+                .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
+        }
+        apply(&store,&lifecycle("example","revoke",1)).unwrap();
+        assert!(capital_access::issue(&lane, &delegation(), open).is_err());
+        assert!(capital_access::authenticate_in(&lane, token, open).is_err());
+    }
+
+    fn controlled_pool() -> Json {
+        pool().set("mode",Json::str("LIVE_CONTROLLED"))
+            .set("venue",Json::object().set("adapter",Json::str("BINANCE_NATIVE_LOOPBACK"))
+                .set("addr",Json::str("127.0.0.1:3333")).set("ca_der",Json::str("test"))
+                .set("fixture_credentials",Json::str("not-opened")))
+    }
+
+    #[cfg(feature="capital-controlled-fixtures")]
+    #[test]
+    fn t25_controlled_pool_bearer_cannot_cover_desk_authority() {
+        use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+        let (store, _) = fixture();
+        let open = || Ok(Store { path: store.path.clone() });
+        let original = controlled_pool()
+            .set("boot_file",Json::str(store.path.join("boot").to_str().unwrap()))
+            .set("capital_fixture_authority_dir",Json::str(store.path.to_str().unwrap()));
+        let lane = load(&store, &original).unwrap();
+        let issued = capital_access::issue(&lane, &delegation(), open).unwrap();
+        let token = issued.str_field("token").unwrap();
+        let cap = capital_access::authenticate_in(&lane, token, open).unwrap();
+        let different = load(&store, &original.clone().set("order_deadline_ns", Json::int(500001))).unwrap();
+        assert!(capital_access::authenticate_in(&different, token, open).is_err());
+        let command = Json::parse(r#"{"command_id":"authorize","action":"AUTHORIZE",
+            "grant_id":"owner","grant_generation":1,"principal":"private-operator",
+            "principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+            "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}}}"#).unwrap()
+            .set("credential_binding",Json::str(Digest::of_json(&original).hex()))
+            .set("expires_at_ms",issued.get("expires_at_ms").unwrap().clone());
+        let source = Json::parse(r#"{"schema":"myrmeon-desk-principal/1","book":"desk-tickets",
+            "venue":"binance","product":"SPOT","mode":"LIVE_CONTROLLED","account":"example",
+            "settlement_asset":"USDT","rule":"REVOLVING","rotation_tasks":[],
+            "strategies_by_task":{"desktop":["A"]}}"#).unwrap();
+        let covers = |doc: &Json| {
+            let CapitalAction::Authorize(grant) = CapitalCommand::from_json(doc).unwrap().action else { unreachable!() };
+            cap.covers(&grant)
+        };
+        assert!(covers(&command));
+        assert!(!covers(&command.set("principal_source",source)));
+    }
+
     #[test]
     fn controlled_pool_needs_an_isolated_loopback_fixture() {
         let (store, _) = fixture();
-        let controlled = pool().set("mode",Json::str("LIVE_CONTROLLED"))
-            .set("venue",Json::object().set("adapter",Json::str("BINANCE_NATIVE_LOOPBACK"))
-                .set("addr",Json::str("127.0.0.1:3333")).set("ca_der",Json::str("test"))
-                .set("fixture_credentials",Json::str("not-opened")));
+        let controlled = controlled_pool();
         assert!(load(&store, &controlled).is_err());
         let bound = controlled.set("capital_fixture_authority_dir",Json::str(store.path.to_str().unwrap()));
         assert_eq!(load(&store, &bound).is_ok(), cfg!(feature="capital-controlled-fixtures"));
