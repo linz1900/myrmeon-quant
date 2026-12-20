@@ -110,6 +110,8 @@ class DeskPosting(unittest.TestCase):
                 (self.svc, dict(mode="LIVE"))):
             with patch.dict(target, changes), self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.exit_review()
+        with patch.dict(balance, funding_evidence_ready=True), self.assertRaises(ValueError):
+            self.plan("RETURN_PRINCIPAL", "100")
         del balance["exit_evidence_ready"]
         with self.assertRaises(ValueError):
             self.exit_review()

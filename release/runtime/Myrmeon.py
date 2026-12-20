@@ -2077,7 +2077,7 @@ def _desk_check_terms(svc, source, request):
                 raise ValueError("Invalid task turnover limit")
 
 
-def _confirmed_desk_grant(status, binding):
+def _confirmed_desk_grant(status, binding, *, exit_at_ms=None):
     if (status.get("type", "CAPITAL_RESULT") != "CAPITAL_RESULT" or status["status"] != "OK"
             or status["capital"]["projection"] != "DURABLE"):
         raise ValueError("Confirmed native capital status required")
@@ -2085,11 +2085,16 @@ def _confirmed_desk_grant(status, binding):
     if (set(grant) != {"principal","credential_binding","revoked","expires_at_ms","grant_id",
                        "grant_generation","principal_limit","max_reinvest_bps","instruments",
                        "task_limits","principal_source"}
-            or grant["revoked"] is not False or grant["principal"] != "private-operator"
+            or type(grant["revoked"]) is not bool or grant["principal"] != "private-operator"
             or grant["credential_binding"] != binding or type(grant["expires_at_ms"]) is not int
             or not 0 < grant["expires_at_ms"] < 2**63 or type(grant["grant_generation"]) is not int
             or not 0 < grant["grant_generation"] < 2**63):
         raise ValueError("Expected the original confirmed desk grant")
+    if exit_at_ms is None:
+        if grant["revoked"]:
+            raise ValueError("Revoked desk grant")
+    elif not grant["revoked"] and grant["expires_at_ms"] > exit_at_ms:
+        raise ValueError("A one-time exit requires an expired or revoked grant")
     return grant
 
 
@@ -2151,22 +2156,43 @@ def _desk_return_limit(capital, task_id, book):
 def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amount,
                         task_id=None, strategy_id=None, allow_additional_principal=None):
     """Review principal only. Native admission rechecks time, contracts, obligations and cash at posting."""
+    if action not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL"):
+        raise ValueError("Unsupported desk principal action")
+    return _desk_posting_plan(svc, status, command_id, action, allocation_id, amount,
+                              task_id, strategy_id, allow_additional_principal)
+
+
+def desk_exit_plan(svc, status, *, command_id, allocation_id, amount, now_ms, expires_at_ms):
+    """Review one principal-only exit. This never renews the grant or submits a command."""
+    if (type(now_ms) is not int or type(expires_at_ms) is not int
+            or not 0 <= now_ms < expires_at_ms < 2**63 or expires_at_ms - now_ms > 60_000):
+        raise ValueError("A desk exit must expire within the next 60 seconds")
+    return _desk_posting_plan(svc, status, command_id, "EXIT_PRINCIPAL", allocation_id, amount,
+                              None, None, None, now_ms=now_ms, expires_at_ms=expires_at_ms)
+
+
+def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount,
+                       task_id, strategy_id, allow_additional_principal, *, now_ms=None, expires_at_ms=None):
     from copy import deepcopy
     value = decimal_cash(amount)
-    if not 0 < value < decimal_cash(PERSONAL_UNBOUNDED) or action not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL"):
-        raise ValueError("Expected a supported desk posting and a finite positive principal amount")
+    if not 0 < value < decimal_cash(PERSONAL_UNBOUNDED):
+        raise ValueError("Expected a finite positive principal amount")
     try:
         source = _desk_source(svc)
         binding = _desk_digest(svc)
-        grant = _confirmed_desk_grant(status, binding)
+        grant = _confirmed_desk_grant(status, binding, exit_at_ms=now_ms if action == "EXIT_PRINCIPAL" else None)
         _desk_check_terms(svc, source, grant)
         capital = status["capital"]
         balance = capital["source_balance"]
         if (capital["pending"] is not None or decimal_cash(capital["pending_return_principal"]) != 0
                 or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
-                or balance["funding_evidence_ready"] is not True
                 or type(balance["financial_revision"]) is not int or not 0 <= balance["financial_revision"] < 2**63):
             raise ValueError("Pending posting or unverified desk funding evidence")
+        if action == "EXIT_PRINCIPAL":
+            if balance["exit_evidence_ready"] is not True or balance["funding_evidence_ready"] is not False:
+                raise ValueError("Native exit evidence is unavailable or inconsistent")
+        elif balance["funding_evidence_ready"] is not True or balance.get("exit_evidence_ready", False) is not False:
+            raise ValueError("Unverified desk funding evidence")
         request = dict(action=action, command_id=_desk_label(command_id), allocation_id=_desk_label(allocation_id),
                        grant_id=grant["grant_id"], grant_generation=grant["grant_generation"],
                        amount=amount.rstrip("0").rstrip(".") if "." in amount else amount)
@@ -2207,10 +2233,13 @@ def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amoun
         remaining = decimal_cash(capital["remaining_principal"])
         task_remaining = decimal_cash(capital["task_remaining"][task_id])
         free = decimal_cash(balance["free"])
-        if action == "RETURN_PRINCIPAL":
+        if action in ("RETURN_PRINCIPAL", "EXIT_PRINCIPAL"):
             if value > _desk_return_limit(capital, task_id, book):
                 raise ValueError("Return exceeds confirmed idle principal or requires settlement")
-            request["other_cash"] = "0"
+            if action == "EXIT_PRINCIPAL":
+                request.update(financial_revision=balance["financial_revision"], expires_at_ms=expires_at_ms)
+            else:
+                request["other_cash"] = "0"
         else:
             if (known or allow_additional_principal) and not task["allow_additional_principal"]:
                 raise ValueError("Task does not allow further funding")
