@@ -102,12 +102,13 @@ def exercise(out, peer, proc, control, bins, scenario):
         return row
 
     grant_id = "desk-test"
+    can_add = scenario != "late-renewal"
     now = time.time_ns() // 1_000_000
     expiry = now + (60000 if scenario == "expiry" else 600_000)
     first = cli["desk_authorization_plan"](svc, status(), command_id="first-grant",
         expires_at_ms=expiry, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
             max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
-                max_principal="2000", allow_rotation=True, allow_additional_principal=True, strategies=["A", "B"]))))
+                max_principal="2000", allow_rotation=True, allow_additional_principal=can_add, strategies=["A", "B"]))))
     request = first["request"]
     scope = request["principal_source"]
     for wrong in (dict(request, principal_source=dict(scope, account="different-account")),
@@ -127,6 +128,8 @@ def exercise(out, peer, proc, control, bins, scenario):
     assert grant_receipt == approve(first)
     empty = check(0)
     assert empty["grant"]["credential_binding"] == first["service_sha256"]
+    assert empty["grant"]["task_limits"]["trend"]["allow_additional_principal"] is can_add
+    assert empty["grant"]["max_reinvest_bps"] == 3000
     print("PASS native approval and exact duplicate, no cash moved", flush=True)
     def plan(**details):
         snapshot = status()
@@ -137,9 +140,9 @@ def exercise(out, peer, proc, control, bins, scenario):
         return cli["desk_principal_confirmation"](reviewed, reviewed["review_sha256"])
 
     draw = plan(action="ALLOCATE", command_id="draw-a", allocation_id="a", strategy_id="A",
-                amount="800", allow_additional_principal=True, task_id="trend")
+                amount="800", allow_additional_principal=can_add, task_id="trend")
     spare = dict(action="ALLOCATE", command_id="stale-b", allocation_id="b", strategy_id="B",
-                 amount="100", allow_additional_principal=True, task_id="trend")
+                 amount="100", allow_additional_principal=can_add, task_id="trend")
     stale = plan(**spare)
     assert call(draw["command"])["status"] == "BLOCKED"
     assert call(dict(draw, review_sha256="0"*64))["status"] == "BLOCKED"
@@ -154,20 +157,36 @@ def exercise(out, peer, proc, control, bins, scenario):
         # Revoke generation 1 before the owner can see generation 2 again.
         next_request = cli["desk_authorization_plan"](svc, status(), command_id="renew-before-revoke",
             now_ms=now, expires_at_ms=now + 900_000)["request"]
+        assert next_request["task_limits"] == empty["grant"]["task_limits"]
+        assert next_request["max_reinvest_bps"] == 3000
+        wider = dict(next_request["task_limits"]["trend"], allow_additional_principal=True)
+        must_reject(grant_call, dict(next_request, task_limits=dict(trend=wider)))
+        assert check(800)["grant"] == empty["grant"]
+        revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=1, action="REVOKE")
+        receipts = dict(action="STATUS", grant_id=grant_id, grant_generation=1,
+                        desktop_commands=[request, draw["command"], revoke])
+        revoke_reply = None
 
         def review_then_revoke():
+            nonlocal revoke_reply
             waiting = grant_call(next_request)
             assert waiting["status"] == "INCOMPLETE" and waiting["operator_review_recorded"], waiting
             assert waiting["members"][0]["reply"]["status"] == "BLOCKED"
             assert state()["grant"] == empty["grant"]
-            revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=1, action="REVOKE")
             result = control("capital", "revoke", data=dict(member, request=revoke))
             assert result["status"] == "OK" and state()["grant"]["revoked"], result
+            revoke_reply = result["members"][0]["reply"]
 
         def redeliver(_):
             before = inactive()
             assert before["grant"] == dict(empty["grant"], revoked=True)
             assert before["allocated_principal"] == "800" and before["source_balance"]["free"] == "9200"
+            assert call(receipts, "other")["status"] == "BLOCKED"
+            recovered = call(receipts)
+            assert recovered["status"] == "OK" and not recovered["workers"] and not recovered["current_contracts"]
+            grant, funding, revoked = recovered["receipts"]
+            assert grant["status"] == "DURABLE" and grant["receipt"] == grant_receipt
+            assert funding == posted and revoked == revoke_reply
             for _ in range(2):
                 late = grant_call(next_request)
                 assert late["status"] == "INCOMPLETE" and late["operator_review_recorded"], late
@@ -176,6 +195,7 @@ def exercise(out, peer, proc, control, bins, scenario):
             assert state() == before
             assert approve(first) == grant_receipt and call(draw) == posted
             assert call(stale)["status"] == "BLOCKED"
+            assert call(receipts) == recovered
             assert state() == before and not peer.submitted
             print("PASS pre-approved renewal arrives twice after durable revocation, no reactivation", flush=True)
 
@@ -227,7 +247,13 @@ def exercise(out, peer, proc, control, bins, scenario):
     second = plan(action="ALLOCATE", command_id="draw-b", allocation_id="b", strategy_id="B",
                   amount="2000", allow_additional_principal=True, task_id="trend")
     assert call(second)["status"] == "DURABLE"
-    check(2000)
+    funded = check(2000)
+    # This return is valid for B right now. A different caller cannot post it,
+    # and the original owner cannot reuse the review across a renewal.
+    pending_return = plan(action="RETURN_PRINCIPAL", command_id="pending-return-b", allocation_id="b", amount="100")
+    refusal = call(pending_return, "other")
+    assert refusal["status"] == "BLOCKED" and "PERSONAL_OWNER_REQUIRED" in refusal["reason"], refusal
+    assert check(2000) == funded
     renewal = cli["desk_authorization_plan"](svc, status(), command_id="renew",
                                              expires_at_ms=now + 900_000, now_ms=now)
     unsigned = renewal["request"]
@@ -248,6 +274,10 @@ def exercise(out, peer, proc, control, bins, scenario):
     renewed = check(2000)
     assert renewed["grant"] == dict(empty["grant"], grant_generation=2, expires_at_ms=now + 900_000)
     assert call(newer)["status"] == "BLOCKED"
+    assert call(pending_return)["status"] == "BLOCKED"
+    missing = call(dict(action="STATUS", grant_id=grant_id, grant_generation=1,
+                        desktop_commands=[pending_return["command"]]))
+    assert missing["status"] == "OK" and missing["receipts"] == []
     assert check(2000) == renewed
     print("PASS top-up, durable full return, redeployment and renewal without activation", flush=True)
 
