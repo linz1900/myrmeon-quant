@@ -2950,8 +2950,11 @@ def personal_connect(args, root, lane, intent, account, expiry):
         raise ValueError("Missing service review digest")
     if "market_review_sha256" in response:
         market_digest = response["market_review_sha256"]
+        market_cause = response.get("reason") == "EXECUTION_BOOK_SOURCE_PENDING" or (
+            terms["order"]["product"] == "PREDICTION_CLAIM"
+            and response.get("reason") == "ACCOUNT_INVENTORY_DEPENDENCIES_UNKNOWN")
         if (terms["wait_policy"] != "NO_WAIT" or response.get("allowed") is not False
-                or response.get("verdict") != "BLOCKED" or response.get("reason") != "EXECUTION_BOOK_SOURCE_PENDING"
+                or response.get("verdict") != "BLOCKED" or not market_cause
                 or not isinstance(market_digest, str) or not re.fullmatch("[0-9a-f]{64}", market_digest)
                 or market_digest == digest):
             raise ValueError("Invalid market preparation review")

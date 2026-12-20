@@ -520,7 +520,7 @@ fn spot_payment_exceeds_cap(order: &Json, reference: Price, cap: Cash) -> Result
 }
 
 fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
-    -> Result<(Json, Option<&'static str>)>
+    -> Result<(Json, Option<&'static str>, bool)>
 {
     let owner = StrategyId::new("desk-tickets")?;
     let order = terms.get("order").ok_or_else(denied)?;
@@ -581,7 +581,14 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     let causes = [control, budget_reason, protection, resources, market_reason];
     let reason = causes.into_iter().flatten().find(|code| !transient(code))
         .or_else(|| causes.into_iter().flatten().next());
-    Ok((preview, reason))
+    // A new outcome cannot have an inventory observation until registration.
+    // This permits a distinct market review only. The actual order keeps its
+    // inventory denial, including on direct submission and at the gateway.
+    let can_prepare_market = control.is_none() && budget_reason.is_none() && protection.is_none()
+        && market_reason == Some("EXECUTION_BOOK_SOURCE_PENDING")
+        && (resources.is_none() || (resources == Some("ACCOUNT_INVENTORY_DEPENDENCIES_UNKNOWN")
+            && rt.config.product == Product::PredictionClaim && rt.core().instrument_base(&symbol).is_none()));
+    Ok((preview, reason, can_prepare_market))
 }
 
 pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
@@ -623,7 +630,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 }
                 let order = terms.get("order").ok_or_else(denied)?;
                 let symbol = InstrumentId::new(order.str_field("instrument")?)?;
-                let (_, reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let (_, reason, can_prepare) = preflight(rt, terms, logical.ticks_ns, deadline)?;
                 let registered = rt.core().personal_markets().contains_key(&symbol);
                 let pending = |rt: &Runtime| rt.personal.registration_seq.get(&symbol)
                     .is_some_and(|seq| *seq > rt.journal.durable_prefix());
@@ -636,7 +643,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     // Subscription is not a quote or permission to place an order.
                     return Ok(reply("MARKET_SUBSCRIBED"));
                 }
-                if reason != Some("EXECUTION_BOOK_SOURCE_PENDING") {
+                if !can_prepare {
                     return Err(EconError::Unsupported(reason.unwrap_or("REFRESH_ORDER_REVIEW")));
                 }
                 let before = rt.core().seq();
@@ -649,8 +656,8 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     else if done { "MARKET_SUBSCRIBED" } else { "MARKET_CHECKING" }));
             }
             if op == "PREVIEW" {
-                let (mut preview, inventory_reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
-                if inventory_reason == Some("EXECUTION_BOOK_SOURCE_PENDING") {
+                let (mut preview, inventory_reason, can_prepare) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                if can_prepare {
                     let symbol = InstrumentId::new(terms.get("order").ok_or_else(denied)?.str_field("instrument")?)?;
                     if !capital::personal_market::subscribed(rt, &symbol) {
                         if let Some(key) = capital::personal_market::review(rt, terms)? {
@@ -706,7 +713,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             }
             // Existing IDs must still reach the core's digest/idempotency check.
             if new {
-                let (_, reason) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let (_, reason, _) = preflight(rt, terms, logical.ticks_ns, deadline)?;
                 if let Some(code) = reason {
                     if readiness_verdict(terms, reason) != "WAITABLE" {
                         return Err(EconError::Unsupported(code));

@@ -784,3 +784,42 @@ fn t16_prepare_market_is_separate_from_order_authority() {
     assert!(sim.rt.core().personal_request("spot-market").is_none());
     assert_eq!(sim.rt.gateway.attempted_count(), 0);
 }
+
+#[test]
+fn t16_inventory_guard_allows_only_a_new_market_review_before_outcome_registration() {
+    let mut sim = v06_fixture();
+    sim.rt.config.market_sources = vec![MarketSource {
+        venue: "polymarket".into(), product: Product::PredictionClaim, instrument: CLAIM.into(),
+        authorized_scope: "data:public:polymarket".into(), channels: vec![ChannelKind::BookDelta],
+    }];
+    v06_install_clean(&mut sim, &[], 0);
+    let rt = &mut sim.rt;
+    rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, None, None));
+    let market = Json::object().set("version", Json::str("v2")).set("id", Json::str("101"))
+        .set("conditionId", Json::str(format!("0x{:064x}", 512)))
+        .set("positionIds", Json::array(vec![Json::str("512"), Json::str("513")]))
+        .set("outcomes", Json::array(vec![Json::str("Yes"), Json::str("No")]))
+        .set("negRisk", Json::Bool(false));
+    let outcome = crate::polymarket::market_outcomes(&market).unwrap().remove(0);
+    let spec = Json::object().set("market", market).set("asset_id", Json::str(outcome.asset_id))
+        .set("tick_size", Json::str("0.01")).set("fee_upper_bps", Json::int(rt.config.fee_bps.0));
+    let message = v06_preview_message(rt);
+    let req = message.get("request").unwrap();
+    let base = req.get("terms").unwrap();
+    let order = base.get("order").unwrap().clone().set("instrument", Json::str(outcome.instrument.as_str()))
+        .set("market_spec", spec).set("order_type", Json::str("FAK")).set("quantity_kind", Json::str("TOTAL_PUSD"));
+    let terms = base.clone().set("order", order).set("schema", Json::str("myrmeon-order-request/2"))
+        .set("wait_policy", Json::str("NO_WAIT")).set("deadline_ns", Json::str(i64::MAX.to_string()));
+    let call = |operation: &str, digest: &str| message.clone().set("request", req.clone()
+        .set("operation", Json::str(operation)).set("terms", terms.clone()).set("review_sha256", Json::str(digest)));
+    let before = rt.core().semantic_digest();
+    let p = personal::dispatch(rt, &call("PREVIEW", "")).unwrap();
+    assert_eq!(p.str_field("reason"), Ok("ACCOUNT_INVENTORY_DEPENDENCIES_UNKNOWN"), "{p:?}");
+    assert_eq!(p.bool_field("allowed"), Ok(false));
+    assert!(personal::dispatch(rt, &call("SUBMIT", p.str_field("review_sha256").unwrap())).is_err());
+    let key = p.str_field("market_review_sha256").unwrap();
+    assert_eq!(personal::dispatch(rt, &call("PREPARE_MARKET", key)).unwrap().str_field("status"), Ok("MARKET_CHECKING"));
+    assert!(rt.core().personal_request("v06-preview").is_none());
+    assert_eq!(rt.core().semantic_digest(), before);
+    assert_eq!(rt.gateway.attempted_count(), 0);
+}

@@ -49,6 +49,9 @@ class MarketOnly(unittest.TestCase):
         cli.write(cli.PROGRAM/"config"/template, cli.document(src/"release/templates"/template))
 
     def native(self, name, *args, **kw):
+        if name == "myrmeon-reader" and args == ("--polymarket-claims",):
+            assert kw["request"] == [self.intent["market"]]
+            return [dict(mapping="RESOLVED", outcomes=[dict(asset_id="512", name="Yes", instrument="PM_NEW")])]
         assert name == "myrmeon-control", name
         if args[-1] == "status":
             return dict(auth_generation=1, economic_restore_complete=True, send_control="AUTHORIZED", stopped=False)
@@ -104,6 +107,29 @@ class MarketOnly(unittest.TestCase):
         self.assertNotEqual(review["review_sha256"], order["review_sha256"])
         self.assertEqual(self.run_cli(order["review_sha256"])["status"], "PERSONAL_ORDER_RECEIVED")
         self.assertEqual(self.operations.count("SUBMIT"), 1)
+
+    def test_inventory_guard_allows_market_only_for_prediction_claim(self):
+        self.preview["reason"] = "ACCOUNT_INVENTORY_DEPENDENCIES_UNKNOWN"
+        with self.assertRaisesRegex(ValueError, "Invalid market preparation"):
+            self.run_cli()
+        self.account.update(venue="polymarket", product="PREDICTION_CLAIM")
+        service = cli.document(self.lane/"service.json")
+        service["domain"].update(venue="polymarket", product="PREDICTION_CLAIM", instrument="existing")
+        (self.lane/"service.json").unlink()
+        cli.write(self.lane/"service.json", service)
+        template = "live-polymarket.lane.json"
+        cli.write(cli.PROGRAM/"config"/template, cli.document(src/"release/templates"/template))
+        self.intent = dict(kind="SINGLE_EXECUTION", execution_id="fixture", capital="15", max_order="10",
+            expires_at=self.intent["expires_at"], fee_upper_bps=1000, asset_id="512", outcome="Yes", tick_size="0.01",
+            order=dict(side="BUY", order_type="FAK", total_pusd="5", price="0.5"),
+            market=dict(version="v2", id="101", conditionId="0x"+format(512, "064x"),
+                        positionIds=["512", "513"], negRisk=False, outcomes='["Yes","No"]'))
+        review = self.run_cli()
+        self.assertTrue(review["market_only"])
+        self.replies = ["MARKET_SUBSCRIBED"]
+        self.assertEqual(self.run_cli(review["review_sha256"])["status"], "MARKET_SUBSCRIBED")
+        self.args.begin_submission.assert_not_called()
+        self.assertNotIn("SUBMIT", self.operations)
 
     def test_gtc_timeout(self):
         self.intent["order"]["time_in_force"] = "GTC"
