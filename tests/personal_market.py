@@ -67,6 +67,10 @@ class MarketOnly(unittest.TestCase):
             reply = self.replies.pop(0)
             if reply == "timeout":
                 raise subprocess.TimeoutExpired("control", 3)
+            if reply == "native-timeout":
+                raise ValueError("operation timed out")
+            if reply == "mismatch":
+                return dict(status="MARKET_SUBSCRIBED", request_id="other")
             return dict(status=reply, request_id="fixture")
         assert op == "SUBMIT" and request["review_sha256"] == "a"*64
         return dict(status="OK", request_id="fixture")
@@ -108,6 +112,23 @@ class MarketOnly(unittest.TestCase):
         self.assertEqual(self.run_cli(review["review_sha256"])["status"], "MARKET_PENDING")
         self.args.begin_submission.assert_not_called()
         self.assertEqual(self.operations, ["PREVIEW", "PREVIEW", "PREPARE_MARKET"])
+
+    def test_native_timeout_and_mismatched_receipt(self):
+        digest = self.run_cli()["review_sha256"]
+        self.replies = ["native-timeout", "mismatch"]
+        self.assertEqual(self.run_cli(digest)["status"], "MARKET_PENDING")
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            self.run_cli(digest)
+        self.assertNotIn("SUBMIT", self.operations)
+
+    def test_order_confirmation_cannot_prepare_market(self):
+        with patch.object(self, "preview", dict(verdict="READY", allowed=True, review_sha256="a"*64)):
+            digest = self.run_cli()["review_sha256"]
+        self.args.window = True
+        with patch.object(cli, "local_live_confirm", return_value=True) as confirm, self.assertRaises(ValueError):
+            self.run_cli(digest)
+        confirm.assert_not_called()
+        self.assertEqual(self.operations, ["PREVIEW", "PREVIEW"])
 
     def test_waiting_gtc_keeps_order_flow(self):
         self.intent["order"]["time_in_force"] = "GTC"

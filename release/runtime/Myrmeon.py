@@ -2697,12 +2697,17 @@ def resume_personal_account(lane):
         )
 
 
-def personal_control(lane, operation, request_id, **fields):
+def personal_control(lane, operation, request_id, *, timeout=45, **fields):
     with TemporaryDirectory(dir=lane) as tmp:
         path = Path(tmp) / "personal.json"
         write(path, dict(operation=operation, request_id=request_id, **fields))
         result = native("myrmeon-control", "--config", str(lane/"control.json"),
-                        "--action", "personal-order", "--request", str(path), timeout=45)
+                        "--action", "personal-order", "--request", str(path), timeout=timeout)
+    if operation == "PREPARE_MARKET":
+        if (result.get("request_id") != request_id
+                or result.get("status") not in ("MARKET_CHECKING", "MARKET_JOURNAL", "MARKET_SUBSCRIBED")):
+            raise ValueError("Market preparation response unavailable or mismatched. Review the market again.")
+        return result
     if operation=="SUBMIT" and result.get("status")=="AWAITING_JOURNAL" and result.get("request_id")==request_id:
         return result
     if result.get("status") != "OK" or result.get("request_id") != request_id:
@@ -2840,6 +2845,54 @@ def personal_account(args, lane, intent, account, expiry, replacement=None):
     return started
 
 
+def personal_market_review(args, lane, terms, intent, digest, expiry):
+    """A market subscription cannot authorize a trade, even if the book becomes ready."""
+    pin = ["personal-market/1", terms, digest, intent]
+    review = personal_fingerprint(lane, pin)
+    zh = args.language == "zh"
+    order = terms["order"]
+    market = {k: order[k] for k in ("venue", "product", "instrument")}
+    if "asset_id" in intent:
+        market.update(market=intent["market"]["id"], asset_id=intent["asset_id"],
+                      outcome=intent["outcome"], tick_size=intent["tick_size"])
+    else:
+        market.update(base=order["market_spec"]["base"], quote=order["market_spec"]["quote"])
+    market["fee_upper_bps"] = order["fee_upper_bps"]
+    display = ("仅核验、登记并订阅此市场。不提交订单，也不排队。订阅后须重新审核并确认新订单。"
+               if zh else "Verify, register and subscribe to this market only. No order will be submitted or queued. "
+                          "Review and confirm a new order after subscription.")
+    display += "\n" + terms["account_scope"] + " · " + intent["expires_at"]
+    display += "\n" + json.dumps(market, ensure_ascii=True, sort_keys=True)
+    result = dict(lane=str(lane), strategy="personal-market", market_only=True, review_sha256=review, summary=display)
+    if not args.confirm and not args.window:
+        return dict(result, status="REVIEW_REQUIRED")
+    if args.confirm != review and (args.confirm or not args.window or not local_live_confirm(display, zh)):
+        raise ValueError("Market preparation review digest mismatch")
+    if time.time_ns() >= expiry or personal_fingerprint(lane, pin) != review:
+        raise ValueError("Market preparation expired or changed")
+    if hasattr(args, "begin_market_preparation"):
+        args.begin_market_preparation()
+    token = terms["request_id"]
+    deadline = time.monotonic() + 3
+    while True:
+        remaining = min(deadline - time.monotonic(), (expiry - time.time_ns()) / 1e9)
+        if remaining <= 0:
+            break
+        try:
+            reply = personal_control(lane, "PREPARE_MARKET", token, terms=terms,
+                                     review_sha256=digest, timeout=remaining)
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            break
+        except ValueError as exc:
+            if control_query_fault(exc).code != "CONTROL_QUERY_TIMEOUT":
+                raise
+            break
+        if reply["status"] == "MARKET_SUBSCRIBED":
+            return dict(result, status="MARKET_SUBSCRIBED", request_id=token)
+        time.sleep(max(0, min(.25, deadline - time.monotonic())))
+    return dict(result, status="MARKET_PENDING", request_id=token)
+
+
 def personal_connect(args, root, lane, intent, account, expiry):
     check_personal_payment_cap(intent)
     personal_wait_policy(intent)
@@ -2895,6 +2948,14 @@ def personal_connect(args, root, lane, intent, account, expiry):
     digest = response.get("review_sha256")
     if not isinstance(digest,str) or not re.fullmatch("[0-9a-f]{64}",digest):
         raise ValueError("Missing service review digest")
+    if "market_review_sha256" in response:
+        market_digest = response["market_review_sha256"]
+        if (terms["wait_policy"] != "NO_WAIT" or response.get("allowed") is not False
+                or response.get("verdict") != "BLOCKED" or response.get("reason") != "EXECUTION_BOOK_SOURCE_PENDING"
+                or not isinstance(market_digest, str) or not re.fullmatch("[0-9a-f]{64}", market_digest)
+                or market_digest == digest):
+            raise ValueError("Invalid market preparation review")
+        return personal_market_review(args, lane, terms, intent, market_digest, expiry)
     pin = ["personal-order/1",terms,digest,intent]
     review = personal_fingerprint(lane,pin)
     zh = args.language == "zh"
@@ -2927,7 +2988,7 @@ def personal_connect(args, root, lane, intent, account, expiry):
                   personal=dict(terms=terms,digest=digest),execution_id=token)
     if not args.confirm and not args.window:
         return dict(result,status="REVIEW_REQUIRED")
-    if args.confirm != review and not (args.window and local_live_confirm(display,zh)):
+    if args.confirm != review and (args.confirm or not args.window or not local_live_confirm(display, zh)):
         raise ValueError("Personal order review digest mismatch")
     if time.time_ns() >= expiry or personal_fingerprint(lane,pin) != review:
         raise ValueError("Personal order expired or changed")
