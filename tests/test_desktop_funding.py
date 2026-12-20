@@ -98,6 +98,26 @@ class FundingReviewTests(unittest.TestCase):
         self.intent["capital"] = "800"
         return grant
 
+    def test_personal_account_never_uses_static_grants_for_strategy_funding(self):
+        self.svc.update(execution_risk=dict(manual_operator="personal-order-v1", account_watch=True),
+                        allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")])
+        account = dict(account_id="fixture", revision=1)
+        static = dict(authorization_ref="operator-a", strategy_id="single-order",
+                      single_execution=dict(id="original"))
+        path = self.lane / "service.json"
+        for grants in ([], [static], [None, static]):
+            path.unlink(missing_ok=True)
+            cli.write(path, dict(self.svc, execution_authorizations=grants))
+            with self.subTest(grants=grants), patch.object(cli, "static_operator_grant") as lookup, \
+                    patch.object(cli, "local_live_confirm") as approval, patch.object(cli, "write") as write, \
+                    patch.object(cli, "native") as native:
+                with self.assertRaisesRegex(ValueError, "个人账策略拨款和激活尚未开放，仍可按原单核账"):
+                    cli.additional_contract(None, self.lane, self.intent, account, self.expires)
+                lookup.assert_not_called()
+                approval.assert_not_called()
+                write.assert_not_called()
+                native.assert_not_called()
+
     def test_static_owner_must_be_unambiguous_before_additional_review(self):
         grant = dict(authorization_ref="operator-a", strategy_id="single-order",
                      single_execution=dict(id="original"))

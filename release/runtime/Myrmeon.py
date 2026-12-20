@@ -2676,6 +2676,11 @@ def ticket_risk_summary(service,zh):
 def additional_contract(args, lane, intent, account, expires):
     """Reuse only the identified launched account binding."""
     svc = document(lane/"service.json")
+    risk = svc.get("execution_risk")
+    if isinstance(risk, dict) and risk.get("manual_operator") == "personal-order-v1":
+        raise ValueError("个人账策略拨款和激活尚未开放，仍可按原单核账。 / "
+                         "Strategy funding and activation are unavailable for personal accounts. "
+                         "You can still reconcile existing orders.")
     try:
         original_grant = static_operator_grant(svc)
     except ValueError as exc:
