@@ -177,7 +177,35 @@ See [runtime options and defaults](docs/runtime-options.md) for optional recover
 
 ## Local execution benchmarks
 
-<img src="assets/05-local-performance.svg" width="100%" alt="Local simulation latency for the 2.1.1 candidate by market and feed interval. The table below lists all percentiles and sample sizes.">
+**The 2.3.1 candidate processed 24,576 simulated spot orders locally.** Time from scheduled arrival to processing the final simulated report was **0.2584 ms at the median** and **0.4284 ms at p99**. Of the 15 orders that took over 1 ms, 10 fell in run 10.
+
+<img src="assets/05-local-performance.svg" width="100%" alt="Twelve local spot order runs. Every run had a p99 below 1 ms. The slowest order took 3.2207 ms.">
+
+| Path | Orders | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Over 1 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Simulated fill | 12,288 | 0.2305 | 0.3058 | 0.3955 | 3.2207 | 6 |
+| Accept and cancel | 12,288 | 0.2735 | 0.3500 | 0.4632 | 2.6172 | 9 |
+| **Combined** | **24,576** | **0.2584** | **0.3341** | **0.4284** | **3.2207** | **15** |
+
+The probe schedules one limit buy per millisecond, alternating simulated fills and accepted orders followed by cancellation. The timer includes scheduling delay, admission, reservation, simulated reports and settlement. It excludes strategy computation, durable journal writes, network traffic and exchange processing. Live trading latency cannot be inferred from these figures.
+
+<details>
+<summary>Reproduce the experiment</summary>
+
+We used commit `b742d90`, Rust 1.100.1 in release mode, Windows x64 and an Intel Core i7-14650HX. With dependencies cached, run the following command 12 times from the source tree’s `native` directory.
+
+```sh
+cargo test --release --locked --offline -p myrmeon-core --lib t17_order_lifecycle -- --ignored --nocapture --test-threads=1
+```
+
+Each process warms up on 256 orders and reports eight batches of 256. Keep all 12 runs. Sort the last field of each `ORDER` row in nanoseconds and use nearest-rank percentiles. Even slots in column 3 are fills, odd slots are cancellations. The chart shows each run separately. The table pools individual orders across all runs.
+
+</details>
+
+<details>
+<summary>Earlier 2.1.1 benchmark from market data relay to a simulated venue</summary>
+
+The two experiments time different paths. Their results cannot establish a speedup between versions.
 
 | Market | Feed interval | Scored orders | p50 | p95 | p99 | Max |
 |---|---|---:|---:|---:|---:|---:|
@@ -186,6 +214,8 @@ See [runtime options and defaults](docs/runtime-options.md) for optional recover
 | Binance USD-M | 1–5 ms | 10,032 | 1.380 | 1.861 | 2.615 | 10.365 |
 
 Latency in milliseconds, measured on a local 2.1.1 candidate with EMA(3,8), risk controls enabled and warmed TLS connections. Timing starts at market data relay and ends when the simulated venue receives the full order request headers. Feed intervals were fixed at 12 ms or randomized over 1–5 ms. Figures exclude public network latency, exchange acknowledgement and fills.
+
+</details>
 
 ## Future directions
 
