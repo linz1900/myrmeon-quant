@@ -1,0 +1,132 @@
+"""Pure controlled-spot authorization and renewal. No account I/O or dispatch."""
+from copy import deepcopy
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"release/runtime"))
+import Myrmeon as cli
+
+
+class DeskTerms(unittest.TestCase):
+    def setUp(self):
+        self.svc = dict(mode="LIVE_CONTROLLED", base="BTC", quote="USDT",
+            domain=dict(venue="binance", product="SPOT", account="acct-sim", instrument="BTCUSDT"),
+            venue=dict(credential_ref="acct-sim", credential_revision=2),
+            allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")],
+            execution_authorizations=[], capital=dict(cap=cli.PERSONAL_UNBOUNDED))
+        self.terms = dict(grant_id="reviewed", principal_limit="3000", instruments=["BTCUSDT"],
+            max_reinvest_bps=3000, tasks={
+                "trend": dict(max_principal="2000", allow_rotation=True, allow_additional_principal=False,
+                              strategies=["B", "A"]),
+                "hedge": dict(max_principal="500", allow_rotation=False, allow_additional_principal=True,
+                              max_cumulative_notional="700", strategies=["C"])})
+        self.empty = dict(type="CAPITAL_RESULT", status="UNBOUND")
+
+    def first(self, **terms):
+        return cli.desk_authorization_plan(self.svc, self.empty, command_id="approve", now_ms=1000,
+                                           expires_at_ms=2000, terms=dict(self.terms, **terms))
+
+    def status(self):
+        grant = self.first()["request"]
+        del grant["action"], grant["command_id"]
+        grant.update(principal="private-operator", credential_binding="1"*64, revoked=False)
+        return dict(type="CAPITAL_RESULT", status="OK", capital=dict(projection="DURABLE", grant=grant,
+            allocated_principal="800", task_committed={"trend": "800"}, remaining_principal="2200",
+            task_remaining={"trend": "1200", "hedge": "500"}, allocations=[dict(principal_loss="100")]))
+
+    def renew(self, status, expiry=5000, **kwargs):
+        return cli.desk_authorization_plan(self.svc, status, command_id="renew", now_ms=2500,
+                                           expires_at_ms=expiry, **kwargs)
+
+    def test_exact_command(self):
+        result = self.first()
+        self.assertEqual(result["operation"], "AUTHORIZE")
+        self.assertEqual(result["principal"], "private-operator")
+        self.assertEqual(result["credential_revision"], 2)
+        self.assertEqual(result["request"], dict(action="AUTHORIZE", grant_id="reviewed", grant_generation=1,
+            command_id="approve", principal_limit="3000", max_reinvest_bps=3000, expires_at_ms=2000,
+            instruments=["BTCUSDT"], task_limits={
+                "trend": dict(max_principal="2000", allow_additional_principal=False),
+                "hedge": dict(max_principal="500", allow_additional_principal=True, max_cumulative_notional="700")},
+            principal_source=dict(schema="myrmeon-desk-principal/1", book="desk-tickets", rule="REVOLVING",
+                account="acct-sim", venue="binance", product="SPOT", mode="LIVE_CONTROLLED",
+                settlement_asset="USDT", strategies_by_task={"trend": ["A","B"], "hedge": ["C"]},
+                rotation_tasks=["trend"])))
+        self.assertEqual(self.terms["tasks"]["trend"]["strategies"], ["B", "A"])
+
+    def test_expired_grant_extends_without_funding_or_reset(self):
+        status = self.status()
+        original = deepcopy(status)
+        self.svc["capital"]["cap"] = "5000"
+        plan = self.renew(status)
+        self.assertEqual(plan["operation"], "RENEW")
+        self.assertEqual(plan["request"], dict(self.first()["request"], command_id="renew",
+                                               grant_generation=2, expires_at_ms=5000))
+        self.assertEqual(status, original)
+        plan["request"]["task_limits"]["trend"]["max_principal"] = "4000"
+        self.assertEqual(status, original)
+        with self.assertRaises(ValueError):
+            self.renew(status, terms=self.terms)
+
+    def test_review_is_bound_to_scope(self):
+        original = self.first()["review_sha256"]
+        self.assertNotEqual(original, self.first(max_reinvest_bps=0)["review_sha256"])
+        self.terms["tasks"]["trend"]["strategies"].reverse()
+        self.assertEqual(original, self.first()["review_sha256"])
+        self.terms["tasks"]["trend"]["allow_rotation"] = False
+        self.assertNotEqual(original, self.first()["review_sha256"])
+        self.terms["tasks"]["trend"]["allow_rotation"] = True
+        self.svc["venue"]["credential_revision"] += 1
+        self.assertNotEqual(original, self.first()["review_sha256"])
+
+    def test_bad_amounts_and_scope(self):
+        for value in ("0", "1.000000001", "-1", "1e4", None, 1, True, cli.PERSONAL_UNBOUNDED, "9"*19):
+            with self.subTest(amount=value), self.assertRaises(ValueError):
+                self.first(principal_limit=value)
+        for changes in (dict(max_reinvest_bps=True), dict(max_reinvest_bps=10001), dict(max_reinvest_bps=-1),
+                        dict(instruments=[]), dict(instruments=["BTCUSDT"]*2), dict(instruments=["ETHUSDT"]),
+                        dict(tasks={}), dict(grant_generation=2), dict(amount="800"), dict(principal="agent")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.first(**changes)
+        for changes in (dict(max_principal="3001"), dict(allow_rotation=1), dict(allow_additional_principal=None),
+                        dict(strategies=[]), dict(strategies=["C"]), dict(strategies=["desk-tickets"]),
+                        dict(strategies=["A","A"]), dict(max_cumulative_notional=cli.PERSONAL_UNBOUNDED)):
+            tasks = deepcopy(self.terms["tasks"])
+            tasks["trend"].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.first(tasks=tasks)
+        self.svc["capital"]["cap"] = "2999"
+        with self.assertRaises(ValueError):
+            self.first()
+
+    def test_missing_foreign_or_revoked_status(self):
+        for status in ({}, dict(status="BLOCKED"), dict(status="OK", capital=dict(projection="DURABLE")),
+                       dict(status="OK", capital=dict(projection="AWAITING_JOURNAL", grant=self.status()["capital"]["grant"]))):
+            with self.assertRaises(ValueError):
+                self.renew(status)
+        for changes in (dict(revoked=True), dict(grant_generation=2**63-1), dict(credential_binding="0"*64),
+                        dict(principal="agent"), dict(principal_source=None), dict(account_liability="FULL_USD_M_WALLET")):
+            status = self.status()
+            status["capital"]["grant"].update(changes)
+            with self.assertRaises(ValueError):
+                self.renew(status)
+        for key, value in (("account","other"), ("settlement_asset","BTC"), ("mode","LIVE"),
+                           ("product","PERP"), ("book","UNALLOCATED"), ("rotation_tasks",["unknown"])):
+            status = self.status()
+            status["capital"]["grant"]["principal_source"][key] = value
+            with self.assertRaises(ValueError):
+                self.renew(status)
+        with self.assertRaises(ValueError):
+            self.renew(self.status(), expiry=2000)
+
+    def test_no_live_or_mixed_owner(self):
+        for changes in (dict(mode="LIVE"),dict(mode="PAPER"),dict(allocations=[]),
+                        dict(execution_authorizations=[{}]),dict(spot_fees=dict(basis="BASE"))):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                cli.desk_authorization_plan(dict(self.svc, **changes), self.empty, command_id="review",
+                                             now_ms=1000, expires_at_ms=2000, terms=self.terms)
+
+
+if __name__ == "__main__":
+    unittest.main()
