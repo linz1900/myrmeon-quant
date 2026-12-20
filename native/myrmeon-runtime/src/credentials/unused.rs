@@ -35,6 +35,9 @@ pub(super) fn legacy_refusal_event(event: &Json, domain: &Json) -> Result<()> {
         return Err(fail());
     }
     let raw = jsonutil::object(event,"command")?;
+    if raw.get("principal_source").is_some() {
+        return Err(fail());
+    }
     let command = CapitalCommand::from_json(raw)?;
     let effect = jsonutil::object(event,"effect")?;
     let affected = jsonutil::array(effect,"affected_allocations")?;
