@@ -1260,3 +1260,82 @@ fn personal_reservation_survives_checkpoint_before_oms_installation() {
         }
     }
 }
+
+#[test]
+fn inactive_desk_grant_preserves_receipts_and_cash_without_exit_authority() {
+    for cause in ["revoke", "expiry", "stop"] {
+        let mut f = desk_mode(Mode::LiveControlled);
+        let opening = f.core.to_state_json();
+        committed(
+            &mut f,
+            grant_mode("3000", "2000", true, Mode::LiveControlled),
+        );
+        committed(&mut f, allocate("initial", "A", "1500", "main-task"));
+        let partial = give_back("partial", "A", "500");
+        let retry = CapitalCommand::from_json(&partial).unwrap();
+        let receipt = pending(&mut f, partial);
+        let now = if cause == "expiry" { 1000 } else { 101 };
+        if cause == "expiry" {
+            // Expiry does not cancel an already accepted posting or replace its ACK.
+            assert_eq!(
+                f.core
+                    .propose_capital_command(&retry, now, &f.logical, &f.mono)
+                    .unwrap(),
+                CapitalSubmission::Pending(receipt.clone())
+            );
+            assert_eq!(free(&f, "desk-tickets"), cash("8500"));
+            assert_eq!(f.core.capital().remaining_principal(), cash("1500"));
+            assert_eq!(
+                f.core.capital().remaining_task_principal("main-task"),
+                Some(cash("500"))
+            );
+        }
+        ack(&mut f, &receipt);
+        let requests = [
+            give_back("exit", "A", "1000"),
+            transfer("add", "ADD_PRINCIPAL", "A", "1"),
+            allocate("rotate", "B", "1", "main-task"),
+        ]
+        .map(|row| CapitalCommand::from_json(&row).unwrap());
+        for request in &requests {
+            f.core.preflight_capital_command(request, 100).unwrap();
+        }
+        if cause == "revoke" {
+            committed(&mut f, command("revoke", "REVOKE"));
+        } else if cause == "stop" {
+            f.core.stop("fixture", &f.logical, &f.mono).unwrap();
+        }
+        assert_eq!(free(&f, "desk-tickets"), cash("9000"));
+        assert_eq!(free(&f, "A"), cash("1000"));
+        // Unused principal remains visible after spending authority ends.
+        assert_eq!(f.core.capital().remaining_principal(), cash("2000"));
+        assert_eq!(
+            f.core.capital().remaining_task_principal("main-task"),
+            Some(cash("1000"))
+        );
+        assert_eq!(f.core.capital().grant().unwrap().revoked, cause == "revoke");
+        let frozen = f.core.to_state_json();
+        let count = f.core.pending_event_count();
+        assert_eq!(
+            f.core
+                .propose_capital_command(&retry, now, &f.logical, &f.mono)
+                .unwrap(),
+            CapitalSubmission::Durable(receipt)
+        );
+        for request in requests {
+            assert!(
+                f.core.preflight_capital_command(&request, now).is_err(),
+                "{cause}: {request:?}"
+            );
+            assert!(
+                f.core
+                    .propose_capital_command(&request, now, &f.logical, &f.mono)
+                    .is_err(),
+                "{cause}: {request:?}"
+            );
+        }
+        assert_eq!(f.core.to_state_json(), frozen);
+        assert_eq!(f.core.pending_event_count(), count);
+        replay(&mut f, &opening);
+    }
+}
