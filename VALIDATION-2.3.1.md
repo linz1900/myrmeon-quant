@@ -4,6 +4,10 @@
 
 G01 passed on 2026-12-20 using a synthetic spot ledger and loopback services. No real accounts were used and no orders went to a live exchange. See [TESTING.md](TESTING.md) for reproduction steps.
 
+## 2026-12-20 · Local Windows upgrade
+
+Installed 2.3.1 candidate desktop-d6efe8d from source d6efe8d. All eight clean-environment smoke checks passed. The desktop shortcut opened the new window. The desktop executable, trading service, funding bridge and MCP server matched their build or source hashes. A fresh connection using the configured DeepSeek Harness stdio command initialized and listed 56 tools. Existing clients need to reconnect. No in-app Harness conversation was tested. No GitHub Release or Live orders. PAPER-01 and full desktop acceptance remain open.
+
 ## Paper receipts and strategy stops
 
 Paper returns the account view and receipt in one read. Pending operations use their original ID and the same verified request context. Each read obtains capital and runtime status once, without caching across requests. Preview and confirmation retain separate checks. Live APIs are unchanged. An unreadable prior review leaves account data visible with funding actions disabled.

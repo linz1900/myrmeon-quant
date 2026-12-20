@@ -4,6 +4,10 @@
 
 Entries are in reverse chronological order. See the [defect register](defect.md) for reproduction steps and regression coverage.
 
+## 2026-12-20 · Local Windows upgrade
+
+Installed 2.3.1 candidate desktop-d6efe8d from source d6efe8d. All eight clean-environment smoke checks passed. The desktop shortcut opened the new window. The desktop executable, trading service, funding bridge and MCP server matched their build or source hashes. A fresh connection using the configured DeepSeek Harness stdio command initialized and listed 56 tools. Existing clients need to reconnect. No in-app Harness conversation was tested. No GitHub Release or Live orders. PAPER-01 and full desktop acceptance remain open.
+
 ## 2026-12-20 · Paper restart assessment
 
 Added [same-version Paper restart](defect.md#paper-01) to the [roadmap](ROADMAP.md). Inspected desktop controls, activation checks, installation version checks and cross-service recovery prerequisites. This assessment changed documentation only. No strategy was reactivated.
