@@ -522,10 +522,13 @@ fn readiness_verdict(terms: &Json, reason: Option<&str>) -> &'static str {
 
 fn personal_risk_reason(rt: &Runtime, owner: &StrategyId, terms: &Json) -> Option<&'static str> {
     let reduction = rt.core().personal_reduction_available(owner, terms, None).unwrap_or(false);
-    rt.protection.personal_restriction(rt, owner, reduction).or_else(|| {
-        (!reduction && terms.get("order").is_some_and(|o| o.bool_field("reduce_only") == Ok(true)))
-            .then_some("REDUCTION_NOT_PROVEN")
-    })
+    let restriction = rt.protection.personal_restriction(rt, owner, reduction);
+    if !reduction && terms.get("order").is_some_and(|o| o.bool_field("reduce_only") == Ok(true))
+        && restriction.is_none_or(transient)
+    {
+        return Some("REDUCTION_NOT_PROVEN");
+    }
+    restriction
 }
 
 fn spot_payment_exceeds_cap(order: &Json, reference: Price, cap: Cash) -> Result<bool> {
@@ -533,17 +536,25 @@ fn spot_payment_exceeds_cap(order: &Json, reference: Price, cap: Cash) -> Result
     Ok(reference.is_positive() && reference.mul_qty_ceil(Qty::parse(order.str_field("quantity")?)?)? > cap)
 }
 
+struct Preflight {
+    preview: Json,
+    reason: Option<&'static str>,
+    can_prepare: bool,
+    quote: Option<(Price, BTreeMap<InstrumentId, MarketCut>, Option<MarketTicket>)>,
+}
+
 fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
-    -> Result<(Json, Option<&'static str>, bool)>
+    -> Result<Preflight>
 {
     let owner = StrategyId::new("desk-tickets")?;
     let order = terms.get("order").ok_or_else(denied)?;
     let symbol = InstrumentId::new(order.str_field("instrument")?)?;
-    let (reference, market_reason) = match capital::personal_market::quote(rt, &symbol) {
-        Ok((price, _, _)) => (price, None),
-        Err(EconError::InvalidInput(code)) => (Price::ZERO, Some(quote_reason(&code))),
+    let (quote, market_reason) = match capital::personal_market::quote(rt, &symbol) {
+        Ok(quote) => (Some(quote), None),
+        Err(EconError::InvalidInput(code)) => (None, Some(quote_reason(&code))),
         Err(e) => return Err(e),
     };
+    let reference = quote.as_ref().map_or(Price::ZERO, |q| q.0);
     let control = if at >= deadline {
         Some("REQUEST_EXPIRED")
     } else if terms.uint_field::<u64>("authorization_generation")? != rt.core().auth_generation()
@@ -622,7 +633,7 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
         && market_reason == Some("EXECUTION_BOOK_SOURCE_PENDING")
         && (resources.is_none() || (resources == Some("ACCOUNT_INVENTORY_DEPENDENCIES_UNKNOWN")
             && rt.config.product == Product::PredictionClaim && rt.core().instrument_base(&symbol).is_none()));
-    Ok((preview, reason, can_prepare_market))
+    Ok(Preflight { preview, reason, can_prepare: can_prepare_market, quote })
 }
 
 pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
@@ -664,7 +675,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 }
                 let order = terms.get("order").ok_or_else(denied)?;
                 let symbol = InstrumentId::new(order.str_field("instrument")?)?;
-                let (_, reason, can_prepare) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let Preflight { reason, can_prepare, .. } = preflight(rt, terms, logical.ticks_ns, deadline)?;
                 let registered = rt.core().personal_markets().contains_key(&symbol);
                 let pending = |rt: &Runtime| rt.personal.registration_seq.get(&symbol)
                     .is_some_and(|seq| *seq > rt.journal.durable_prefix());
@@ -690,7 +701,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     else if done { "MARKET_SUBSCRIBED" } else { "MARKET_CHECKING" }));
             }
             if op == "PREVIEW" {
-                let (mut preview, inventory_reason, can_prepare) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let Preflight { mut preview, reason: inventory_reason, can_prepare, .. } = preflight(rt, terms, logical.ticks_ns, deadline)?;
                 if can_prepare {
                     let symbol = InstrumentId::new(terms.get("order").ok_or_else(denied)?.str_field("instrument")?)?;
                     if !capital::personal_market::subscribed(rt, &symbol) {
@@ -747,7 +758,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             }
             // Existing IDs must still reach the core's digest/idempotency check.
             if new {
-                let (_, reason, _) = preflight(rt, terms, logical.ticks_ns, deadline)?;
+                let Preflight { reason, .. } = preflight(rt, terms, logical.ticks_ns, deadline)?;
                 if let Some(code) = reason {
                     if readiness_verdict(terms, reason) != "WAITABLE" {
                         return Err(EconError::Unsupported(code));
@@ -795,23 +806,24 @@ fn step(
         return Ok(None);
     }
     let terms = rt.core().personal_terms(id).ok_or_else(denied)?.clone();
-    if logical.ticks_ns >= rt.core().validate_personal_terms(&terms)? {
+    let deadline = rt.core().validate_personal_terms(&terms)?;
+    if logical.ticks_ns >= deadline {
         rt.core_mut().expire_personal_request(id, logical, mono)?;
         return Ok(None);
     }
-    if rt.stopped || rt.core().is_stopped() {
-        return Err(EconError::Unsupported("STOP_EFFECTIVE"));
-    }
-    if terms.uint_field::<u64>("authorization_generation")? != rt.core().auth_generation()
-        || terms.int_field("policy_version")? != 1
-    {
-        return Err(EconError::Unsupported("AUTHORIZATION_CHANGED"));
+    // Hard refusals (including STOP) take priority even while waiting for
+    // durability. No market preparation or admission before the journal ack.
+    let check = preflight(rt, &terms, logical.ticks_ns, deadline)?;
+    if let Some(code) = check.reason {
+        if code != "AWAITING_JOURNAL" && readiness_verdict(&terms, Some(code)) != "WAITABLE" {
+            return Err(EconError::Unsupported(code));
+        }
     }
     if rt.journal.durable_prefix() < rt.core().personal_sequence(id).ok_or_else(denied)? {
         return Ok(Some("AWAITING_JOURNAL"));
     }
-    if !capital::personal_ready(rt) {
-        return Ok(Some("AWAITING_ACCOUNT_READY"));
+    if matches!(check.reason, Some("AWAITING_ACCOUNT_READY" | "AWAITING_JOURNAL")) {
+        return Ok(check.reason);
     }
     let book = StrategyId::new("desk-tickets")?;
     let symbol = InstrumentId::new(
@@ -831,25 +843,10 @@ fn step(
     {
         return Ok(Some("AWAITING_JOURNAL"));
     }
-    if let Some(reason) = personal_risk_reason(rt, &book, &terms) {
-        if reason.starts_with("AWAITING_") || reason == "ACCOUNT_EVIDENCE_EXPIRED" {
-            return Ok(Some(reason));
-        }
-        return Err(EconError::Unsupported(reason));
+    if check.reason.is_some() {
+        return Ok(check.reason);
     }
-    let (price, books, ticket) = match capital::personal_market::quote(rt, &symbol) {
-        Ok(x) => x,
-        Err(EconError::InvalidInput(s)) => {
-            return Ok(Some(quote_reason(&s)));
-        }
-        Err(e) => return Err(e),
-    };
-    if let Some(reason) = super::protection::personal_terms_resource_deny(rt, &book, &terms, price) {
-        if matches!(reason, "ACCOUNT_RESOURCE_STALE" | "ACCOUNT_RESOURCE_UNOBSERVED") {
-            return Ok(Some(reason));
-        }
-        return Err(EconError::Unsupported(reason));
-    }
+    let (price, books, ticket) = check.quote.ok_or_else(denied)?;
     if rt.config.spot_instruments.contains_key(symbol.as_str()) {
         rt.core_mut().set_spot_position_mark(&symbol, price);
     }

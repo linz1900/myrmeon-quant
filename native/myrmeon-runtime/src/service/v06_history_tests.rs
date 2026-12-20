@@ -644,6 +644,18 @@ fn t08_missing_evidence_needs_explicit_consent_and_submit_rechecks() {
     assert_eq!(disabled.str_field("reason"), Ok("ACCOUNT_WATCH_DISABLED"));
     assert_eq!(disabled.str_field("verdict"), Ok("BLOCKED"));
     v06_install_clean(&mut sim, &[], 0);
+    for order in [
+        terms.get("order").unwrap().clone(),
+        terms.get("order").unwrap().clone().set("order_type", Json::str("FAK"))
+            .set("quantity_kind", Json::str("TOTAL_PUSD")),
+    ] {
+        let immediate = terms.clone().set("order", order).set("wait_policy", Json::str("NO_WAIT"));
+        let preview = personal::dispatch(&mut sim.rt, &call(immediate.clone(), "PREVIEW")).unwrap();
+        assert_eq!(preview.str_field("verdict"), Ok("BLOCKED"));
+        assert_eq!(preview.str_field("reason"), Ok("AWAITING_ACCOUNT_READY"));
+        assert!(matches!(personal::dispatch(&mut sim.rt, &call(immediate, "SUBMIT")),
+            Err(EconError::Unsupported("AWAITING_ACCOUNT_READY"))));
+    }
     let waitable = personal::dispatch(&mut sim.rt, &call(terms.clone(), "PREVIEW")).unwrap();
     assert_eq!(waitable.str_field("verdict"), Ok("WAITABLE"), "{waitable:?}");
     assert_eq!(waitable.bool_field("allowed"), Ok(false));
@@ -722,8 +734,8 @@ fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
 }
 
 
-fn spot_personal_fixture() -> Sim {
-    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+fn binance_personal_fixture(product: Product) -> Sim {
+    let mut sim = Sim::product_fixture(product, false, None, false);
     let rt = &mut sim.rt;
     rt.config.allocations[0].0 = "desk-tickets".into();
     rt.config.execution_authorizations.clear();
@@ -734,7 +746,7 @@ fn spot_personal_fixture() -> Sim {
     rt.config.recovery = Some(Json::object());
     rt.config.capital_fixture = Some((Digest::of(b"t16"), sim._scratch.0.clone()));
     rt.config.market_sources = vec![MarketSource {
-        venue: "binance".into(), product: Product::Spot, instrument: "BTCUSDT".into(),
+        venue: "binance".into(), product, instrument: "BTCUSDT".into(),
         authorized_scope: "data:controlled:read".into(), channels: vec![ChannelKind::BookDelta],
     }];
     let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
@@ -744,8 +756,98 @@ fn spot_personal_fixture() -> Sim {
     rt.gateway.set_auth_generation(rt.core().auth_generation());
     rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, None, None));
     observe(rt, "10000", Cash::ZERO);
-    await_match(rt);
     sim
+}
+
+fn spot_personal_fixture() -> Sim {
+    let mut sim = binance_personal_fixture(Product::Spot);
+    await_match(&mut sim.rt);
+    sim
+}
+
+fn t08_message(rt: &Runtime, deadline: i64, op: &str) -> Json {
+    let msg = v06_preview_message(rt);
+    let req = msg.get("request").unwrap();
+    let mut order = Json::parse(r#"{"venue":"binance","instrument":"BTCUSDT","side":"BUY",
+        "order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"1",
+        "price":"100","max_order":"100","fee_upper_bps":10}"#).unwrap()
+        .set("product", Json::str(rt.config.product.as_str()));
+    if rt.config.product == Product::Perpetual {
+        order = order.set("reduce_only", Json::Bool(true));
+    }
+    let terms = req.get("terms").unwrap().clone()
+        .set("schema", Json::str("myrmeon-order-request/2"))
+        .set("deadline_ns", Json::str(deadline.to_string())).set("order", order);
+    let request = req.clone().set("operation", Json::str(op))
+        .set("review_sha256", Json::str(Digest::of_json(&terms).hex())).set("terms", terms);
+    msg.set("request", request)
+}
+
+#[test]
+fn t08_unproven_reduction_cannot_wait_for_account_sync() {
+    let mut sim = binance_personal_fixture(Product::Perpetual);
+    let rt = &mut sim.rt;
+    assert_eq!(rt.protection.account_sync_reason(rt), Some("AWAITING_ACCOUNT_SYNC"));
+    let preview = t08_message(rt, i64::MAX, "PREVIEW");
+    let submit = t08_message(rt, i64::MAX, "SUBMIT");
+    let result = personal::dispatch(rt, &preview).unwrap();
+    assert_eq!(result.str_field("verdict"), Ok("BLOCKED"), "{result:?}");
+    assert_eq!(result.str_field("reason"), Ok("REDUCTION_NOT_PROVEN"));
+    assert!(matches!(personal::dispatch(rt, &submit), Err(EconError::Unsupported("REDUCTION_NOT_PROVEN"))));
+    assert!(rt.core().personal_request("v06-preview").is_none());
+}
+
+#[test]
+fn t08_queued_request_rechecks_hard_restrictions_before_waiting() {
+    let mut sim = spot_personal_fixture();
+    let submit = t08_message(&sim.rt, i64::MAX, "SUBMIT");
+    personal::dispatch(&mut sim.rt, &submit).unwrap();
+    v06_ack_all(&mut sim);
+    sim.rt.send_control = "DISABLED";
+    let preview = t08_message(&sim.rt, i64::MAX, "PREVIEW");
+    let result = personal::dispatch(&mut sim.rt, &preview).unwrap();
+    assert_eq!(result.str_field("reason"), Ok("AUTHORITY_INVALIDATED"));
+    personal::advance(&mut sim.rt);
+    let row = sim.rt.core().personal_request("v06-preview").unwrap();
+    assert_eq!(row.str_field("request"), Ok("REJECTED"), "{row:?}");
+    assert_eq!(row.str_field("reason"), result.str_field("reason"));
+    assert_eq!(sim.rt.core().orders().count(), 0);
+}
+
+#[test]
+fn t08_deadline_after_preview_and_while_queued_is_final() {
+    for queued in [false, true] {
+        let mut sim = binance_personal_fixture(Product::Spot);
+        let rt = &mut sim.rt;
+        let deadline = rt.visible_time(&rt.authority.now(), None).ticks_ns + 60_000_000_000;
+        let preview = t08_message(rt, deadline, "PREVIEW");
+        let submit = t08_message(rt, deadline, "SUBMIT");
+        assert_eq!(personal::dispatch(rt, &preview).unwrap().str_field("verdict"), Ok("WAITABLE"));
+        if queued {
+            personal::dispatch(rt, &submit).unwrap();
+            v06_ack_all(&mut sim);
+            personal::advance(&mut sim.rt);
+            assert_eq!(sim.rt.core().personal_waiting(), vec!["v06-preview"]);
+        }
+        sim.rt.logical_horizon = deadline;
+        await_match(&mut sim.rt);
+        assert!(sim.rt.protection.account_sync_reason(&sim.rt).is_none());
+        personal::advance(&mut sim.rt);
+        if queued {
+            v06_ack_all(&mut sim);
+            personal::dispatch(&mut sim.rt, &submit).unwrap();
+            personal::advance(&mut sim.rt);
+            let row = sim.rt.core().personal_request("v06-preview").unwrap();
+            assert_eq!(row.str_field("request"), Ok("EXPIRED"));
+            assert_eq!(row.str_field("write"), Ok("PROVEN_NOT_SENT"));
+        } else {
+            assert!(matches!(personal::dispatch(&mut sim.rt, &submit),
+                Err(EconError::Unsupported("REQUEST_EXPIRED"))));
+            assert!(sim.rt.core().personal_request("v06-preview").is_none());
+        }
+        assert!(sim.rt.core().personal_waiting().is_empty());
+        assert_eq!(sim.rt.core().orders().count(), 0);
+    }
 }
 
 #[test]
