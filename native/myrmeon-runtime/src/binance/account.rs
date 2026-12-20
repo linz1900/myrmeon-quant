@@ -316,18 +316,18 @@ fn verify_margin_brackets(
             let v = row.get(key).ok_or_else(|| invalid("missing margin tier"))?;
             Cash::parse(&v.as_str().map(str::to_owned).unwrap_or_else(|| v.canonical_string()))
         };
-        if range.is_positive() {
-            let floor = num("notionalFloor")?;
-            if floor >= range {
-                continue;
-            }
-            let cap = num("notionalCap")?;
-            if floor.is_negative() || cap <= floor {
-                return Err(incomplete());
-            }
-            intervals.push((floor, cap));
+        let floor = num("notionalFloor")?;
+        if range.is_positive() && floor >= range {
+            continue;
         }
-        if num("maintMarginRatio")?.raw() > i128::from(economic.maintenance_margin_bps.raw()) * (SCALE / 10_000)
+        let cap = num("notionalCap")?;
+        if floor.is_negative() || cap <= floor {
+            return Err(incomplete());
+        }
+        intervals.push((floor, cap));
+        let maintenance = num("maintMarginRatio")?;
+        if maintenance.is_negative()
+            || maintenance.raw() > i128::from(economic.maintenance_margin_bps.raw()) * (SCALE / 10_000)
             || i128::from(row.int_field("initialLeverage")?) * i128::from(economic.initial_margin_bps.raw()) < 10_000
         {
             return Err(invalid("USD-M bracket exceeds authorized margin model"));
@@ -358,6 +358,12 @@ fn t16_margin_brackets_must_cover_the_authorized_range() {
     let check = |rows: &[Json], cap| {
         verify_margin_brackets(rows, Cash::parse(cap).unwrap(), Default::default())
     };
+    for cap in ["0", "100"] {
+        assert!(check(&[row(0, 100).set("maintMarginRatio", Json::str("-0.01"))], cap).is_err());
+        assert!(check(&[row(1, 100)], cap).is_err());
+        assert!(check(&[row(0, 0)], cap).is_err());
+        assert!(check(&[row(0, 100)], cap).is_ok());
+    }
     assert!(check(&[], "0").is_err());
     assert!(check(&[], "100").is_err());
     assert!(check(&[row(0, 100)], "100.00000001").is_err());
