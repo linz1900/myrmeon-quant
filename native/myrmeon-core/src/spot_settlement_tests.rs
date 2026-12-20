@@ -148,14 +148,21 @@ fn spot_sale(f: &mut Fixture, qty: &str) {
     sale.venue = order.venue.clone();
     sale.venue_order_id = "31".into();
     sale.provenance = "binance:myTrades:trade-time".into();
-    sale.time.ticks_ns = 102;
+    sale.time.ticks_ns = 130;
     sale.gross_quote = Some(Cash::parse(if qty == "1" { "105" } else { "52.5" }).unwrap());
     f.core.apply_report(&sale, &f.logical, &f.mono).unwrap();
 }
 
 #[test]
 fn live_spot_unseen_earlier_buy_reorders_intact_inventory_across_restart() {
-    for path in ["direct", "checkpoint", "tape", "same-time", "sor"] {
+    for path in [
+        "direct",
+        "checkpoint",
+        "tape",
+        "same-time",
+        "same-tape-time",
+        "sor",
+    ] {
         let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
         let opening = f.core.to_state_json();
         f.core.drain_events();
@@ -166,9 +173,22 @@ fn live_spot_unseen_earlier_buy_reorders_intact_inventory_across_restart() {
         if path != "sor" {
             pending_full(&mut f, &reports[1]);
         }
-        f.core
-            .apply_report(&reports[1], &f.logical, &f.mono)
-            .unwrap();
+        if path == "same-tape-time" {
+            for report in &mut reports {
+                report.time.ticks_ns = 120;
+            }
+            let newer_only = spot_page(&reports[1..]);
+            assert!(
+                f.core
+                    .reconcile(&newer_only, &f.logical, &f.mono)
+                    .unwrap()
+                    .can_send
+            );
+        } else {
+            f.core
+                .apply_report(&reports[1], &f.logical, &f.mono)
+                .unwrap();
+        }
         let mut events = f.core.drain_events();
         if path != "direct" {
             f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
@@ -177,9 +197,11 @@ fn live_spot_unseen_earlier_buy_reorders_intact_inventory_across_restart() {
         let page = spot_page(&reports);
         if path != "tape" {
             pending_full(&mut f, &reports[0]);
-            f.core
-                .apply_report(&reports[0], &f.logical, &f.mono)
-                .unwrap();
+            if path != "same-tape-time" {
+                f.core
+                    .apply_report(&reports[0], &f.logical, &f.mono)
+                    .unwrap();
+            }
         }
         for pass in 0..2 {
             let result = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
@@ -189,7 +211,7 @@ fn live_spot_unseen_earlier_buy_reorders_intact_inventory_across_restart() {
             );
             assert_eq!(
                 result.installed_fills.len(),
-                usize::from(pass == 0 && path == "tape")
+                usize::from(pass == 0 && matches!(path, "tape" | "same-tape-time"))
             );
             assert!(!f.core.settlement_blocked(&f.strategy));
             let costs: Vec<_> = f

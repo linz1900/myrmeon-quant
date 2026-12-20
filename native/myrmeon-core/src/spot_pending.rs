@@ -226,7 +226,7 @@ struct LastExecution {
     // Ordinary trades and SOR allocations have separate native sequences.
     sequence: [Option<u64>; 2],
     timed: Option<(i64, bool, u64)>,
-    sale: Option<(i64, bool, u64)>,
+    sale: [Option<(i64, u64)>; 2],
     sale_id: [Option<u64>; 2],
     unknown_sale: bool,
 }
@@ -253,9 +253,8 @@ impl PostedSpot {
             let sale_id = &mut last.sale_id[usize::from(sor)];
             *sale_id = (*sale_id).max(Some(id));
             if let Some(ns) = occurrence(fill) {
-                last.sale = last.sale.max(Some((ns, sor, id)));
-            } else {
-                last.unknown_sale = true;
+                let sale = &mut last.sale[usize::from(sor)];
+                *sale = (*sale).max(Some((ns, id)));
             }
         }
         let cursor = &mut last.sequence[usize::from(sor)];
@@ -305,9 +304,15 @@ impl EconomicCore {
             what: "native spot execution precedes settled FIFO history",
         };
         let incoming = (time.ok_or(CONFLICT)?, sor, id);
+        let other = usize::from(!sor);
         if order.side != Side::Buy
             || last.unknown_sale
-            || last.sale.is_some_and(|sale| sale >= incoming)
+            || last.sale_id[other] != last.sale[other].map(|(_, n)| n)
+            || last
+                .sale
+                .iter()
+                .enumerate()
+                .any(|(stream, sale)| sale.is_some_and(|(ns, n)| (ns, stream != 0, n) >= incoming))
             || last.sale_id[usize::from(sor)].is_some_and(|n| n >= id)
             || self.account_observations.unresolved()
         {
@@ -316,7 +321,12 @@ impl EconomicCore {
         let book = self.ledger.strategy(&order.strategy).ok_or(CONFLICT)?;
         let mut parts = std::collections::BTreeMap::new();
         let mut target = None;
+        // An equal FULL and tape timestamp has no distinct time witness
+        // in old checkpoints. Within one native stream its numeric order
+        // is still provable. Never use this fallback across SOR streams.
+        let single_stream = last.sequence[other].is_none();
         let mut prior = None;
+        let mut prior_time = None;
         for (index, lot) in book
             .lots
             .iter()
@@ -344,14 +354,28 @@ impl EconomicCore {
             }
             let fill = self.lot_fill(old, key, &mut parts).ok_or(CONFLICT)?;
             let (stream, number) = sequence(&fill.native_trade_id).ok_or(CONFLICT)?;
-            let current = (occurrence(fill).ok_or(CONFLICT)?, stream, number);
-            if prior.is_some_and(|before| before >= current)
-                || (stream == sor && (number < id) != (current < incoming))
-            {
+            let witnessed = occurrence(fill);
+            if let Some(ns) = witnessed {
+                let current = (ns, stream, number);
+                if prior_time.is_some_and(|before| before >= current)
+                    || (stream == sor && (number < id) != (current < incoming))
+                {
+                    return Err(CONFLICT);
+                }
+                prior_time = Some(current);
+            } else if !single_stream {
                 return Err(CONFLICT);
             }
-            prior = Some(current);
-            if current > incoming {
+            if single_stream && (stream != sor || prior.is_some_and(|n| n >= number)) {
+                return Err(CONFLICT);
+            }
+            prior = Some(number);
+            let later = if single_stream {
+                number > id
+            } else {
+                prior_time.is_some_and(|t| t > incoming)
+            };
+            if later {
                 let delivered = if &fill.fee_asset == base {
                     fill.qty.checked_sub(fill.fee)?
                 } else {
@@ -364,7 +388,9 @@ impl EconomicCore {
             }
         }
         // Never move an execution into an unproven gap in inventory.
-        if prior != last.timed {
+        if (single_stream && prior != last.sequence[usize::from(sor)])
+            || (!single_stream && prior_time != last.timed)
+        {
             return Err(CONFLICT);
         }
         target.map(Some).ok_or(CONFLICT)
