@@ -431,6 +431,19 @@ fn resumed_service(original: &Json, next: &Json) -> bool {
         && next.bool_field("economic_restore_complete") == Ok(true)
 }
 
+fn deferred_reader_error(stop: &Path, config: &Path, reviewed: myrmeon_core::Digest) -> Option<&'static str> {
+    match stop.try_exists() {
+        Ok(true) => return Some("RECOVERY_STOPPED_DURING_READER_START"),
+        Err(_) => return Some("RECOVERY_STOP_EVIDENCE_UNAVAILABLE"),
+        Ok(false) => {}
+    }
+    if jsonutil::load(config).is_ok_and(|doc| myrmeon_core::Digest::of_json(&doc) == reviewed) {
+        None
+    } else {
+        Some("REVIEWED_READER_CONFIGURATION_CHANGED")
+    }
+}
+
 fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Option<&Json>) -> Result<()> {
     if config.mode == Mode::Live {
         let path = std::path::absolute(config_path).map_err(|err| EconError::InvalidInput(err.to_string()))?;
@@ -596,22 +609,24 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
             write_report(&report, phase, &components)?;
         }
         if !deferred.is_empty() && report.get("shutdown_command_id").is_none()
-            && managed.values().all(|child| !child.exit_observed) && matches!(stop_path.try_exists(), Ok(false))
+            && managed.values().all(|child| !child.exit_observed)
         {
             if let Ok(next) = jsonutil::load(&config.work_dir.join("service-ready.json")) {
                 if components.get("service").is_some_and(|old| resumed_service(old, &next)) {
                     let plan = std::mem::take(&mut deferred);
-                    let unchanged = plan.iter().all(|(name, digest)| {
-                        jsonutil::load(&config.components[*name].config)
-                            .is_ok_and(|doc| myrmeon_core::Digest::of_json(&doc) == *digest)
-                    });
-                    if !unchanged {
-                        report = report.set("reader_error", Json::str("REVIEWED_READER_CONFIGURATION_CHANGED"));
+                    let issue = |(name, digest): &(&str, myrmeon_core::Digest)|
+                        deferred_reader_error(&stop_path, &config.components[*name].config, *digest);
+                    if let Some(error) = plan.iter().find_map(issue) {
+                        report = report.set("reader_error", Json::str(error));
                         write_report(&report, "BLOCKED", &components)?;
                         continue;
                     }
                     components = components.set("service", next);
-                    for (name, _) in plan {
+                    for &(name, digest) in &plan {
+                        if let Some(error) = issue(&(name, digest)) {
+                            report = report.set("reader_error", Json::str(error));
+                            break;
+                        }
                         write_report(&report, "STARTING", &components)?;
                         let row = start_managed(name, &config.components[name], placement, &mut managed)
                             .unwrap_or_else(|e| Json::object().set("status", Json::str("FAILED"))
@@ -620,7 +635,13 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
                         components = components.set(name, row);
                         if !ready { break; }
                     }
-                    started = config.components.keys().all(|name| components.get(name)
+                    // A Reader may spend seconds starting. STOP and configuration
+                    // changes during that wait must not turn into a READY report.
+                    if let Some(error) = plan.iter().find_map(issue) {
+                        report = report.set("reader_error", Json::str(error));
+                    }
+                    started = report.get("reader_error").is_none()
+                        && config.components.keys().all(|name| components.get(name)
                         .is_some_and(|row| row.str_field("status") == Ok("READY")))
                         && managed.values_mut().all(|child| child.handle.wait_timeout(Duration::ZERO).is_none());
                     phase = if started { "READY" } else { "BLOCKED" };
@@ -958,6 +979,28 @@ mod tests {
         ] {
             assert!(!super::resumed_service(&old, &done.clone().set(key, value)), "{key}");
         }
+    }
+
+    #[test]
+    fn reader_start_rechecks_stop_and_original_config_before_reporting_ready() {
+        let dir = std::env::temp_dir().join(format!("reader-recheck-{}-{}",
+            std::process::id(), myrmeon_platform::ipc::new_session_token()));
+        std::fs::create_dir(&dir).unwrap();
+        let stop = dir.join("stop.json");
+        let config = dir.join("reader.json");
+        let initial = Json::object().set("market", Json::str("original"));
+        let pin = myrmeon_core::Digest::of_json(&initial);
+        crate::jsonutil::save(&config, &initial).unwrap();
+        let check = || super::deferred_reader_error(&stop, &config, pin);
+        assert_eq!(check(), None);
+        std::fs::write(&stop, "stopped").unwrap();
+        assert_eq!(check(), Some("RECOVERY_STOPPED_DURING_READER_START"));
+        std::fs::remove_file(&stop).unwrap();
+        crate::jsonutil::save(&config, &Json::object()).unwrap();
+        assert_eq!(check(), Some("REVIEWED_READER_CONFIGURATION_CHANGED"));
+        std::fs::remove_file(&config).unwrap();
+        assert_eq!(check(), Some("REVIEWED_READER_CONFIGURATION_CHANGED"));
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn ready_pair() -> (Json, Json) {
