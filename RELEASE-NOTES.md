@@ -1,7 +1,7 @@
 # Myrmeon 2.3.1 for Windows x64 (unreleased local candidate)
 
 - Personal trades and strategies share an account ledger with separate accounting and permissions. Strategy budgets still require explicit review. Controlled allocation tests confer no Live authority.
-- The `capital_management` dedicated pool mechanism is deprecated. Activate new personal accounts in the desktop without setting this field or creating a pool. Preserve existing approvals, original configuration bytes and Journal records. Historical field names remain for compatibility. No automatic migration or restart is implied. See [Live account upgrades and rollback](docs/live-account-upgrades.md).
+- The `capital_management` dedicated pool mechanism is deprecated. Omit the field from new configurations and activate new personal accounts in the desktop. Keep the approved bytes and digest while an existing Service, reconciliation or outstanding obligation relies on them. Journal and ledger records remain independent of this setting. The upgrade does not automatically migrate or delete old configurations. See [which files to keep](docs/live-account-upgrades.md#which-files-to-keep).
 
 # Myrmeon 2.3.0 for Windows x64
 

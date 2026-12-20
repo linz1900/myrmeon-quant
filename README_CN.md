@@ -113,7 +113,7 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 
 个人订单和策略共用账户账本与账户总限额。账本分别记录个人交易和各策略占用的资金、订单与成交。**记账归属不授予交易权限。** 新个人账户在桌面端核对钱包和限额后启用，逐笔确认订单。策略须单独审核预算、任务范围、复投规则和有效期。Agent 提案不能修改或撤销个人订单。
 
-**旧版 `capital_management` 独立资金池运行机制已废弃。** 新账户无需选择此开关或创建资金池。已有账户请保留原审批文件、摘要和交易日志，原配置中该字段为真、为假或缺省都应保持原样。旧资金池仍按原授权和未分配资金来源核对，不会自动转为个人余额。受控环境中的动态分账试验不代表实盘已开放该功能。
+**2.3.1 本地候选版已废弃独立资金池运行机制。** 新配置不写 `capital_management`。仅在现有服务、核账或未清责任仍依赖原审批时，才需保留获批配置的原始字节和摘要。Journal 和账本数据独立于旧开关。[哪些文件需要保留](docs/live-account-upgrades.md#which-files-to-keep)。受控分账试验不代表实盘已开放该功能。
 
 [实盘账户升级与回退](docs/live-account-upgrades.md) · [Agent 权限](mcp/README.md#ai-access-model-current) · [USD-M 账户责任](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 

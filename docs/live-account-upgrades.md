@@ -6,7 +6,7 @@ Review an existing account in place. Match the environment, venue, verified wall
 
 Use one recovery owner and Journal per wallet and responsibility scope. Inspect `manual_operator`, `funding_source`, `strategy_grants` and `required_components` together. Use the rows below to verify evidence on that owner.
 
-New preparations and new Live approvals must omit `capital_management`. Keep the original approval bytes and digest for an already approved Service. Its historical configuration may contain `"capital_management": true`, `"capital_management": false` or no field. Changing even an explicit false to an omitted field can change the approved digest. Never edit an approved file to qualify it for a new review. Use a matching launcher and native build together.
+New preparations and new Live approvals must omit `capital_management`. Never edit an approved file to qualify it for a new review. Use a matching launcher and native build together.
 
 | Reviewed account | What to verify |
 |---|---|
@@ -14,11 +14,15 @@ New preparations and new Live approvals must omit `capital_management`. Keep the
 | Fixed strategy | Match each original grant, strategy, program, funding limits and required Worker. Preserve the original recovery obligations. |
 | Legacy dedicated pool | Verify the original approved `UNALLOCATED` source and keep its funding records, approval and scoped delegation. Do not create a manual balance or use the old configuration to authorize another account. |
 
-The economic checkpoint also uses the key `capital_management` for persisted ledger state. Preserve that object and the Journal's `CAPITAL_MANAGEMENT_INSTALLED` records. Neither supplies a configuration option or grants authority to another wallet.
-
 For a new personal account use desktop account activation. Review strategy limits, task scope, reinvestment and expiry separately. Keep existing cumulative limits. A connection, restart or return of funds grants no additional spending authority. Do not assume automatic migration, revolving credit, permission to withdraw funds or simultaneous independent USD-M positions. Resolve product-specific restrictions before enabling a new operation.
 
 The personal book (`desk-tickets`) remains under local operator control. Separate principal allocation, addition and return from that book are limited to the isolated Binance Spot `LIVE_CONTROLLED` fixture with quote-currency fees. A fixture receipt grants no Live authority. Existing fixed programs retain their reviewed limits. Only the original approved pool can use the [legacy Live grant procedure](lane-operations.md#set-up-a-capital-managed-live-owner).
+
+## Which files to keep
+
+- **Approved configuration.** Keep the original bytes and digest for as long as an existing Service, reconciliation or an outstanding obligation depends on that approval. The original may contain `"capital_management": true`, `"capital_management": false` or no field. Even removing an explicit false can change the approved digest.
+- **Duplicates and drafts.** The field alone cannot tell you whether a file is safe to delete. Once you verify there are no references to the copy and a trusted original is available, you need not keep the duplicate. Unused, unreferenced drafts need not be kept either. If dependencies are unclear, verify them before cleanup. The upgrade does not automatically migrate or delete these files.
+- **Journal and ledger data.** The economic checkpoint also uses the key `capital_management` for persisted ledger state. Preserve that object and the Journal's `CAPITAL_MANAGEMENT_INSTALLED` records. Neither supplies a configuration option or grants authority to another wallet.
 
 ## Decide whether the previous build can resume
 

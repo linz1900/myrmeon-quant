@@ -114,7 +114,7 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 Personal orders and strategies share an account ledger and an overall limit. The ledger tracks funds, orders and fills separately for personal trades and each strategy. **A ledger entry grants no trading authority.** To activate a new personal account, verify the wallet and limits in the desktop. Confirm each order separately. Review strategy budgets, task scope, reinvestment and expiry separately. An Agent proposal cannot change or cancel a personal order.
 
-**The dedicated pool mechanism behind `capital_management` is deprecated.** Skip this switch and pool setup for new accounts. For existing accounts, preserve the original approval file, digest and Journal. Leave the field exactly as approved, whether true, false or absent. Reconcile existing pools against their original grants and unallocated funding source. There is no automatic conversion to a personal balance. Controlled tests of dynamic allocation do not establish Live availability.
+**The dedicated pool mechanism is deprecated in the 2.3.1 local candidate.** Omit `capital_management` from new configurations. Keep the exact approved bytes and digest while a Service, reconciliation or outstanding obligation depends on them. Journal and ledger records remain separate from this setting. See [which copies to keep](docs/live-account-upgrades.md#which-files-to-keep). Controlled allocation tests do not establish Live availability.
 
 [Live account upgrades and rollback](docs/live-account-upgrades.md) · [Agent permissions](mcp/README.md#ai-access-model-current) · [USD-M wallet requirements](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 
