@@ -2747,3 +2747,6 @@ fn desktop_receipts_are_read_only_and_bound_to_the_current_owner() {
     assert_eq!(capital::query(&restart.rt, "private-operator", &stale, None).str_field("status"), Ok("BLOCKED"));
     assert!(restart.wire.try_recv().is_err());
 }
+
+#[path = "t25_tests.rs"]
+mod t25_tests;

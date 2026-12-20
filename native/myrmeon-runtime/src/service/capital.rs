@@ -1142,9 +1142,7 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
                     .ok()
                     .and_then(|id| StrategyId::new(id).ok())
                     .and_then(|strategy| capital.allocation_for_strategy(&strategy))
-                    .is_some_and(|book| {
-                        book.task_id == cap.task_id && cap.permits_allocation(&book.allocation_id)
-                    })
+                    .is_some_and(|book| scoped_allocation(rt, cap, &book.allocation_id))
             })
             .cloned()
             .collect();
@@ -2929,4 +2927,16 @@ fn launch_ordered_replacement(rt: &mut Runtime, id: &StrategyId) {
 
 pub(super) fn personal_ready(rt: &Runtime) -> bool {
     sends_open(rt) && rt.capital_owner.as_ref().is_some_and(wallet_scope_valid)
+}
+
+#[cfg(test)]
+pub(super) fn simulate_worker_row(rt: &mut Runtime, id: StrategyId) {
+    let mut authorization = rt.config.sole_execution_grant().unwrap().clone();
+    authorization.strategy_id = id.clone();
+    rt.capital_owner.as_mut().unwrap().workers.insert(id, Worker {
+        lease: Digest::of(b"lease"), send_lease: Digest::of(b"send"), authorization,
+        ticket: String::new(), child: None, ready: None, single: true, receipt: None,
+        restart_release: false, resume_allowed: false, ordered: false, ordered_ready: false,
+        recovery: None, error: None,
+    });
 }

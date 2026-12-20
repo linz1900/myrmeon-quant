@@ -57,7 +57,9 @@ impl Capability {
     }
 
     pub(crate) fn covers(&self, grant: &CapitalGrant) -> bool {
-        live_time(self.expires_at_ms) && self.grant == grant.grant && self.principal == grant.principal
+        let now = (crate::jsonutil::now_ns().max(0) / 1_000_000) as u64;
+        now < self.expires_at_ms && grant.contains_time(now)
+            && self.grant == grant.grant && self.principal == grant.principal
             && self.credential_binding == grant.credential_binding && grant.task_limits.contains_key(&self.task_id)
     }
 
@@ -154,4 +156,9 @@ pub(super) fn issue(store: &Store, lane: &ServiceConfig, binding: Digest, reques
         .set("control_addr", Json::str(&lane.bind)).set("boot_namespace", Json::str(boot))
         .set("timeline", Json::str(&lane.timeline)).set("mode", Json::str(lane.mode.as_str()))
         .set("scope", Json::str(lane.scope.as_str())))
+}
+
+#[cfg(test)]
+pub(crate) fn simulated_capability(row: &Json) -> Result<Capability> {
+    Capability::parse(row)
 }
