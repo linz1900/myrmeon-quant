@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="478" viewBox="0 0 1240 478" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">一个账户，一本账，两种授权</title>
+  <desc id="desc">个人订单逐笔确认，策略按合同授权。两者受账户总限额约束，资金、挂单和成交分别记账。</desc>
+  <style>
+    text {font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",Arial,sans-serif;fill:#191b19}
+    .title {font-size:34px;font-weight:700}
+    .h {font-size:24px;font-weight:650}
+    .body {font-size:19px;fill:#474c4b}
+    .minor {font-size:17px;fill:#505655}
+    .accent {font-size:17px;font-weight:700;fill:#b74300;letter-spacing:1px}
+    .row {font-size:20px;font-weight:600}
+  </style>
+  <rect x="1" y="1" width="1238" height="476" fill="white" stroke="#dbddda" stroke-width="2" rx="17"/>
+  <rect x="44" y="40" width="8" height="34" rx="4" fill="#f46404"/>
+  <text x="70" y="69" class="title">一个账户，一本账，两种授权</text>
+  <text x="1194" y="64" text-anchor="end" class="accent">MYRMEON  /  03</text>
+  <path d="M44 101H1196" stroke="#d7dad7"/>
+  <g fill="#f7f8f6" stroke="#dbdedb" stroke-width="1.6">
+    <rect x="44" y="134" width="325" height="121" rx="14"/>
+    <rect x="44" y="281" width="325" height="121" rx="14"/>
+  </g>
+  <g transform="translate(70 161)" fill="none" stroke="#232626" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"><circle cx="13" cy="7" r="6"/><path d="M2 26v-3a11 8 0 0 1 22 0v3M22 12l4 4 8-9"/></g>
+  <text x="120" y="184" class="h" text-anchor="start">个人订单</text>
+  <text x="70" y="224" class="body" text-anchor="start">由你逐笔确认</text>
+  <g transform="translate(70 307)" fill="none" stroke="#232626" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"><rect x="3" y="1" width="22" height="28" rx="3"/><path d="M9 9h10M9 16h6M18 22l5 5 9-11"/></g>
+  <text x="120" y="330" class="h" text-anchor="start">策略合同</text>
+  <text x="70" y="371" class="body" text-anchor="start">你批准预算、范围和期限</text>
+  <g fill="none" stroke="#757c78" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M370 194h23q15 0 15 15v118q0 15-15 15h-23M408 268h38M438 260l8 8-8 8"/>
+    <path d="M755 268h71m-8-8 8 8-8 8"/>
+  </g>
+  <circle cx="408" cy="268" r="5" fill="#757c78"/>
+  <rect x="457" y="134" width="298" height="268" rx="14" stroke="#f1b58b" stroke-width="1.8" fill="#fff6ee"/>
+  <g transform="translate(584 164)" fill="none" stroke="#d44e00" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"><path d="M1 6h8m9 0h25M1 21h24m9 0h9M1 36h13m9 0h20"/><circle cx="13" cy="6" r="4"/><circle cx="29" cy="21" r="4"/><circle cx="18" cy="36" r="4"/></g>
+  <text x="606" y="249" class="h" text-anchor="middle">账户统一检查</text>
+  <text x="606" y="290" class="body" text-anchor="middle">账户总限额</text>
+  <text x="606" y="323" class="body" text-anchor="middle">可用资金与挂单占用</text>
+  <text x="606" y="356" class="body" text-anchor="middle">当前风险限制</text>
+  <rect x="837" y="134" width="359" height="268" rx="14" stroke="#303534" stroke-width="2" fill="#fff"/>
+  <g transform="translate(862 160)" fill="none" stroke="#232626" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"><path d="M4 2h23v27H4a4 4 0 0 1 0-8h23M1 25V6q0-4 4-4m3 8h11"/></g>
+  <text x="907" y="183" class="h" text-anchor="start">同一账本</text>
+  <text x="863" y="221" class="minor" text-anchor="start">资金、订单、成交分别归属</text>
+  <path d="M862 242h308M862 291h308M862 340h308" stroke="#dce0dc"/>
+  <circle cx="874" cy="267" r="6" fill="#252a28"/>
+  <rect x="868" y="310" width="12" height="12" rx="2" fill="#ed6108"/>
+  <path d="M874 357l8 8-8 8-8-8z" fill="#ed6108"/>
+  <text x="900" y="274" class="row" text-anchor="start">个人交易</text>
+  <text x="900" y="323" class="row" text-anchor="start">策略 A</text>
+  <text x="900" y="372" class="row" text-anchor="start">策略 B</text>
+  <text x="620" y="447" class="body" text-anchor="middle">每项交易都需要相应授权。账上有余额也不能越权下单。</text>
+</svg>

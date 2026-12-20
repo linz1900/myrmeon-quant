@@ -112,6 +112,8 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 ## Personal trading and strategy permissions
 
+<img src="assets/03-account-ledger.svg" width="100%" alt="Personal orders need individual confirmation. Strategies need an approved contract. Both share the account limit, with funds, open orders and fills attributed separately.">
+
 Personal orders and strategies share an account ledger and an overall limit. The ledger tracks funds, orders and fills separately for personal trades and each strategy. **A ledger entry grants no trading authority.** To activate a new personal account, verify the wallet and limits in the desktop. Confirm each order separately. Review strategy budgets, task scope, reinvestment and expiry separately. An Agent proposal cannot change or cancel a personal order.
 
 **The dedicated pool mechanism is deprecated in the 2.3.1 local candidate.** Omit `capital_management` from new configurations. Keep the exact approved bytes and digest while a Service, reconciliation or outstanding obligation depends on them. Journal and ledger records remain separate from this setting. See [which copies to keep](docs/live-account-upgrades.md#which-files-to-keep). Controlled allocation tests do not establish Live availability.

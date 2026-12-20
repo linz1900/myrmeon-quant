@@ -13,12 +13,14 @@ assets/01-research-workflow.svg
 assets/01-research-workflow-cn.svg
 assets/02-continuous-improvement.svg
 assets/02-continuous-improvement-cn.svg
-assets/03-capital-management.svg
-assets/03-capital-management-cn.svg
+assets/03-account-ledger.svg
+assets/03-account-ledger-cn.svg
 assets/04-system-architecture.svg
 assets/04-system-architecture-cn.svg
 assets/05-local-performance.svg
 assets/05-local-performance-cn.svg
+assets/06-incremental-updates.svg
+assets/06-incremental-updates-cn.svg
 mcp/myrmeon_rsi.py
 mcp/WORKSPACE-MAP.md
 mcp/META-INDEX.md
