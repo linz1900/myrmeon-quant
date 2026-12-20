@@ -6822,14 +6822,16 @@ impl EconomicCore {
                     _ => {}
                 }
                 if self.replay_redemption(event)? { return Ok(()); }
-                if event.payload.get("disposition").and_then(Json::as_str)==Some("FILL_PENDING_QUOTE") {
+                let pending_fact = event.payload.get("disposition").and_then(Json::as_str);
+                if matches!(pending_fact, Some("FILL_PENDING_QUOTE" | "FILL_PENDING_TIME")) {
                     let observation = VenueReport::from_json(event.payload.get("observed").ok_or(EconError::NotFound{what:"fill quote evidence"})?)?;
                     let key=Self::fill_key(&observation)?;
                     let live_spot = self.live_spot_payments();
                     let (owner, original, stamp) = self.pending_fills.get_mut(&key)
                         .ok_or(EconError::NotFound { what: "original fill pending quote" })?;
                     if event.fill_ref != Some(key) || event.order_ref != Some(*owner)
-                        || observation.gross_quote.is_none() || !original.same_fill_economics(&observation)
+                        || (pending_fact == Some("FILL_PENDING_QUOTE") && observation.gross_quote.is_none())
+                        || !original.same_fill_economics(&observation)
                         || !(self.config.descriptor.product==Product::PredictionClaim || self.config.descriptor.mode.requires_native_consideration(self.config.descriptor.product)) {
                         return Err(EconError::Conflict{what:"invalid pending consideration evidence"});
                     }

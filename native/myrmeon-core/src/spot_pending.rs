@@ -78,6 +78,33 @@ impl PendingStamp {
                     what: "inconsistent native execution time evidence",
                 });
             }
+            // Either native message can arrive while the paid fill waits
+            // behind a different order. Preserve both, independently of
+            // their order of arrival and without replacing the payment.
+            if stored.gross_quote.is_some() {
+                let order_time = incoming.provenance == FULL
+                    && matches!(stored.provenance.as_str(), TRADES | TAPE)
+                    && self.order_transaction_ns.is_none()
+                    && incoming.gross_quote.is_none();
+                let trade_time = incoming.provenance == TRADES
+                    && stored.provenance == TAPE
+                    && stored.gross_quote == incoming.gross_quote;
+                if order_time || trade_time {
+                    if order_time {
+                        self.order_transaction_ns = Some(incoming.time.ticks_ns);
+                    } else {
+                        stored.time = incoming.time.clone();
+                        stored.provenance = incoming.provenance.clone();
+                    }
+                    return Ok(Some(
+                        self.write(
+                            Json::object()
+                                .set("disposition", Json::str("FILL_PENDING_TIME"))
+                                .set("observed", incoming.to_json()),
+                        ),
+                    ));
+                }
+            }
         }
         let upgrade = precise && stored.provenance == FULL;
         if incoming.gross_quote.is_none() || (stored.gross_quote.is_some() && !upgrade) {
@@ -107,6 +134,19 @@ impl PendingStamp {
         payload: &Json,
         live_spot: bool,
     ) -> Result<()> {
+        if payload.str_field("disposition") == Ok("FILL_PENDING_TIME") {
+            let mut candidate = stored.clone();
+            let mut stamp = *self;
+            if !live_spot || stamp.merge(&mut candidate, incoming, true)?.as_ref() != Some(payload)
+            {
+                return Err(EconError::Conflict {
+                    what: "invalid pending spot time evidence",
+                });
+            }
+            *stored = candidate;
+            *self = stamp;
+            return Ok(());
+        }
         if payload.get("order_transaction_ns").is_some() {
             if !live_spot
                 || stored.provenance != FULL

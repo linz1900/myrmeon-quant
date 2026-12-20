@@ -241,3 +241,61 @@ fn live_spot_preserves_but_fences_inverted_legacy_lots_on_reconciliation() {
     }
     assert_eq!(replay.to_state_json(), restart.to_state_json());
 }
+
+#[test]
+fn live_spot_pending_time_evidence_survives_reversed_sources() {
+    for path in ["trades-full", "tape-full-trades", "tape-trades-full"] {
+        let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let rows = spot_pair(&mut f, "100");
+        pending_full(&mut f, &rows[0]);
+        let mut events = Vec::new();
+        for step in path.split('-') {
+            match step {
+                "tape" => {
+                    let page = spot_page(&rows[1..]);
+                    assert!(
+                        !f.core
+                            .reconcile(&page, &f.logical, &f.mono)
+                            .unwrap()
+                            .can_send
+                    );
+                }
+                "full" => pending_full(&mut f, &rows[1]),
+                _ => {
+                    let applied = f.core.apply_report(&rows[1], &f.logical, &f.mono);
+                    assert_eq!(
+                        f.core.report_outcome(&rows[1], applied).unwrap(),
+                        ReportOutcome::AwaitingSpotQuote
+                    );
+                }
+            }
+            events.extend(f.core.drain_events());
+            f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
+                .unwrap();
+        }
+        pending_full(&mut f, &rows[1]);
+        assert!(f.core.drain_events().is_empty());
+        let mut changed = rows[1].clone();
+        changed.time.ticks_ns += 1;
+        assert!(matches!(
+            f.core.apply_report(&changed, &f.logical, &f.mono),
+            Err(EconError::Conflict { .. })
+        ));
+        f.core.apply_report(&rows[0], &f.logical, &f.mono).unwrap();
+        let fill = &f
+            .core
+            .order_by_client_id(&rows[1].client_order_id)
+            .unwrap()
+            .fills[0];
+        assert_eq!(
+            (fill.order_transaction_ns, fill.trade_occurrence_ns),
+            (Some(120), Some(101))
+        );
+        events.extend(f.core.drain_events());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&events).unwrap();
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    }
+}
