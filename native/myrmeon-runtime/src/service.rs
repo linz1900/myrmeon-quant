@@ -449,6 +449,28 @@ impl ServiceConfig {
         components
     }
 
+    pub(crate) fn account_only_recovery(&self) -> bool {
+        self.recovery.is_some() && (self.single_contract.is_some() || self.personal_books())
+    }
+
+    pub(crate) fn verify_original_worker(&self, path: &Path) -> Result<()> {
+        let worker = crate::worker::WorkerConfig::load(path)?;
+        worker.manifest.verify()?;
+        worker.program.verify(&worker.manifest)?;
+        if worker.mode != self.mode || worker.service_addr != self.bind || worker.token != self.token
+            || worker.boot_file != self.boot_file || worker.logical_run != self.logical_run
+            || worker.venue != self.venue_name || worker.product != self.product || worker.instrument != self.instrument
+            || worker.strategy_id != worker.manifest.strategy_id.as_str()
+            || worker.manifest.order_deadline_ns.is_none()
+            || !worker.manifest.mode_compat.iter().any(|mode| mode == self.mode.as_str())
+            || !self.execution_authorizations.iter().any(|grant| grant.validate(&worker.manifest).is_ok())
+            || self.live_programs.get(&worker.manifest.strategy_id) != Some(&worker.program.digest())
+        {
+            return Err(EconError::Unsupported("original Worker differs from its reviewed grant"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn live_grant_details(&self) -> Json {
         Json::array(self.execution_authorizations.iter().map(|grant| {
             let mut details = grant.to_json();

@@ -586,6 +586,32 @@ mod account_compatibility {
         assert!(inspect_live(&store, &other, &rewritten).is_err());
     }
 
+    fn plan(store: &Store, lane: &ServiceConfig) -> crate::supervisor::SupervisorConfig {
+        let root = &store.path;
+        let file = root.join("supervisor.json");
+        let mut components = Json::object();
+        for name in lane.required_components() {
+            let program = match name {
+                "service" => "myrmeon-trading-service",
+                "worker" => "myrmeon-strategy-worker",
+                "reader" => "myrmeon-reader",
+                "journal" => "myrmeon-journal",
+                _ => unreachable!(),
+            };
+            components = components.set(name, Json::object().set("log", Json::str("unused"))
+                .set("config", Json::str(root.join(format!("{name}.json")).to_str().unwrap()))
+                .set("program", Json::str(root.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)).to_str().unwrap())));
+        }
+        let doc = Json::object().set("mode",Json::str("LIVE")).set("product_lane",Json::Bool(true))
+            .set("scope",Json::str(lane.scope.as_str())).set("work_dir",Json::str(root.to_str().unwrap()))
+            .set("boot_file",Json::str(lane.boot_file.to_str().unwrap())).set("token",Json::str(&lane.token))
+            .set("control_token",Json::str(&lane.control_token)).set("control_addr",Json::str(&lane.bind))
+            .set("report_path",Json::str(root.join("supervisor-report.json").to_str().unwrap()))
+            .set("components", components).set("scenario",Json::array(vec![]));
+        jsonutil::save(&file, &doc).unwrap();
+        crate::supervisor::SupervisorConfig::load(&file).unwrap()
+    }
+
     #[test]
     fn static_operator_keeps_the_artifact_even_without_a_worker() {
         use myrmeon_core::{ids::StrategyId, strategy::ExecutionAuthorization};
@@ -594,18 +620,32 @@ mod account_compatibility {
             "1", Digest::of(b"manifest"),500000,1).unwrap().to_json()
             .set("program_digest",Json::str(Digest::of(b"program").hex()))
             .set("expires_at_ns",Json::int(1234567));
-        let original = personal().set("allocations", Json::array(vec![]))
+        let original = personal().set("ready_file",Json::str(store.path.join("service-ready.json").to_str().unwrap()))
+            .set("allocations", Json::array(vec![]))
             .set("execution_risk", Json::object().set("account_watch",Json::Bool(true))
                 .set("manual_operator",Json::str("operator-a")))
             .set("execution_authorizations", Json::array(vec![grant.clone()]));
         let strategy = load(&store, &original).unwrap();
         assert!(strategy.personal_books() && !strategy.personal_order_owner());
         assert_eq!(strategy.required_components(), ["journal","service","reader","worker"]);
+        use crate::supervisor::check_live_components;
+        let mut cfg = plan(&store, &strategy);
+        check_live_components(&cfg, &strategy, &store.path, false).unwrap();
+        for name in strategy.required_components() {
+            let mut changed = cfg.clone();
+            changed.components.get_mut(name).unwrap().config = store.path.join("other.json");
+            assert!(check_live_components(&changed, &strategy, &store.path, false).is_err());
+            changed.components.remove(name);
+            assert!(check_live_components(&changed, &strategy, &store.path, false).is_err());
+        }
+        cfg.components.remove("worker");
+        check_live_components(&cfg, &strategy, &store.path, true).unwrap();
         let ticket = original.set("execution_authorizations", Json::array(vec![
             grant.set("single_execution", Json::object().set("id",Json::str("order"))
                 .set("principal",Json::str("private-operator")))]));
         let lane = load(&store, &ticket).unwrap();
         assert_eq!(lane.required_components(), ["journal","service","reader"]);
+        check_live_components(&cfg, &lane, &store.path, false).unwrap();
         assert_eq!(lane.live_grant_details().as_array().unwrap()[0].str_field("single_execution_id"),Ok("order"));
         assert_eq!(Reference::live_owner(&lane),Reference::live_owner(&strategy));
         assert!(load(&store, &ticket.set("capital_management",Json::Bool(true))).is_err());

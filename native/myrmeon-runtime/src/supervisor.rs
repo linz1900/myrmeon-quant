@@ -195,6 +195,16 @@ pub fn run(config_path: &Path) -> Result<()> {
     if placement.is_some() && config.components.values().any(|spec| Role::executable(&spec.program).is_none()) {
         return Err(EconError::InvalidInput("CPU_AFFINITY_UNKNOWN_COMPONENT_BINARY".into()));
     }
+    if config.mode == Mode::Live && !config.product_lane {
+        return Err(EconError::Unsupported("Live requires an approved product lane"));
+    }
+    if config.mode != Mode::Live {
+        if let Some(service) = config.components.get("service") {
+            if jsonutil::load(&service.config)?.str_field("mode") == Ok("LIVE") {
+                return Err(EconError::Unsupported("Live Supervisor mode mismatch"));
+            }
+        }
+    }
     if config.product_lane {
         return run_product_lane(config_path, &config, placement.as_ref());
     }
@@ -307,7 +317,98 @@ fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path) -> Re
     Ok(None)
 }
 
+// Validate the complete plan before starting even the first child. A
+// recovery copy may omit a static Worker only after checking the original.
+pub(crate) fn check_live_components(config: &SupervisorConfig, lane: &crate::service::ServiceConfig,
+                         bin: &Path, omit_worker: bool) -> Result<()> {
+    let root = &config.work_dir;
+    let mut names: Vec<_> = lane.required_components().into_iter()
+        .filter(|name| !omit_worker || *name != "worker").map(str::to_owned).collect();
+    if lane.manual_operator().is_some() {
+        names.extend((1..=lane.spot_instruments.len()).map(|n| format!("reader_route{n}")));
+    }
+    let mismatch = || EconError::Unsupported("Live Supervisor plan differs from approved account");
+    if config.mode != lane.mode || !config.product_lane || config.scope != lane.scope.as_str()
+        || config.boot_file != lane.boot_file || config.control_addr != lane.bind
+        || config.token != lane.token || config.control_token != lane.control_token
+        || lane.ready_file != root.join("service-ready.json")
+        || config.report_path != root.join("supervisor-report.json")
+        || config.components.len() != names.len()
+        || omit_worker && !lane.account_only_recovery()
+    {
+        return Err(mismatch());
+    }
+    for name in names {
+        let component = config.components.get(&name).ok_or_else(mismatch)?;
+        let program = match name.as_str() {
+            "journal" => "myrmeon-journal",
+            "service" => "myrmeon-trading-service",
+            "worker" => "myrmeon-strategy-worker",
+            _ => "myrmeon-reader",
+        };
+        if component.interval || !component.autostart
+            || component.config != root.join(format!("{name}.json"))
+            || component.program != bin.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
+fn check_live_plan(path: &Path, config: &SupervisorConfig) -> Result<()> {
+    let service = config.components.get("service").ok_or(EconError::Unsupported("missing Live Service"))?;
+    let raw = jsonutil::load(&service.config)?;
+    if raw.str_field("mode")? != "LIVE" {
+        return Err(EconError::Unsupported("Live Supervisor mode mismatch"));
+    }
+    // Rolling series own a different, sealed component plan and resolve
+    // their market on startup. Never perform discovery in the Supervisor.
+    #[cfg(feature="interval")]
+    if raw.get("series_authority").is_some() {
+        return Ok(());
+    }
+    let lane = crate::service::ServiceConfig::load(&service.config)?;
+    crate::credentials::check_live_approval(&lane)?;
+    let exe = std::env::current_exe().map_err(|err| EconError::InvalidInput(err.to_string()))?;
+    let bin = exe.parent().ok_or(EconError::Unsupported("missing native runtime directory"))?;
+    let original_path = config.work_dir.join("supervisor.json");
+    let mut omit_worker = false;
+    if path != original_path {
+        if path.parent() != Some(config.work_dir.as_path())
+            || !path.file_name().and_then(|name| name.to_str()).is_some_and(|name|
+                name.starts_with("resume-") && name.ends_with(".json"))
+        {
+            return Err(EconError::Unsupported("unexpected account recovery configuration"));
+        }
+        let original = SupervisorConfig::load(&original_path)?;
+        let prior_bin = original.components.get("service")
+            .and_then(|spec| spec.program.parent())
+            .filter(|p| p.is_absolute() && p.file_name().is_some_and(|name| name == "bin"))
+            .ok_or(EconError::Unsupported("invalid original runtime directory"))?;
+        // Validate historical names and paths, but launch only this Supervisor's siblings.
+        check_live_components(&original, &lane, prior_bin, false)?;
+        if original.components.contains_key("worker") && lane.account_only_recovery() {
+            let epoch = jsonutil::load(&lane.status_file.with_extension("epoch"))?;
+            if epoch.as_i64().is_none_or(|value| value <= 0) {
+                return Err(EconError::Unsupported("missing prior account epoch"));
+            }
+            omit_worker = true;
+        }
+    }
+    check_live_components(config, &lane, bin, omit_worker)?;
+    if !lane.execution_authorizations.is_empty() {
+        // The artifact is still part of the approval for a dormant Worker.
+        lane.verify_original_worker(&config.work_dir.join("worker.json"))?;
+    }
+    Ok(())
+}
+
 fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Option<&Json>) -> Result<()> {
+    if config.mode == Mode::Live {
+        let path = std::path::absolute(config_path).map_err(|err| EconError::InvalidInput(err.to_string()))?;
+        check_live_plan(&path, config)?;
+    }
     let lock_path = config.work_dir.join("supervisor.lock");
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(lock_path).map_err(|err| EconError::InvalidInput(format!("lane lock: {err}")))?;
