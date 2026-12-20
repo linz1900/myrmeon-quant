@@ -1,5 +1,7 @@
 """Pure controlled-spot authorization and renewal. No account I/O or dispatch."""
 from copy import deepcopy
+from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -12,7 +14,10 @@ class DeskTerms(unittest.TestCase):
     def setUp(self):
         self.svc = dict(mode="LIVE_CONTROLLED", base="BTC", quote="USDT",
             domain=dict(venue="binance", product="SPOT", account="acct-sim", instrument="BTCUSDT"),
-            venue=dict(credential_ref="acct-sim", credential_revision=2),
+            venue=dict(credential_ref="acct-sim", credential_revision=2,
+                       adapter="BINANCE_NATIVE_LOOPBACK", addr="127.0.0.1:18443"),
+            capital_fixture_authority_dir=str(Path(__file__).resolve().parent), recovery={"pg":{}},
+            execution_risk=dict(manual_operator="personal-order-v1",account_watch=True),
             allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")],
             execution_authorizations=[], capital=dict(cap=cli.PERSONAL_UNBOUNDED))
         self.terms = dict(grant_id="reviewed", principal_limit="3000", instruments=["BTCUSDT"],
@@ -28,9 +33,10 @@ class DeskTerms(unittest.TestCase):
                                            expires_at_ms=2000, terms=dict(self.terms, **terms))
 
     def status(self):
-        grant = self.first()["request"]
+        plan = self.first()
+        grant = plan["request"]
         del grant["action"], grant["command_id"]
-        grant.update(principal="private-operator", credential_binding="1"*64, revoked=False)
+        grant.update(principal="private-operator", credential_binding=plan["service_sha256"], revoked=False)
         return dict(type="CAPITAL_RESULT", status="OK", capital=dict(projection="DURABLE", grant=grant,
             allocated_principal="800", task_committed={"trend": "800"}, remaining_principal="2200",
             task_remaining={"trend": "1200", "hedge": "500"}, allocations=[dict(principal_loss="100")]))
@@ -58,7 +64,6 @@ class DeskTerms(unittest.TestCase):
     def test_expired_grant_extends_without_funding_or_reset(self):
         status = self.status()
         original = deepcopy(status)
-        self.svc["capital"]["cap"] = "5000"
         plan = self.renew(status)
         self.assertEqual(plan["operation"], "RENEW")
         self.assertEqual(plan["request"], dict(self.first()["request"], command_id="renew",
@@ -68,6 +73,9 @@ class DeskTerms(unittest.TestCase):
         self.assertEqual(status, original)
         with self.assertRaises(ValueError):
             self.renew(status, terms=self.terms)
+        self.svc["capital"]["cap"] = "5000"
+        with self.assertRaises(ValueError):
+            self.renew(status)
 
     def test_review_is_bound_to_scope(self):
         original = self.first()["review_sha256"]
@@ -79,6 +87,32 @@ class DeskTerms(unittest.TestCase):
         self.terms["tasks"]["trend"]["allow_rotation"] = True
         self.svc["venue"]["credential_revision"] += 1
         self.assertNotEqual(original, self.first()["review_sha256"])
+
+    def test_review_matches_native_service_and_canonical_plan(self):
+        self.svc["recovery"]["account_witness"] = "path/\u8d26\u6237.json"
+        plan = self.first()
+        def digest(obj):
+            raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            return sha256(raw.encode("utf8")).hexdigest()
+        self.assertEqual(plan["service_sha256"], digest(self.svc))
+        self.assertEqual(plan.pop("review_sha256"), digest(plan))
+        status = self.status()
+        self.svc["recovery"]["account_witness"] = "other.json"
+        self.assertNotEqual(self.first()["service_sha256"], plan["service_sha256"])
+        with self.assertRaises(ValueError):
+            self.renew(status)
+
+    def test_active_renewal_must_extend_and_keep_existing_limits(self):
+        status = self.status()
+        grant = status["capital"]["grant"]
+        grant.update(grant_generation=5, expires_at_ms=4000)
+        grant["task_limits"]["hedge"]["max_cumulative_notional"] = "0"
+        for expiry in (3000, 4000, True, 2**63):
+            with self.assertRaises(ValueError):
+                self.renew(status, expiry)
+        plan = self.renew(status)
+        self.assertEqual(plan["request"]["grant_generation"], 6)
+        self.assertEqual(plan["request"]["task_limits"], grant["task_limits"])
 
     def test_bad_amounts_and_scope(self):
         for value in ("0", "1.000000001", "-1", "1e4", None, 1, True, cli.PERSONAL_UNBOUNDED, "9"*19):

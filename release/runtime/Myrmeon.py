@@ -1965,6 +1965,139 @@ def ticket_claim(intent):
                 fee_upper_bps=intent["fee_upper_bps"])
 
 
+def _desk_digest(value):
+    # Match Digest::of_json on native service documents (including UTF-8 paths).
+    return sha256(json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _desk_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", value):
+        raise ValueError("Invalid desk authorization identifier")
+    return value
+
+
+def _desk_label(value):
+    # Capital identifiers (unlike native strategy IDs) may use UTF-8 task names.
+    if (not isinstance(value, str) or not value or len(value.encode("utf-8")) > 128
+            or value.strip() != value or not value.isprintable()):
+        raise ValueError("Invalid grant, task or command identifier")
+    return value
+
+
+def _desk_set(rows):
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("An explicit nonempty authorization scope is required")
+    ids = sorted(_desk_id(value) for value in rows)
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate desk authorization identifier")
+    return ids
+
+
+def _desk_source(svc):
+    domain, venue, risk = svc["domain"], svc["venue"], svc["execution_risk"]
+    account, quote = _desk_id(domain["account"]), _desk_id(svc["quote"])
+    if (svc["mode"] != "LIVE_CONTROLLED" or domain["venue"] != "binance" or domain["product"] != "SPOT"
+            or venue["adapter"] != "BINANCE_NATIVE_LOOPBACK" or not svc.get("capital_fixture_authority_dir")
+            or venue["credential_ref"] != account or type(venue["credential_revision"]) is not int
+            or not 0 < venue["credential_revision"] < 2**63 or svc["execution_authorizations"] != []
+            or risk["manual_operator"] != "personal-order-v1" or risk["account_watch"] is not True
+            or "manual_exit" in risk or not svc.get("recovery")
+            or any(row.get("spot_fees", {"basis":"QUOTE"})["basis"] != "QUOTE" for row in (domain, svc))):
+        raise ValueError("Expected a controlled Binance spot personal account with quote fees")
+    local_addr(venue["addr"])
+    book, = svc["allocations"]
+    if book["strategy"] != "desk-tickets" or book["asset"] != quote:
+        raise ValueError("Expected the original personal settlement book")
+    return dict(schema="myrmeon-desk-principal/1", book="desk-tickets", rule="REVOLVING",
+                venue="binance", product="SPOT", mode=svc["mode"], account=account, settlement_asset=quote)
+
+
+def _desk_first_terms(terms, source):
+    if set(terms) != {"grant_id", "principal_limit", "max_reinvest_bps", "instruments", "tasks"}:
+        raise ValueError("Specify only the initial grant, limits, instruments and task terms")
+    limits, owners, rotation = {}, {}, []
+    for task, rule in terms["tasks"].items():
+        if type(rule["allow_rotation"]) is not bool:
+            raise ValueError("Explicit task rotation permission required")
+        if rule["allow_rotation"]:
+            rotation.append(task)
+        owners[task] = _desk_set(rule["strategies"])
+        limits[task] = {key: value for key, value in rule.items() if key not in ("allow_rotation", "strategies")}
+    return dict(grant_id=terms["grant_id"], grant_generation=1, principal_limit=terms["principal_limit"],
+                instruments=_desk_set(terms["instruments"]), max_reinvest_bps=terms["max_reinvest_bps"],
+                task_limits=limits, principal_source=dict(source, strategies_by_task=owners, rotation_tasks=sorted(rotation)))
+
+
+def _desk_check_terms(svc, source, request):
+    _desk_label(request["grant_id"])
+    limit = decimal_cash(request["principal_limit"])
+    if (not 0 < limit <= decimal_cash(svc["capital"]["cap"]) or limit >= decimal_cash(PERSONAL_UNBOUNDED)
+            or type(request["max_reinvest_bps"]) is not int or not 0 <= request["max_reinvest_bps"] <= 10000):
+        raise ValueError("Invalid grant ceiling or reinvestment percentage")
+    routes = _desk_set(request["instruments"])
+    if routes != request["instruments"] or not set(routes).issubset(desk_routes(svc)):
+        raise ValueError("Grant instruments outside the reviewed account")
+    scope = request["principal_source"]
+    tasks, owners, rotation = request["task_limits"], scope["strategies_by_task"], scope["rotation_tasks"]
+    if (not tasks or set(owners) != set(tasks) or rotation != sorted(set(rotation))
+            or not set(rotation).issubset(tasks)
+            or scope != dict(source, strategies_by_task=owners, rotation_tasks=rotation)):
+        raise ValueError("Original desk source or task scope changed")
+    seen = {"desk-tickets"}
+    for task, rule in tasks.items():
+        ids = _desk_set(owners[_desk_label(task)])
+        if ids != owners[task] or seen.intersection(ids):
+            raise ValueError("Each strategy must belong to exactly one task")
+        seen.update(ids)
+        if (set(rule) - {"max_principal", "allow_additional_principal", "max_cumulative_notional"}
+                or type(rule["allow_additional_principal"]) is not bool
+                or not 0 < decimal_cash(rule["max_principal"]) <= limit):
+            raise ValueError("Invalid task principal or additional funding terms")
+        if "max_cumulative_notional" in rule:
+            # An explicit zero turnover limit disallows trading. Never drop it on renewal.
+            if decimal_cash(rule["max_cumulative_notional"]) >= decimal_cash(PERSONAL_UNBOUNDED):
+                raise ValueError("Invalid task turnover limit")
+
+
+def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, terms=None):
+    """Build one review, without dispatch or allocation. Native control injects principal and binding."""
+    from copy import deepcopy
+    if (type(now_ms) is not int or type(expires_at_ms) is not int or not 0 <= now_ms < expires_at_ms < 2**63):
+        raise ValueError("An explicit future authorization expiry in milliseconds is required")
+    try:
+        if status.get("type", "CAPITAL_RESULT") != "CAPITAL_RESULT":
+            raise ValueError("Expected native capital status")
+        source = _desk_source(svc)
+        binding = _desk_digest(svc)
+        if terms is not None:
+            if status.get("status") != "UNBOUND" or set(status) - {"type","status"}:
+                raise ValueError("An initial authorization requires an unbound account")
+            operation = "AUTHORIZE"
+            request = _desk_first_terms(terms, source)
+        else:
+            operation = "RENEW"
+            if status["status"] != "OK" or status["capital"]["projection"] != "DURABLE":
+                raise ValueError("Renewal requires confirmed native capital status")
+            request = deepcopy(status["capital"]["grant"])
+            if (set(request) != {"principal","credential_binding","revoked","expires_at_ms","grant_id",
+                                "grant_generation","principal_limit","max_reinvest_bps","instruments",
+                                "task_limits","principal_source"}
+                    or request.pop("revoked") is not False or request.pop("principal") != "private-operator"
+                    or request.pop("credential_binding") != binding or type(request["expires_at_ms"]) is not int
+                    or not 0 < request["expires_at_ms"] < expires_at_ms or type(request["grant_generation"]) is not int
+                    or not 0 < request["grant_generation"] < 2**63 - 1):
+                raise ValueError("Only an unchanged desk grant can be extended")
+            request["grant_generation"] += 1
+        _desk_check_terms(svc, source, request)
+        request.update(action="AUTHORIZE", command_id=_desk_label(command_id), expires_at_ms=expires_at_ms)
+        plan = dict(operation=operation, principal="private-operator", service_sha256=binding,
+                    credential_revision=svc["venue"]["credential_revision"], request=request)
+        return dict(plan, review_sha256=_desk_digest(plan))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Incomplete desk authorization or native status") from error
+
+
 def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
     """Bind a legacy unallocated-cash request to the exact scope shown for review."""
     amount = intent["capital"]
