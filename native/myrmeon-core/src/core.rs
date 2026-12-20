@@ -5181,6 +5181,7 @@ impl EconomicCore {
     ) -> Result<ReconcileReport> {
         self.correct_legacy_reservations(logical,mono)?;
         self.reconcile_perp_basis(logical,mono)?;
+        self.check_open_spot_fifo(logical, mono);
         let mut report = ReconcileReport {
             can_send: false,
             installed_fills: Vec::new(),

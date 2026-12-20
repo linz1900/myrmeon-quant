@@ -194,3 +194,50 @@ fn live_spot_unseen_earlier_execution_stays_fenced_across_restart() {
         assert_eq!(replay.to_state_json(), f.core.to_state_json());
     }
 }
+
+#[test]
+fn live_spot_preserves_but_fences_inverted_legacy_lots_on_reconciliation() {
+    let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+    let opening = f.core.to_state_json();
+    f.core.drain_events();
+    let reports = spot_pair(&mut f, "100");
+    f.core
+        .apply_report(&reports[1], &f.logical, &f.mono)
+        .unwrap();
+    // Build an old prefix exactly as before the new-arrival fence existed.
+    f.core.posted_spot = Default::default();
+    f.core
+        .apply_report(&reports[0], &f.logical, &f.mono)
+        .unwrap();
+    let history = f.core.drain_events();
+    let snapshot = f.core.to_state_json();
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&history).unwrap();
+    assert_eq!(replay.to_state_json(), snapshot);
+    let mut restart = EconomicCore::from_state_json(&snapshot).unwrap();
+    let page = spot_page(&reports);
+    for core in [&mut replay, &mut restart] {
+        let old_ledger = core.ledger().to_state_json();
+        let result = core.reconcile(&page, &f.logical, &f.mono).unwrap();
+        assert!(!result.can_send && result.unresolved_fills.contains(&"99".to_owned()));
+        assert!(core.settlement_blocked(&f.strategy));
+        assert_eq!(old_ledger, core.ledger().to_state_json());
+        let events = core.drain_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].payload.str_field("disposition"),
+            Ok("FILL_CONFLICT")
+        );
+        let mut restored = EconomicCore::from_state_json(&snapshot).unwrap();
+        restored.replay_events(&events).unwrap();
+        assert_eq!(core.to_state_json(), restored.to_state_json());
+        assert!(
+            !restored
+                .reconcile(&page, &f.logical, &f.mono)
+                .unwrap()
+                .can_send
+        );
+        assert!(restored.drain_events().is_empty());
+    }
+    assert_eq!(replay.to_state_json(), restart.to_state_json());
+}

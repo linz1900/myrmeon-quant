@@ -188,6 +188,12 @@ struct LastExecution {
     timed: Option<(i64, bool, u64)>,
 }
 
+fn occurrence(fill: &crate::oms::FillRecord) -> Option<i64> {
+    // A legacy FULL transaction time is not execution evidence.
+    fill.trade_occurrence_ns
+        .or_else(|| (fill.order_transaction_ns != Some(fill.at_ns)).then_some(fill.at_ns))
+}
+
 impl PostedSpot {
     pub(super) fn observe(&mut self, order: &OrderEntry, fill: &crate::oms::FillRecord) {
         let Some((sor, id)) = sequence(&fill.native_trade_id) else {
@@ -201,11 +207,7 @@ impl PostedSpot {
             .or_default();
         let cursor = &mut last.sequence[usize::from(sor)];
         *cursor = (*cursor).max(Some(id));
-        // A legacy FULL transaction time is not execution evidence.
-        if let Some(ns) = fill
-            .trade_occurrence_ns
-            .or_else(|| (fill.order_transaction_ns != Some(fill.at_ns)).then_some(fill.at_ns))
-        {
+        if let Some(ns) = occurrence(fill) {
             last.timed = last.timed.max(Some((ns, sor, id)));
         }
     }
@@ -240,6 +242,76 @@ impl EconomicCore {
     pub(super) fn live_spot_payments(&self) -> bool {
         let d = &self.config.descriptor;
         d.mode == Mode::Live && d.product == Product::Spot && d.venue.as_str() == "binance"
+    }
+
+    // A previously installed, inverted pair must not pass reconciliation
+    // just because the amounts of both trades agree individually. Examine
+    // only open FIFO lots and their original OMS evidence, never reprice them.
+    pub(super) fn check_open_spot_fifo(&mut self, logical: &LogicalTime, mono: &MonoTime) {
+        if !self.live_spot_payments() {
+            return;
+        }
+        let mut conflicts = Vec::new();
+        for (owner, book) in self.ledger.strategies() {
+            if book.lots.len() < 2 {
+                continue;
+            }
+            let mut prior = std::collections::BTreeMap::new();
+            let mut parts = std::collections::BTreeMap::new();
+            for key in book.lots.iter().filter_map(|lot| lot.fill_ref) {
+                let Some(order) = self.fill_index.get(&key).and_then(|id| self.order(id)) else {
+                    continue;
+                };
+                if &order.strategy != owner || order.side != Side::Buy {
+                    continue;
+                }
+                let fill = match order.fills.as_slice() {
+                    [one] => one,
+                    many => {
+                        if !parts.contains_key(&key) {
+                            for part in many {
+                                let id = crate::ids::NativeFillKey {
+                                    venue: order.venue.clone(),
+                                    account: self.config.descriptor.account.clone(),
+                                    instrument: order.instrument.clone(),
+                                    native_trade_id: part.native_trade_id.clone(),
+                                }
+                                .digest();
+                                parts.insert(id, part);
+                            }
+                        }
+                        let Some(&part) = parts.get(&key) else {
+                            continue;
+                        };
+                        part
+                    }
+                };
+                let Some(id) = sequence(&fill.native_trade_id) else {
+                    continue;
+                };
+                let time = occurrence(fill);
+                if let Some((last, last_id, last_time)) =
+                    prior.insert(&order.instrument, (key, id, time))
+                {
+                    if id.0 == last_id.0 && id.1 < last_id.1
+                        || time
+                            .zip(last_time)
+                            .is_some_and(|(a, b)| (a, id) < (b, last_id))
+                    {
+                        conflicts.push((key, order.id, last));
+                        break;
+                    }
+                }
+            }
+        }
+        for (key, owner, preceding) in conflicts {
+            // A single confirmed trade cannot resolve a disputed ordering.
+            let pair = Json::object()
+                .set("preceding_fifo_fill", Json::str(preceding.hex()))
+                .set("following_fifo_fill", Json::str(key.hex()));
+            let fact = self.installed_fill_observation(key, &self.orders[&owner]);
+            self.record_fill_conflict(key, Some(owner), pair, fact, logical, mono);
+        }
     }
 
     pub(super) fn wait_for_predecessor(
