@@ -2537,6 +2537,63 @@ fn registration_failure_keeps_fence_and_journals_deferred_revoke_once() {
 }
 
 #[test]
+fn desk_boundary_requires_ack_and_preserves_account_equity_on_replay() {
+    use protection::loss::cash_reading;
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim.rt.config.allocations[0].0 = "desk-tickets".into();
+    sim.rt.config.execution_authorizations.clear();
+    let opening = prepare_core(&sim.rt.config, &sim.rt.timeline);
+    *sim.rt.core_mut() = opening.clone();
+    let binding = Digest::of(b"test credential revision");
+    sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, Some(binding), None));
+    let a = Some(StrategyId::new("A").unwrap());
+    let book = |amount| cmd("ALLOCATE").set("allocation_id", Json::str("A"))
+        .set("strategy_id", Json::str("A")).set("amount", Json::str(amount))
+        .set("allow_additional_principal", Json::Bool(true)).set("task_id", Json::str("desktop"));
+    let source = Json::object().set("schema", Json::str("myrmeon-desk-principal/1"))
+        .set("book", Json::str("desk-tickets")).set("mode", Json::str(sim.rt.config.mode.as_str()))
+        .set("venue", Json::str("binance")).set("account", Json::str("synthetic"))
+        .set("product", Json::str("SPOT")).set("settlement_asset", Json::str("USDT"))
+        .set("rule", Json::str("REVOLVING"))
+        .set("rotation_tasks", Json::array(vec![Json::str("desktop")]))
+        .set("strategies_by_task", Json::object().set("desktop", Json::array(vec![Json::str("A"), Json::str("B")])));
+    propose(&mut sim.rt, cmd("AUTHORIZE").set("principal", Json::str("private-operator"))
+        .set("credential_binding", Json::str(binding.hex())).set("principal_source", source)
+        .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
+        .set("expires_at_ms", Json::int(jsonutil::now_ns()/1_000_000+60000))
+        .set("principal_limit", Json::str("100")).set("max_reinvest_bps", Json::int(0))
+        .set("task_limits", Json::object().set("desktop", Json::object()
+            .set("max_principal", Json::str("100")).set("allow_additional_principal", Json::Bool(true)))));
+    let mut log = sim.ack_events();
+    propose(&mut sim.rt, book("80"));
+    log.extend(sim.ack_events());
+    let (initial, reading) = cash_reading(&sim.rt, a.clone(), None).unwrap();
+    assert_eq!(reading.str_field("equity"), Ok("80"));
+    let (account, _) = cash_reading(&sim.rt, None, None).unwrap();
+    propose(&mut sim.rt, cmd("RETURN_PRINCIPAL").set("allocation_id", Json::str("A"))
+        .set("amount", Json::str("80")).set("other_cash", Json::str("0")));
+    assert!(cash_reading(&sim.rt, a.clone(), Some(&initial)).is_err());
+    log.extend(sim.ack_events());
+    let (closed, empty) = cash_reading(&sim.rt, a.clone(), Some(&initial)).unwrap();
+    assert_eq!(closed.bool_field("dormant"), Ok(true));
+    assert_eq!(empty.str_field("equity"), Ok("0"));
+    propose(&mut sim.rt, cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A")).set("amount", Json::str("20")));
+    assert!(cash_reading(&sim.rt, a.clone(), Some(&closed)).is_err());
+    log.extend(sim.ack_events());
+    for _ in 0..2 {
+        *sim.rt.core_mut() = opening.clone();
+        sim.rt.core_mut().replay_events(&log).unwrap();
+        let (active, read) = cash_reading(&sim.rt, a.clone(), Some(&closed)).unwrap();
+        assert!(active.get("dormant").is_none());
+        assert_eq!(read.str_field("equity"), Ok("20"));
+        assert_eq!(read.str_field("unit_nav"), reading.str_field("unit_nav"));
+        let (_, total) = cash_reading(&sim.rt, None, Some(&account)).unwrap();
+        assert_eq!(total.str_field("equity"), Ok("10000"));
+        assert_eq!(total.str_field("net_daily_loss"), Ok("0"));
+    }
+}
+
+#[test]
 fn full_split_zero_source_does_not_stall_valuation_after_replay() {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     let mut log = sim_grant(&mut sim, true);

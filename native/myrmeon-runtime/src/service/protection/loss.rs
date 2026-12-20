@@ -438,7 +438,7 @@ impl Inventory {
 }
 #[derive(Default)]
 struct Exposure {
-    verified_split_cash: bool,
+    verified_exit_cash: bool,
     amounts: BTreeMap<InstrumentId, Cash>,
     marks: BTreeMap<InstrumentId, (Cash, i64)>,
     expirations: BTreeSet<(i64, InstrumentId)>,
@@ -474,6 +474,7 @@ impl Exposure {
         rt: &Runtime,
         p: &Inventory,
         owner: Option<&StrategyId>,
+        verify_reentry: bool,
         watch: Option<&Watch>,
         now: Cut,
         ttl: i64,
@@ -490,9 +491,15 @@ impl Exposure {
         if let Some(s) = owner {
             if let Some(a) = core.capital().allocation_for_strategy(s) {
                 self.cash = self.cash.checked_add(a.retained_profit)?;
-                self.flow = a.principal;
-                if self.cash == self.flow && a.principal_sources.as_ref().is_some_and(|p| p.split_out.is_positive()) {
-                    self.verified_split_cash = core.verified_split_cash_only(s).unwrap_or(false);
+                // Retained profit is still part of the owner's equity. Only
+                // actual withdrawals change flow, never realized loss.
+                self.flow = a.net_inflow()?;
+                if self.cash.is_zero() || verify_reentry {
+                    self.verified_exit_cash = if a.revolving.is_some() {
+                        core.verified_revolving_cash(s)
+                    } else {
+                        core.verified_split_cash_only(s)
+                    }.unwrap_or(false);
                 }
             }
         }
@@ -647,7 +654,7 @@ impl Book {
         let mut next = self.state.clone();
         if let Some(b) = &mut next.basis {
             if day(at.wall) > day(b.last) {
-                if let Some(closed) = next.closed_flow.filter(|_| self.exposure.verified_split_cash) {
+                if let Some(closed) = next.closed_flow.filter(|_| self.exposure.verified_exit_cash) {
                     // The dormant reference is the last real equity, not Q.
                     b.day_open = b.flow.checked_sub(closed)?;
                     b.last = at.wall;
@@ -661,7 +668,7 @@ impl Book {
             }
         }
         let reading = next.observe_book(equity, self.exposure.flow, at.wall,
-            self.owner.is_some() && self.exposure.verified_split_cash)?;
+            self.owner.is_some() && self.exposure.verified_exit_cash)?;
         let changed = next != self.state || std::mem::take(&mut self.movement_changed);
         if changed {
             self.state = next
@@ -785,7 +792,7 @@ impl Limits {
             }
             b.valid = b
                 .exposure
-                .book(rt, &self.cache, b.owner.as_ref(), watch, at, self.ttl)
+                .book(rt, &self.cache, b.owner.as_ref(), b.state.closed_flow.is_some(), watch, at, self.ttl)
                 .is_ok();
             if b.owner.is_none() {
                 let previous = b.state.movements.clone();
@@ -1169,6 +1176,23 @@ fn run(rt: &mut Runtime, change: Refresh, flush: bool) {
         flush_core_events(rt);
     }
 }
+// Exercise the production valuation cut over isolated economic fixtures without
+// granting the fixture any route to write production policy or submit orders.
+#[cfg(test)]
+pub(in crate::service) fn cash_reading(rt: &Runtime, owner: Option<StrategyId>, state: Option<&Json>)
+    -> Result<(Json, Json)> {
+    let mut book = Book { owner, valid: true, ..Default::default() };
+    if let Some(row) = state {
+        book.state = State::from(row)?;
+    }
+    let mut inventory = Inventory::default();
+    inventory.reset(rt)?;
+    let at = Cut::here(rt);
+    book.exposure.book(rt, &inventory, book.owner.as_ref(), book.state.closed_flow.is_some(), None, at, 1)?;
+    book.observe(at)?;
+    Ok((book.state.json(), book.latest.ok_or_else(invalid)?.json()))
+}
+
 pub(in crate::service) fn split_allowed(rt: &Runtime, source: &StrategyId) -> bool {
     let p = &rt.protection;
     let now = Cut::here(rt);
@@ -1536,6 +1560,7 @@ fn control(
                 rt,
                 &cache,
                 b.owner.as_ref(),
+                b.state.closed_flow.is_some(),
                 p.watch.as_ref(),
                 now,
                 p.limits.ttl,
@@ -1635,7 +1660,7 @@ mod tests {
         book.exposure.cash = n(0);
         book.exposure.flow = n(500);
         assert!(book.observe(at(2)).is_err());
-        book.exposure.verified_split_cash = true;
+        book.exposure.verified_exit_cash = true;
         book.observe(at(3)).unwrap();
         let closed = book.latest.unwrap();
         assert_eq!(closed.daily, n(500));
@@ -1677,7 +1702,7 @@ mod tests {
         b.exposure.cash = n(0);
         b.exposure.flow = n(0);
         assert!(b.observe(at(3)).is_err());
-        b.exposure.verified_split_cash = true;
+        b.exposure.verified_exit_cash = true;
         b.observe(at(4)).unwrap();
         let closed = b.latest.unwrap();
         assert_eq!(closed.daily, n(10));
