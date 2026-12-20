@@ -409,6 +409,28 @@ fn check_live_plan(path: &Path, config: &SupervisorConfig) -> Result<()> {
     Ok(())
 }
 
+fn start_managed(name: &str, spec: &ComponentSpec, placement: Option<&Json>,
+    managed: &mut BTreeMap<String, Managed>) -> Result<Json> {
+    let mut handle = start_component(name, spec, placement)?;
+    let ready = current_ready(spec, &mut handle);
+    managed.insert(name.to_owned(), Managed { handle, spec: spec.clone(), exit_observed: false });
+    ready
+}
+
+// A late READY must be the blocked Service promoting its own recovery.
+// Never start a Worker or retry a component that has already run.
+fn resumed_service(original: &Json, next: &Json) -> bool {
+    original.str_field("status") == Ok("BLOCKED")
+        && original.bool_field("economic_restore_complete") == Ok(false)
+        && original.int_field("restore_epoch").is_ok_and(|epoch| epoch >= 2)
+        && original.str_field("writer_instance_id").is_ok_and(|id| !id.is_empty())
+        && ["pid", "writer_instance_id", "scope", "mode", "restore_epoch", "boot_namespace"]
+            .iter().all(|key| original.get(key).is_some() && original.get(key) == next.get(key))
+        && next.str_field("status") == Ok("READY")
+        && next.bool_field("stopped") == Ok(false)
+        && next.bool_field("economic_restore_complete") == Ok(true)
+}
+
 fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Option<&Json>) -> Result<()> {
     if config.mode == Mode::Live {
         let path = std::path::absolute(config_path).map_err(|err| EconError::InvalidInput(err.to_string()))?;
@@ -465,7 +487,20 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     }
     names.extend(["reader","worker"]);
     let service = config.components.get("service").ok_or(EconError::Unsupported("lane needs Service"))?;
-    let stop_path = PathBuf::from(jsonutil::string(&jsonutil::load(&service.config)?, "stop_file")?);
+    let service_doc = jsonutil::load(&service.config)?;
+    let stop_path = PathBuf::from(jsonutil::string(&service_doc, "stop_file")?);
+    let mut deferred = Vec::new();
+    if config.mode == Mode::Live && !config.components.contains_key("worker")
+        && service_doc.get("execution_risk").is_some_and(|v| v.str_field("manual_operator") == Ok("personal-order-v1"))
+        && crate::service::ServiceConfig::load(&service.config)?.personal_order_owner()
+    {
+        for &name in &names {
+            if name != "reader" && !name.starts_with("reader_") { continue; }
+            if let Some(spec) = config.components.get(name) {
+                deferred.push((name, myrmeon_core::Digest::of_json(&jsonutil::load(&spec.config)?)));
+            }
+        }
+    }
     let request_path = config.work_dir.join("supervisor-shutdown.json");
     let mut retries = restart::Policy::load(config)?;
     let launch = myrmeon_platform::ipc::new_session_token();
@@ -486,11 +521,7 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     let mut phase = "READY";
     for &name in &names {
         let Some(spec) = config.components.get(name) else { continue; };
-        let result = start_component(name, spec, placement).and_then(|mut handle| {
-            let ready = current_ready(spec, &mut handle);
-            managed.insert(name.to_string(), Managed {handle, spec: spec.clone(), exit_observed:false});
-            ready
-        });
+        let result = start_managed(name, spec, placement, &mut managed);
         match result {
             Ok(ready) => {
                 let current = ready.str_field("status").unwrap_or("BLOCKED").to_owned();
@@ -518,7 +549,12 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     }
     write_report(&report, phase, &components)?;
     // Do not turn a failed initial validation into a retry.
-    let started = phase == "READY";
+    let mut started = phase == "READY";
+    if started || managed.len() != 2 || !managed.contains_key("journal")
+        || components.get("service").is_none_or(|s| s.str_field("status") != Ok("BLOCKED"))
+    {
+        deferred.clear();
+    }
     loop {
         for (name, child) in &mut managed {
             if child.exit_observed { continue; }
@@ -558,6 +594,39 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
             }
             report = report.set("shutdown_reason", Json::str("DURABLE_LANE_STOP_AND_SETTLEMENT_REQUIRED"));
             write_report(&report, phase, &components)?;
+        }
+        if !deferred.is_empty() && report.get("shutdown_command_id").is_none()
+            && managed.values().all(|child| !child.exit_observed) && matches!(stop_path.try_exists(), Ok(false))
+        {
+            if let Ok(next) = jsonutil::load(&config.work_dir.join("service-ready.json")) {
+                if components.get("service").is_some_and(|old| resumed_service(old, &next)) {
+                    let plan = std::mem::take(&mut deferred);
+                    let unchanged = plan.iter().all(|(name, digest)| {
+                        jsonutil::load(&config.components[*name].config)
+                            .is_ok_and(|doc| myrmeon_core::Digest::of_json(&doc) == *digest)
+                    });
+                    if !unchanged {
+                        report = report.set("reader_error", Json::str("REVIEWED_READER_CONFIGURATION_CHANGED"));
+                        write_report(&report, "BLOCKED", &components)?;
+                        continue;
+                    }
+                    components = components.set("service", next);
+                    for (name, _) in plan {
+                        write_report(&report, "STARTING", &components)?;
+                        let row = start_managed(name, &config.components[name], placement, &mut managed)
+                            .unwrap_or_else(|e| Json::object().set("status", Json::str("FAILED"))
+                                .set("detail", Json::str(e.to_string())));
+                        let ready = row.str_field("status") == Ok("READY");
+                        components = components.set(name, row);
+                        if !ready { break; }
+                    }
+                    started = config.components.keys().all(|name| components.get(name)
+                        .is_some_and(|row| row.str_field("status") == Ok("READY")))
+                        && managed.values_mut().all(|child| child.handle.wait_timeout(Duration::ZERO).is_none());
+                    phase = if started { "READY" } else { "BLOCKED" };
+                    write_report(&report, phase, &components)?;
+                }
+            }
         }
         if started && retries.poll(&mut managed, &mut components, placement, &faults,
             &stop_path, report.get("shutdown_command_id").is_some()) {
@@ -871,6 +940,25 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
 mod tests {
     use super::maintenance_handoff_ready;
     use myrmeon_core::json::Json;
+
+    #[test]
+    fn deferred_readers_require_same_recovered_service() {
+        let old = Json::parse(r#"{"pid":7,"mode":"LIVE","scope":"test","boot_namespace":"test",
+            "writer_instance_id":"current","status":"BLOCKED","restore_epoch":2,
+            "economic_restore_complete":false,"stopped":true}"#).unwrap();
+        let done = old.clone().set("economic_restore_complete", Json::Bool(true))
+            .set("status", Json::str("READY")).set("stopped", Json::Bool(false));
+        assert!(super::resumed_service(&old, &done));
+        assert!(!super::resumed_service(&done, &done));
+        for (key, value) in [
+            ("pid", Json::int(8)), ("mode", Json::str("PAPER")), ("scope", Json::str("wrong")),
+            ("writer_instance_id", Json::str("other")), ("restore_epoch", Json::int(3)),
+            ("boot_namespace", Json::str("reboot")), ("stopped", Json::Bool(true)),
+            ("status", Json::str("BLOCKED")), ("economic_restore_complete", Json::Bool(false)),
+        ] {
+            assert!(!super::resumed_service(&old, &done.clone().set(key, value)), "{key}");
+        }
+    }
 
     fn ready_pair() -> (Json, Json) {
         let reason = "maintenance-upgrade-test";

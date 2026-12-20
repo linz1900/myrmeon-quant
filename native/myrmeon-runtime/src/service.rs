@@ -5535,6 +5535,7 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
                 runtime.journal.durable_prefix(),
                 runtime.gateway.sent_count(),
             )
+            .set("writer_instance_id", Json::str(&runtime.writer_instance_id))
             .set(
                 "economic_restore_complete",
                 Json::Bool(runtime.economic_restore_complete),

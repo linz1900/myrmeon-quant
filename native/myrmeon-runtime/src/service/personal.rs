@@ -348,6 +348,20 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
     rt.stopped=false;
     rt.send_control="AUTHORIZED";
     capital::refresh_risk_fence(rt);
+    // A blocked initial restore stops startup before the market readers.
+    // Publish only this writer's own readiness after explicit recovery.
+    if let Ok(ready) = jsonutil::load(&rt.config.ready_file) {
+        if ready.str_field("writer_instance_id") == Ok(rt.writer_instance_id.as_str())
+            && ready.int_field("pid") == Ok(i64::from(std::process::id()))
+            && ready.int_field("restore_epoch") == Ok(rt.restore.epoch as i64)
+        {
+            rt.diagnostics.snapshot(rt.config.ready_file.clone(),
+                &ready.set("status", Json::str("READY")).set("stopped", Json::Bool(false))
+                    .set("economic_restore_complete", Json::Bool(true))
+                    .set("reconciled_in_memory", Json::Bool(true))
+                    .set("restore_reason", Json::str(&rt.restore.reason)));
+        }
+    }
     write_status(rt);
     reply("READY")
 }
