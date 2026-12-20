@@ -1,6 +1,65 @@
 """Run via check_desk_funding.py --scenario split on the isolated loopback fixture."""
+from unittest.mock import patch
+
 from check_personal_resume import cold_recovery
-from check_supervised_execution import cli, write_feed
+from check_supervised_execution import cli, save, write_feed
+from check_supervised_retirement import wait_for
+
+
+LIMITS = dict(daily_loss="100", drawdown_bps=500)
+
+
+def split_fixture(mode):
+    # Change only the synthetic service configuration before the native supervisor starts.
+    def configure(path, value):
+        if path.name == "service.json":
+            assert value["mode"] == "LIVE_CONTROLLED"
+            assert value["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
+            risk = value["execution_risk"]
+            assert risk["manual_operator"] == "personal-order-v1"
+            if mode == "statistics":
+                risk["statistics"] = True
+            else:
+                risk["policies"] = [dict(scope="account", **LIMITS)]
+        save(path, value)
+
+    return patch("check_supervised_execution.save", configure)
+
+
+def account_evidence(svc, mode):
+    risk = svc["execution_risk"]
+    if mode == "statistics":
+        assert risk["statistics"] is True and not risk.get("policies")
+    else:
+        assert risk["policies"] == [dict(scope="account", **LIMITS)]
+    basis = None
+
+    def verify(call):
+        nonlocal basis
+        def read_risk():
+            row = call(dict(action="RISK_STATUS", scope="account"))
+            assert row["status"] == "OK" and row["policy"] is not None, row.get("reason")
+            return row
+
+        row = wait_for(read_risk, lambda r: r["policy"]["durable"] and not r["account_restricted"])
+        policy = row["policy"]
+        assert policy["revision"] == row["revision"] > 0
+        assert not row["account_loss_latched"] and not policy["restricted"] and not policy["loss_latched"]
+        state, mark = policy["state"], policy["valuation"]
+        if mode == "account":
+            assert row["account_valuation_fresh"] is True and policy["valuation_fresh"] is True
+            assert state["seed"] == LIMITS and all(state[k] == v for k, v in LIMITS.items())
+        else:
+            assert row["account_valuation_fresh"] is None and not set(LIMITS).intersection(state)
+        assert mark["equity"] == "10000" and mark["net_daily_loss"] == "0"
+        assert mark["drawdown_bps"] == 0 and mark["currently_over"] is False
+        current = tuple(state[k] for k in ("start_ns", "day_open", "flow", "units", "high_water"))
+        if basis is None:
+            basis = current
+            print("PASS active native account valuation", mode, "equity 10000, loss 0", flush=True)
+        assert current == basis, (basis, current)
+
+    return verify
 
 
 def exercise_split(out, peer, proc, control, bins, db, svc, call, status, check, plan, funded):

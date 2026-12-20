@@ -2,6 +2,7 @@
 import argparse
 import os
 import subprocess
+from contextlib import nullcontext
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
@@ -35,12 +36,15 @@ def activation_command(out, bins, grant_id, expiry):
                 grant_generation=1, contract=contract)
 
 
-def exercise(out, peer, proc, control, bins, scenario, db):
+def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
     svc = read(out / "service.json")
     assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
     assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
     assert svc["allocations"] == [dict(strategy="desk-tickets", asset="USDT", amount="10000")]
     assert not svc["execution_authorizations"] and not peer.submitted
+    if split_risk:
+        from check_desk_split import account_evidence
+        verify_risk = account_evidence(svc, split_risk)
     domain = svc["domain"]
     private = "private-operator"
     member = dict(service_config=str(out / "service.json"), control_config=str(out / "control.json"),
@@ -123,6 +127,8 @@ def exercise(out, peer, proc, control, bins, scenario, db):
         assert row["task_remaining"] == {"trend": str(2000 - used)}
         assert sum(int(b["free_cash"]) for b in row["allocations"]) == used
         assert not peer.submitted
+        if split_risk:
+            verify_risk(call)
         return row
 
     grant_id = "desk-test"
@@ -588,15 +594,23 @@ if __name__ == "__main__":
     parser.add_argument("pg_bin", type=Path)
     parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry", "activation", "split"),
                         default="lifecycle")
+    parser.add_argument("--split-risk", choices=("statistics", "account"),
+                        help="Seed the split fixture with statistics only or active account loss limits")
     parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
     args = parser.parse_args()
+    fixture = nullcontext()
+    if args.split_risk:
+        if args.scenario != "split":
+            parser.error("--split-risk requires --scenario split")
+        from check_desk_split import split_fixture
+        fixture = split_fixture(args.split_risk)
     args.bin_dir = args.bin_dir.resolve()
     retirement = Retirement("flat")
     retirement.peer = Peer
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        with database(root, args.pg_bin) as db:
+        with database(root, args.pg_bin) as db, fixture:
             with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
                 with patch.dict(os.environ, env):
-                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db)
+                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db, args.split_risk)
