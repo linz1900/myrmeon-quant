@@ -40,6 +40,18 @@ def exercise(out, peer, proc, control, bins):
                       lanes=[dict(member, request=request)], **extra)
         return control("capital", "grant", data=bundle)
 
+    def exit_call(request, **overrides):
+        data = dict(member, request=request)
+        data.update(overrides)
+        return control("capital", "exit-principal", data=data)
+
+    def must_reject(operation, *args, **kwargs):
+        try:
+            operation(*args, **kwargs)
+        except subprocess.CalledProcessError:
+            return
+        raise AssertionError("unexpected approval of an unproven principal exit")
+
     def approve(plan):
         result = grant_call(plan["request"])
         assert result["status"] == "OK", result
@@ -246,18 +258,79 @@ def exercise(out, peer, proc, control, bins):
                                              expires_at_ms=request["expires_at_ms"])
             assert updated["source_balance"] == balance_after(3)
             print("PASS interrupted expired renewal, explicit same-terms review at the original generation", flush=True)
+            attempted = dict(action="EXIT_PRINCIPAL", command_id="exit-b", grant_id=grant_id, grant_generation=3,
+                             allocation_id="b", amount="2000", expires_at_ms=time.time_ns() // 1_000_000 + 45000,
+                             financial_revision=updated["source_balance"]["financial_revision"])
+            assert not updated["source_balance"]["exit_evidence_ready"]
+            must_reject(exit_call, attempted)
+            assert check(2000) == updated
             revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=3, action="REVOKE")
             result = control("capital", "revoke", data=dict(member, request=revoke))
             assert result["status"] == "OK", result
             assert control("capital", "revoke", data=dict(member, request=revoke)) == result
-            revoked = state()
+            def inactive():
+                return wait_for(state, lambda item: item["source_balance"]["exit_evidence_ready"], seconds=16)
+
+            revoked = inactive()
             assert revoked["grant"] == dict(updated["grant"], revoked=True)
-            assert revoked["source_balance"] == dict(balance_after(4), funding_evidence_ready=False)
+            assert revoked["source_balance"] == dict(balance_after(4), funding_evidence_ready=False, exit_evidence_ready=True)
             assert revoked["allocations"] == books_after(4)
             assert call(dict(top, command=dict(top["command"], command_id="revoked", grant_generation=3)))["status"] == "BLOCKED"
             verify_history()
             assert state() == revoked and not peer.submitted
             print("PASS two cold recoveries, durable renewal receipt and exact revoke, no new order", flush=True)
+            review_at = time.time_ns() // 1_000_000
+            reviewed = cli["desk_exit_plan"](svc, status(), command_id="exit-b", allocation_id="b",
+                amount="2000", now_ms=review_at, expires_at_ms=review_at + 60000)
+            exit_request = reviewed["request"]
+            assert exit_request == dict(attempted, expires_at_ms=review_at + 60000,
+                                        financial_revision=revoked["source_balance"]["financial_revision"])
+            must_reject(call, exit_request)
+            must_reject(exit_call, exit_request, credential_revision=member["credential_revision"] + 1)
+            must_reject(exit_call, exit_request, principal="other")
+            assert call(dict(top, command=exit_request))["status"] == "BLOCKED"
+            for wrong in (dict(exit_request, expires_at_ms=review_at), dict(exit_request, expires_at_ms=review_at + 180000),
+                          dict(exit_request, grant_generation=2), dict(exit_request, financial_revision=attempted["financial_revision"]),
+                          dict(exit_request, amount="2001"), dict(exit_request, amount="0"),
+                          dict(exit_request, allocation_id="a"), dict(exit_request, destination="a")):
+                must_reject(exit_call, wrong)
+            assert state() == revoked
+            exit_reply = exit_call(exit_request)
+            assert exit_reply["status"] == "OK", exit_reply
+            assert exit_reply == exit_call(exit_request)
+            receipt = exit_reply["members"][0]["reply"]
+            assert receipt["status"] == "DURABLE" and receipt["receipt"]["effect"]["returned_principal"] == "2000"
+            exit_lookup = dict(lookup, grant_generation=3, desktop_commands=[exit_request])
+            must_reject(exit_call, dict(exit_request, amount="1999"))
+
+            def verify_exit():
+                after = inactive()
+                assert after["grant"] == revoked["grant"] and after["source_balance"]["free"] == "10000"
+                assert after["allocated_principal"] == "0" and after["task_committed"].get("trend", "0") == "0"
+                assert not after["source_balance"]["funding_evidence_ready"]
+                assert len(after["allocations"]) == 2 and all(b["free_cash"] == "0" for b in after["allocations"])
+                assert call(exit_lookup)["receipts"] == [receipt]
+                assert exit_reply == exit_call(exit_request) and state() == after
+                verify_history()
+                assert not peer.submitted
+
+            verify_exit()
+            print("PASS reviewed revoked exit to original desk, 10000 restored without new authority", flush=True)
+
+            def check_stopped():
+                assert not state()["source_balance"]["exit_evidence_ready"]
+
+            def refresh_after_exit():
+                # This approval already exists. An offline retry can confirm
+                # the review but cannot claim a new durable owner receipt.
+                retry = exit_call(exit_request)
+                assert retry["status"] == "INCOMPLETE" and retry["operator_review_recorded"]
+                assert "reply" not in retry["members"][0]
+                write_feed(out, "SPOT", None, 250, lead=8, tail=240)
+
+            cold_recovery(out, bins, child, control, refresh_after_exit, lambda: peer.submitted, delayed=False,
+                          after_recovery=lambda _: verify_exit(), after_stop=check_stopped)
+            print("PASS exit persisted through another STOP and cold recovery, no new order", flush=True)
 
         cold_recovery(out, bins, current, control, refresh,
                       lambda: peer.submitted, delayed=False, after_recovery=inspect, after_stop=stopped_review)

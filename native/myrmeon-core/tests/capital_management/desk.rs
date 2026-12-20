@@ -1600,6 +1600,10 @@ fn operator_exit_consumes_one_review_after_expiry_or_revocation_without_reauthor
             assert!(CapitalCommand::from_json(&row.clone().set(key, value)).is_err());
         }
         deny_at(&mut f, row.clone(), 1100);
+        let limit = (now + CapitalCommand::MAX_EXIT_REVIEW_MS) as i64;
+        deny_at(&mut f, row.clone().set("expires_at_ms", Json::int(limit + 1)), now);
+        let boundary = CapitalCommand::from_json(&row.clone().set("expires_at_ms", Json::int(limit))).unwrap();
+        f.core.preflight_capital_command(&boundary, now).unwrap();
         deny_at(
             &mut f,
             row.clone().set("grant_generation", Json::int(2)),

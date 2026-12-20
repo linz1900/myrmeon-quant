@@ -101,8 +101,8 @@ fn run() -> Result<Json> {
                 return Err(EconError::InvalidInput("capital request too large".into()));
             }
             let request = jsonutil::load(request)?;
-            if matches!(request.str_field("action")?, "AUTHORIZE" | "REVOKE") {
-                return Err(EconError::Unsupported("use the local capital grant or revoke operator command"));
+            if matches!(request.str_field("action")?, "AUTHORIZE" | "REVOKE" | "EXIT_PRINCIPAL") {
+                return Err(EconError::Unsupported("use the matching local capital operator command"));
             }
             return control_client::capital(&config, &boot, principal, &request);
         }

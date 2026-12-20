@@ -161,7 +161,7 @@ pub(crate) fn verify_capital_operator(
     command_id: &str,
     request: &Json,
 ) -> Result<Digest> {
-    if !matches!(action, "AUTHORIZE" | "REVOKE")
+    if !matches!(action, "AUTHORIZE" | "REVOKE" | "EXIT_PRINCIPAL")
         || request.str_field("action") != Ok(action)
         || request.str_field("command_id") != Ok(command_id)
     {
@@ -185,7 +185,7 @@ struct Member {
     request: Json,
 }
 
-fn member(store: &Store, entry: &Json, revoke: bool) -> Result<Member> {
+fn member(store: &Store, entry: &Json, expected: &str) -> Result<Member> {
     fields(
         entry,
         &[
@@ -209,7 +209,7 @@ fn member(store: &Store, entry: &Json, revoke: bool) -> Result<Member> {
     let lane = ServiceConfig::load(service)?;
     let client = ControlClientConfig::load(control)?;
     let control_doc = jsonutil::load(control)?;
-    let identity = identity(store, &lane, revoke)?;
+    let identity = identity(store, &lane, expected == "REVOKE")?;
     if string(entry, "account_id")? != lane.account
         || revision(entry, "credential_revision")? != identity.revision
         || string(entry, "venue")? != lane.venue_name
@@ -237,10 +237,10 @@ fn member(store: &Store, entry: &Json, revoke: bool) -> Result<Member> {
         .get("request")
         .ok_or_else(|| error("CAPITAL_REVIEW_COMMAND_REQUIRED"))?
         .clone();
-    if request.str_field("action")? != if revoke { "REVOKE" } else { "AUTHORIZE" } {
+    if request.str_field("action")? != expected {
         return Err(error("CAPITAL_REVIEW_ACTION_MISMATCH"));
     }
-    if !revoke {
+    if expected == "AUTHORIZE" {
         if request.get("credential_binding").is_some() || request.get("principal").is_some() {
             return Err(error("CAPITAL_REVIEW_NATIVE_BINDING_REQUIRED"));
         }
@@ -259,6 +259,13 @@ fn member(store: &Store, entry: &Json, revoke: bool) -> Result<Member> {
         }
     }
     let command = CapitalCommand::from_json(&request)?;
+    if matches!(command.action, CapitalAction::ExitPrincipal { .. })
+        && (command.to_json() != request || principal != "private-operator"
+            || lane.mode != Mode::LiveControlled || !lane.personal_order_owner()
+            || lane.opening_book != Some(OpeningBook::DeskTickets) || lane.live_credential_ref().is_none())
+    {
+        return Err(error("DESK_CAPITAL_EXIT_REVIEW_REQUIRED"));
+    }
     if let CapitalAction::Authorize(grant) = &command.action {
         if grant.desk_source.is_some()
             && (!lane.accepts_desk_grant(grant) || lane.live_credential_ref().is_none())
@@ -522,6 +529,63 @@ fn validate_renewal(entry: &Member, status: &Json) -> Result<()> {
     Ok(())
 }
 
+fn owner_status(entry: &Member, generation: i64) -> Result<Json> {
+    let boot = boot_namespace(&entry.client.boot_file)
+        .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
+    let query = Json::object().set("action", Json::str("STATUS"))
+        .set("grant_id", Json::str(entry.request.str_field("grant_id")?))
+        .set("grant_generation", Json::int(generation));
+    control_client::capital(&entry.client, &boot, &entry.principal, &query)
+}
+
+// An exit has no new grant. Bind one command to the original account's
+// current evidence. Only the owner can determine the actual movable amount.
+fn inspect_exit(store: &Store, document: &Json) -> Result<Vec<Json>> {
+    let entry = member(store, document, "EXIT_PRINCIPAL")?;
+    let request = &entry.request;
+    if exact_review(&reviews(store)?, &entry.identity, request.str_field("command_id")?, request) {
+        return Ok(Vec::new());
+    }
+    let denied = || error("DESK_CAPITAL_EXIT_REVIEW_REQUIRED");
+    let CapitalAction::ExitPrincipal {
+        grant, allocation_id, amount, financial_revision, expires_at_ms,
+    } = CapitalCommand::from_json(request)?.action else { return Err(denied()); };
+    let status = owner_status(&entry, request.int_field("grant_generation")?)?;
+    let now = u64::try_from(jsonutil::now_ns() / 1_000_000).map_err(|_| denied())?;
+    let capital = status.get("capital").ok_or_else(denied)?;
+    let current = capital.get("grant").ok_or_else(denied)?;
+    let balance = capital.get("source_balance").ok_or_else(denied)?;
+    if status.str_field("status")? != "OK" || capital.str_field("projection")? != "DURABLE"
+        || capital.get("pending") != Some(&Json::Null)
+        || current.str_field("grant_id")? != grant.grant_id
+        || current.uint_field::<u64>("grant_generation")? != grant.generation
+        || current.str_field("principal")? != entry.principal
+        || current.str_field("credential_binding")? != entry.identity.binding.hex()
+        || current.get("principal_source").and_then(Json::as_object).is_none()
+        || (!current.bool_field("revoked")? && current.uint_field::<u64>("expires_at_ms")? > now)
+        || balance.bool_field("funding_evidence_ready")? || !balance.bool_field("exit_evidence_ready")?
+        || balance.uint_field::<u64>("financial_revision")? != financial_revision
+        || !amount.is_positive() || expires_at_ms <= now
+        || expires_at_ms - now > CapitalCommand::MAX_EXIT_REVIEW_MS
+    {
+        return Err(denied());
+    }
+    let book = capital.get("allocations").and_then(Json::as_array).ok_or_else(denied)?
+        .iter().find(|b| b.str_field("allocation_id") == Ok(allocation_id.as_str())).ok_or_else(denied)?;
+    if book.uint_field::<u64>("financial_revision")? != financial_revision
+        || book.get("financial_view_unavailable_reason").is_some()
+        || Cash::parse(book.str_field("managed_principal")?)? < amount
+        || Cash::parse(book.str_field("cash_within_book_limit")?)? < amount
+        || Cash::parse(book.str_field("free_cash")?)? < amount
+        || !Cash::parse(book.str_field("deployed_capital")?)?.is_zero()
+        || !Cash::parse(book.str_field("unsettled_profit")?)?.is_zero()
+        || !Cash::parse(book.get("revolving").ok_or_else(denied)?.str_field("deficit")?)?.is_zero()
+    {
+        return Err(denied());
+    }
+    Ok(vec![proof(entry.identity.binding, request)])
+}
+
 // Return the exact requests checked outside the edit lock. A concurrent file
 // change cannot authorize a different command when members are loaded again.
 fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option<Replacement>)> {
@@ -537,7 +601,7 @@ fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option
     for lane in lanes {
         let request = lane.get("request").ok_or_else(|| error("CAPITAL_REVIEW_COMMAND_REQUIRED"))?;
         if request.int_field("grant_generation")? == 1 && expired.is_none() { continue; }
-        let entry = member(store, lane, false)?;
+        let entry = member(store, lane, "AUTHORIZE")?;
         let reviewed = reviews(store)?;
         if exact_review(&reviewed, &entry.identity, entry.request.str_field("command_id")?, &entry.request) {
             if let Some(old) = expired {
@@ -555,12 +619,7 @@ fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option
             }
             continue;
         }
-        let boot = boot_namespace(&entry.client.boot_file)
-            .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
-        let query = Json::object().set("action", Json::str("STATUS"))
-            .set("grant_id", Json::str(entry.request.str_field("grant_id")?))
-            .set("grant_generation", Json::int(entry.request.int_field("grant_generation")? - 1));
-        let status = control_client::capital(&entry.client, &boot, &entry.principal, &query)?;
+        let status = owner_status(&entry, entry.request.int_field("grant_generation")? - 1)?;
         validate_renewal(&entry, &status)?;
         if let Some(expired) = expired {
             replacement = Some(check_replacement(&entry, expired, &status, jsonutil::now_ns() / 1_000_000)?);
@@ -603,12 +662,16 @@ fn record_reviews(
     replacement: Option<&Replacement>,
 ) -> Result<()> {
     let mut reviewed = reviews(store)?;
-    if batch.is_some_and(|(_, generation, _)| generation > 1) {
+    if batch.is_some_and(|(_, generation, _)| generation > 1)
+        || entries.iter().any(|entry| entry.request.str_field("action") == Ok("EXIT_PRINCIPAL"))
+    {
         for entry in entries {
             if !checked.contains(&proof(entry.identity.binding, &entry.request))
                 && !exact_review(&reviewed, &entry.identity, entry.request.str_field("command_id")?, &entry.request)
             {
-                return Err(error("CAPITAL_RENEWAL_REVIEW_REQUIRED"));
+                return Err(error(if entry.request.str_field("action") == Ok("EXIT_PRINCIPAL") {
+                    "DESK_CAPITAL_EXIT_REVIEW_REQUIRED"
+                } else { "CAPITAL_RENEWAL_REVIEW_REQUIRED" }));
             }
         }
     }
@@ -638,13 +701,15 @@ fn record_reviews(
     .map_err(|_| error("CAPITAL_OPERATOR_REVIEW_COMMIT_UNCONFIRMED"))
 }
 
-/// Sign off on exact grant or revoke requests through the private local operator CLI.
+/// Review exact grants, revocations or one-time exits in the private local operator CLI.
 /// Review storage is atomic across a batch. Dispatch receipts come from each owner.
 pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> {
-    if !matches!(action, "grant" | "revoke" | "delegate") {
-        return Err(error("UNKNOWN_CAPITAL_OPERATOR_COMMAND"));
-    }
-    let revoke = action == "revoke";
+    let single = match action {
+        "exit-principal" => Some("EXIT_PRINCIPAL"),
+        "revoke" => Some("REVOKE"),
+        "grant" | "delegate" => None,
+        _ => return Err(error("UNKNOWN_CAPITAL_OPERATOR_COMMAND")),
+    };
     let mut bytes = Zeroizing::new(Vec::new());
     stdin
         .take(MAX_REVIEW_BYTES + 1)
@@ -665,19 +730,19 @@ pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> 
     let entries = {
         let store = Store::local()?;
         if document.0.get("replace_expired").is_some() {
-            if revoke { return Err(error("CAPITAL_SINGLE_RENEWAL_REQUIRED")); }
+            if single.is_some() { return Err(error("CAPITAL_SINGLE_RENEWAL_REQUIRED")); }
             fields(&document.0, &["batch_id", "asset_limits", "lanes", "replace_expired"])?;
-        } else if !revoke {
+        } else if single.is_none() {
             fields(&document.0, &["batch_id", "asset_limits", "lanes"])?;
         }
-        let (checked, replacement) = if revoke {
-            (Vec::new(), None)
-        } else {
-            inspect_renewals(&store, &document.0)?
+        let (checked, replacement) = match single {
+            Some("EXIT_PRINCIPAL") => (inspect_exit(&store, &document.0)?, None),
+            Some(_) => (Vec::new(), None),
+            None => inspect_renewals(&store, &document.0)?,
         };
         let _edit = store.edit_lock()?;
-        let entries = if revoke {
-            vec![member(&store, &document.0, true)?]
+        let entries = if let Some(expected) = single {
+            vec![member(&store, &document.0, expected)?]
         } else {
             let rows = document
                 .0
@@ -686,10 +751,10 @@ pub fn capital_operator_command(action: &str, stdin: impl Read) -> Result<Json> 
                 .filter(|rows| !rows.is_empty() && rows.len() <= MAX_MEMBERS)
                 .ok_or_else(|| error("CAPITAL_REVIEW_LANES_REQUIRED"))?;
             rows.iter()
-                .map(|row| member(&store, row, false))
+                .map(|row| member(&store, row, "AUTHORIZE"))
                 .collect::<Result<Vec<_>>>()?
         };
-        let batch = if revoke {
+        let batch = if single.is_some() {
             None
         } else {
             let batch_id = document.0.str_field("batch_id")?;
@@ -923,23 +988,23 @@ mod controlled_reviews {
             missing,
         ] {
             let bad = entry.clone().set("request", invalid);
-            assert!(member(&store, &bad, false).and_then(|item| persist(&store, item)).is_err());
+            assert!(member(&store, &bad, "AUTHORIZE").and_then(|item| persist(&store, item)).is_err());
             assert!(!store.path.join("capital-reviews.sec").exists());
         }
-        let item = member(&store, &entry, false).unwrap();
+        let item = member(&store, &entry, "AUTHORIZE").unwrap();
         let CapitalAction::Authorize(mut grant) = CapitalCommand::from_json(&item.request).unwrap().action else { unreachable!() };
         grant.principal_limit = Cash::from_raw(10_i128.pow(26) - 1);
         assert!(grant.validate_new_principal_limits(grant.principal_limit).is_err());
         grant.principal_limit = Cash::from_raw(grant.principal_limit.raw() - 1);
         assert!(grant.validate_new_principal_limits(grant.principal_limit).is_ok());
         persist(&store, item).unwrap();
-        persist(&store, member(&store, &entry, false).unwrap()).unwrap();
+        persist(&store, member(&store, &entry, "AUTHORIZE").unwrap()).unwrap();
     }
 
     #[test]
     fn exact_legacy_review_can_be_retried_but_cannot_authorize_edits() {
         let (store, _, mut entry) = fixture("history");
-        let mut original = member(&store, &entry, false).unwrap();
+        let mut original = member(&store, &entry, "AUTHORIZE").unwrap();
         let mut command = entry.get("request").unwrap().clone().set("principal_limit", Json::str("49"));
         object(&mut command).unwrap().remove("principal_source");
         original.request = command.clone()
@@ -948,16 +1013,16 @@ mod controlled_reviews {
         persist(&store, original).unwrap();
         let before = reviews(&store).unwrap();
         entry = entry.set("request", command.clone());
-        persist(&store, member(&store, &entry, false).unwrap()).unwrap();
+        persist(&store, member(&store, &entry, "AUTHORIZE").unwrap()).unwrap();
         let changed = command.set("expires_at_ms", Json::int(i64::MAX - 1));
-        assert!(member(&store, &entry.set("request", changed), false).is_err());
+        assert!(member(&store, &entry.set("request", changed), "AUTHORIZE").is_err());
         assert_eq!(reviews(&store).unwrap(), before);
     }
 
     #[test]
     fn replacing_an_expired_renewal_needs_a_durable_matching_predecessor() {
         let (store, _, entry) = fixture("renewal");
-        let base = member(&store, &entry, false).unwrap();
+        let base = member(&store, &entry, "AUTHORIZE").unwrap();
         let CapitalAction::Authorize(grant) = CapitalCommand::from_json(&base.request).unwrap().action else {
             unreachable!()
         };
@@ -968,7 +1033,7 @@ mod controlled_reviews {
         let request = entry.get("request").unwrap().clone()
             .set("command_id", Json::str("new"))
             .set("grant_generation", Json::int(2));
-        let candidate = member(&store, &entry.set("request", request), false).unwrap();
+        let candidate = member(&store, &entry.set("request", request), "AUTHORIZE").unwrap();
         let expired = Json::object().set("command_id", Json::str("old"))
             .set("expires_at_ms", Json::int(100));
         for other in [
@@ -1019,7 +1084,7 @@ mod controlled_reviews {
             } else {
                 object(&mut invalid).unwrap().remove("principal_source");
             }
-            let prepare = |r| member(&store, &lane.clone().set("request", r), false).unwrap();
+            let prepare = |r| member(&store, &lane.clone().set("request", r), "AUTHORIZE").unwrap();
             let rejected = prepare(invalid.clone());
             let accepted = prepare(next);
             let CapitalAction::Authorize(mut previous) = CapitalCommand::from_json(&accepted.request).unwrap().action
@@ -1056,19 +1121,19 @@ mod controlled_reviews {
     #[test]
     fn controlled_desk_uses_the_declared_account_and_revision() {
         let (store, lane, entry) = fixture("revision");
-        assert_eq!(member(&store, &entry, false).unwrap().identity.revision, 2);
+        assert_eq!(member(&store, &entry, "AUTHORIZE").unwrap().identity.revision, 2);
         let stale = entry.clone().set("credential_revision", Json::int(1));
-        assert!(member(&store, &stale, false).is_err());
+        assert!(member(&store, &stale, "AUTHORIZE").is_err());
         let path = store.path.join("lane.json");
         let mut venue = lane.get("venue").unwrap().clone().set("credential_ref", Json::str("other"));
         jsonutil::save(&path, &lane.clone().set("venue", venue.clone())).unwrap();
-        assert!(member(&store, &entry, false).is_err());
+        assert!(member(&store, &entry, "AUTHORIZE").is_err());
         object(&mut venue).unwrap().remove("credential_ref");
         object(&mut venue).unwrap().remove("credential_revision");
         let fixture = venue.set("fixture_credentials", Json::str("not-opened"));
         jsonutil::save(&path, &lane.set("venue", fixture)).unwrap();
         let legacy = ServiceConfig::load(&path).unwrap();
         assert_eq!(identity(&store, &legacy, false).unwrap().revision, 1);
-        assert!(member(&store, &stale, false).is_err());
+        assert!(member(&store, &stale, "AUTHORIZE").is_err());
     }
 }

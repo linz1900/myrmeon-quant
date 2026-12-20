@@ -501,6 +501,9 @@ pub struct CapitalCommand {
 }
 
 impl CapitalCommand {
+    /// Maximum remaining lifetime of a one-shot inactive-grant exit.
+    pub const MAX_EXIT_REVIEW_MS: u64 = 60_000;
+
     pub fn grant_ref(&self) -> &CapitalGrantRef {
         match &self.action {
             CapitalAction::Authorize(grant) => &grant.grant,

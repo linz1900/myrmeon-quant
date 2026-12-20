@@ -38,6 +38,18 @@ between preview and confirmation must invalidate the original preview. Direct
 unreviewed postings, a wrong settlement asset or account, an oversized task,
 and a missing source must all be refused.
 
+For the controlled Spot desk only, the probe then reviews a one-time
+`EXIT_PRINCIPAL` through the private `capital exit-principal` command. The approval
+binds the original grant, generation, allocation, amount and current financial
+revision for up to 60 seconds. The grant must have expired or been revoked.
+STOP, protection and unresolved obligations still block a new exit. No other
+cash or destination can be specified. The fixture checks that returning 2,000
+restores the original desk to 10,000 without enabling further funding. It
+rechecks the receipt after a third maintenance restart. An offline review
+acknowledgement alone cannot establish that money moved. A lost reply requires
+a receipt lookup using the original command. The same review cannot post twice.
+This exercise never enables a Live account or starts a strategy Worker.
+
 The second maintenance window allows a durable read while STOP prevents a
 reviewed renewal from taking effect. The probe also checks that the offline
 owner cannot supply the evidence needed to record another approval. After

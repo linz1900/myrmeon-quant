@@ -311,7 +311,7 @@ fn verified_binding(
     raw: &Json,
     desk: bool,
 ) -> Result<Digest> {
-    // Desk grants and revocations always need the operator's exact review.
+    // Desk grants, revocations and exits require the operator's exact review.
     // The alternate witness files belong to old controlled pool tests.
     if desk && request.is_operator_command() {
         return crate::credentials::verify_capital_operator(
@@ -967,7 +967,8 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
                     .is_ok_and(|name| InstrumentId::new(name)
                         .is_ok_and(|id| delegated_instrument(rt, cap, &id)))
         }
-        CapitalAction::Authorize(_) | CapitalAction::Revoke(_) | CapitalAction::ReturnPrincipal { .. } => false,
+        CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
+        | CapitalAction::ReturnPrincipal { .. } | CapitalAction::ExitPrincipal { .. } => false,
     }
 }
 
@@ -1286,8 +1287,9 @@ fn desk_balance(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> Re
         return Err(invalid("DESK_CAPITAL_BOOK_UNAVAILABLE"));
     };
     let balance = book.assets.balance(&rt.core().config().quote);
+    let active = grant.contains_time(now_ms());
     let ready = rt.config.accepts_desk_grant(grant)
-        && grant.contains_time(now_ms()) && desk_funding_ready(rt, &desk)
+        && desk_funding_ready(rt, &desk)
         && rt.core().pending_capital_receipt().is_none() && !journal_admission_blocked(rt)
         && rt.core().desk_evidence_clear();
     Ok(Json::object()
@@ -1297,7 +1299,17 @@ fn desk_balance(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> Re
         .set("free", Json::str(balance.free.to_canonical()))
         .set("reserved", Json::str(balance.reserved.to_canonical()))
         .set("settlement_due", Json::str(balance.settlement_due.to_canonical()))
-        .set("funding_evidence_ready", Json::Bool(ready)))
+        .set("funding_evidence_ready", Json::Bool(ready && active))
+        .set("exit_evidence_ready", Json::Bool(ready && !active && desk_exit_idle(rt))))
+}
+
+// This controlled desk has no Worker lifecycle. Do not infer quiescence
+// from grant revocation, which can hide an unexpired contract.
+fn desk_exit_idle(rt: &Runtime) -> bool {
+    rt.capital_owner.as_ref().is_some_and(|owner| {
+        owner.pending_activation.is_none() && owner.pending_sends.is_empty()
+            && owner.workers.is_empty() && owner.offline.is_empty()
+    }) && rt.core().active_orders().next().is_none()
 }
 
 // Bind the confirmed amount to the reviewed source, grant and destination.
@@ -1364,7 +1376,7 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
         _ => current,
     };
     let Some(grant) = authority.filter(|g| g.desk_source.is_some()) else {
-        return if matches!(request.action, CapitalAction::ReturnPrincipal { .. }) {
+        return if matches!(request.action, CapitalAction::ReturnPrincipal { .. } | CapitalAction::ExitPrincipal { .. }) {
             Err(invalid("DESK_CAPITAL_NOT_ENABLED"))
         } else {
             Ok(false)
@@ -1375,7 +1387,7 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
     }
     match &request.action {
         CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
-        | CapitalAction::AddPrincipal { .. } => Ok(true),
+        | CapitalAction::AddPrincipal { .. } | CapitalAction::ExitPrincipal { .. } => Ok(true),
         CapitalAction::ReturnPrincipal { other_cash, .. } if other_cash.is_zero() => Ok(true),
         CapitalAction::Allocate { allocation, .. } if allocation.pending_symbol.is_none() => Ok(true),
         _ => Err(invalid("DESK_CAPITAL_ACTION_NOT_ENABLED")),
@@ -1409,6 +1421,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             CapitalAction::Authorize(_) | CapitalAction::Revoke(_) => {}
             CapitalAction::AddPrincipal { allocation_id, .. }
             | CapitalAction::ReturnPrincipal { allocation_id, .. }
+            | CapitalAction::ExitPrincipal { allocation_id, .. }
                 if desk && rt.core().capital().allocation(allocation_id)
                     .is_some_and(|book| book.strategy != *original && book.revolving.is_some()) => {}
             _ => return Err(invalid("PERSONAL_ORIGINAL_BOOK_PROTECTED")),
@@ -1452,6 +1465,9 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         && !desk_funding_ready(rt, &StrategyId::new("desk-tickets")?)
     {
         return Err(invalid("DESK_CAPITAL_ACCOUNT_EVIDENCE_REQUIRED"));
+    }
+    if matches!(request.action, CapitalAction::ExitPrincipal { .. }) && !desk_exit_idle(rt) {
+        return Err(invalid("DESK_CAPITAL_EXIT_NOT_IDLE"));
     }
     if desk && !request.is_operator_command() && review != Some(principal_review(rt, &request)?) {
         return Err(invalid("DESK_PRINCIPAL_REVIEW_CHANGED"));

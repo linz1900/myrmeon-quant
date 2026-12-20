@@ -548,6 +548,7 @@ impl EconomicCore {
                     || current_grant.expect("validated grant").contains_time(now_ms)
                     || *financial_revision != self.financial_revision
                     || now_ms >= *expires_at_ms
+                    || expires_at_ms.saturating_sub(now_ms) > CapitalCommand::MAX_EXIT_REVIEW_MS
                 {
                     return Err(EconError::Conflict {
                         what: "desk exit requires an inactive grant and current operator review",
