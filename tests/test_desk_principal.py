@@ -55,6 +55,79 @@ class DeskPosting(unittest.TestCase):
         self.cap["allocations"] = [row]
         return row
 
+    def inactive(self, revoked=False):
+        book = self.book()
+        self.cap["source_balance"].update(funding_evidence_ready=False, exit_evidence_ready=True)
+        self.cap["grant"].update(revoked=revoked, expires_at_ms=90000 if revoked else 10000)
+        return book
+
+    def exit_review(self, **changes):
+        args = dict(allocation_id="book-A", amount="700.00000000", command_id="exit",
+                    now_ms=10000, expires_at_ms=70000)
+        with patch.object(cli, "native", side_effect=AssertionError("no dispatch")):
+            return cli.desk_exit_plan(self.svc, self.status, **dict(args, **changes))
+
+    def test_expired_and_revoked_exit(self):
+        for revoked in (True, False):
+            self.inactive(revoked)
+            original = deepcopy(self.status)
+            plan = self.exit_review()
+            self.assertEqual(plan["request"], dict(self.common, action="EXIT_PRINCIPAL", amount="700",
+                                                  command_id="exit", financial_revision=4, expires_at_ms=70000))
+            self.assertEqual((plan["operation"], plan["task_id"], plan["strategy_id"]),
+                             ("EXIT_PRINCIPAL", "trend", "A"))
+            self.assertEqual(original, self.status)
+            self.assertNotEqual(plan["review_sha256"], self.exit_review(amount="699")["review_sha256"])
+            with self.assertRaises(ValueError):
+                cli.desk_principal_confirmation(plan, plan["review_sha256"])
+            for action in ("EXIT_PRINCIPAL", "RETURN_PRINCIPAL", "ADD_PRINCIPAL"):
+                with self.assertRaises(ValueError):
+                    self.plan(action, "100")
+            plan["allocation"]["managed_principal"] = "1"
+            self.assertEqual(original, self.status)
+
+    def test_exit_interval_and_amount(self):
+        self.inactive()
+        self.exit_review(expires_at_ms=10001, amount="0.00000001")
+        for changes in (dict(now_ms=9999, expires_at_ms=10000), dict(now_ms=True), dict(now_ms=-1),
+                        dict(expires_at_ms=70001), dict(expires_at_ms=10000), dict(expires_at_ms=True),
+                        dict(expires_at_ms=2**63), dict(amount="700.00000001"), dict(amount="0"),
+                        dict(amount="0.000000001"), dict(amount=1), dict(amount=cli.PERSONAL_UNBOUNDED)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.exit_review(**changes)
+
+    def test_exit_requires_exclusive_cleared_evidence(self):
+        book = self.inactive()
+        balance = self.cap["source_balance"]
+        for target, changes in ((balance, dict(exit_evidence_ready=False)), (balance, dict(exit_evidence_ready=1)),
+                (balance, dict(funding_evidence_ready=True)), (balance, dict(financial_revision=5)),
+                (book, dict(financial_revision=4.0)), (book, dict(net_realized_profit=None)),
+                (book, dict(deployed_capital="1")), (book, dict(unsettled_profit="1")),
+                (book, dict(task_id="other")), (book, dict(strategy_id="other")),
+                (self.cap, dict(allocations=[book, book])), (self.cap, dict(pending={})),
+                (self.cap, dict(pending_return_principal="1")), (self.cap, dict(projection="AWAITING_JOURNAL")),
+                (self.cap["grant"], dict(revoked=1)), (self.cap["grant"], dict(credential_binding="0"*64)),
+                (self.svc, dict(mode="LIVE"))):
+            with patch.dict(target, changes), self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.exit_review()
+        del balance["exit_evidence_ready"]
+        with self.assertRaises(ValueError):
+            self.exit_review()
+
+    def test_exit_excludes_other_cash_and_inconsistent_amounts(self):
+        book = self.inactive()
+        book.update(free_cash="735", available_reinvestment="20", trading_limit="720", cash_within_book_limit="720")
+        book["revolving"]["protected_recovery"] = "15"
+        self.exit_review()
+        with self.assertRaises(ValueError):
+            self.exit_review(amount="701")
+        for target, changes in ((book, dict(managed_principal="800")), (book, dict(free_cash="700")),
+                (book["revolving"], dict(principal_loss="0")), (book["revolving"], dict(deficit="1")),
+                (self.cap, dict(task_committed={"trend":"0"})), (self.cap, dict(allocated_principal="700")),
+                (self.cap, dict(remaining_principal="2500")), (self.cap, dict(task_remaining={"trend":"2000"}))):
+            with patch.dict(target, changes), self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.exit_review(amount="1")
+
     def test_exact_requests_and_review_binding(self):
         snapshot = deepcopy(self.status)
         first = self.plan()
