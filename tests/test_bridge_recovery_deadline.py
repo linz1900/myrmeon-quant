@@ -73,6 +73,24 @@ class RecoveryDeadline(unittest.TestCase):
         self.assertFalse(self.resumes)
         self.launch.assert_not_called()
 
+    def test_slow_catalogue_or_binding_returns_safe_read_only_timeout(self):
+        for lookup in ("status", "inspect-binding"):
+            def slow(name, *args, **kwargs):
+                if args == ("credentials", lookup):
+                    self.clock.return_value += kwargs["timeout"]
+                    raise subprocess.TimeoutExpired(["private-path", lookup], kwargs["timeout"])
+                return self.native(name, *args, **kwargs)
+
+            with self.subTest(lookup=lookup), patch.object(cli, "native", side_effect=slow), self.assertRaises(cli.RecoveryFault) as raised:
+                self.op.manage(dict(id="demo", operation="RESUME_OWNER"))
+            self.assertEqual(raised.exception.code, "CONTROL_QUERY_TIMEOUT")
+            self.assertNotIn("private-path", raised.exception.detail)
+            self.assertFalse(raised.exception.context["submitted"])
+            self.assertTrue(raised.exception.context["retryable"])
+            self.assertFalse(self.resumes)
+            self.launch.assert_not_called()
+            self.clock.return_value = 0
+
     def test_account_recovery_reserves_time_for_final_status(self):
         folder = self.lane.parent/("1"*24)
         folder.mkdir()

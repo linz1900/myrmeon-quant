@@ -773,12 +773,16 @@ class PersonalOperator(Operator):
         if deadline is None:
             deadline = time.monotonic()+112
         cli = self.cli()
-        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=_remaining_timeout(deadline,10))
-        account = next((row for row in catalogue.get("accounts", [])
-                        if isinstance(row, dict) and row.get("account_id") == account_id), None)
-        if account is None:
-            raise ValueError("Account not found")
-        lane, _replacement = self._binding_for(cli, account, deadline=deadline)
+        try:
+            catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=_remaining_timeout(deadline,10))
+            account = next((row for row in catalogue.get("accounts", [])
+                            if isinstance(row, dict) and row.get("account_id") == account_id), None)
+            if account is None:
+                raise ValueError("Account not found")
+            lane, _replacement = self._binding_for(cli, account, deadline=deadline)
+        except (subprocess.TimeoutExpired, TimeoutError) as error:
+            # Neither lookup changes state. Keep command paths out of renderer errors.
+            raise cli.control_query_fault(error) from error
         if lane is None:
             raise ValueError("Current account binding unavailable")
         service = cli.document(lane / "service.json")
