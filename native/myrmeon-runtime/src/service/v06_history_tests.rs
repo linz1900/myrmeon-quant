@@ -905,20 +905,54 @@ fn t16_prepare_market_is_separate_from_order_authority() {
     assert!(personal::dispatch(rt, &call("SUBMIT", key)).is_err());
     assert!(personal::dispatch(rt, &call("PREPARE_MARKET", order_key)).is_err());
     assert_eq!(rt.core().semantic_digest(), before);
-    // No transport is installed, so the async probe can only report pending or fail.
-    let pending = personal::dispatch(rt, &call("PREPARE_MARKET", key)).unwrap();
-    assert_eq!(pending.str_field("status"), Ok("MARKET_CHECKING"));
-    assert_eq!(rt.core().semantic_digest(), before);
-    // Rebuild a previously confirmed registration without starting a real reader.
+    let (adapter, peer) = crate::binance::t16_spot_peer();
+    capital::restore_symbols(rt, adapter.clone()).unwrap();
     let symbol = InstrumentId::new("ETHUSDT").unwrap();
-    let binding = spec.set("owner", Json::str("desk-tickets")).set("primary_owner", Json::str("desk-tickets"));
-    let mono = rt.authority.now();
-    let logical = rt.visible_time(&mono, None);
-    rt.core_mut().register_personal_market(&symbol, &binding, &logical, &mono).unwrap();
-    capital::add_binance_route(&mut rt.config, &symbol, &binding).unwrap();
-    flush_core_events(rt);
+    let limits = rt.core().config().limits.clone();
+    let sources = rt.authorized_sources.len();
+    let prepare = || call("PREPARE_MARKET", key);
+    let poll = |rt: &mut Runtime| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let reply = personal::dispatch(rt, &prepare());
+            if !matches!(&reply, Ok(r) if r.str_field("status") == Ok("MARKET_CHECKING")) {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "market probe timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // BTC evidence cannot publish ETH or alter the ledger, even transiently.
+    assert!(matches!(poll(rt), Err(EconError::InvalidInput(reason))
+        if reason == "capital Spot commission symbol mismatch"));
+    assert_eq!(rt.core().semantic_digest(), before);
+    assert!(!rt.config.spot_instruments.contains_key(symbol.as_str()));
+    assert_eq!(rt.authorized_sources.len(), sources);
+    assert!(adapter.publish_symbol(&symbol).is_err());
+
+    assert_eq!(poll(rt).unwrap().str_field("status"), Ok("MARKET_JOURNAL"));
+    peer.join().unwrap();
+    assert_eq!(rt.core().config().limits, limits);
+    assert_eq!(rt.config.spot_instruments["ETHUSDT"].0, "ETH");
+    assert_eq!(rt.authorized_sources.len(), sources + 1);
+    assert_eq!(rt.authorized_sources.last().unwrap().instrument, "ETHUSDT");
+    assert_eq!(personal::dispatch(rt, &prepare()).unwrap().str_field("status"), Ok("MARKET_JOURNAL"));
+    assert_eq!(rt.gateway.attempted_count(), 0);
     v06_ack_all(&mut sim);
-    let ready = personal::dispatch(&mut sim.rt, &call("PREPARE_MARKET", key)).unwrap();
+
+    // Rebuild routes from the restored core into a clean service projection.
+    let mut restart = spot_personal_fixture();
+    *restart.rt.core_mut() = EconomicCore::from_state_json(&sim.rt.core().to_state_json()).unwrap();
+    capital::restore_symbols(&mut restart.rt, adapter).unwrap();
+    assert_eq!(restart.rt.config.spot_instruments, sim.rt.config.spot_instruments);
+    assert_eq!(restart.rt.core().config().limits, limits);
+    assert!(capital::personal_market::quote(&restart.rt, &symbol).is_err());
+    assert_eq!(restart.rt.gateway.attempted_count(), 0);
+    // Journal durability alone cannot reuse the pre-registration account cut.
+    assert!(matches!(personal::dispatch(&mut sim.rt, &prepare()),
+        Err(EconError::Unsupported("AWAITING_ACCOUNT_SYNC"))));
+    await_match(&mut sim.rt);
+    let ready = personal::dispatch(&mut sim.rt, &prepare()).unwrap();
     assert_eq!(ready.str_field("status"), Ok("MARKET_SUBSCRIBED"));
     assert!(personal::dispatch(&mut sim.rt, &call("SUBMIT", order_key)).is_err());
     personal::advance(&mut sim.rt);

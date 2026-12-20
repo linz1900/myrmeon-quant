@@ -9,6 +9,8 @@ mod reports;
 pub(crate) use recovery::collect_recovery_evidence;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+pub(crate) use tests::t16_spot_peer;
 use crate::native_http as wire;
 
 use crate::adapter::VenueAdapterEvent;

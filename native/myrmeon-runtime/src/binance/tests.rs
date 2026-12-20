@@ -1860,3 +1860,59 @@ fn published_symbol_preserves_original_cancel_scope_and_product_specific_terms()
         assert!(cancel.signed_query(b"fixture", 6, 5000).starts_with("symbol=BTCUSDT&origClientOrderId="));
     }
 }
+
+#[cfg(feature = "capital-controlled-fixtures")]
+pub(crate) fn t16_spot_peer() -> (Arc<BinanceTransport>, std::thread::JoinHandle<()>) {
+    // A stale reply for the primary symbol followed by the correct retry.
+    let script = ["BTCUSDT", "ETHUSDT"].into_iter().map(|symbol| {
+        let response = Json::object().set("symbol", Json::str(symbol))
+            .set("discount", Json::object().set("enabledForAccount", Json::Bool(false))
+                .set("enabledForSymbol", Json::Bool(false)));
+        ("GET", "/api/v3/account/commission", vec![("symbol", "ETHUSDT")], response.canonical_string())
+    }).collect();
+    let (addr, peer) = scripted_order_peer(script);
+    (native_client(addr), peer)
+}
+
+#[test]
+fn t16_published_spot_orders_use_their_own_price_and_quantity_grid() {
+    let mut adapter = native_client("127.0.0.1:1".parse().unwrap());
+    let rules = |symbol: &str, tick: &str, step: &str| TradingRules {
+        grid: crate::market_adapter::SymbolRules {
+            symbol: symbol.into(),
+            price_tick: Some(tick.into()),
+            qty_step: Some(step.into()),
+            ..Default::default()
+        },
+        order_types: vec!["LIMIT".into()],
+        maker_fee_supported: true,
+        ..Default::default()
+    };
+    let btc = InstrumentId::new("BTCUSDT").unwrap();
+    let eth = InstrumentId::new("ETHUSDT").unwrap();
+    Arc::get_mut(&mut Arc::get_mut(&mut adapter).unwrap().client).unwrap()
+        .rules.insert(btc.clone(), rules("BTCUSDT", "0.01", "0.01"));
+    // The controlled endpoint never loads public exchangeInfo. Supply the
+    // checked result at the same staging boundary as a live symbol.
+    *adapter.staged_symbol.lock().unwrap() = Some((
+        eth.clone(), "ETH".into(), Some(Arc::new(rules("ETHUSDT", "0.5", "0.1"))),
+    ));
+    adapter.publish_symbol(&eth).unwrap();
+
+    // Hold the only monitor. Grid-valid orders stop before the socket is opened.
+    let _occupied = adapter.client.reserve_monitor().unwrap();
+    let check = |id: &InstrumentId, price, qty| {
+        let mut order = approved(Product::Spot);
+        order.instrument = id.clone();
+        order.price = Price::parse(price).unwrap();
+        order.qty = Qty::parse(qty).unwrap();
+        let frame = protocol::approved_venue_order(&order, "t16");
+        adapter.send_order(&frame, &mut |_| panic!("unexpected write")).unwrap_err()
+    };
+    for (price, qty) in [("100.01", "1"), ("100", "1.01")] {
+        assert_eq!(check(&btc, price, qty).kind(), io::ErrorKind::WouldBlock);
+        let error = check(&eth, price, qty);
+        assert!(error.to_string().contains("outside exchange grid"), "{error}");
+    }
+    assert_eq!(check(&eth, "100.5", "1.1").kind(), io::ErrorKind::WouldBlock);
+}
