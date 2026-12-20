@@ -184,7 +184,14 @@ Binance USD-M permits one sending strategy for the real margin account. Perpetua
 
 1. For a new personal account, use the desktop account review to confirm the wallet, limits and recovery requirements. For a fixed strategy use the reviewed `prepare --strategy-request` workflow. Keep the original owner for existing wallets, including legacy dedicated pools. See [Live account upgrades](live-account-upgrades.md) before changing versions.
 2. Verify the approved account, credential revision, funding source, strategy grants and required components before proceeding. An account connection alone authorizes no allocation or order. Stop here if the source is unknown, the wallet has conflicting owners or the requested operation is unavailable for that product.
-3. The local operator runs `Myrmeon.py capital grant --input FILE`. The following example authorizes at most 500 USDT of new principal to one recovery owner and limits its independent `trend-study` task to 50 USDT. The task can reuse its available capital within a cumulative 400 USDT of turnover. Its principal cannot be increased. Use account names, revision, lane paths, asset codes, and expiry from the intended review.
+
+#### Grant capital from an existing dedicated pool
+
+The grant and delegation examples below require the original, approved Live owner with an unallocated funding source. A personal account or a fixed Worker has no such permission. Keep its reviewed configuration unchanged. Never edit an old source field or open another owner for the same wallet to use these commands.
+
+For a personal book, the new principal workflow requires an explicit desk source and a separate operator review. It is available only in the isolated `LIVE_CONTROLLED` Binance Spot fixture with quote-currency fees. It does not enable Live transfers, strategy launch or task delegation.
+
+For an eligible pool, the local operator runs `Myrmeon.py capital grant --input FILE`. The following example authorizes at most 500 USDT of new principal to one recovery owner and limits its independent `trend-study` task to 50 USDT. The task can reuse its available capital within a cumulative 400 USDT of turnover. Its principal cannot be increased. Use account names, revision, lane paths, asset codes, and expiry from the intended review.
 
 ```json
 {
@@ -237,6 +244,8 @@ Set the separate `principal_limit`, task limit and allocation to the amount the 
 The USD-M owner reads signed settled funding income every five minutes in the background. Journal entries retain the initial managed-book cutoff and deduplicate Binance funding transaction IDs, including after a restart. Profit settlement requires a durable funding cut that covers the current account economics, a flat book, and corroborating wallet and position observations. A decision with no order leaves that proof valid. Changes to orders, cash, or account obligations require revalidation. The calculation includes signed funding debits and credits alongside realized trading results and fees. An unavailable history or unexplained wallet difference blocks profit settlement. Existing trading and venue-report handling continue under their normal gates. [Binance USD-M income history](https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History)
 
 ### Use an existing capital grant
+
+Only an existing dedicated pool with the approved unallocated source may delegate a task. A personal or fixed-strategy account cannot issue or use this capability.
 
 Run `Myrmeon.py capital delegate --lane DIR --input FILE --output PRIVATE.json` as the operator to create a scoped host capability. Its JSON input identifies the durable grant and the exact task. Use `allocation_ids` to restrict the capability to the listed books, or give it an empty array for all eligible books in that task. An optional `instruments` list further restricts its market use within the grant. Provide the private file to the trusted host. Keep the operator's `control.json` and credential vault private to the operator. A host that exposes the same operating-system identity, arbitrary shell access and the same private files cannot enforce independent identities between its agents.
 
