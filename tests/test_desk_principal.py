@@ -91,6 +91,34 @@ class DeskPosting(unittest.TestCase):
             with patch.dict(target, {key:"799"}), self.assertRaises(ValueError):
                 self.plan()
 
+    def test_changed_review_or_missing_evidence(self):
+        grant = self.cap["grant"]
+        before = self.plan()["review_sha256"]
+        grant["grant_generation"] += 1
+        self.assertNotEqual(self.plan()["review_sha256"], before)
+        self.book()
+        snapshot = deepcopy(self.status)
+        plan = self.plan("ADD_PRINCIPAL", "1")
+        plan["allocation"]["allow_additional_principal"] = False
+        plan["grant"]["principal_source"]["rotation_tasks"].clear()
+        self.assertEqual(snapshot, self.status)
+        for field in ("task_committed", "task_remaining", "source_balance", "pending_return_principal", "pending"):
+            with patch.dict(self.cap), self.subTest(field=field), self.assertRaises(ValueError):
+                del self.cap[field]
+                self.plan("ADD_PRINCIPAL", "1")
+        self.cap["task_committed"].clear()
+        with self.assertRaises(ValueError):
+            self.plan(strategy_id="B", allocation_id="book-B")
+
+    def test_return_does_not_depend_on_unused_grant_or_desk_cash(self):
+        self.book()
+        self.cap["source_balance"]["free"] = "0"
+        self.assertEqual(self.plan("RETURN_PRINCIPAL", "100")["request"]["amount"], "100")
+        with self.assertRaises(ValueError):
+            self.plan("ADD_PRINCIPAL", "1")
+        with self.assertRaises(ValueError):
+            self.plan("SPLIT", "1")
+
     def test_task_history_and_book_permission(self):
         book = self.book()
         for changes in (dict(strategy_id="other"), dict(task_id="other"), dict(allocation_id="alias"),

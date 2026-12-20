@@ -2060,6 +2060,22 @@ def _desk_check_terms(svc, source, request):
                 raise ValueError("Invalid task turnover limit")
 
 
+def _confirmed_desk_grant(status, binding):
+    if (status.get("type", "CAPITAL_RESULT") != "CAPITAL_RESULT" or status["status"] != "OK"
+            or status["capital"]["projection"] != "DURABLE"):
+        raise ValueError("Confirmed native capital status required")
+    grant = status["capital"]["grant"]
+    if (set(grant) != {"principal","credential_binding","revoked","expires_at_ms","grant_id",
+                       "grant_generation","principal_limit","max_reinvest_bps","instruments",
+                       "task_limits","principal_source"}
+            or grant["revoked"] is not False or grant["principal"] != "private-operator"
+            or grant["credential_binding"] != binding or type(grant["expires_at_ms"]) is not int
+            or not 0 < grant["expires_at_ms"] < 2**63 or type(grant["grant_generation"]) is not int
+            or not 0 < grant["grant_generation"] < 2**63):
+        raise ValueError("Expected the original confirmed desk grant")
+    return grant
+
+
 def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, terms=None):
     """Build one review, without dispatch or allocation. Native control injects principal and binding."""
     from copy import deepcopy
@@ -2077,17 +2093,11 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
             request = _desk_first_terms(terms, source)
         else:
             operation = "RENEW"
-            if status["status"] != "OK" or status["capital"]["projection"] != "DURABLE":
-                raise ValueError("Renewal requires confirmed native capital status")
-            request = deepcopy(status["capital"]["grant"])
-            if (set(request) != {"principal","credential_binding","revoked","expires_at_ms","grant_id",
-                                "grant_generation","principal_limit","max_reinvest_bps","instruments",
-                                "task_limits","principal_source"}
-                    or request.pop("revoked") is not False or request.pop("principal") != "private-operator"
-                    or request.pop("credential_binding") != binding or type(request["expires_at_ms"]) is not int
-                    or not 0 < request["expires_at_ms"] < expires_at_ms or type(request["grant_generation"]) is not int
-                    or not 0 < request["grant_generation"] < 2**63 - 1):
+            request = deepcopy(_confirmed_desk_grant(status, binding))
+            if request["expires_at_ms"] >= expires_at_ms or request["grant_generation"] == 2**63 - 1:
                 raise ValueError("Only an unchanged desk grant can be extended")
+            for key in ("principal", "credential_binding", "revoked"):
+                del request[key]
             request["grant_generation"] += 1
         _desk_check_terms(svc, source, request)
         request.update(action="AUTHORIZE", command_id=_desk_label(command_id), expires_at_ms=expires_at_ms)
@@ -2096,6 +2106,86 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
         return dict(plan, review_sha256=_desk_digest(plan))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("Incomplete desk authorization or native status") from error
+
+
+def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amount,
+                        task_id=None, strategy_id=None, allow_additional_principal=None):
+    """Review principal only. Native admission rechecks time, contracts, obligations and cash at posting."""
+    from copy import deepcopy
+    value = decimal_cash(amount)
+    if not 0 < value < decimal_cash(PERSONAL_UNBOUNDED) or action not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL"):
+        raise ValueError("Expected a supported desk posting and a finite positive principal amount")
+    try:
+        source = _desk_source(svc)
+        binding = _desk_digest(svc)
+        grant = _confirmed_desk_grant(status, binding)
+        _desk_check_terms(svc, source, grant)
+        capital = status["capital"]
+        balance = capital["source_balance"]
+        if (capital["pending"] is not None or decimal_cash(capital["pending_return_principal"]) != 0
+                or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
+                or balance["funding_evidence_ready"] is not True):
+            raise ValueError("Pending posting or unverified desk funding evidence")
+        request = dict(action=action, command_id=_desk_label(command_id), allocation_id=_desk_label(allocation_id),
+                       grant_id=grant["grant_id"], grant_generation=grant["grant_generation"], amount=amount)
+        books = capital["allocations"]
+        if not isinstance(books, list) or not isinstance(capital["task_committed"], dict):
+            raise ValueError("Missing durable allocation history")
+        matches = [row for row in books if row["allocation_id"] == allocation_id]
+        book = None
+        if action == "ALLOCATE":
+            _desk_label(task_id)
+            _desk_id(strategy_id)
+            if (matches or any(row["strategy_id"] == strategy_id for row in books)
+                    or type(allow_additional_principal) is not bool):
+                raise ValueError("Use a new allocation and strategy with explicit top-up terms")
+            request.update(task_id=task_id, strategy_id=strategy_id, allow_additional_principal=allow_additional_principal)
+        else:
+            if len(matches) != 1 or allow_additional_principal is not None:
+                raise ValueError("An existing unique allocation with unchanged permissions is required")
+            book = matches[0]
+            if ((task_id is not None and task_id != book["task_id"])
+                    or (strategy_id is not None and strategy_id != book["strategy_id"])):
+                raise ValueError("Existing allocation ownership changed")
+            task_id, strategy_id = _desk_label(book["task_id"]), _desk_id(book["strategy_id"])
+            if (book.get("financial_view_unavailable_reason") or book.get("net_realized_profit") is None
+                    or decimal_cash(book["deployed_capital"]) or decimal_cash(book["revolving"]["deficit"])):
+                raise ValueError("Reconcile the existing book before moving principal")
+        scope = grant["principal_source"]
+        task = grant["task_limits"][task_id]
+        if strategy_id not in scope["strategies_by_task"][task_id]:
+            raise ValueError("Strategy outside the approved task")
+        # A zero commitment still records funding history after a complete return.
+        known = task_id in capital["task_committed"]
+        if not known and any(row["task_id"] == task_id for row in books):
+            raise ValueError("Missing original task commitment")
+        if known:
+            decimal_cash(capital["task_committed"][task_id])
+        remaining = decimal_cash(capital["remaining_principal"])
+        task_remaining = decimal_cash(capital["task_remaining"][task_id])
+        free = decimal_cash(balance["free"])
+        if action == "RETURN_PRINCIPAL":
+            if (decimal_cash(book["unsettled_profit"]) or value > min(decimal_cash(book["free_cash"]),
+                    decimal_cash(book["cash_within_book_limit"]), decimal_cash(book["managed_principal"]))):
+                raise ValueError("Return exceeds confirmed idle principal or requires settlement")
+            request["other_cash"] = "0"
+        else:
+            if (known or allow_additional_principal) and not task["allow_additional_principal"]:
+                raise ValueError("Task does not allow further funding")
+            if action == "ALLOCATE" and known and task_id not in scope["rotation_tasks"]:
+                raise ValueError("Strategy rotation is not authorized for this task")
+            if action == "ADD_PRINCIPAL" and book["allow_additional_principal"] is not True:
+                raise ValueError("Existing allocation disallows additional principal")
+            if value > min(free, remaining, task_remaining, decimal_cash(task["max_principal"])):
+                raise ValueError("Insufficient source cash or approved principal")
+        plan = dict(operation=action, principal=grant["principal"], service_sha256=binding,
+                    credential_revision=svc["venue"]["credential_revision"], task_id=task_id, strategy_id=strategy_id,
+                    grant=deepcopy(grant), source_balance=deepcopy(balance), allocation=deepcopy(book),
+                    remaining_principal=capital["remaining_principal"], task_remaining=capital["task_remaining"][task_id],
+                    task_committed=capital["task_committed"].get(task_id), request=request)
+        return dict(plan, review_sha256=_desk_digest(plan))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Incomplete desk principal terms or native status") from error
 
 
 def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
