@@ -55,7 +55,7 @@ class Launcher(unittest.TestCase):
         self.lane = Path(scratch.name)
         self.source = self.lane / "service.json"
 
-    def review(self, service, approved, *, grants=(), funding="desk-tickets", worker=None):
+    def review(self, service, approved, *, grants=(), funding="desk-tickets", worker=None, inspect=False):
         raw = json.dumps(service, indent=3).encode() + b"\r\n"
         self.source.write_bytes(raw)
         self.calls = []
@@ -76,7 +76,13 @@ class Launcher(unittest.TestCase):
             self.calls.append(request)
             return {"approved_lane_sha256": digest(observed)}
 
-        args = SimpleNamespace(lane=self.lane, command="live-authorize",
+        names = ["journal", "service", "reader"] + (["worker"] if grants else [])
+        components = {n: dict(config=str(self.lane / (n + ".json")),
+                              program=str(cli.binary(cli.NATIVE_BINS[n]))) for n in names}
+        supervisor = dict(components=components, work_dir=str(self.lane),
+                          report_path=str(self.lane / "supervisor-report.json"))
+        (self.lane / "supervisor.json").write_text(json.dumps(supervisor), encoding="utf-8")
+        args = SimpleNamespace(lane=self.lane, command="live-inspect" if inspect else "live-authorize",
                                reviewed_sha256=approved, initial_or_same=True)
         try:
             with patch.object(cli, "native", native):
@@ -90,6 +96,15 @@ class Launcher(unittest.TestCase):
         pool = dict(personal(capital_management=True), allocations=[], execution_risk={})
         for service, funding in ((old, "desk-tickets"), (new, "desk-tickets"), (pool, "UNALLOCATED")):
             with self.subTest(funding=funding, approved=digest(service)):
+                summary = self.review(service, digest(service), funding=funding, inspect=True)
+                self.assertEqual(summary["lane"]["lane_sha256"], digest(service))
+                self.assertEqual(summary["lane"]["funding_source"], funding)
+                self.assertEqual(self.calls, [])
+                if "capital_management" in service:
+                    with self.assertRaisesRegex(ValueError, "has been removed"):
+                        self.review(service, digest(service), funding=funding)
+                    self.assertEqual(self.calls, [])
+                    continue
                 result = self.review(service, digest(service), funding=funding)
                 self.assertEqual(result["approved_lane_sha256"], digest(service))
                 self.assertEqual(len(self.calls), 1)
@@ -107,8 +122,16 @@ class Launcher(unittest.TestCase):
                        allocations=[dict(strategy="A", amount="100")])
         (self.lane / "worker.json").write_text(json.dumps(worker), encoding="utf-8")
         for static in (service, dict(service, capital_management=False)):
-            self.review(static, digest(static), grants=[grant], worker=worker, funding=None)
-            self.assertEqual(len(self.calls), 1)
+            summary = self.review(static, digest(static), grants=[grant], worker=worker, funding=None, inspect=True)
+            self.assertEqual(summary["worker"], worker)
+            self.assertEqual(self.calls, [])
+            if "capital_management" in static:
+                with self.assertRaisesRegex(ValueError, "has been removed"):
+                    self.review(static, digest(static), grants=[grant], worker=worker, funding=None)
+                self.assertEqual(self.calls, [])
+            else:
+                self.review(static, digest(static), grants=[grant], worker=worker, funding=None)
+                self.assertEqual(len(self.calls), 1)
         for changed in (dict(worker, strategy_id="B"), dict(worker, order_deadline_ns=21)):
             with self.assertRaises(ValueError):
                 self.review(service, digest(service), grants=[grant], worker=changed, funding=None)
