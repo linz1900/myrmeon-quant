@@ -547,6 +547,71 @@ mod account_compatibility {
     }
 
     #[test]
+    fn pool_inspection_requires_its_own_original_approval() {
+        let (store, request) = fixture();
+        let doc = pool();
+        let lane = load(&store, &doc).unwrap();
+        assert!(inspect_live(&store, &lane, &doc).is_err());
+        approve_lane(&store,"example",1,"binance",Product::Spot,Digest::of_json(&doc),true).unwrap();
+        let view = inspect_live(&store, &lane, &doc).unwrap();
+        assert_eq!(view.str_field("funding_source"), Ok("UNALLOCATED"));
+        assert_eq!(view.get("manual_operator"), Some(&Json::Null));
+        assert_eq!(view.get("capital_management"), None);
+        assert_eq!(lane.required_components(), ["journal","service","reader"]);
+        let private = load(&store, &personal()).unwrap();
+        let view = inspect_live(&store, &private, &personal()).unwrap();
+        assert_eq!(view.str_field("manual_operator"), Ok("personal-order-v1"));
+        assert_eq!(view.str_field("funding_source"), Ok("desk-tickets"));
+        assert_eq!(private.required_components(), lane.required_components());
+        assert!(authorize_live(&store, &request, &private).is_err());
+        assert!(capital_access::issue(&store, &private, Digest::ZERO, &Json::object())
+            .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
+        assert!(capital_access::authenticate(&private, &"0".repeat(64))
+            .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
+        let rewritten = doc.clone().set("order_deadline_ns", Json::int(500001));
+        let other = load(&store, &rewritten).unwrap();
+        assert!(inspect_live(&store, &other, &rewritten).is_err());
+    }
+
+    #[test]
+    fn static_operator_keeps_the_artifact_even_without_a_worker() {
+        use myrmeon_core::{ids::StrategyId, strategy::ExecutionAuthorization};
+        let (store, _) = fixture();
+        let grant = ExecutionAuthorization::new("operator-a",StrategyId::new("single-order").unwrap(),
+            "1", Digest::of(b"manifest"),500000,1).unwrap().to_json()
+            .set("program_digest",Json::str(Digest::of(b"program").hex()))
+            .set("expires_at_ns",Json::int(1234567));
+        let original = personal().set("allocations", Json::array(vec![]))
+            .set("execution_risk", Json::object().set("account_watch",Json::Bool(true))
+                .set("manual_operator",Json::str("operator-a")))
+            .set("execution_authorizations", Json::array(vec![grant.clone()]));
+        let strategy = load(&store, &original).unwrap();
+        assert!(strategy.personal_books() && !strategy.personal_order_owner());
+        assert_eq!(strategy.required_components(), ["journal","service","reader","worker"]);
+        let ticket = original.set("execution_authorizations", Json::array(vec![
+            grant.set("single_execution", Json::object().set("id",Json::str("order"))
+                .set("principal",Json::str("private-operator")))]));
+        let lane = load(&store, &ticket).unwrap();
+        assert_eq!(lane.required_components(), ["journal","service","reader"]);
+        assert_eq!(lane.live_grant_details().as_array().unwrap()[0].str_field("single_execution_id"),Ok("order"));
+        assert_eq!(Reference::live_owner(&lane),Reference::live_owner(&strategy));
+        assert!(load(&store, &ticket.set("capital_management",Json::Bool(true))).is_err());
+    }
+
+    #[test]
+    fn controlled_pool_needs_an_isolated_loopback_fixture() {
+        let (store, _) = fixture();
+        let controlled = pool().set("mode",Json::str("LIVE_CONTROLLED"))
+            .set("venue",Json::object().set("adapter",Json::str("BINANCE_NATIVE_LOOPBACK"))
+                .set("addr",Json::str("127.0.0.1:3333")).set("ca_der",Json::str("test"))
+                .set("fixture_credentials",Json::str("not-opened")));
+        assert!(load(&store, &controlled).is_err());
+        let bound = controlled.set("capital_fixture_authority_dir",Json::str(store.path.to_str().unwrap()));
+        assert_eq!(load(&store, &bound).is_ok(), cfg!(feature="capital-controlled-fixtures"));
+        assert!(load(&store, &bound.set("bind",Json::str("0.0.0.0:1111"))).is_err());
+    }
+
+    #[test]
     fn used_slot_does_not_accept_a_copy_with_false_removed() {
         let (store, _) = fixture();
         let original = personal().set("capital_management", Json::Bool(false));

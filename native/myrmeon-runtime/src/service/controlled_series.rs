@@ -13,7 +13,6 @@ pub(super) fn policy(c: &ServiceConfig) -> Option<String> {
     };
     if c.mode != Mode::LiveControlled
         || !c.allow_auto_recovery
-        || c.capital_management
         || r.str_field("interval_resume") != Ok("CONTROLLED_NEXT_WINDOW")
         || v.str_field("adapter") != Ok("POLYMARKET_NATIVE_LOOPBACK")
         || spec.str_field("schema") != Ok("interval-controlled/3")
@@ -59,7 +58,6 @@ fn live_auto(c: &ServiceConfig) -> bool {
     c.mode == Mode::Live
         && managed(c)
         && c.allow_auto_recovery
-        && !c.capital_management
         && crate::interval_paper::local(&c.bind)
         && crate::interval_paper::local(&c.journal_addr)
         && c.recovery

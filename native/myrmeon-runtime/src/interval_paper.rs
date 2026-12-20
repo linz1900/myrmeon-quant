@@ -420,7 +420,6 @@ impl Pin {
         };
         if !scope_ok
             || c.binance.is_some()
-            || c.capital_management
             || c.strategy_management.is_some()
             || match self.terms {
                 None => !c.execution_authorizations.is_empty(),

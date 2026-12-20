@@ -224,6 +224,15 @@ fn parse_market_sources(
     Ok(parsed)
 }
 
+/// Original ownership only. It says nothing about the current balance, a
+/// grant's remaining limit, a delegated session or permission to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpeningBook {
+    DeskTickets,
+    Static(StrategyId),
+    Unallocated,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
     #[cfg(feature = "interval")]
@@ -259,7 +268,7 @@ pub struct ServiceConfig {
     pub limits: RiskLimits,
     pub personal_wallet_cash: bool,
     pub capital: CapitalAuthorization,
-    pub capital_management: bool,
+    pub(crate) opening_book: Option<OpeningBook>,
     #[cfg(feature = "capital-controlled-fixtures")]
     pub(crate) capital_fixture: Option<(Digest, PathBuf)>,
     pub client_namespace: String,
@@ -350,7 +359,7 @@ impl ServiceConfig {
         let enabled = self.mode == Mode::Live;
         #[cfg(feature="capital-controlled-fixtures")]
         let enabled = enabled || (self.mode == Mode::LiveControlled && self.capital_fixture.is_some());
-        enabled && !self.capital_management && self.recovery.is_some()
+        enabled && self.recovery.is_some()
             && self.execution_authorizations.is_empty() && self.single_contract.is_none()
             && !self.perp_hedge_mode
             && matches!(self.allocations.as_slice(), [(name, _, _)] if name == "desk-tickets")
@@ -416,12 +425,28 @@ impl ServiceConfig {
         let enabled = self.mode == Mode::Live;
         #[cfg(feature="capital-controlled-fixtures")]
         let enabled = enabled || self.capital_fixture.is_some();
-        enabled && !self.capital_management && self.recovery.is_some()
+        enabled && self.recovery.is_some()
             && (self.product != Product::Perpetual || (!self.spot_instruments.is_empty() || self.manual_ticket_owner() || self.fixed_usdm_books && self.execution_risk.as_ref().is_some_and(|r|r.bool_field("account_watch")==Ok(true))) && !self.perp_hedge_mode)
             && self.sole_execution_grant().zip(self.execution_risk.as_ref()).is_some_and(|(grant, risk)| {
                 risk.str_field("manual_operator").ok() == Some(grant.authorization_ref.as_str())
                     && (risk.get("manual_exit").is_none() || risk.bool_field("account_watch") == Ok(true))
             })
+    }
+
+    pub(crate) fn manual_operator(&self) -> Option<&str> {
+        let id = self.execution_risk.as_ref()?.str_field("manual_operator").ok()?;
+        (self.personal_order_owner() || self.sole_execution_grant()
+            .is_some_and(|grant| id.starts_with("operator-") && grant.authorization_ref == id))
+            .then_some(id)
+    }
+
+    pub(crate) fn required_components(&self) -> Vec<&'static str> {
+        let mut components = vec!["journal", "service", "reader"];
+        if !self.execution_authorizations.is_empty()
+            && !(self.manual_ticket_owner() && self.manual_operator().is_some()) {
+            components.push("worker");
+        }
+        components
     }
 
     pub(crate) fn live_grant_details(&self) -> Json {
@@ -449,6 +474,9 @@ impl ServiceConfig {
         // The authenticated operator document pins all parameters except
         // the identities derived by the Service from official public data.
         let lane_identity = Digest::of_json(&value);
+        // Interpret the old key only on the original document. Neither the
+        // credential digest nor the separate economic opening is normalized.
+        let legacy_pool = value.config_bool("capital_management")? == Some(true);
         #[cfg(feature="interval")]
         let rolling_source = crate::interval_rollover::authority::rolling(&value).then(||value.clone());
         #[cfg(feature = "interval")]
@@ -655,9 +683,8 @@ impl ServiceConfig {
                         && r.str_field("manual_operator")==Ok(grant.authorization_ref.as_str())))) {
             return Err(EconError::Unsupported("unbound personal perpetual book"));
         }
-        let capital_management = value.config_bool("capital_management")?.unwrap_or(false);
         #[cfg(feature = "capital-controlled-fixtures")]
-        let capital_fixture = if (capital_management || value.get("capital_fixture_authority_dir").is_some()) && mode == Mode::LiveControlled {
+        let capital_fixture = if (legacy_pool || value.get("capital_fixture_authority_dir").is_some()) && mode == Mode::LiveControlled {
             let loopback = |addr: &str| addr.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback());
             if !matches!(requested_adapter, Some("BINANCE_NATIVE_LOOPBACK" | "POLYMARKET_NATIVE_LOOPBACK"))
                 || !loopback(value.str_field("bind")?) || !loopback(journal.str_field("addr")?)
@@ -675,7 +702,9 @@ impl ServiceConfig {
         let capital_allowed = mode == Mode::Live;
         #[cfg(feature = "capital-controlled-fixtures")]
         let capital_allowed = capital_allowed || capital_fixture.is_some();
-        if capital_management && (!capital_allowed || recovery.is_none()
+        if legacy_pool && (!capital_allowed || recovery.is_none()
+            || value.get("interval_paper").is_some() || value.get("series_authority").is_some()
+            || value.get("execution_risk").is_some_and(|r| r.get("manual_operator").is_some() || r.get("manual_exit").is_some())
             || !allocations.is_empty() || !inventory.is_empty() || !execution_authorizations.is_empty()
             || value.get("strategy_management").is_some_and(|v| *v != Json::Null))
         {
@@ -726,7 +755,7 @@ impl ServiceConfig {
                 price_band_bps: match limits.get("price_band_bps") { Some(Json::Null) => None, _ => Some(Bps::new(jsonutil::int(limits, "price_band_bps")?)?) },
             },
             capital: myrmeon_core::state::capital_from_json(capital)?,
-            capital_management,
+            opening_book: None,
             #[cfg(feature = "capital-controlled-fixtures")]
             capital_fixture,
             client_namespace: jsonutil::string(&value, "client_namespace")?,
@@ -760,6 +789,22 @@ impl ServiceConfig {
             market_sources,
             personal_wallet_cash: false,
         };
+        parsed.opening_book = if legacy_pool {
+            Some(OpeningBook::Unallocated)
+        } else if parsed.personal_order_owner() {
+            Some(OpeningBook::DeskTickets)
+        } else if parsed.personal_books() {
+            parsed.sole_execution_grant().map(|grant| OpeningBook::Static(grant.strategy_id.clone()))
+        } else {
+            None
+        };
+        if capital_allowed && parsed.execution_authorizations.is_empty() && parsed.opening_book.is_none() {
+            return Err(EconError::Unsupported("empty grants require an approved account owner"));
+        }
+        if parsed.mode == Mode::Live && parsed.execution_risk.as_ref()
+            .is_some_and(|r| r.get("manual_operator").is_some()) && parsed.manual_operator().is_none() {
+            return Err(EconError::Unsupported("manual operator does not match the original grant"));
+        }
         if parsed.personal_order_owner() {
             // Preserve explicit and unknown settings. Never infer provenance
             // from a numeric value alone or rewrite the approved file.
@@ -9091,6 +9136,9 @@ fn run_lane(
     trace_run_id: Option<String>,
 ) -> Result<()> {
 
+    if config.mode == Mode::Live {
+        crate::credentials::check_live_approval(&config)?;
+    }
     #[cfg(feature = "interval")]
     let interval_paper = config.interval_paper.as_ref().map(|spec| {
         if spec.str_field("schema")?=="interval-live/3" && (config.mode!=Mode::Live || config.rolling_source.is_none() || spec.get("rolling").is_none()) {
@@ -9133,7 +9181,7 @@ fn run_lane(
     let has_rolling=config.rolling_source.is_some();
     #[cfg(not(feature="interval"))]
     let has_rolling=false;
-    let mut writer_lease = if has_rolling || config.mode == Mode::Live || config.capital_management || controlled_policy.is_some()
+    let mut writer_lease = if has_rolling || config.mode == Mode::Live || config.opening_book.is_some() || controlled_policy.is_some()
         || ordinary && config.mode == Mode::Paper && config.binance.is_none() {
         let path = config.status_file.with_extension("writer-lease");
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| EconError::InvalidInput(e.to_string()))?; }
@@ -9568,9 +9616,9 @@ fn run_lane(
             let venue = crate::binance::BinanceTransport::new(&expanded, native, venue_sink, restart)?;
             if config.personal_books() {personal_binance=Some(venue.clone());}
             if protection::watching(&config)? {observer=Some(venue.watch(&expanded));}
-            if fresh_live || config.capital_management && !restart { venue.verify_live_opening(&config)?; }
+            if fresh_live || config.opening_book == Some(OpeningBook::Unallocated) && !restart { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
-            if config.capital_management || config.personal_books() {
+            if config.opening_book.is_some() {
                 capital_venue_funding_verified = match config.product {
                     Product::Spot => venue.verify_capital_spot_fee_scope().is_ok(),
                     Product::Perpetual => {
@@ -9625,10 +9673,10 @@ fn run_lane(
             {rolling=controlled_series::rolling::open(&config,venue.clone(),&core,local_addr.to_string())?;}
             if protection::watching(&config)? {observer=Some(venue.watch());}
             managed_redemption = prediction_redemption::ManagedRedemption::prepare(&config, native, venue.clone())?;
-            let verify_opening_funding = fresh_live || (config.capital_management && !restart);
+            let verify_opening_funding = fresh_live || (config.opening_book == Some(OpeningBook::Unallocated) && !restart);
             if verify_opening_funding { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
-            if config.capital_management || config.personal_books() {
+            if config.opening_book.is_some() {
                 capital_venue_funding_verified = verify_opening_funding || venue.verify_capital_claim_funding(&config).is_ok();
             }
             if restart && restore.durable_digest.is_some() {
@@ -9754,7 +9802,7 @@ fn run_lane(
         let reader_token:Option<String>=None;
         let token = config.token.clone();
         let boot_for_accept = boot.clone();
-        let capital_auth_config = config.capital_management.then(|| Arc::new(config.clone()));
+        let capital_auth_config = config.opening_book.as_ref().map(|_| Arc::new(config.clone()));
         let urgent = urgent.clone();
         let reader_ingress = Arc::clone(&reader_ingress);
         thread::spawn(move || {
@@ -9937,7 +9985,7 @@ fn run_lane(
         journal_wait_since: None,
         margin_read_only,
         lifecycle: lifecycle::Manager::open(&config,local_addr.to_string())?,
-        capital_owner: (config.capital_management || config.personal_books()).then(|| capital::Owner::new(
+        capital_owner: config.opening_book.as_ref().map(|_| capital::Owner::new(
             local_addr.to_string(), tx.clone(), capital_venue_funding_verified, capital_usdm_scope,
             capital::owner_credential_binding(&config), capital_usdm_transport)),
         diagnostics:Diagnostics::new(),
@@ -11160,7 +11208,7 @@ mod i05_merge_tests {
             recovery: None,
             recovery_approval_file: None,
             strategy_management: None,
-            capital_management: false,
+            opening_book: None,
             #[cfg(feature = "capital-controlled-fixtures")]
             capital_fixture: None,
             market_sources: Vec::new(),

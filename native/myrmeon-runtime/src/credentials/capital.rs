@@ -30,13 +30,16 @@ struct Identity {
 }
 
 fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identity> {
+    if lane.opening_book.is_none() {
+        return Err(error("CAPITAL_ACCOUNT_OWNER_REQUIRED"));
+    }
     #[cfg(feature = "capital-controlled-fixtures")]
     if lane.mode == Mode::LiveControlled {
         let (binding, _) = lane.capital_fixture.as_ref().ok_or_else(|| error("CAPITAL_CONTROLLED_AUTHORITY_REQUIRED"))?;
         return Ok(Identity { owner: Reference::live_owner(lane), binding: *binding, revision: 1,
             venue_account: Digest::of_json(&Json::array(vec![Json::str(&lane.venue_name), Json::str(lane.product.as_str()), Json::str(&lane.account)])) });
     }
-    if lane.mode != Mode::Live || !(lane.capital_management || lane.personal_books()) {
+    if lane.mode != Mode::Live {
         return Err(error("LIVE_CAPITAL_MANAGEMENT_NOT_ENABLED"));
     }
     let reference = lane

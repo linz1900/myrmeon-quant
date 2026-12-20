@@ -39,7 +39,6 @@ fn binding(config: &ServiceConfig) -> Result<(&StrategyId, &str)> {
         _ => false,
     };
     if !matches!(config.mode, Mode::Live | Mode::LiveControlled)
-        || config.capital_management
         || config.control_token.is_empty()
         || config.control_token == config.token
         || id != grant.authorization_ref

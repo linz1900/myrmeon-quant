@@ -965,7 +965,7 @@ impl Transport {
         let cash = client.clob_get(&client.wallet.balance_path("COLLATERAL", None))?;
         if opening.remove("pUSD").unwrap_or(Cash::ZERO) != amount(&cash)? { return Err(invalid("opening collateral differs from CLOB")); }
         let polygon = Polygon { agent: &client.rpc, url: &client.rpc_url };
-        if (service.capital_management || client.wallet.kind != Kind::Eoa)
+        if (service.opening_book == Some(crate::service::OpeningBook::Unallocated) || client.wallet.kind != Kind::Eoa)
             && polygon.collateral(client.wallet)?.to_string() != cash.str_field("balance")? {
             return Err(invalid("opening collateral differs from the Polygon funding wallet"));
         }
@@ -974,7 +974,7 @@ impl Transport {
             let route = claim.route()?;
             let position = client.clob_get(&client.wallet.balance_path(route.allowance_asset, Some(&claim.asset_id)))?;
             if amount(&position)? != opening.remove(symbol.as_str()).unwrap_or(Cash::ZERO) { return Err(invalid("opening outcome balance differs from CLOB")); }
-            if (service.capital_management || client.wallet.kind != Kind::Eoa)
+            if (service.opening_book == Some(crate::service::OpeningBook::Unallocated) || client.wallet.kind != Kind::Eoa)
                 && polygon.position(client.wallet, claim)?.to_string() != position.str_field("balance")? {
                 return Err(invalid("opening outcome balance differs from the Polygon funding wallet"));
             }

@@ -197,8 +197,7 @@ pub(super) fn replace(
     let [grant] = lane.execution_authorizations.as_slice() else {
         return Err(error("PERSONAL_LANE_REQUIRED"));
     };
-    if lane.capital_management
-        || !lane
+    if !lane
             .execution_risk
             .as_ref()
             .is_some_and(|r| r.str_field("manual_operator") == Ok(grant.authorization_ref.as_str()))

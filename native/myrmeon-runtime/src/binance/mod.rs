@@ -922,7 +922,7 @@ impl BinanceTransport {
                 }
             }
         };
-        let portfolio_http = if (config.capital_management || config.personal_books()) && config.product == Product::Perpetual
+        let portfolio_http = if config.opening_book.is_some() && config.product == Product::Perpetual
             && matches!(&native.endpoint, Endpoint::Official(_)) {
             Some(Http::binance_portfolio_read(native.timing.timeout)
                 .map_err(|_| invalid("official Binance portfolio TLS initialization failed"))?)

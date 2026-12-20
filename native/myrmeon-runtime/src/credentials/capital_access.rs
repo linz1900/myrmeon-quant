@@ -103,7 +103,17 @@ fn read_store(store: &Store) -> Result<Json> {
 
 fn key(token: &str) -> String { Digest::of(token.as_bytes()).hex() }
 
+// The only original approvals permitting task delegation used unallocated
+// funds. A personal or static book never grants a bearer access to the desk.
+fn require_delegable_source(lane: &ServiceConfig) -> Result<()> {
+    if lane.opening_book != Some(crate::service::OpeningBook::Unallocated) {
+        return Err(error("CAPITAL_DELEGATION_NOT_AUTHORIZED"));
+    }
+    Ok(())
+}
+
 pub(crate) fn authenticate(config: &ServiceConfig, token: &str) -> Result<Capability> {
+    require_delegable_source(config)?;
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(error("CAPITAL_CAPABILITY_REQUIRED"));
     }
@@ -119,6 +129,7 @@ pub(crate) fn authenticate(config: &ServiceConfig, token: &str) -> Result<Capabi
 }
 
 pub(super) fn issue(store: &Store, lane: &ServiceConfig, binding: Digest, request: &Json) -> Result<Json> {
+    require_delegable_source(lane)?;
     fields(request, &["principal", "grant_id", "grant_generation", "task_id", "allocation_ids", "instruments", "use_contracts", "manage", "risk_select", "expires_at_ms"])?;
     let row = request.clone().set("timeline", Json::str(&lane.timeline)).set("credential_binding", Json::str(binding.hex()));
     let capability = Capability::parse(&row)?;

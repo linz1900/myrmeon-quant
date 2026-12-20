@@ -532,7 +532,7 @@ fn authorize_live(store: &Store, request: &Json, lane: &crate::service::ServiceC
     let expected = revision(request, "expected_revision")?;
     let digest = lane.live_config_digest.ok_or_else(|| error("LIVE_CONFIG_REQUIRED"))?;
     if account != lane.account || !id(account) || expected <= 0
-        || (lane.execution_authorizations.is_empty() && !lane.capital_management && !lane.personal_order_owner())
+        || (lane.execution_authorizations.is_empty() && !lane.personal_order_owner())
     {
         return Err(error("LIVE_CONFIG_ACCOUNT_AND_EXECUTION_GRANTS_REQUIRED"));
     }
@@ -1019,6 +1019,58 @@ fn apply_local(store: &Store, request: &Json, refresh_scope: bool, verified: boo
     Ok(reply)
 }
 
+// A read-only preflight. The service must still obtain the account and
+// funding leases, check the opening, and recheck the slot before writing.
+fn check_approval(store: &Store, lane: &crate::service::ServiceConfig) -> Result<()> {
+    let reference = lane.live_credential_ref().ok_or_else(|| error("LIVE_CONFIG_REQUIRED"))?;
+    let digest = lane.live_config_digest.ok_or_else(|| error("LIVE_CONFIG_REQUIRED"))?;
+    let catalogue = store.read()?;
+    let row = catalogue.rows()?.get(&lane.account).ok_or_else(|| error("CREDENTIAL_ACCOUNT_UNAVAILABLE"))?;
+    let bind = jsonutil::object(row, "binding")?;
+    let slot = slot_list(row)?.iter().find(|s| s.int_field("revision") == Ok(reference.revision))
+        .ok_or_else(|| error("STALE_CREDENTIAL_REVISION"))?;
+    if reference.id != lane.account || string(bind,"environment")? != "LIVE"
+        || string(bind,"venue")? != lane.venue_name || string(bind,"product")? != lane.product.as_str()
+        || slot.str_field("approved_lane_sha256") != Ok(digest.hex().as_str())
+        || slot.int_field("last_verified_at_ns").is_err()
+        || row.get("owner").is_some_and(|s| *s != Json::Null && s.as_str() != Some(&Reference::live_owner(lane).hex()))
+        || (slot.bool_field("used") != Ok(true)
+            && (revision(row,"revision")? != reference.revision || string(row,"state")? != CONFIGURED))
+    {
+        return Err(error("LIVE_LANE_NOT_AUTHORIZED"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_live_approval(lane: &crate::service::ServiceConfig) -> Result<()> {
+    check_approval(&Store::local()?, lane)
+}
+
+fn inspect_live(store: &Store, config: &crate::service::ServiceConfig, original: &Json) -> Result<Json> {
+    use crate::service::OpeningBook;
+    let digest = config.live_config_digest.ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?;
+    if digest != Digest::of_json(original) {
+        return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
+    }
+    if original.get("capital_management").is_some() {
+        check_approval(store, config)?;
+    }
+    let source = match &config.opening_book {
+        Some(OpeningBook::Unallocated) => Json::str("UNALLOCATED"),
+        Some(OpeningBook::DeskTickets) => Json::str("desk-tickets"),
+        _ => Json::Null,
+    };
+    Ok(Json::object().set("mode",Json::str("LIVE")).set("endpoint",Json::str(&config.venue_addr))
+        .set("account_id",Json::str(&config.account)).set("lane_sha256",Json::str(digest.hex()))
+        .set("product",Json::str(config.product.as_str())).set("instrument",Json::str(&config.instrument))
+        .set("funding_source", source)
+        .set("manual_operator", config.manual_operator().map(Json::str).unwrap_or(Json::Null))
+        .set("required_components", Json::array(config.required_components().into_iter().map(Json::str).collect()))
+        .set("capital_cap",Json::str(config.capital.cap.to_canonical())).set("quote",Json::str(&config.quote))
+        .set("max_order_notional",Json::str(config.limits.max_order_notional.to_canonical()))
+        .set("strategy_grants", config.live_grant_details()))
+}
+
 /// The trusted local executable accepts mutation payloads over stdin. Its return
 /// values can be rendered directly. This command is not part of IPC or MCP.
 pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
@@ -1040,10 +1092,10 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 return unused::inspect(&store,string(&request.0,"account_id")?,
                     revision(&request.0,"expected_revision")?,string(&request.0,"service_config")?);
             }
-            #[cfg(feature="interval")]
             let doc_for_grant = if matches!(action, "inspect-live" | "authorize-live") {
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
                 let doc = jsonutil::load(path)?;
+                #[cfg(feature="interval")]
                 if doc.get("series_authority").is_some() {
                     let summary = crate::interval_rollover::authority::inspect(&doc)
                         .map_err(|e| EconError::InvalidInput(e.to_string()))?;
@@ -1073,13 +1125,7 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
             if action == "inspect-live" {
                 fields(&request.0, &["service_config"])?;
                 let config = crate::service::ServiceConfig::load(std::path::Path::new(string(&request.0,"service_config")?))?;
-                let digest = config.live_config_digest.ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?;
-                Ok(Json::object().set("mode",Json::str("LIVE")).set("endpoint",Json::str(&config.venue_addr)).set("account_id",Json::str(&config.account))
-                    .set("lane_sha256",Json::str(digest.hex())).set("product",Json::str(config.product.as_str()))
-                    .set("instrument",Json::str(&config.instrument)).set("capital_management",Json::Bool(config.capital_management))
-                    .set("capital_cap",Json::str(config.capital.cap.to_canonical())).set("quote",Json::str(&config.quote))
-                    .set("max_order_notional",Json::str(config.limits.max_order_notional.to_canonical()))
-                    .set("strategy_grants", config.live_grant_details()))
+                inspect_live(&store, &config, &doc_for_grant)
             } else if action == "verify" {
                 verify_live(&store, &request.0, |bind, material| {
                     let timing = match request.0.get("service_config") {
@@ -1102,7 +1148,6 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 }
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
                 let lane = crate::service::ServiceConfig::load(path)?;
-                #[cfg(feature="interval")]
                 if lane.live_config_digest!=Some(Digest::of_json(&doc_for_grant)) {
                     return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
                 }
