@@ -361,7 +361,13 @@ impl EconomicCore {
     /// The original order can be terminal while a fill still needs settlement.
     pub fn order_liability(&self, order: &OrderEntry) -> &'static str {
         if !self.order_obligation_open(order) {
-            "NONE"
+            // A terminal fill can consume more fees than were reserved.
+            // The shortfall belongs to the book, not necessarily this order.
+            match self.ledger.strategy(&order.strategy) {
+                Some(book) if book.assets.has_settlement_due() => "BOOK_SETTLEMENT_DUE",
+                Some(_) => "NONE",
+                None => "UNKNOWN",
+            }
         } else if order.state.is_terminal() {
             "SETTLEMENT_PENDING"
         } else if order.filled_qty.is_positive() {

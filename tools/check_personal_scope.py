@@ -50,6 +50,7 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
     complete:true,unverified:[],requests:[
       {request_id:"r3",state:"AWAITING_JOURNAL",available_actions:[]},
       {request_id:"r1",state:"PARTIALLY_FILLED",write:"CONFIRMED",liability:"PARTIAL_AND_RESERVED"},
+      {request_id:"r4",state:"FILLED",write:"CONFIRMED",liability:"BOOK_SETTLEMENT_DUE"},
       {request_id:"r2",state:"CANCELED",write:"CONFIRMED",liability:"SETTLEMENT_PENDING"}],
     orders:[{id:"o1",_request_id:"r1",instrument:"ETHUSDT",qty:"1",filled_qty:"0.2",
       state:"PARTIALLY_FILLED",venue_order_id:"1",cancel_state:"CANCEL_POSSIBLY_SENT",
@@ -324,6 +325,7 @@ def check(page):
     expect(order).to_contain_text("Cancellation possibly sent")
     expect(order).to_contain_text("Partial fill, funds still reserved")
     expect(page.get_by_text("Settlement pending", exact=False)).to_be_visible()
+    expect(page.get_by_text("Outstanding balance due on this book", exact=False)).to_be_visible()
     order.click()
     expect(page.locator(".order-detail")).to_contain_text("80.08")
     expect(page.locator(".order-detail")).to_contain_text("Do not resubmit")

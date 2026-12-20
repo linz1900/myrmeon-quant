@@ -216,6 +216,7 @@ export function ContractManagement({ language, submitted, draft }: { language: L
       {state.personal ? <section role="status">
         <p>{t("个人请求","Personal request")} <code>{state.personal.request_id}</code></p>
         <strong>{state.personal.liability==="SETTLEMENT_PENDING"?t("订单终态已确认，结算待补证","Order closed. Settlement evidence pending"):
+          state.personal.liability==="BOOK_SETTLEMENT_DUE"?t("所属分账有待结算欠款，请核对","Outstanding balance due on this book"):
           state.personal.liability==="FEE_PENDING"?t("结算费用待补证","Settlement fees pending"):
           ["POSSIBLY_SENT","HANDED_OFF"].includes(state.personal.write)?t("送达未知，核对前请勿重发","Delivery unknown. Do not resubmit."):
           state.personal.request==="EXPIRED"?t("请求已过期","Request expired"):

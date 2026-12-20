@@ -367,6 +367,39 @@ fn spot_quantity_market_buy_reserves_cap_plus_fee_then_releases_only_remainder()
 }
 
 #[test]
+fn terminal_spot_order_discloses_book_debt_after_fee_overrun() {
+    use myrmeon_core::{Cash, Price};
+    use myrmeon_core::event::VenueReportKind;
+    for (fee, due, expected) in [("0.05", "0", "NONE"), ("0.15", "0.1", "BOOK_SETTLEMENT_DUE")] {
+        let (mut f, terms) = spot_ticket("50.05");
+        let id = terms.str_field("request_id").unwrap();
+        let mut replay = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        f.core.submit_personal_request(&terms, &confirmation(&terms), &f.logical, &f.mono).unwrap();
+        let order = f.core.admit_personal_request(id, &f.strategy, 1, Price::parse("2500").unwrap(),
+            &Default::default(), &f.logical, &f.mono).unwrap().unwrap();
+        let start = common::transport_start(&f, &order, "writer", 1);
+        f.core.install_transport_fact(&start, &f.logical, &f.mono).unwrap();
+        let mut report = common::fill_report(&f, &order, VenueReportKind::Filled,
+            "0.02", "2500", fee, "17", "ETHUSDT");
+        report.account = AccountId::new("fixture-wallet").unwrap();
+        report.venue = order.venue.clone();
+        report.gross_quote = Some(Cash::parse("50").unwrap());
+        f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        let restored = EconomicCore::from_state_json(&replay.to_state_json()).unwrap();
+        for core in [&f.core, &replay, &restored] {
+            let entry = core.order(&order.logical_order_id).unwrap();
+            assert_eq!(entry.state.as_str(), "FILLED");
+            let assets = &core.ledger().strategy(&f.strategy).unwrap().assets;
+            assert_eq!(assets.balance(&asset("USDT")).settlement_due, Cash::parse(due).unwrap());
+            assert_eq!(core.order_liability(entry), expected);
+            assert_eq!(core.personal_request(id).unwrap().str_field("liability"), Ok(expected));
+            assert_eq!(core.settlement_blocked(&f.strategy), due != "0");
+        }
+    }
+}
+
+#[test]
 fn partial_spot_cancel_unknown_keeps_reserve_until_late_fill_and_settlement() {
     use myrmeon_core::event::{TransportKind, VenueReportKind};
     use myrmeon_core::{Cash, Price, Qty};

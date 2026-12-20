@@ -43,7 +43,8 @@ export function label(key:unknown,lang:Language){
 
 function liabilityText(value:unknown,zh:boolean){
   switch(value){
-    case "NONE":return zh?"无未结责任":"No outstanding liability";
+    case "NONE":return zh?"本单无剩余预留或待补成交":"No remaining order hold or missing fills";
+    case "BOOK_SETTLEMENT_DUE":return zh?"所属分账有待结算欠款，请核对":"Outstanding balance due on this book";
     case "SETTLEMENT_PENDING":return zh?"待结算，仍需核对":"Settlement pending";
     case "PARTIAL_AND_RESERVED":return zh?"部分成交，仍有预留":"Partial fill, funds still reserved";
     case "RESERVED":return zh?"资金仍预留":"Funds reserved";
