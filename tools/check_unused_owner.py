@@ -37,6 +37,7 @@ def migration(root, db, tester):
                 single_execution=dict(principal="private-operator",id="single"), manifest_digest="1"*64,
                 program_digest="2"*64, authorization_ref="operator-test", expires_at_ns=2000000)])
         if wallet:
+            old["domain"]["domain_id"] = "personal-lane"
             # Legacy explicit-false identity. Removing this key changes the original approval.
             old.update(execution_authorizations=[],allocations=[dict(strategy="desk-tickets",amount="20",asset="pUSD")],
                        capital_management=False,execution_risk=dict(manual_operator="personal-order-v1",account_watch=True))
@@ -118,16 +119,13 @@ def migration(root, db, tester):
                 kind = payload["type"]
                 cursor.execute("""INSERT INTO myrmeon_journal.journal_events(stream_id,sequence,event_type,payload)
                     VALUES ('domain:unused',%s,%s,%s::jsonb)""", (n, kind, json.dumps(payload)))
-            if wallet:
-                cursor.execute("""UPDATE myrmeon_journal.journal_events SET event_type='PERSONAL_REQUEST_CHANGED',
-                    payload=payload||jsonb_build_object('type','PERSONAL_REQUEST_CHANGED','payload',
-                    jsonb_build_object('request',CASE WHEN sequence%2=1 THEN 'WAITING' ELSE 'REJECTED' END,
-                    'terms',jsonb_build_object('request_id',((sequence+1)/2)::text))) WHERE sequence<5""")
             baseline = history()
             assert [n for n, _, _ in baseline] == list(range(1,6))
             assert baseline[-1][1] == "STOP_EFFECTIVE"
             assert binding() == "EXPIRED_REJECTED"
             if wallet:
+                assert all(row["domain_id"] == old["domain"]["risk_domain"] != old["domain"]["domain_id"]
+                           for _, _, row in baseline)
                 assert [kind for _, kind, _ in baseline[:4]] == ["PERSONAL_REQUEST_CHANGED"] * 4
                 assert [row["payload"]["request"] for _, _, row in baseline[:4]] == ["WAITING","REJECTED"] * 2
                 for change in (dict(request="WAITING"), dict(request="ADMITTED"), dict(approved=True)):

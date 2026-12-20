@@ -326,10 +326,15 @@ fn seed_unused_owner_fixture() {
         object(&mut slots[0]).unwrap().insert("used".into(),Json::Bool(true));
         if std::env::var("MYRMEON_TEST_APPROVED_ORIGINAL").as_deref() != Ok("1") {
             let binding = unused::ticket_binding(row, 1, &Digest::of_json(&old).hex(), "mock").unwrap();
-            let events = refused_events(binding);
-            if old.get("execution_authorizations").and_then(Json::as_array).is_some_and(|items| !items.is_empty()) {
-                unused::rejected_ticket(&old, binding, &events, jsonutil::now_ns()).unwrap();
-            }
+            let events = if old.get("execution_authorizations").and_then(Json::as_array).is_some_and(|items| !items.is_empty()) {
+                let rows = refused_events(binding);
+                unused::rejected_ticket(&old, binding, &rows, jsonutil::now_ns()).unwrap();
+                rows
+            } else {
+                let rows = personal_refusals();
+                unused::rejected_personal(&old, &rows).unwrap();
+                rows
+            };
             jsonutil::save(&root.join("rejected.json"), &Json::array(events)).unwrap();
         }
         store.save(&catalogue).unwrap();
@@ -831,4 +836,74 @@ fn a_different_rejection_cannot_retire_an_unactivated_book() {
     change(4,|e| e.payload=Json::object());
     let active = service.clone().set("execution_authorizations",Json::array(vec![grant.set("expires_at_ns",Json::int(4_000_000))]));
     assert!(unused::rejected_ticket(&active,binding,&rows,3_000_000).is_err());
+}
+
+fn personal_refusals() -> Vec<Json> {
+    use myrmeon_core::{
+        core::{descriptor_for, EconomicCore, EconomicCoreConfig},
+        ids::{AssetId, LogicalRunId, Mode, StrategyId},
+        risk::CapitalAuthorization, time::{LogicalTime, MonoTime, TimelineId}, Cash, fixed::Bps,
+    };
+    let timeline = TimelineId::new("unused").unwrap();
+    let quote = AssetId::new("pUSD").unwrap();
+    let amount = Cash::parse("20").unwrap();
+    let config = EconomicCoreConfig {
+        descriptor: descriptor_for("personal-lane", "unused", Mode::Live, "polymarket", "mock", "claim",
+            Product::PredictionClaim, &["claim", "pUSD"]).unwrap(),
+        base: AssetId::new("claim").unwrap(), quote: quote.clone(), fee_bps: Bps(1000),
+        limits: Default::default(), capital: CapitalAuthorization::fixed(amount),
+        client_namespace: "demo".into(), logical_run: LogicalRunId::new("demo").unwrap(),
+        next_client_ordinal: 1, order_deadline_ns: 1000, risk_contract_version: "risk/1".into(),
+    };
+    let mut core = EconomicCore::new(config, timeline.clone()).unwrap();
+    core.install_balance(&quote, amount).unwrap();
+    core.allocate(&StrategyId::new("desk-tickets").unwrap(), &quote, amount).unwrap();
+    let mut replay = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+    let request = Json::parse(r#"{
+        "schema":"myrmeon-order-request/1","account_scope":"mock","book":"personal","origin":"PERSONAL",
+        "authorization_generation":1,"policy_version":1,"deadline_ns":"2000","wait_policy":"UNTIL_DEADLINE",
+        "order":{"venue":"polymarket","product":"PREDICTION_CLAIM","instrument":"claim","side":"BUY",
+            "order_type":"GTC","price":"0.5","quantity_kind":"SHARES","quantity":"2","fee_upper_bps":1000}
+    }"#).unwrap();
+    for (n, id) in [(1, "first"), (3, "second")] {
+        let terms = request.clone().set("request_id", Json::str(id));
+        let ack = Json::object().set("request_id", Json::str(id))
+            .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+        core.submit_personal_request(&terms, &ack, &LogicalTime::new(timeline.clone(), n),
+            &MonoTime::new("test", n)).unwrap();
+        core.reject_personal_request(id, "STALE", &LogicalTime::new(timeline.clone(), n+1),
+            &MonoTime::new("test", n+1)).unwrap();
+    }
+    core.stop("closed", &LogicalTime::new(timeline, 5), &MonoTime::new("test", 5)).unwrap();
+    let events = core.drain_events();
+    replay.replay_events(&events).unwrap();
+    assert_eq!(core.semantic_digest(), replay.semantic_digest());
+    events.iter().map(|e| e.to_json()).collect()
+}
+
+#[test]
+fn personal_retirement_requires_the_original_closed_request_pairs() {
+    use myrmeon_core::event::DomainEvent;
+    let service = Json::parse(r#"{"timeline":"unused","logical_run":"demo","domain":{"domain_id":"personal-lane",
+        "risk_domain":"unused","account":"mock","venue":"polymarket","product":"PREDICTION_CLAIM"}}"#).unwrap();
+    let rows = personal_refusals();
+    let check = |events: &[Json]| unused::rejected_personal(&service, events);
+    check(&rows).unwrap();
+    assert!(check(&rows[..4]).is_err());
+    for key in ["account_scope", "request_id", "book"] {
+        let mut altered = rows.clone();
+        let mut e = DomainEvent::from_json(&rows[1]).unwrap();
+        let terms = e.payload.get("terms").unwrap().clone().set(key, Json::str("different"));
+        e.payload = e.payload.set("terms_sha256", Json::str(Digest::of_json(&terms).hex())).set("terms", terms);
+        e.payload_digest = Digest::of_json(&e.payload);
+        e.event_id = e.compute_event_id();
+        altered[1] = e.to_json();
+        assert!(check(&altered).is_err());
+    }
+    let mut pending = rows.clone();
+    let mut stop = DomainEvent::from_json(&rows[4]).unwrap();
+    stop.sequence = 4;
+    stop.event_id = stop.compute_event_id();
+    pending[3] = stop.to_json();
+    assert!(check(&pending[..4]).is_err());
 }
