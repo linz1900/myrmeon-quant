@@ -15,6 +15,8 @@ approval projection is a fixture. Run with Python assertions enabled.
 
 ```
 python tools/check_desk_funding.py <test-bin> <pg-bin>
+python tools/check_desk_funding.py <test-bin> <pg-bin> --scenario late-renewal
+python tools/check_desk_funding.py <test-bin> <pg-bin> --scenario expiry
 python tools/check_personal_resume.py <test-bin> <pg-bin>
 python tools/check_personal_resume.py <test-bin> <pg-bin> --fault late-stop
 python tools/check_personal_resume.py <test-bin> <pg-bin> --fault changed-reader
@@ -48,7 +50,12 @@ restores the original desk to 10,000 without enabling further funding. It
 rechecks the receipt after a third maintenance restart. An offline review
 acknowledgement alone cannot establish that money moved. A lost reply requires
 a receipt lookup using the original command. The same review cannot post twice.
-This exercise never enables a Live account or starts a strategy Worker.
+The late-renewal case records a review while the owner is stopped, revokes
+the installed grant, restarts and delivers the old review twice. Both attempts
+must fail without posting. The expiry case waits for the original grant to
+expire naturally, then checks that an ordinary return fails and a separately
+reviewed exit succeeds once. These tests never enable a Live account or
+start a strategy Worker.
 
 The second maintenance window allows a durable read while STOP prevents a
 reviewed renewal from taking effect. The probe also checks that the offline

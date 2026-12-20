@@ -497,6 +497,7 @@ fn validate_renewal(entry: &Member, status: &Json) -> Result<()> {
     };
     if status.str_field("status")? != "OK" || capital.str_field("projection")? != "DURABLE"
         || capital.get("pending") != Some(&Json::Null)
+        || current.bool_field("revoked")?
         || current.str_field("grant_id")? != next.grant_id
         || current.uint_field::<u64>("grant_generation")?.checked_add(1) != Some(next.generation)
         || current.str_field("credential_binding")? != next.credential_binding.hex()
@@ -1097,6 +1098,9 @@ mod controlled_reviews {
                 .set("task_committed", Json::object().set("desktop", Json::str("40"))));
             assert!(validate_renewal(&rejected, &status).is_err());
             validate_renewal(&accepted, &status).unwrap();
+            let revoked = status.clone().set("capital", status.get("capital").unwrap().clone()
+                .set("grant", previous.to_json().set("revoked", Json::Bool(true))));
+            assert!(validate_renewal(&accepted, &revoked).is_err());
             assert!(persist(&store, rejected).is_err());
             assert!(!store.path.join("capital-reviews.sec").exists());
 

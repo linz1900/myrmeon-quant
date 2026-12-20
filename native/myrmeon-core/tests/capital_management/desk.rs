@@ -1569,6 +1569,34 @@ fn deny_at(f: &mut Fixture, row: Json, now: u64) {
 }
 
 #[test]
+fn reviewed_renewal_cannot_reopen_a_revoked_grant_or_change_its_receipts() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    let first = grant_mode("3000", "2000", true, Mode::LiveControlled)
+        .set("instruments", Json::array(vec![Json::str(f.core.config().descriptor.instrument.as_str())]));
+    committed(&mut f, first.clone());
+    committed(&mut f, allocate("initial", "A", "1500", "main-task"));
+    let next = first.clone().set("command_id", Json::str("reviewed"))
+        .set("grant_generation", Json::int(2))
+        .set("expires_at_ms", Json::int(2000));
+    let renewal = CapitalCommand::from_json(&next).unwrap();
+    f.core.preflight_capital_command(&renewal, 100).unwrap();
+    let revoke = pending(&mut f, command("revoke", "REVOKE"));
+    deny_at(&mut f, next.clone(), 101);
+    ack(&mut f, &revoke);
+    for _ in 0..2 {
+        deny_at(&mut f, next.clone(), 102);
+        deny_at(&mut f, transfer("add", "ADD_PRINCIPAL", "A", "500"), 102);
+        assert!(f.core.capital_command_receipt(&renewal).unwrap().is_none());
+        assert!(matches!(submit(&mut f, first.clone()), Ok(CapitalSubmission::Durable(_))));
+        assert!(f.core.capital().grant().unwrap().revoked);
+        assert_eq!(free(&f, "desk-tickets"), cash("8500"));
+        assert_eq!(free(&f, "A"), cash("1500"));
+    }
+    replay(&mut f, &opening);
+}
+
+#[test]
 fn operator_exit_consumes_one_review_after_expiry_or_revocation_without_reauthorizing() {
     for revoked in [true, false] {
         let mut f = desk_mode(Mode::LiveControlled);

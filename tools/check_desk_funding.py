@@ -14,7 +14,7 @@ from check_supervised_execution import cli, database, read, save, supervised, wr
 from check_supervised_retirement import Retirement, wait_for
 
 
-def exercise(out, peer, proc, control, bins):
+def exercise(out, peer, proc, control, bins, scenario):
     svc = read(out / "service.json")
     assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
     assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
@@ -50,7 +50,7 @@ def exercise(out, peer, proc, control, bins):
             operation(*args, **kwargs)
         except subprocess.CalledProcessError:
             return
-        raise AssertionError("unexpected approval of an unproven principal exit")
+        raise AssertionError("unexpected approval of an unproven capital command")
 
     def approve(plan):
         result = grant_call(plan["request"])
@@ -62,6 +62,9 @@ def exercise(out, peer, proc, control, bins):
         assert row["status"] == "OK" and not row["workers"], row.get("status")
         assert row["capital"]["projection"] == "DURABLE" and not row["capital"]["contracts"]
         return row["capital"]
+
+    def inactive():
+        return wait_for(state, lambda item: item["source_balance"]["exit_evidence_ready"], seconds=16)
 
     def check(used):
         # A new durable event can invalidate the last matching observation.
@@ -79,8 +82,9 @@ def exercise(out, peer, proc, control, bins):
 
     grant_id = "desk-test"
     now = time.time_ns() // 1_000_000
+    expiry = now + (60000 if scenario == "expiry" else 600_000)
     first = cli["desk_authorization_plan"](svc, status(), command_id="first-grant",
-        expires_at_ms=now + 600_000, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
+        expires_at_ms=expiry, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
             max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
                 max_principal="2000", allow_rotation=True, allow_additional_principal=True, strategies=["A", "B"]))))
     request = first["request"]
@@ -120,6 +124,60 @@ def exercise(out, peer, proc, control, bins):
     assert posted["status"] == "DURABLE", posted
     assert call(draw) == posted
     check(800)
+
+    if scenario == "late-renewal":
+        # The STOP window leaves a valid review on disk but no grant installed.
+        # Revoke generation 1 before the owner can see generation 2 again.
+        next_request = cli["desk_authorization_plan"](svc, status(), command_id="renew-before-revoke",
+            now_ms=now, expires_at_ms=now + 900_000)["request"]
+
+        def review_then_revoke():
+            waiting = grant_call(next_request)
+            assert waiting["status"] == "INCOMPLETE" and waiting["operator_review_recorded"], waiting
+            assert waiting["members"][0]["reply"]["status"] == "BLOCKED"
+            assert state()["grant"] == empty["grant"]
+            revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=1, action="REVOKE")
+            result = control("capital", "revoke", data=dict(member, request=revoke))
+            assert result["status"] == "OK" and state()["grant"]["revoked"], result
+
+        def redeliver(_):
+            before = inactive()
+            assert before["grant"] == dict(empty["grant"], revoked=True)
+            assert before["allocated_principal"] == "800" and before["source_balance"]["free"] == "9200"
+            for _ in range(2):
+                late = grant_call(next_request)
+                assert late["status"] == "INCOMPLETE" and late["operator_review_recorded"], late
+                refusal = late["members"][0]["reply"]
+                assert refusal["status"] == "BLOCKED" and "revoked grant" in refusal["reason"], refusal
+            assert state() == before
+            assert approve(first) == grant_receipt and call(draw) == posted
+            assert call(stale)["status"] == "BLOCKED"
+            assert state() == before and not peer.submitted
+            print("PASS pre-approved renewal arrives twice after durable revocation, no reactivation", flush=True)
+
+        cold_recovery(out, bins, proc, control, lambda: write_feed(out, "SPOT", None, 250, lead=8, tail=240),
+                      lambda: peer.submitted, delayed=False, after_stop=review_then_revoke, after_recovery=redeliver)
+        return
+
+    if scenario == "expiry":
+        ordinary = plan(action="RETURN_PRINCIPAL", command_id="return-before-expiry", allocation_id="a", amount="800")
+        wait_for(lambda: time.time_ns() // 1_000_000, lambda t: t >= expiry, seconds=65)
+        expired = inactive()
+        assert expired["grant"] == empty["grant"] and not expired["grant"]["revoked"]
+        assert not expired["source_balance"]["funding_evidence_ready"]
+        assert call(ordinary)["status"] == "BLOCKED" and state() == expired
+        at = time.time_ns() // 1_000_000
+        request = cli["desk_exit_plan"](svc, status(), command_id="exit-expiry", allocation_id="a",
+                                       amount="800", now_ms=at, expires_at_ms=at+45000)["request"]
+        receipt = exit_call(request)
+        assert receipt["status"] == "OK" and receipt == exit_call(request), receipt
+        after = inactive()
+        assert after["grant"] == expired["grant"] and after["source_balance"]["free"] == "10000"
+        assert after["allocated_principal"] == "0" and after["allocations"][0]["free_cash"] == "0"
+        assert call(stale)["status"] == "BLOCKED" and state() == after and not peer.submitted
+        print("PASS expired grant blocks ordinary return, one explicit exit restores 10000 without renewal", flush=True)
+        return
+
     newer = plan(**spare)
     assert newer["command"] == stale["command"] and newer["review_sha256"] != stale["review_sha256"]
     refusal = call(stale)
@@ -268,13 +326,13 @@ def exercise(out, peer, proc, control, bins):
             result = control("capital", "revoke", data=dict(member, request=revoke))
             assert result["status"] == "OK", result
             assert control("capital", "revoke", data=dict(member, request=revoke)) == result
-            def inactive():
-                return wait_for(state, lambda item: item["source_balance"]["exit_evidence_ready"], seconds=16)
 
             revoked = inactive()
             assert revoked["grant"] == dict(updated["grant"], revoked=True)
             assert revoked["source_balance"] == dict(balance_after(4), funding_evidence_ready=False, exit_evidence_ready=True)
             assert revoked["allocations"] == books_after(4)
+            must_reject(grant_call, dict(request, command_id="after-revoke", grant_generation=4,
+                                         expires_at_ms=request["expires_at_ms"] + 100000))
             assert call(dict(top, command=dict(top["command"], command_id="revoked", grant_generation=3)))["status"] == "BLOCKED"
             verify_history()
             assert state() == revoked and not peer.submitted
@@ -343,6 +401,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("pg_bin", type=Path)
+    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry"), default="lifecycle")
     parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
     args = parser.parse_args()
@@ -354,4 +413,4 @@ if __name__ == "__main__":
         with database(root, args.pg_bin):
             with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
                 with patch.dict(os.environ, env):
-                    exercise(out, peer, proc, control, args.bin_dir)
+                    exercise(out, peer, proc, control, args.bin_dir, args.scenario)

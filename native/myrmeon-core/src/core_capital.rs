@@ -103,7 +103,17 @@ impl EconomicCore {
                 }
                 return Ok(());
             }
-            CapitalAction::Authorize(grant) => grant,
+            CapitalAction::Authorize(grant) => {
+                // Live approvals persist independently of dispatch. An old
+                // review cannot prove fresh consent after revocation. Paper
+                // has no such approval store and uses direct operator grants.
+                if matches!(self.config.descriptor.mode, Mode::Live | Mode::LiveControlled)
+                    && self.capital.grant().is_some_and(|previous| previous.revoked)
+                {
+                    return Err(EconError::Conflict { what: "revoked grant cannot be renewed" });
+                }
+                grant
+            }
             CapitalAction::Allocate { .. } | CapitalAction::AddPrincipal { .. } => {
                 self.capital_grant(command.grant_ref())?
             }
