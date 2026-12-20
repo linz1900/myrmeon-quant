@@ -6,6 +6,28 @@ credentials/accounts, and a numeric-loopback Polymarket peer. No real network,
 profile, credential or order data is read. Never point these at an installed app or
 a production database.
 
+## Isolated personal recovery
+
+Build the native test binaries with `polymarket-native,capital-controlled-fixtures`.
+Both probes create a disposable PostgreSQL cluster and synthetic credentials.
+They use the real CLI, Supervisor, Service, Journal and Reader. The LIVE-only
+approval projection is a fixture. Run with Python assertions enabled.
+
+```
+python tools/check_personal_resume.py <test-bin> <pg-bin>
+python tools/check_personal_resume.py <test-bin> <pg-bin> --fault late-stop
+python tools/check_personal_resume.py <test-bin> <pg-bin> --fault changed-reader
+python tools/check_owner_claims.py <personal-bin> <pg-bin> --personal --reader-resume-check
+```
+
+The SPOT test directory includes Replay. A single failed open-orders read during
+restart forces the Service to block before starting the Reader. The negative
+cases change the reviewed Reader configuration before resume or issue a durable
+STOP just before the final status check. The prediction test uses a personal-only
+directory without Replay or Worker and checks an already-started Reader.
+Both directories require Control, Supervisor, Trading Service, Journal and Reader.
+The peer must observe zero order submissions throughout recovery.
+
 ## Safe flags
 
 `tools/check_owner_claims.py` (legacy personal GTC flow; default behaviour unchanged):

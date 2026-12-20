@@ -503,7 +503,10 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     let service_doc = jsonutil::load(&service.config)?;
     let stop_path = PathBuf::from(jsonutil::string(&service_doc, "stop_file")?);
     let mut deferred = Vec::new();
-    if config.mode == Mode::Live && !config.components.contains_key("worker")
+    let personal_mode = config.mode == Mode::Live
+        || (cfg!(feature = "capital-controlled-fixtures") && config.mode == Mode::LiveControlled);
+    if personal_mode && !config.components.contains_key("worker")
+        && service_doc.str_field("mode") == Ok(config.mode.as_str())
         && service_doc.get("execution_risk").is_some_and(|v| v.str_field("manual_operator") == Ok("personal-order-v1"))
         && crate::service::ServiceConfig::load(&service.config)?.personal_order_owner()
     {

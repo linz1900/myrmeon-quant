@@ -49,6 +49,9 @@ def exercise(root,bins,reviewed_worker=None):
         assert small
         env.update(MYRMEON_LOOPBACK_VERIFY_ALLOWANCE='1',MYRMEON_LOOPBACK_DEMAND_TLS='1')
     personal='--personal' in sys.argv
+    reader_resume='--reader-resume-check' in sys.argv
+    if reader_resume:
+        assert personal and not (small or slow or outage or handoff or end_crash)
     no_whole_account='--no-whole-account' in sys.argv
     expect_blocker=_option('--expect-blocker')
     if expect_blocker is not None:
@@ -188,7 +191,8 @@ def exercise(root,bins,reviewed_worker=None):
                 # Historical dedicated-pool fixture only.
                 svc["capital_management"] = True
             if personal:
-                del components["reader"]
+                if not reader_resume:
+                    del components["reader"]
                 svc.update(allocations=[dict(strategy="desk-tickets",amount="18",asset="pUSD")])
                 svc["execution_risk"]["manual_operator"]="personal-order-v1"
                 svc["limits"].update(max_order_notional="18",max_in_flight_notional="18")
@@ -262,6 +266,12 @@ def exercise(root,bins,reviewed_worker=None):
                         return read(out/"service-status.json")["responsibilities"]["risk"]["account_watch"]
                 if personal:
                     wait_for(observed,bool)
+                    if reader_resume:
+                        from check_personal_resume import cold_recovery
+                        (out/"watch-release").touch()
+                        wait_for(observed,lambda w:w and w["trusted"],seconds=20)
+                        cold_recovery(out, bins, proc, control, write_feed, posts, delayed=False)
+                        return
                     def op(kind,key,**kw):
                         save(out/'query.json',dict(operation=kind,request_id=key,**kw))
                         return control('--config',str(out/'control.json'),'--action','personal-order','--command-id',uuid.uuid4().hex,'--request',str(out/'query.json'))

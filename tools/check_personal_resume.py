@@ -1,0 +1,128 @@
+"""Loopback-only cold restart with real Journal, Supervisor, Service, Reader and CLI."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from unittest.mock import patch
+import uuid
+
+from check_supervised_execution import EXE, cli, database, read, save, stop_test_supervisor, supervised, write_feed
+from check_supervised_retirement import Retirement, wait_for
+
+
+def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None):
+    service = read(out / "service.json")
+    assert service["mode"] == "LIVE_CONTROLLED" and service["venue"]["addr"].startswith("127.0.0.1:")
+    report = out / "supervisor-report.json"
+    first = wait_for(lambda: read(report), lambda r: r["state"] == "READY")
+    save(out / "launch.json", dict(review="fixture-reader", at_ns=time.time_ns()))
+    ack = control("--config", str(out / "control.json"), "--action", "stop",
+                  "--command-id", uuid.uuid4().hex, "--reason", "maintenance-upgrade-reader")
+    assert ack["durable_ack"] and not posts()
+    stop_test_supervisor(proc)
+    refresh()
+
+    # Only the LIVE-only approval projection is simulated. The original
+    # three-component plan, identity checks and control IPC remain in use.
+    def projection(lane, original, **kwargs):
+        assert lane == out and original == service
+        return cli["review_components"](service, dict(funding_source="desk-tickets",
+            manual_operator="personal-order-v1", strategy_grants=[],
+            required_components=["journal", "service", "reader"]))
+
+    seen = []
+    def resume_op(lane, operation, *args, **kwargs):
+        assert operation == "RESUME_ACCOUNT"
+        if not seen:
+            start = read(report)
+            assert start["launch_id"] != first["launch_id"]
+            assert start["state"] == ("BLOCKED" if delayed else "READY"), start["state"]
+            expected = {"journal", "service"} if delayed else {"journal", "service", "reader"}
+            assert set(start["components"]) == expected
+            assert start["components"]["service"]["stopped"]
+            seen.append(start)
+            if fault == "changed-reader":
+                config = out / "reader.json"
+                save(config, dict(read(config), interval_ms=499))
+        return cli["personal_control"](lane, operation, *args, **kwargs)
+
+    def confirm(*args):
+        if fault == "late-stop":
+            assert read(report)["state"] == "READY"
+            stopped = control("--config", str(out / "control.json"), "--action", "stop",
+                              "--command-id", uuid.uuid4().hex, "--reason", "fixture-emergency")
+            assert stopped["durable_ack"]
+        return cli["_confirm_personal_status"](*args)
+
+    launched = []
+    popen = subprocess.Popen
+    def record(cmd, *args, **kwargs):
+        child = popen(cmd, *args, **kwargs)
+        if Path(cmd[0]) == bins / ("myrmeon-supervisor" + EXE):
+            launched.append(child)
+        return child
+
+    try:
+        with patch.dict(cli["native"].__globals__, binary=lambda n: bins / (n + EXE),
+                        inspect_components=projection, personal_control=resume_op,
+                        _confirm_personal_status=confirm), patch.object(subprocess, "Popen", record):
+            try:
+                cli["resume_personal_account"](out)
+            except cli["RecoveryFault"] as error:
+                expected = {"late-stop": "RECOVERY_STOP_REMAINS_ACTIVE",
+                            "changed-reader": "RECOVERY_READER_CONFIGURATION_CHANGED"}
+                if not fault or error.code != expected[fault] or error.context["retryable"]:
+                    raise
+            else:
+                assert not fault, "false recovery success"
+        last = read(report)
+        assert last["launch_id"] == seen[0]["launch_id"]
+        rows = last["components"]
+        assert rows["service"]["writer_instance_id"] == seen[0]["components"]["service"]["writer_instance_id"]
+        assert len(launched) == 1 and launched[0].pid == last["pid"] and not posts()
+        if fault == "changed-reader":
+            assert last["state"] == "BLOCKED" and set(rows) == {"journal", "service"}
+            assert last["reader_error"] == "REVIEWED_READER_CONFIGURATION_CHANGED"
+        else:
+            assert last["state"] == "READY" and set(rows) == {"journal", "service", "reader"}
+            assert rows["reader"]["pid"] == read(out / "reader-ready.json")["pid"]
+        print("PASS", service["domain"]["product"], seen[0]["state"], fault or "resumed",
+              "same writer, zero order posts")
+    finally:
+        for child in launched:
+            stop_test_supervisor(child)
+
+
+if __name__ == "__main__":
+    from check_owner_reuse import Peer
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bin_dir", type=Path)
+    parser.add_argument("pg_bin", type=Path)
+    parser.add_argument("--fault", choices=("late-stop", "changed-reader"))
+    parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
+                        second_spot=False, supervised_reader=True)
+    args = parser.parse_args()
+    args.bin_dir = args.bin_dir.resolve()
+    class InterruptedHistory(Peer):
+        interrupt = False
+        def route(self, method, path, params):
+            if self.interrupt and method == "GET" and path == "/api/v3/openOrders":
+                self.interrupt = False
+                return 503, dict(code=-1000, msg="controlled recovery witness unavailable")
+            return super().route(method, path, params)
+
+    retirement = Retirement("flat")
+    retirement.peer = InterruptedHistory
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        with database(root, args.pg_bin):
+            with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
+                def refresh():
+                    write_feed(out, "SPOT", None, 250, lead=8, tail=240)
+                    peer.interrupt = True
+                with patch.dict(os.environ, env):
+                    cold_recovery(out, args.bin_dir, proc, control, refresh, lambda: peer.submitted,
+                                  delayed=True, fault=args.fault)
+                assert not peer.interrupt

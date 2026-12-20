@@ -225,7 +225,8 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                 svc['limits']['max_position_notional']='0'
             svc.update(allocations=[dict(strategy='desk-tickets',asset='USDT',amount='2000')],execution_authorizations=[])
             svc['execution_risk']=dict(manual_operator="personal-order-v1",account_watch=True,refresh_ms=5000,valid_ms=20000)
-            components.pop('reader')
+            if not getattr(args, 'supervised_reader', False):
+                components.pop('reader')
             save(out/'supervisor.json',sup)
         save(out/'service.json',svc)
         write_feed(out,product,None,250,lead=8,tail=2400 if getattr(args,"pool_fixture",False) else 220 if retirement else 18 if count==3 else 8)
@@ -259,8 +260,9 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                             break
                         time.sleep(.1)
                     else: raise AssertionError("no verified account evidence")
-                    write_feed(out,product,None,250,lead=8,tail=240)
-                    late_readers.append(popen([binary("reader"),"--config",out/"reader.json"],env=env))
+                    if not getattr(args, 'supervised_reader', False):
+                        write_feed(out,product,None,250,lead=8,tail=240)
+                        late_readers.append(popen([binary("reader"),"--config",out/"reader.json"],env=env))
                     result=dict(status="SERVICE_AUTHORIZED")
                 else:
                     result=launch(out,dict(review_sha256=digest,book=terminal),initial)
