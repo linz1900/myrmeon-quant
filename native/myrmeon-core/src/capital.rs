@@ -1070,6 +1070,7 @@ impl CapitalState {
     pub fn to_json(&self) -> Json {
         let mut row = Json::object();
         if let Some(grant) = self.grant().filter(|g| g.desk_source.is_some()) {
+            row = row.set("pending_return_principal", cash_json(self.pending_return(None)));
             row = row.set("task_remaining", Json::Object(grant.task_limits.keys().map(|id|
                 (id.clone(), cash_json(self.remaining_task_principal(id).expect("approved task")))).collect()));
         }

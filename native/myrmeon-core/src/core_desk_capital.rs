@@ -27,6 +27,7 @@ impl EconomicCore {
             || d.product != Product::Spot
             || d.venue.as_str() != "binance"
             || d.spot_fees != SpotFeePolicy::Quote
+            || grant.principal != "private-operator"
             || grant.account_liability != CapitalAccountLiability::AllocatedCapital
             || grant.desk_source.as_ref().is_none_or(|source| {
                 source.account != d.account
@@ -48,10 +49,11 @@ impl EconomicCore {
             || self.ledger.strategies().any(|(owner, _)| {
                 owner != &desk && self.capital.allocation_for_strategy(owner).is_none()
             })
-            || self
-                .decisions
-                .values()
-                .any(|d| d.strategy.as_ref() == Some(&desk))
+            || !self.desk_source_active()
+                && self
+                    .decisions
+                    .values()
+                    .any(|d| d.strategy.as_ref() == Some(&desk))
         {
             return Err(EconError::Conflict {
                 what: "verified isolated spot desk origin required",
@@ -218,7 +220,12 @@ impl EconomicCore {
             .expect("verified desk grant");
         let scope = grant.desk_source.as_ref().expect("verified desk scope");
         for a in posting.allocations.values_mut() {
-            if !scope.allows(&a.task_id, &a.strategy) {
+            let new_strategy = self.capital.allocation_for_strategy(&a.strategy).is_none();
+            if !scope.allows(&a.task_id, &a.strategy)
+                || new_strategy
+                    && self.capital.task_committed.contains_key(&a.task_id)
+                    && !scope.rotation_tasks.contains(&a.task_id)
+            {
                 return Err(EconError::Conflict {
                     what: "strategy outside approved task scope",
                 });
@@ -281,6 +288,15 @@ impl EconomicCore {
         let grant = self.capital.grant().expect("grant checked");
         if let Some(scope) = &grant.desk_source {
             self.check_desk_origin(grant)?;
+            if self
+                .decisions
+                .values()
+                .any(|d| d.strategy.as_ref().is_some_and(|id| id.as_str() == DESK))
+            {
+                return Err(EconError::Conflict {
+                    what: "strategy cannot own the desk",
+                });
+            }
             let mut split_in = Cash::ZERO;
             let mut split_out = Cash::ZERO;
             for a in self.capital.allocations() {
@@ -302,6 +318,14 @@ impl EconomicCore {
                     .orders
                     .indexed_buy_fees(&a.strategy)
                     .ok_or(EconError::Unsupported("missing buy fee basis"))?;
+                // Include held order/ACK credits and FIFO cost so an open book can
+                // be verified without confusing a reservation with a loss.
+                let (free, deployed) = self.capital_book_amounts(&a.strategy)?;
+                let cash_net = free
+                    .checked_add(deployed)?
+                    .checked_sub(book.assets.balance(&self.config.quote).settlement_due)?
+                    .checked_add(a.retained_profit)?
+                    .checked_sub(a.net_inflow()?)?;
                 let protected_net = r
                     .protected_recovery
                     .checked_add(r.other_returned)?
@@ -313,6 +337,7 @@ impl EconomicCore {
                     || !self.capital.task_commitment_covered(&a.task_id)
                     || a.managed_principal()?.is_negative()
                     || a.available_reinvestment()?.is_negative()
+                    || r.net != cash_net
                     || r.net != book.realized_pnl.checked_sub(buy_fees)?
                     || r.net.min(a.profit_high_water)
                         != a.profit_high_water.checked_add(protected_net)?

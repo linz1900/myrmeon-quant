@@ -12,6 +12,7 @@ pub struct DeskPrincipal {
     pub(crate) quote: AssetId,
     pub(crate) mode: Mode,
     by_task: BTreeMap<String, BTreeSet<StrategyId>>,
+    pub(crate) rotation_tasks: BTreeSet<String>,
 }
 
 impl DeskPrincipal {
@@ -34,11 +35,19 @@ impl DeskPrincipal {
             }
             by_task.insert(task.clone(), owners);
         }
+        let mut rotation_tasks = BTreeSet::new();
+        for task in rows(row, "rotation_tasks")? {
+            let task = task.as_str().ok_or_else(invalid)?;
+            if !tasks.contains_key(task) || !rotation_tasks.insert(task.to_owned()) {
+                return Err(invalid());
+            }
+        }
         let scope = Self {
             account: AccountId::new(row.str_field("account")?)?,
             quote: AssetId::new(row.str_field("settlement_asset")?)?,
             mode: Mode::parse(row.str_field("mode")?)?,
             by_task,
+            rotation_tasks,
         };
         if scope.to_json() != *row {
             return Err(invalid());
@@ -56,6 +65,10 @@ impl DeskPrincipal {
             .set("account", Json::str(self.account.as_str()))
             .set("settlement_asset", Json::str(self.quote.as_str()))
             .set("rule", Json::str("REVOLVING"))
+            .set(
+                "rotation_tasks",
+                Json::array(self.rotation_tasks.iter().map(Json::str).collect()),
+            )
             .set(
                 "strategies_by_task",
                 Json::Object(

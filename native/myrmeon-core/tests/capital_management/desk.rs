@@ -25,6 +25,7 @@ fn desk_grant(limit: &str, task: &str, additional: bool) -> Json {
 }
 fn grant_mode(limit: &str, task: &str, additional: bool, mode: Mode) -> Json {
     grant(limit, additional, None)
+        .set("principal", Json::str("private-operator"))
         .set(
             "task_limits",
             Json::object().set(
@@ -45,6 +46,7 @@ fn grant_mode(limit: &str, task: &str, additional: bool, mode: Mode) -> Json {
                 .set("account", Json::str("acct-sim"))
                 .set("settlement_asset", Json::str("USDT"))
                 .set("rule", Json::str("REVOLVING"))
+                .set("rotation_tasks", Json::array(vec![Json::str("main-task")]))
                 .set(
                     "strategies_by_task",
                     Json::object().set(
@@ -76,6 +78,17 @@ fn replay(f: &mut Fixture, opening: &Json) {
     let expected = f.core.to_state_json();
     let restored = EconomicCore::from_state_json(&expected).unwrap();
     assert_eq!(restored.to_state_json(), expected);
+    for image in [
+        f.core.recovery_image().unwrap(),
+        f.core.compact_recovery_image().unwrap(),
+    ] {
+        assert_eq!(
+            EconomicCore::from_recovery_image(image)
+                .unwrap()
+                .semantic_digest(),
+            f.core.semantic_digest()
+        );
+    }
     for _ in 0..2 {
         let mut replay = EconomicCore::from_state_json(opening).unwrap();
         for event in &events {
@@ -457,4 +470,448 @@ fn same_book_recovery_cannot_repair_principal_or_manufacture_a_new_loss() {
         }
         replay(&mut f, &opening);
     }
+}
+
+fn split(legs: &[(&str, &str)]) -> Json {
+    command("split", "SPLIT")
+        .set("source_allocation_id", Json::str("A"))
+        .set(
+            "allocations",
+            Json::array(
+                legs.iter()
+                    .map(|(name, amount)| spec(Json::object(), name, amount))
+                    .collect(),
+            ),
+        )
+}
+
+#[test]
+fn split_keeps_loss_and_proves_exit_before_reentry() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "3000");
+    spot_trade(&mut f, "A", 1, Side::Buy, "1000", "0");
+    assert!(submit(&mut f, split(&[("B", "100"), ("C", "100")])).is_err());
+    spot_trade(&mut f, "A", 2, Side::Sell, "500", "0");
+    let before = f.core.to_state_json();
+    for invalid in [
+        vec![("B", "1")],
+        vec![("B", "1"), ("C", "1"), ("D", "1")],
+        vec![("B", "1"), ("B", "100")],
+        vec![("B", "0"), ("C", "1")],
+        vec![("B", "1250"), ("C", "1250.00000001")],
+        vec![("B", "1"), ("D", "1")],
+    ] {
+        assert!(submit(&mut f, split(&invalid)).is_err());
+        assert_eq!(f.core.to_state_json(), before);
+    }
+    let receipt = pending(&mut f, split(&[("B", "1250"), ("C", "1250")]));
+    assert!(!f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    for owner in ["A", "B", "C"] {
+        assert_eq!(free(&f, owner), Cash::ZERO);
+    }
+    assert_eq!(
+        f.core.ledger().total(&asset("USDT")).unwrap(),
+        cash("14500")
+    );
+    ack(&mut f, &receipt);
+    assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    assert_eq!(
+        f.core.capital().allocation("A").unwrap().principal,
+        cash("500")
+    );
+    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    committed(&mut f, activate("run-B", "B", 1, None));
+    spot_trade(&mut f, "B", 3, Side::Buy, "100", "0");
+    let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    assert!(restored.verified_revolving_exit(&strategy("A")).unwrap());
+    committed(&mut f, give_back("release-C", "C", "100"));
+    committed(&mut f, transfer("reenter", "ADD_PRINCIPAL", "A", "100"));
+    assert!(f.core.verified_revolving_cash(&strategy("A")).unwrap());
+    assert!(!f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    assert_eq!(
+        f.core
+            .capital()
+            .allocation("A")
+            .unwrap()
+            .trading_limit()
+            .unwrap(),
+        cash("100")
+    );
+    assert_eq!(
+        admit_spot(&mut f, "A", 4, Side::Buy, "10")
+            .disposition
+            .code(),
+        Some("CAPITAL_CONTRACT_AUTHORITY")
+    );
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn profit_settlement_order_changes_loss_and_never_revives_spent_reinvestment() {
+    for settle_first in [false, true] {
+        let mut f = desk_fixture();
+        let opening = f.core.to_state_json();
+        trading(&mut f, "100");
+        committed(&mut f, policy("policy", "A", 3000));
+        spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
+        spot_trade(&mut f, "A", 2, Side::Sell, "150", "0");
+        assert!(submit(&mut f, split(&[("B", "1"), ("C", "1")])).is_err());
+        if settle_first {
+            committed(&mut f, settle("first", "A"));
+        }
+        spot_trade(&mut f, "A", 3, Side::Buy, "50", "0");
+        spot_trade(&mut f, "A", 4, Side::Sell, "10", "0");
+        committed(&mut f, settle("last", "A"));
+        let a = f.core.capital().allocation("A").unwrap();
+        assert_eq!(a.revolving.as_ref().unwrap().net, cash("60"));
+        let (high, awarded, available, retained, loss) = if settle_first {
+            ("100", "30", "0", "70", "10")
+        } else {
+            ("60", "18", "18", "42", "0")
+        };
+        assert_eq!(a.profit_high_water, cash(high));
+        assert_eq!(a.reinvested_profit, cash(awarded));
+        assert_eq!(a.available_reinvestment().unwrap(), cash(available));
+        assert_eq!(a.retained_profit, cash(retained));
+        assert_eq!(a.revolving.as_ref().unwrap().loss, cash(loss));
+        assert_eq!(free(&f, "A"), a.trading_limit().unwrap());
+        replay(&mut f, &opening);
+    }
+}
+
+#[test]
+fn buy_and_sell_fees_reduce_available_profits_then_principal_exactly_once() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    committed(&mut f, policy("policy", "A", 6000));
+    spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "60", "0");
+    committed(&mut f, settle("settle", "A"));
+    spot_trade(&mut f, "A", 3, Side::Buy, "50", "0.5");
+    spot_trade(&mut f, "A", 4, Side::Sell, "43", "0.5");
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.managed_principal().unwrap(), cash("98"));
+    assert_eq!(a.available_reinvestment().unwrap(), Cash::ZERO);
+    assert_eq!(a.reinvested_profit, cash("6"));
+    assert_eq!(a.retained_profit, cash("4"));
+    assert_eq!(a.profit_high_water, cash("10"));
+    exit(&mut f, give_back("exit", "A", "98"));
+    assert_eq!(f.core.capital().remaining_principal(), cash("98"));
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn origin_cannot_be_inferred_or_switched_and_never_authorizes_live() {
+    let mut f = desk_fixture();
+    let approval = desk_grant("3000", "3000", true);
+    for (key, value) in [
+        ("schema", "unknown"),
+        ("book", "another"),
+        ("rule", "CUMULATIVE"),
+        ("account", "other"),
+        ("venue", "other"),
+        ("settlement_asset", "USD"),
+        ("mode", "LIVE_CONTROLLED"),
+        ("product", "PERPETUAL"),
+    ] {
+        let source = approval
+            .get("principal_source")
+            .unwrap()
+            .clone()
+            .set(key, Json::str(value));
+        assert!(submit(&mut f, approval.clone().set("principal_source", source)).is_err());
+    }
+    let mut live = desk_mode(Mode::Live);
+    assert!(submit(&mut live, grant_mode("3000", "3000", true, Mode::Live)).is_err());
+    let mut missing = spot_core();
+    assert!(submit(&mut missing, approval.clone()).is_err());
+    committed(&mut f, grant("3000", true, None));
+    committed(&mut f, allocate("old", "A", "3000", "main-task"));
+    assert!(submit(&mut f, give_back("attempt", "A", "3000")).is_err());
+    assert!(submit(
+        &mut f,
+        approval
+            .set("command_id", Json::str("change-source"))
+            .set("grant_generation", Json::int(2))
+    )
+    .is_err());
+    assert_eq!(free(&f, "desk-tickets"), cash("10000"));
+    assert_eq!(f.core.ledger().unallocated(&asset("USDT")), cash("2000"));
+}
+
+#[test]
+fn existing_strategy_cannot_use_additional_cash_until_ack() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    committed(&mut f, desk_grant("3000", "3000", true));
+    committed(&mut f, allocate("start", "A", "1000", "main-task"));
+    committed(&mut f, activate("run-A", "A", 1, None));
+    let added = pending(&mut f, transfer("add", "ADD_PRINCIPAL", "A", "2000"));
+    assert_eq!(free(&f, "A"), cash("1000"));
+    assert_eq!(
+        admit_spot(&mut f, "A", 1, Side::Buy, "2000")
+            .disposition
+            .code(),
+        Some("CAPITAL_CONTRACT_AUTHORITY")
+    );
+    ack(&mut f, &added);
+    assert_eq!(
+        admit_spot(&mut f, "A", 2, Side::Buy, "2000").disposition,
+        Disposition::Accepted
+    );
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn rotation_requires_explicit_consent_and_current_owner_approval() {
+    let mut f = desk_fixture();
+    let approval = desk_grant("3000", "3000", true);
+    let source = approval.get("principal_source").unwrap().clone();
+    assert!(submit(
+        &mut f,
+        approval.clone().set("principal", Json::str("agent"))
+    )
+    .is_err());
+    let restricted = approval.clone().set(
+        "principal_source",
+        source.set("rotation_tasks", Json::array(vec![])),
+    );
+    committed(&mut f, restricted);
+    committed(&mut f, allocate("start", "A", "1000", "main-task"));
+    assert!(submit(&mut f, split(&[("B", "100"), ("C", "100")])).is_err());
+    committed(&mut f, give_back("back", "A", "1000"));
+    assert!(submit(&mut f, allocate("denied", "B", "1000", "main-task")).is_err());
+    committed(&mut f, transfer("same", "ADD_PRINCIPAL", "A", "2000"));
+    let expired =
+        CapitalCommand::from_json(&transfer("expired", "ADD_PRINCIPAL", "A", "1")).unwrap();
+    assert!(f.core.preflight_capital_command(&expired, 1000).is_err());
+    assert!(submit(
+        &mut f,
+        approval
+            .set("grant_generation", Json::int(2))
+            .set("command_id", Json::str("broaden"))
+    )
+    .is_err());
+    committed(&mut f, command("revoke", "REVOKE"));
+    assert!(submit(&mut f, transfer("denied", "ADD_PRINCIPAL", "A", "1")).is_err());
+    assert!(submit(&mut f, give_back("not-authorized", "A", "1000")).is_err());
+}
+
+#[test]
+fn full_loss_survives_deposit_replacement_attempt_and_renewal() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    spot_trade(&mut f, "A", 1, Side::Buy, "99", "1");
+    spot_trade(&mut f, "A", 2, Side::Sell, "1", "1");
+    assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    let view = f
+        .core
+        .capital_book_view(&strategy("A"), &Default::default())
+        .unwrap();
+    assert_eq!(view.str_field("managed_principal").unwrap(), "0");
+    assert_eq!(view.str_field("net_inflow").unwrap(), "100");
+    assert_eq!(view.str_field("net_realized_profit").unwrap(), "-100");
+    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert!(submit(&mut f, give_back("none", "A", "0.00000001")).is_err());
+    committed(&mut f, command("revoke", "REVOKE"));
+    assert!(submit(
+        &mut f,
+        desk_grant("100", "100", true)
+            .set("grant_id", Json::str("other-grant"))
+            .set("command_id", Json::str("reset"))
+    )
+    .is_err());
+    committed(
+        &mut f,
+        desk_grant("100", "100", true)
+            .set("grant_generation", Json::int(2))
+            .set("command_id", Json::str("renew")),
+    );
+    replay(&mut f, &opening);
+    f.core
+        .allocate(&f.strategy, &asset("USDT"), cash("500"))
+        .unwrap();
+    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert!(submit(
+        &mut f,
+        allocate("full", "B", "1", "main-task").set("grant_generation", Json::int(2))
+    )
+    .is_err());
+}
+
+#[test]
+fn reviewed_turnover_is_not_recycled_with_draws() {
+    let mut f = desk_fixture();
+    let approval = desk_grant("3000", "3000", true);
+    let limit = approval
+        .get("task_limits")
+        .unwrap()
+        .get("main-task")
+        .unwrap()
+        .clone()
+        .set("max_cumulative_notional", Json::str("200"));
+    committed(
+        &mut f,
+        approval.set("task_limits", Json::object().set("main-task", limit)),
+    );
+    committed(&mut f, allocate("start", "A", "3000", "main-task"));
+    committed(&mut f, activate("run-A", "A", 1, None));
+    spot_trade(&mut f, "A", 1, Side::Buy, "100", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "100", "0");
+    exit(&mut f, give_back("back", "A", "3000"));
+    committed(&mut f, allocate("rotate", "B", "3000", "main-task"));
+    committed(&mut f, activate("run-B", "B", 1, None));
+    assert_eq!(
+        admit_spot(&mut f, "B", 3, Side::Buy, "10")
+            .disposition
+            .code(),
+        Some("CAPITAL_AUTHORIZATION")
+    );
+}
+
+#[test]
+fn deficit_is_preserved_and_funding_stays_blocked() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    spot_trade(&mut f, "A", 1, Side::Buy, "50", "101");
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.revolving.as_ref().unwrap().deficit, cash("1"));
+    assert_eq!(a.trading_limit().unwrap(), Cash::ZERO);
+    assert_eq!(
+        f.core
+            .ledger()
+            .strategy(&strategy("A"))
+            .unwrap()
+            .assets
+            .balance(&asset("USDT"))
+            .settlement_due,
+        cash("51")
+    );
+    assert!(!f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    assert!(submit(&mut f, split(&[("B", "1"), ("C", "1")])).is_err());
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn unplanned_manual_fill_cost_during_return_replays_against_durable_credit() {
+    for (fee, free_after, due_after) in [("2000", "1500", "0"), ("4000", "0", "500")] {
+        let mut f = desk_mode(Mode::LiveControlled);
+        let opening = f.core.to_state_json();
+        committed(
+            &mut f,
+            grant_mode("3000", "3000", true, Mode::LiveControlled),
+        );
+        committed(&mut f, allocate("start", "A", "3000", "main-task"));
+        let order = manual(&mut f, "manual", "6000").unwrap();
+        let receipt = pending(&mut f, give_back("back", "A", "2500"));
+        // A venue fee in excess of every prior estimate is a fact to reconcile,
+        // never permission to use an unacknowledged credit for a new order.
+        let mut report = fill_report(
+            &f,
+            &order,
+            VenueReportKind::Filled,
+            "1",
+            "6000",
+            fee,
+            "unplanned-fee",
+            "BTCUSDT",
+        );
+        report.venue = order.venue.clone();
+        f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+        assert_eq!(free(&f, "desk-tickets"), Cash::ZERO);
+        assert!(f.core.has_unresolved_settlement());
+        ack(&mut f, &receipt);
+        assert_eq!(free(&f, "desk-tickets"), cash(free_after));
+        assert_eq!(
+            f.core
+                .ledger()
+                .strategy(&f.strategy)
+                .unwrap()
+                .assets
+                .balance(&asset("USDT"))
+                .settlement_due,
+            cash(due_after)
+        );
+        replay(&mut f, &opening);
+    }
+}
+
+#[test]
+fn unresolved_protection_blocks_new_actions_without_losing_prior_fills_or_revoke() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "3000");
+    let existing = admit_spot(&mut f, "A", 1, Side::Buy, "500");
+    let order = &existing.order_refs[0];
+    f.core
+        .change_risk(
+            "fixture-lock",
+            0,
+            "risk-owner",
+            "fixture",
+            None,
+            Json::object().set("locked", Json::Bool(true)),
+            &f.logical,
+            &f.mono,
+        )
+        .unwrap();
+    assert_eq!(
+        admit_spot(&mut f, "A", 2, Side::Buy, "100")
+            .disposition
+            .code(),
+        Some("CAPITAL_CONTRACT_AUTHORITY")
+    );
+    assert!(submit(&mut f, split(&[("B", "1"), ("C", "1")])).is_err());
+    committed(&mut f, command("revoke", "REVOKE"));
+    let mut report = fill_report(
+        &f,
+        order,
+        VenueReportKind::Filled,
+        "1",
+        "500",
+        "1",
+        "prior",
+        "BTCUSDT",
+    );
+    report.venue = order.venue.clone();
+    f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+    assert_eq!(
+        f.core
+            .capital()
+            .allocation("A")
+            .unwrap()
+            .managed_principal()
+            .unwrap(),
+        cash("2999")
+    );
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn settled_reinvestment_is_other_cash_on_exit_and_cannot_be_reused() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    trading(&mut f, "100");
+    committed(&mut f, policy("policy", "A", 10_000));
+    spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "60", "0");
+    committed(&mut f, settle("settle", "A"));
+    let bad = CapitalCommand::from_json(&give_back("too-much", "A", "110")).unwrap();
+    assert!(f.core.preflight_capital_command(&bad, 600).is_err());
+    exit(
+        &mut f,
+        give_back("exit", "A", "100").set("other_cash", Json::str("10")),
+    );
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.net_inflow().unwrap(), cash("-10"));
+    assert_eq!(a.trading_limit().unwrap(), Cash::ZERO);
+    assert_eq!(a.profit_high_water, cash("10"));
+    assert_eq!(a.reinvested_profit, cash("10"));
+    assert_eq!(f.core.capital().remaining_principal(), cash("100"));
+    assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    replay(&mut f, &opening);
 }

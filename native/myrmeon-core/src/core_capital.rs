@@ -1235,6 +1235,15 @@ impl EconomicCore {
                 "cash_within_book_limit",
                 cash_json(free.min(trading_limit.checked_sub(deployed)?.max(Cash::ZERO))),
             );
+        if let Some(r) = &allocation.revolving {
+            row = row.set("managed_principal", cash_json(allocation.managed_principal()?))
+                .set("available_reinvestment", cash_json(allocation.available_reinvestment()?))
+                .set("net_inflow", cash_json(allocation.net_inflow()?))
+                .set("unsettled_profit", cash_json(r.net.checked_sub(allocation.profit_high_water)?.max(Cash::ZERO)));
+            if self.capital.pending.as_ref().is_some_and(|p| p.all_managed || p.affected_strategies.contains(strategy)) {
+                row = row.set("cash_within_book_limit", cash_json(Cash::ZERO));
+            }
+        }
         if allocation.principal_sources.is_none() {
             row = row.set(
                 "principal_sources_status",
@@ -1505,6 +1514,10 @@ impl EconomicCore {
     }
 
     pub(super) fn managed_placement_open(&self, owner: &StrategyId) -> bool {
+        if self.desk_source_active() && (self.risk_states().next().is_some()
+            || self.account_observations.unattributed_cost_count() != 0) {
+            return false;
+        }
         if self.capital.allocation_for_strategy(owner).is_none() {
             return true;
         }

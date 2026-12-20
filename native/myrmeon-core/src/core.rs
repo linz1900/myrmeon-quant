@@ -4737,6 +4737,14 @@ impl EconomicCore {
             .assets
             .balance(&asset)
             .settlement_due;
+        // The fill follows the transfer in the same durable prefix. Replay
+        // has already released its credit. Record that prefix's liability,
+        // keeping the in-memory hold and any local shortfall until exact ACK.
+        let due = if due.is_positive() && asset == self.config.quote {
+            let held = self.capital.pending.as_ref().and_then(|p| p.credits.get(&order.strategy))
+                .copied().unwrap_or_default();
+            due.checked_sub(held.min(due))?
+        } else { due };
         if due.is_positive() {
             payload = payload
                 .set("settlement_due_asset", Json::str(asset.as_str()))
