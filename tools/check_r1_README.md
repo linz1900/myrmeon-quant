@@ -9,11 +9,12 @@ a production database.
 ## Isolated personal recovery
 
 Build the native test binaries with `polymarket-native,capital-controlled-fixtures`.
-Both probes create a disposable PostgreSQL cluster and synthetic credentials.
+These probes create a disposable PostgreSQL cluster and synthetic credentials.
 They use the real CLI, Supervisor, Service, Journal and Reader. The LIVE-only
 approval projection is a fixture. Run with Python assertions enabled.
 
 ```
+python tools/check_desk_funding.py <test-bin> <pg-bin>
 python tools/check_personal_resume.py <test-bin> <pg-bin>
 python tools/check_personal_resume.py <test-bin> <pg-bin> --fault late-stop
 python tools/check_personal_resume.py <test-bin> <pg-bin> --fault changed-reader
@@ -27,6 +28,13 @@ STOP just before the final status check. The prediction test uses a personal-onl
 directory without Replay or Worker and checks an already-started Reader.
 Both directories require Control, Supervisor, Trading Service, Journal and Reader.
 The peer must observe zero order submissions throughout recovery.
+
+The funding probe uses the same SPOT directory. It checks the native grant
+review against a synthetic 10,000 USDT desk, a 3,000 grant, a 2,000 task limit
+and an 800 posting. It also checks a top-up, a return, a second allocation,
+renewal, two maintenance restarts and revocation. A changed settlement asset
+or account must be refused before review. Those two negative checks print
+DESK_CAPITAL_NOT_ENABLED. No strategy is activated and no orders are sent.
 
 ## Safe flags
 

@@ -1,16 +1,20 @@
 """Exercise actual controlled capital control, ledger, Journal and private operator on loopback."""
 import argparse
+import os
+import subprocess
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import time
 import uuid
 
 from check_owner_reuse import Peer
-from check_supervised_execution import cli, database, read, save, supervised
+from check_personal_resume import cold_recovery
+from check_supervised_execution import cli, database, read, save, supervised, write_feed
 from check_supervised_retirement import Retirement, wait_for
 
 
-def exercise(out, peer, proc, control):
+def exercise(out, peer, proc, control, bins):
     svc = read(out / "service.json")
     assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
     assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
@@ -65,13 +69,28 @@ def exercise(out, peer, proc, control):
         expires_at_ms=now + 600_000, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
             max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
                 max_principal="2000", allow_rotation=True, allow_additional_principal=True, strategies=["A", "B"]))))
+    for change in (dict(account="different-account"), dict(settlement_asset="BUSD")):
+        request = first["request"]
+        try:
+            approve(dict(first, request=dict(request, principal_source=dict(request["principal_source"], **change))))
+        except subprocess.CalledProcessError:
+            assert status()["status"] == "UNBOUND"
+        else:
+            raise AssertionError("wrong source was accepted")
     grant_receipt = approve(first)
     assert grant_receipt == approve(first)
     empty = check(0)
     assert empty["grant"]["credential_binding"] == first["service_sha256"]
     print("PASS native approval and exact duplicate, no cash moved", flush=True)
-    base = dict(grant_id=grant_id, grant_generation=1)
-    draw = dict(base, action="ALLOCATE", command_id="draw-a", allocation_id="a", strategy_id="A",
+    def plan(**details):
+        snapshot = status()
+        reviewed = cli["desk_principal_plan"](svc, snapshot, **details)
+        assert reviewed["service_sha256"] == first["service_sha256"]
+        assert reviewed["grant"] == empty["grant"]
+        assert reviewed == cli["desk_principal_plan"](svc, snapshot, **details)
+        return reviewed["request"]
+
+    draw = plan(action="ALLOCATE", command_id="draw-a", allocation_id="a", strategy_id="A",
                 amount="800", allow_additional_principal=True, task_id="trend")
     posted = call(draw)
     assert posted["status"] == "DURABLE", posted
@@ -85,26 +104,69 @@ def exercise(out, peer, proc, control):
         check(800)
     assert call(dict(action="STATUS"), "other")["status"] == "BLOCKED"
     print("PASS 10000 / 3000 / 2000 / 800, manual 9200, grant 2200, task 1200; unauthorized requests blocked", flush=True)
-    top = dict(base, action="ADD_PRINCIPAL", command_id="top-a", allocation_id="a", amount="400")
+    top = plan(action="ADD_PRINCIPAL", command_id="top-a", allocation_id="a", amount="400")
     assert call(top)["status"] == "DURABLE"
     check(1200)
-    returned = dict(base, action="RETURN_PRINCIPAL", command_id="return-a", allocation_id="a",
-                    amount="1200", other_cash="0")
+    returned = plan(action="RETURN_PRINCIPAL", command_id="return-a", allocation_id="a", amount="1200")
+    assert returned["other_cash"] == "0"
     reply = call(returned)
     assert reply["status"] == "DURABLE", reply
     assert call(returned) == reply
     check(0)
-    second = dict(draw, command_id="draw-b", allocation_id="b", strategy_id="B", amount="2000")
+    second = plan(action="ALLOCATE", command_id="draw-b", allocation_id="b", strategy_id="B",
+                  amount="2000", allow_additional_principal=True, task_id="trend")
     assert call(second)["status"] == "DURABLE"
     check(2000)
     renewal = cli["desk_authorization_plan"](svc, status(), command_id="renew",
                                              expires_at_ms=now + 900_000, now_ms=now)
-    approve(renewal)
+    renewed_receipt = approve(renewal)
     renewed = check(2000)
     assert renewed["grant"] == dict(empty["grant"], grant_generation=2, expires_at_ms=now + 900_000)
     assert call(dict(top, command_id="old-generation"))["status"] == "BLOCKED"
     assert check(2000) == renewed
     print("PASS top-up, durable full return, redeployment and renewal without activation", flush=True)
+
+    lookup = dict(action="STATUS", grant_generation=2, grant_id=grant_id,
+                  desktop_commands=[renewal["request"]])
+    def books_after(events):
+        # The controlled peer produces one RecoveryObserved event per cold start.
+        # Revoke advances the same revision once without making any cash posting.
+        return [dict(book, financial_revision=book["financial_revision"] + events)
+                for book in renewed["allocations"]]
+
+    def verify_renewal(restarts):
+        result = call(lookup)
+        assert result["status"] == "OK" and not result["current_contracts"] and not result["workers"]
+        receipt, = result["receipts"]
+        assert receipt["status"] == "DURABLE" and receipt["receipt"] == renewed_receipt
+        assert call(dict(lookup, grant_generation=1))["status"] == "BLOCKED"
+        recovered = check(2000)
+        assert recovered == dict(renewed, allocations=books_after(restarts)), (
+            restarts, [b["financial_revision"] for b in recovered["allocations"]])
+
+    def restart(current, count):
+        def inspect(child):
+            verify_renewal(3 - count)
+            if count > 1:
+                restart(child, count - 1)
+                return
+            revoke = dict(command_id="revoke", grant_id=grant_id, grant_generation=2, action="REVOKE")
+            result = control("capital", "revoke", data=dict(member, request=revoke))
+            assert result["status"] == "OK", result
+            assert control("capital", "revoke", data=dict(member, request=revoke)) == result
+            revoked = state()
+            assert revoked["grant"] == dict(renewed["grant"], revoked=True)
+            assert revoked["source_balance"] == dict(renewed["source_balance"], funding_evidence_ready=False)
+            assert revoked["allocations"] == books_after(3)
+            assert call(dict(top, command_id="revoked", grant_generation=2))["status"] == "BLOCKED"
+            assert state() == revoked and not peer.submitted
+            print("PASS two cold recoveries, durable renewal receipt and exact revoke, no new order", flush=True)
+
+        cold_recovery(out, bins, current, control, lambda: write_feed(out, "SPOT", None, 250, lead=8, tail=240),
+                      lambda: peer.submitted, delayed=False, after_recovery=inspect)
+
+    verify_renewal(0)
+    restart(proc, 2)
 
 
 if __name__ == "__main__":
@@ -121,4 +183,5 @@ if __name__ == "__main__":
         root = Path(folder)
         with database(root, args.pg_bin):
             with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
-                exercise(out, peer, proc, control)
+                with patch.dict(os.environ, env):
+                    exercise(out, peer, proc, control, args.bin_dir)

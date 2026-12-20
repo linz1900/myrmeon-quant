@@ -12,12 +12,13 @@ from check_supervised_execution import EXE, cli, database, read, save, stop_test
 from check_supervised_retirement import Retirement, wait_for
 
 
-def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None):
+def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None):
     service = read(out / "service.json")
     assert service["mode"] == "LIVE_CONTROLLED" and service["venue"]["addr"].startswith("127.0.0.1:")
     report = out / "supervisor-report.json"
     first = wait_for(lambda: read(report), lambda r: r["state"] == "READY")
-    save(out / "launch.json", dict(review="fixture-reader", at_ns=time.time_ns()))
+    if not (out / "launch.json").exists():
+        save(out / "launch.json", dict(review="fixture-reader", at_ns=time.time_ns()))
     ack = control("--config", str(out / "control.json"), "--action", "stop",
                   "--command-id", uuid.uuid4().hex, "--reason", "maintenance-upgrade-reader")
     assert ack["durable_ack"] and not posts()
@@ -89,7 +90,10 @@ def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=No
             assert last["state"] == "READY" and set(rows) == {"journal", "service", "reader"}
             assert rows["reader"]["pid"] == read(out / "reader-ready.json")["pid"]
         print("PASS", service["domain"]["product"], seen[0]["state"], fault or "resumed",
-              "same writer, zero order posts")
+              "same writer, zero order posts", flush=True)
+        if after_recovery is not None:
+            assert not fault
+            after_recovery(launched[0])
     finally:
         for child in launched:
             stop_test_supervisor(child)
