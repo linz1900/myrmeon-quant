@@ -904,6 +904,12 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     Ok(())
 }
 
+fn delegated_instrument(rt: &Runtime, cap: &Capability, instrument: &InstrumentId) -> bool {
+    cap.permits_instrument(instrument.as_str())
+        && rt.core().capital().confirmed_grant()
+            .is_some_and(|grant| grant.instruments.contains(instrument))
+}
+
 pub(super) fn scoped_allocation(rt: &Runtime, cap: &Capability, id: &str) -> bool {
     cap.permits_allocation(id)
         && rt.core().capital().allocation(id).is_some_and(|book| {
@@ -911,7 +917,7 @@ pub(super) fn scoped_allocation(rt: &Runtime, cap: &Capability, id: &str) -> boo
                 && book
                     .bound_instrument
                     .as_ref()
-                    .is_none_or(|instrument| cap.permits_instrument(instrument.as_str()))
+                    .is_none_or(|instrument| delegated_instrument(rt, cap, instrument))
         })
 }
 
@@ -934,6 +940,7 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
             cap.manage
                 && *task_id == cap.task_id
                 && cap.permits_allocation(&allocation.allocation_id)
+                && allocation.pending_symbol.is_none()
         }
         CapitalAction::Split {
             source_allocation_id,
@@ -957,7 +964,8 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
                 && contract
                     .definition
                     .str_field("instrument")
-                    .is_ok_and(|instrument| cap.permits_instrument(instrument))
+                    .is_ok_and(|name| InstrumentId::new(name)
+                        .is_ok_and(|id| delegated_instrument(rt, cap, &id)))
         }
         CapitalAction::Authorize(_) | CapitalAction::Revoke(_) | CapitalAction::ReturnPrincipal { .. } => false,
     }

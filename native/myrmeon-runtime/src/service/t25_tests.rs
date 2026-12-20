@@ -307,12 +307,16 @@ fn t25_worker_visibility_matches_bound_instrument() {
 
     sim.ack_events();
     capital::simulate_worker_row(&mut sim.rt, StrategyId::new(book).unwrap());
-    for (symbol, expected) in [("ETHUSDT", 1), ("BTCUSDT", 0)] {
+    // The private owner registered ETH outside the delegated BTC grant.
+    // A broad token does not extend the current authorization.
+    let check = |rt: &Runtime, generation: i64, symbols: &[&str], expected: usize| {
         let cap = simulated_capability(
-            &delegation().set("instruments", Json::array(vec![Json::str(symbol)])),
-        )
-        .unwrap();
-        let out = capital::query(&sim.rt, PRINCIPAL, &cmd("STATUS"), Some(&cap));
+            &delegation().set("grant_generation", Json::int(generation))
+                .set("instruments", Json::array(symbols.iter().map(|s| Json::str(*s)).collect())),
+        ).unwrap();
+        let query = cmd("STATUS").set("grant_generation", Json::int(generation));
+        let out = capital::query(rt, PRINCIPAL, &query, Some(&cap));
+        assert_eq!(capital::scoped_allocation(rt, &cap, book), expected == 1);
         let scope = out.get("capital").unwrap();
         for list in [
             scope.get("allocations"),
@@ -322,8 +326,37 @@ fn t25_worker_visibility_matches_bound_instrument() {
             assert_eq!(
                 list.unwrap().as_array().unwrap().len(),
                 expected,
-                "{symbol}"
+                "{symbols:?}"
             );
+        }
+    };
+    let both = ["BTCUSDT", "ETHUSDT"];
+    check(&sim.rt, 1, &both, 0);
+    check(&sim.rt, 1, &[], 0);
+    let eth = simulated_capability(&delegation()
+        .set("instruments", Json::array(vec![Json::str("ETHUSDT")]))).unwrap();
+    assert!(!accepts_capital_session(&sim.rt, PeerRole::Control, &eth));
+    assert_eq!(capital::query(&sim.rt, PRINCIPAL, &cmd("STATUS"), Some(&eth))
+        .str_field("status"), Ok("BLOCKED"));
+    use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+    for (generation, extended) in [(2, true), (3, false)] {
+        let mut grant = sim.rt.core().capital().grant().unwrap().clone();
+        grant.grant.generation = generation;
+        let symbol = InstrumentId::new("ETHUSDT").unwrap();
+        if extended {
+            grant.instruments.insert(symbol);
+        } else {
+            grant.instruments.remove(&symbol);
+        }
+        propose(&mut sim.rt, CapitalCommand {
+            command_id: format!("renew-{generation}"),
+            action: CapitalAction::Authorize(grant),
+        }.to_json());
+        sim.ack_events();
+        check(&sim.rt, generation as i64, &both, usize::from(extended));
+        check(&sim.rt, generation as i64, &["BTCUSDT"], 0);
+        if extended {
+            check(&sim.rt, 2, &["ETHUSDT"], 1);
         }
     }
     assert!(sim.wire.try_recv().is_err());
