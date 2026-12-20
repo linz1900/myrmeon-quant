@@ -464,3 +464,104 @@ fn registered_polymarket_wallet_reopens_with_separate_public_and_private_reads()
     assert!(!previous.can_write);
     assert_eq!(previous.wallet, Some(wallet));
 }
+
+// Only synthetic documents and a disposable catalogue. Never open an exchange connection.
+mod account_compatibility {
+    use super::*;
+    use crate::service::ServiceConfig;
+
+    fn personal() -> Json {
+        Json::parse(r#"{
+            "mode":"LIVE","bind":"127.0.0.1:1111","token":"fixture","control_token":"separate",
+            "boot_file":"boot","logical_run":"run","timeline":"timeline","order_deadline_ns":500000,
+            "domain":{"venue":"binance","domain_id":"d","risk_domain":"risk","product":"SPOT",
+                      "instrument":"BTCUSDT","account":"example"},
+            "venue":{"adapter":"BINANCE_NATIVE_LIVE","credential_ref":"example","credential_revision":1},
+            "journal":{"addr":"127.0.0.1:2222","token":"test"},"recovery":{},
+            "risk_contract_version":"myrmeon-risk/2","client_namespace":"test","base":"BTC","quote":"USDT",
+            "fee_bps":10,"balances":{"USDT":"50"},"capital":{"policy":"FIXED_CAPITAL","cap":"50"},
+            "limits":{"max_order_notional":"50","min_order_notional":"0","max_in_flight_notional":"50",
+                      "max_open_orders":1,"price_band_bps":null},
+            "ready_file":"ready","status_file":"status","stop_file":"stop",
+            "execution_authorizations":[],"allocations":[{"strategy":"desk-tickets","asset":"USDT","amount":"50"}],
+            "execution_risk":{"manual_operator":"personal-order-v1","account_watch":true}
+        }"#).unwrap()
+    }
+
+    fn pool() -> Json {
+        personal().set("capital_management", Json::Bool(true))
+            .set("allocations", Json::array(vec![])).set("execution_risk", Json::object())
+    }
+
+    fn fixture() -> (Store, Json) {
+        let store = test_store("account-compat");
+        apply(&store, &put("example","create",0,"44","LIVE")).unwrap();
+        let request = Json::object().set("account_id", Json::str("example"))
+            .set("expected_revision",Json::int(1))
+            .set("service_config", Json::str(store.path.join("fixture.json").to_str().unwrap()));
+        verify_live(&store, &request, |_,_| Ok("44".into())).unwrap();
+        (store, request)
+    }
+
+    fn load(store: &Store, doc: &Json) -> Result<ServiceConfig> {
+        let path = store.path.join("fixture.json");
+        jsonutil::save(&path, doc)?;
+        ServiceConfig::load(&path)
+    }
+
+    #[test]
+    fn owner_and_original_document_are_independent() {
+        let (store, request) = fixture();
+        let current = load(&store, &personal()).unwrap();
+        let prior = personal().set("capital_management", Json::Bool(false));
+        let legacy = load(&store, &prior).unwrap();
+        let dedicated = load(&store, &pool()).unwrap();
+        assert!(current.personal_order_owner() && legacy.personal_order_owner());
+        assert!(!dedicated.personal_books());
+        assert_eq!(Reference::live_owner(&legacy), Reference::live_owner(&current));
+        assert_ne!(Reference::live_owner(&legacy), Reference::live_owner(&dedicated));
+        assert_eq!(legacy.live_config_digest, Some(Digest::of_json(&prior)));
+        assert_ne!(legacy.live_config_digest, current.live_config_digest);
+        for doc in [prior, pool()] {
+            let config = load(&store, &doc).unwrap();
+            assert!(authorize_live(&store, &request, &config).is_err(), "legacy draft approved");
+        }
+        let config = load(&store, &personal()).unwrap();
+        authorize_live(&store, &request, &config).unwrap();
+    }
+
+    #[test]
+    fn an_empty_grant_list_does_not_supply_an_owner() {
+        let (store, _) = fixture();
+        for doc in [
+            personal().set("capital_management", Json::str("false")),
+            personal().set("capital_management", Json::Null),
+            personal().set("capital_management", Json::Bool(true)),
+            pool().set("capital_management", Json::Bool(false)),
+            pool().set("execution_risk", personal().get("execution_risk").unwrap().clone()),
+            personal().set("execution_risk", Json::object()),
+            personal().set("allocations", Json::array(vec![])),
+        ] {
+            assert!(load(&store, &doc).is_err(), "invalid ownership accepted: {doc:?}");
+        }
+    }
+
+    #[test]
+    fn used_slot_does_not_accept_a_copy_with_false_removed() {
+        let (store, _) = fixture();
+        let original = personal().set("capital_management", Json::Bool(false));
+        let lane = load(&store, &original).unwrap();
+        let owner = Reference::live_owner(&lane).hex();
+        let key = lane.live_credential_ref().unwrap();
+        let open = |doc: &Json| key.load_in(&store,"binance",Product::Spot,owner.clone(),Some(Digest::of_json(doc)));
+        approve_lane(&store,"example",1,"binance",Product::Spot,Digest::of_json(&original),true).unwrap();
+        let lease = open(&original).unwrap();
+        assert!(lease.can_write);
+        lease.confirm("44").unwrap();
+        drop(lease);
+        assert!(open(&personal()).is_err());
+        apply(&store,&lifecycle("example","revoke",1)).unwrap();
+        assert!(!open(&original).unwrap().can_write);
+        assert!(open(&personal()).is_err());
+    }
+}
