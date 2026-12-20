@@ -214,8 +214,12 @@ export function ManualLive({ language, initialPage }: { language: Language; init
   const selection=useTicketSelection();
   const {activeAccount:a,ticketDefaults:d}=selection;
   const account=JSON.stringify([a?.account_id,a?.environment,a?.venue,a?.product,a?.credential_revision]);
-  const market=d?JSON.stringify([d.instrument,d.base,d.quote,d.spot_pair_scope??d.spot_pair_review,
-    d.max_position_notional,d.max_account_position_notional,d.fee_upper_bps,d.sources,d.claims.map(c=>[c.market.id,c.asset_id])]):null;
+  // A changed binding or limit invalidates the draft and any outstanding review.
+  // A temporary sync pause only disables review of the unchanged candidate.
+  const market=d?JSON.stringify([d.venue,d.product,d.instrument,d.base,d.quote,d.spot_pair_scope??d.spot_pair_review,
+    d.capital,d.max_order,d.max_position_notional,d.max_account_position_notional,d.fee_upper_bps,
+    d.min_order_notional,d.max_in_flight_notional,d.max_open_orders,d.price_band_bps,
+    d.initial_margin_bps,d.maintenance_margin_bps,d.sources,d.claims.map(c=>[c.market.id,c.asset_id])]):null;
   // A first binding appears while activating a new account. Keep that ticket
   // for its separate order review. Replacing a binding always starts fresh.
   const [previous,setPrevious]=useState({account,market,revision:0});
@@ -276,9 +280,12 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
   const kind=first?.kind==="CUSTOM_STRATEGY"?String(first.language):"Calculation Graph";
   const digest=String(first?.source_sha256??"");
   const external=kind==="PYTHON"||kind==="RUST_PROCESS";
+  const incompleteSpot=ticket && ticketDefaults?.venue==="binance" && ticketDefaults.product==="SPOT" &&
+    (!boundPolicy || !ticketDefaults.base || !ticketDefaults.quote ||
+      ticketDefaults.instrument!==ticketDefaults.base+ticketDefaults.quote);
   const candidatePaused=ticket && ticketDefaults?.spot_pair_scope && !spotReview &&
     !!form.base && form.base.trim().toUpperCase()!==ticketDefaults.base;
-  const disabled=busy||attempted||!!review;
+  const disabled=busy||attempted||!!review||incompleteSpot;
   function clear(){setReview(undefined);setMessage("");}
   function chooseProduct(product:string){
     const venue=product==="PREDICTION_CLAIM"?"polymarket":"binance";
@@ -295,8 +302,10 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       max_position_notional:d.max_position_notional??"",expires_at:v.expires_at||suggestedExpiry()};
     if(d.base)next.base=d.base;
     if(d.quote)next.quote=d.quote;
-    if(d.initial_margin_bps!=null)next.initial_margin_bps=String(d.initial_margin_bps);
-    if(d.maintenance_margin_bps!=null)next.maintenance_margin_bps=String(d.maintenance_margin_bps);
+    if(d.product==="PERP"){
+      if(d.initial_margin_bps!=null)next.initial_margin_bps=String(d.initial_margin_bps);
+      if(d.maintenance_margin_bps!=null)next.maintenance_margin_bps=String(d.maintenance_margin_bps);
+    }
     if(d.venue==="polymarket" && d.claims.length===1){
       const claim=d.claims[0];
       next.lookupId=String(claim.market.id??"");
@@ -497,7 +506,10 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
   const info=ticket?[
     [t("标的","Instrument"),asset],[t("方向","Side"),form.side==="BUY"?t("买入","Buy"):t("卖出","Sell")],
     [t("限价","Price"),form.tif==="MARKET"?t("市价","Market"):form.price],[budget?t("含费预算","Budget"):t("数量","Quantity"),budget?form.total_pusd:form.quantity],
-    [t("有效方式","Time in force"),form.tif],needsPaymentCap(form)?[t("最高支付（不含手续费）","Payment cap excluding fees"),form.payment_cap]:[t("本次预算","Ticket budget"),form.capital]
+    [t("有效方式","Time in force"),form.tif],
+    ...(needsPaymentCap(form)?[[t("最高支付（不含手续费）","Payment cap excluding fees"),form.payment_cap]]
+      :boundPolicy?[]:[[t("本次预算","Ticket budget"),form.capital]]),
+    [t("截止（本地时间）","Expiry (local time)"),form.expires_at]
   ]:[
     [t("类型","Type"),rawOrder?t("单次订单","Single order"):strategy?kind:""],
     [t("标的","Instrument"),binding?.instrument??binding?.outcome??parsed?.outcome],
@@ -514,19 +526,27 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     : value??"—";
   const positionAmount=(value:string|null|undefined)=>!value?t("未提供","Not reported")
     : /^0(?:\.0+)?$/.test(value)?t("未启用","Off"):value+" "+(ticketDefaults?.quote??"");
-  const policyRows=ticketDefaults?[
-    [t("账户资金上限","Account capital ceiling"),bounded(ticketDefaults.capital),sourceName(ticketDefaults.sources["capital.cap"])],
+  const orderLimits=ticketDefaults?[
     [t("单笔上限","Order cap"),bounded(ticketDefaults.max_order),sourceName(ticketDefaults.sources.max_order_notional)],
     ...(ticketDefaults.venue==="binance"?[
       [t("手动账持仓金额上限","Manual book position cap"),positionAmount(ticketDefaults.max_position_notional),sourceName(ticketDefaults.sources.max_position_notional)],
       [t("全账户持仓金额上限","Account position cap"),positionAmount(ticketDefaults.max_account_position_notional),sourceName(ticketDefaults.sources.max_account_position_notional)],
     ]:[]),
+  ]:[];
+  const policyRows=ticketDefaults?[
+    [t("账户资金上限","Account capital ceiling"),bounded(ticketDefaults.capital),sourceName(ticketDefaults.sources["capital.cap"])],
+    ...orderLimits,
     [t("在途上限","In-flight ceiling"),bounded(ticketDefaults.max_in_flight_notional),sourceName(ticketDefaults.sources.max_in_flight_notional)],
     [t("最低订单金额","Minimum order"),ticketDefaults.min_order_notional??"—",sourceName(ticketDefaults.sources.min_order_notional)],
     [t("活动单上限","Open order limit"),ticketDefaults.max_open_orders===Number.MAX_SAFE_INTEGER?t("未设额外上限","No extra limit"):String(ticketDefaults.max_open_orders??"—"),sourceName(ticketDefaults.sources.max_open_orders)],
     [t("价格带","Price band"),ticketDefaults.price_band_bps==null?t("未启用","Off"):`${ticketDefaults.price_band_bps} bps`,sourceName(ticketDefaults.sources.price_band_bps)],
-    [t("费率上限","Fee ceiling"),ticketDefaults.fee_upper_bps==null?"—":`${ticketDefaults.fee_upper_bps} bps`,t("账户绑定的市场参数","Bound market parameter")],
+    [t("费率上限","Fee ceiling"),ticketDefaults.fee_upper_bps==null?"—":`${ticketDefaults.fee_upper_bps} bps`,ticketDefaults.product==="SPOT"?t("账户费率上限，交易对规则另行核验","Account ceiling. Pair rules checked separately."):t("账户绑定的市场参数","Bound market parameter")],
   ]:[];
+  if(ticket && boundPolicy && ticketDefaults?.product==="SPOT"){
+    for(const [name,value,source] of orderLimits){
+      info.push([name,value+" · "+source]);
+    }
+  }
   return <div className="dealing">
     <section className="panel personal-account-bar" aria-label={t("当前交易账户","Current trading account")}>
       {accountsQuery.error?<p role="alert" className="error">{faultMessage(accountsQuery.error)}</p>:!accountsQuery.data?<p className="muted small">{t("正在核对交易账户…","Checking trading accounts…")}</p>:accountRows.length===0?
@@ -571,7 +591,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
     <div className="deal-grid">
       <section className="panel"><h2>{title}</h2>
       <fieldset disabled={disabled}>
-      {ticket?<>
+      {incompleteSpot?<p className="wide" role="alert">{t("已绑定的现货交易对或账户限额不完整。请核对账户设置后再检查订单。","Bound spot pair or account limits are incomplete. Check account settings before order review.")}</p>:ticket?<>
         {boundPolicy?<p className="wide"><strong>{ticketDefaults?.venue==="binance"?(ticketDefaults.product==="PERP"?"Binance USD-M":"Binance Spot"):"Polymarket"} · {ticketDefaults?.instrument??ticketDefaults?.base+" / "+ticketDefaults?.quote}</strong><br/><small>{spotReview?t("账户初始交易对。下方可填写同计价币的候选现货交易对。","Initial pair. You can propose another spot pair with the same quote asset below."):t("使用所选账户绑定的市场。要切换场所或产品，请在顶部选择另一账户或到设置添加。","Uses the market bound to this account. To change venue or product, select another account above or add one in Settings.")}</small></p>:
         <label className="wide">{t("交易市场","Market")}<select value={form.product} onChange={e=>{const product=e.target.value;chooseProduct(product);clear();setOrderId(crypto.randomUUID());setForm({product,side:"BUY",tif:"GTC"});}}>
           <option value="SPOT">Binance Spot</option><option value="PERP">Binance USD-M</option><option value="PREDICTION_CLAIM">Polymarket</option></select></label>}
@@ -623,7 +643,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       </fieldset></section>
       <aside className="panel"><h2>{review?t("最终确认","Confirm details"):t("提交预览","Preview")}</h2>
         {review?<><pre>{review.summary}</pre><p>{review.market_only?t("仅准备行情，不会排队或提交订单。下单前须另行审核和确认。","Prepare market data only. No order will be queued or submitted. Trading requires a separate review and confirmation."):review.account_only?t("本次仅启用账户","Account activation only"):t("确认将使用真实资金","Confirmation uses real funds")}</p>
-          <button className="deal-primary" disabled={busy||candidatePaused} onClick={confirm}>{review.market_only?t("确认准备行情","Prepare market data"):review.account_only?t("确认启用账户","Enable account"):t("确认并提交","Confirm and submit")}</button>
+          <button className="deal-primary" disabled={busy||candidatePaused||incompleteSpot} onClick={confirm}>{review.market_only?t("确认准备行情","Prepare market data"):review.account_only?t("确认启用账户","Enable account"):t("确认并提交","Confirm and submit")}</button>
           <button disabled={busy} className="ghost" onClick={clear}>{t("返回编辑","Edit")}</button></>:<>
           <dl>{info.map(([k,v])=><div key={String(k)}><dt>{String(k)}</dt><dd>{String(v||"—")}</dd></div>)}</dl>
           <p>{t("检查时不会下单。核对摘要后，由你确认提交。请勿粘贴密钥。","Review sends no order. Confirm after checking the summary. Keep keys out of this form.")}</p>
