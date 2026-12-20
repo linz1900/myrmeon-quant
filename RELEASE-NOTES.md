@@ -1,5 +1,7 @@
 # Myrmeon 2.3.1 for Windows x64 (unreleased local candidate)
 
+- Spot FIFO accounting now handles a complete earlier purchase received after a later one. Replays preserve the corrected lot order. Where an intervening sale prevents a safe reconstruction, reconcile the conflict before resuming.
+- Personal orders expire at the deadline, including at the final send check. Registering a new market requires matching market evidence. USD-M margin tiers must cover the authorized range.
 - Personal trades and strategies share an account ledger with separate accounting and permissions. Strategy budgets still require explicit review. Controlled allocation tests confer no Live authority.
 - The `capital_management` dedicated pool mechanism is deprecated. Omit the field from new configurations and activate new personal accounts in the desktop. Keep the approved bytes and digest while an existing Service, reconciliation or outstanding obligation relies on them. Journal and ledger records remain independent of this setting. The upgrade does not automatically migrate or delete old configurations. See [which files to keep](docs/live-account-upgrades.md#which-files-to-keep).
 

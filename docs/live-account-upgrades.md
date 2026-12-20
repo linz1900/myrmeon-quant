@@ -16,7 +16,11 @@ New preparations and new Live approvals must omit `capital_management`. Never ed
 
 For a new personal account use desktop account activation. Review strategy limits, task scope, reinvestment and expiry separately. Keep existing cumulative limits. A connection, restart or return of funds grants no additional spending authority. Do not assume automatic migration, revolving credit, permission to withdraw funds or simultaneous independent USD-M positions. Resolve product-specific restrictions before enabling a new operation.
 
-The personal book (`desk-tickets`) remains under local operator control. Separate principal allocation, addition and return from that book are limited to the isolated Binance Spot `LIVE_CONTROLLED` fixture with quote-currency fees. A fixture receipt grants no Live authority. Existing fixed programs retain their reviewed limits. Only the original approved pool can use the [legacy Live grant procedure](lane-operations.md#set-up-a-capital-managed-live-owner).
+The personal book (`desk-tickets`) remains under local operator control. The desktop will refuse a strategy draw from a personal Live account before consulting legacy grants. Keep using the original order ID for reconciliation. Do not switch the funding source or create a second account owner to retry.
+
+Allocation, top-ups, splits, returns and separately confirmed activation from the personal book have been exercised only in the isolated Binance Spot `LIVE_CONTROLLED` fixture with quote-currency fees. An allocation receipt proves only the transfer. Contract preflight has its own expiry and must be followed by explicit confirmation. After an interrupted confirmation, query the original command. A recovered contract receipt does not restart a Worker. A persisted loss or statistics record can still block these transfers even when no threshold has tripped. Keep that record intact.
+
+A fixture receipt grants no Live authority. Existing fixed programs retain their reviewed limits. Only the original approved pool can use the [legacy Live grant procedure](lane-operations.md#set-up-a-capital-managed-live-owner).
 
 ## Which files to keep
 
