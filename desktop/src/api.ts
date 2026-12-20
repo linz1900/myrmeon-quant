@@ -445,6 +445,7 @@ export type PersonalAccountStatus = {
   } | null;
   ticket_defaults?: {
     venue: string; product: string; base: string | null; quote: string | null; instrument: string | null;
+    spot_pair_review?: boolean; max_account_position_notional?: string | null;
     capital: string | null; max_order: string | null; max_position_notional: string | null;
     min_order_notional: string | null; max_in_flight_notional: string | null;
     max_open_orders: number | null; price_band_bps: number | null;

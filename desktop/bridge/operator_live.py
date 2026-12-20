@@ -622,6 +622,7 @@ class PersonalOperator(Operator):
                 "capital": (service.get("capital") or {}).get("cap"),
                 "max_order": limits.get("max_order_notional"),
                 "max_position_notional": limits.get("max_position_notional"),
+                "max_account_position_notional": limits.get("max_account_position_notional"),
                 "min_order_notional": limits.get("min_order_notional"),
                 "max_in_flight_notional": limits.get("max_in_flight_notional"),
                 "max_open_orders": (cli.PERSONAL_OPEN_UNBOUNDED
@@ -635,7 +636,7 @@ class PersonalOperator(Operator):
                 "sources": {key: policy_sources.get(key) for key in (
                     "capital.cap", "max_order_notional", "max_in_flight_notional",
                     "max_open_orders", "min_order_notional", "price_band_bps",
-                    "max_position_notional")},
+                    "max_position_notional", "max_account_position_notional")},
                 "claims": claims,
             }
             try:
@@ -694,6 +695,18 @@ class PersonalOperator(Operator):
                 summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
             else:
                 summary["service_status"] = "available"
+            # A candidate can be proposed for native review. This says nothing
+            # about registration, ownership, venue rules or current market data.
+            defaults = summary["ticket_defaults"]
+            defaults["spot_pair_review"] = (
+                summary["service_status"] == "available" and watch_required
+                and account.get("venue") == defaults["venue"] == "binance"
+                and account.get("product") == defaults["product"] == "SPOT"
+                and (service.get("account_policy") or {}).get("schema") == "personal-policy/1"
+                and all(isinstance(asset, str) and re.fullmatch("[A-Z0-9]{1,20}", asset)
+                        for asset in (defaults["base"], defaults["quote"]))
+                and defaults["instrument"] == defaults["base"] + defaults["quote"]
+                and defaults["base"] != defaults["quote"])
             if summary["allowed_actions"] and summary["service_status"] == "available":
                 summary["allowed_actions"] = []
         return {"schema": "myrmeon-personal-accounts/1", "accounts": sorted(rows, key=lambda r: r["account_id"])}

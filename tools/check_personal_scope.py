@@ -62,6 +62,9 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
   }
   if(name==="manual_live_review"){
     window.requests.push(args);
+    if(args.intent.execution.instrument==="SOLUSDT" && args.account==="ETH" &&
+       args.intent.single_execution.order.order_type==="LIMIT" && !args.intent.single_execution.wait_policy)
+      throw Error("EXECUTION_BOOK_SOURCE_PENDING");
     return new Promise(resolve=>window.completeReview=()=>resolve({
       id:"old-review",review_sha256:"synthetic",summary:"Old account review"}));
   }
@@ -105,6 +108,57 @@ def check(page):
     button = lambda name: page.get_by_role("button", name=name, exact=True)
     account = page.locator(".personal-account-bar select")
     expect(account).to_have_value("ETH")
+    base = label("Base asset")
+    expect(base).to_have_count(0)
+    page.evaluate("""rebind({ticket_defaults:{...accountsForTest(),spot_pair_review:true,
+        max_account_position_notional:'9007199254740993.00000001'}})""")
+    expect(base).to_have_value("ETH")
+    expect(label("Quote asset")).to_have_count(0)
+    policy = page.locator("dl.rows > div")
+    book = policy.filter(has_text="Manual book position cap")
+    expect(book).to_contain_text("500 USDT")
+    expect(book).to_contain_text("Set explicitly")
+    ceiling = policy.filter(has_text="Account position cap")
+    expect(ceiling).to_contain_text("9007199254740993.00000001 USDT")
+    expect(ceiling).to_contain_text("Unknown source")
+    side = page.locator("label").filter(has_text="Side").locator("select")
+    side.select_option("SELL")
+    label("Quantity").fill("1")
+    label("Limit price").fill("2000")
+    page.get_by_role("checkbox", name="Allow automatic submission").check()
+    base.fill("USDT")
+    expect(label("Quantity")).to_have_value("")
+    expect(label("Limit price")).to_have_value("")
+    expect(side).to_have_value("BUY")
+    expect(page.get_by_role("checkbox", name="Allow automatic submission")).not_to_be_checked()
+    label("Quantity").fill("1")
+    label("Limit price").fill("10")
+    button("Review order").click()
+    expect(page.get_by_role("alert")).to_contain_text("distinct base")
+    assert not page.evaluate("requests.length")
+    base.fill("sol")
+    label("Quantity").fill("2")
+    label("Limit price").fill("11")
+    button("Review order").click()
+    page.wait_for_function("requests.length===1")
+    expect(page.get_by_text("Unverified candidate.",exact=False)).to_be_visible()
+    expect(page.get_by_role("alert")).to_contain_text("EXECUTION_BOOK_SOURCE_PENDING")
+    expect(button("Confirm and submit")).to_have_count(0)
+    candidate = page.evaluate("requests.pop()")
+    assert candidate["account"] == "ETH"
+    assert candidate["intent"]["execution"] == dict(venue="binance", product="SPOT",
+        instrument="SOLUSDT", base="SOL", quote="USDT")
+    assert candidate["intent"]["limits"]["max_position_notional"] == "500"
+    page.get_by_role("checkbox", name="Allow automatic submission").check()
+    button("Review order").click()
+    page.wait_for_function("requests.length===1")
+    assert page.evaluate("requests.pop().intent.single_execution.wait_policy") == "UNTIL_DEADLINE"
+    page.evaluate("rebind({ticket_defaults:{...accountsForTest(),spot_pair_review:false}})")
+    expect(base).to_have_count(0)
+    page.evaluate("completeReview()")
+    expect(button("Confirm and submit")).to_have_count(0)
+    expect(label("Quantity")).to_have_value("")
+    print("PASS spot candidate, locked quote, policy sources and revoked review")
     page.evaluate("choose(null)")
     expect(account).to_have_value("")
     button("Review order").click()
@@ -120,7 +174,6 @@ def check(page):
     page.evaluate("rebind({service_status:'available',allowed_actions:[]})")
     expect(page.get_by_text("ETH / USDT", exact=True).first).to_be_visible()
     order_type = page.locator("label").filter(has_text="Order type").locator("select")
-    side = page.locator("label").filter(has_text="Side").locator("select")
     consent = page.get_by_role("checkbox", name="Allow automatic submission", exact=False)
     expect(consent).not_to_be_checked()
     consent.check()
