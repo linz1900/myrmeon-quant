@@ -915,3 +915,50 @@ fn settled_reinvestment_is_other_cash_on_exit_and_cannot_be_reused() {
     assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
     replay(&mut f, &opening);
 }
+
+#[test]
+fn total_loss_closes_the_contract_until_a_fresh_generation() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    committed(&mut f, desk_grant("200", "200", true));
+    committed(&mut f, allocate("start", "A", "100", "main-task"));
+    committed(&mut f, activate("run-A", "A", 1, None));
+    spot_trade(&mut f, "A", 1, Side::Buy, "99", "1");
+    spot_trade(&mut f, "A", 2, Side::Sell, "1", "1");
+    assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    assert!(f.core.capital().active_contract(&strategy("A"), 101).is_none());
+    committed(&mut f, transfer("add", "ADD_PRINCIPAL", "A", "100"));
+    assert!(f.core.capital().confirmed_contract(&strategy("A")).is_none());
+    assert_eq!(admit_spot(&mut f, "A", 3, Side::Buy, "99").disposition.code(),
+        Some("CAPITAL_CONTRACT_AUTHORITY"));
+    committed(&mut f, activate("new-A", "A", 2, None));
+    assert_eq!(admit_spot(&mut f, "A", 4, Side::Buy, "99").disposition, Disposition::Accepted);
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn deficit_blocks_top_up_even_when_the_venue_has_no_debt() {
+    let mut f = desk_fixture();
+    let opening = f.core.to_state_json();
+    committed(&mut f, desk_grant("200", "200", true));
+    committed(&mut f, allocate("start", "A", "100", "main-task"));
+    committed(&mut f, activate("run-A", "A", 1, None));
+    spot_trade(&mut f, "A", 1, Side::Buy, "60", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "20", "0");
+    spot_trade(&mut f, "A", 3, Side::Buy, "20", "0");
+    spot_trade(&mut f, "A", 4, Side::Sell, "60", "0");
+    spot_trade(&mut f, "A", 5, Side::Buy, "50", "12");
+    spot_trade(&mut f, "A", 6, Side::Sell, "1", "0");
+    assert_eq!(free(&f, "A"), cash("39"));
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.revolving.as_ref().unwrap().deficit, cash("1"));
+    assert!(!f.core.has_unresolved_settlement());
+    let top_up = transfer("add", "ADD_PRINCIPAL", "A", "100");
+    let before = f.core.to_state_json();
+    let request = CapitalCommand::from_json(&top_up).unwrap();
+    assert!(f.core.preflight_capital_command(&request, 100).is_err());
+    assert!(submit(&mut f, top_up).unwrap_err().to_string().contains("desk deficit"));
+    assert_eq!(f.core.to_state_json(), before);
+    assert_eq!(free(&f, "desk-tickets"), cash("9900"));
+    replay(&mut f, &opening);
+}

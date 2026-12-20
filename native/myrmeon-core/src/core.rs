@@ -4670,7 +4670,12 @@ impl EconomicCore {
             self.settle_new_fill(&mut ledger, &mut staged, report, key)?
         };
         let revolving = if self.desk_source_active() {
-            self.stage_revolving_fill(&staged, settlement)?
+            // The staged book contains only touched lots. A sale leaves no
+            // inventory iff every original lot was touched and none remain.
+            let flat_after_sale = staged.side == Side::Sell
+                && self.ledger.strategy(&staged.strategy).is_some_and(|b| b.lots.len() == lots.len())
+                && ledger.strategy(&staged.strategy).is_some_and(|b| b.lots.is_empty());
+            self.stage_revolving_fill(&staged, settlement, flat_after_sale)?
         } else { None };
         let mut position_epoch = None;
         if staged.product == Product::Perpetual {

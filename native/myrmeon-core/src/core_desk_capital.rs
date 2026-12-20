@@ -96,10 +96,15 @@ impl EconomicCore {
             }
         }
         if let CapitalAction::AddPrincipal { allocation_id, .. } = &command.action {
-            self.require_capital_book_clear(
-                &self.capital_allocation(allocation_id)?.strategy,
-                true,
-            )?;
+            let target = self.capital_allocation(allocation_id)?;
+            self.require_capital_book_clear(&target.strategy, true)?;
+            // A deficit can coexist with protected cash and no venue debt.
+            // New principal cannot settle this separate accounting shortfall.
+            if target.revolving.as_ref().is_none_or(|r| !r.deficit.is_zero()) {
+                return Err(EconError::Conflict {
+                    what: "desk deficit requires reconciliation before funding",
+                });
+            }
         }
         Ok(())
     }
@@ -108,6 +113,7 @@ impl EconomicCore {
         &self,
         order: &OrderEntry,
         settlement: AppliedFillSettlement,
+        flat_after_sale: bool,
     ) -> Result<Option<(String, RevolvingBook)>> {
         let Some(a) = self.capital.allocation_for_strategy(&order.strategy) else {
             return Ok(None);
@@ -121,8 +127,19 @@ impl EconomicCore {
         } else {
             fill.realized_pnl
         };
-        Ok(a.after_realization(delta)?
-            .map(|r| (a.allocation_id.clone(), r)))
+        let Some(mut r) = a.after_realization(delta)? else {
+            return Err(EconError::Conflict { what: "missing revolving fill counters" });
+        };
+        // A final sale can exhaust the budget without any capital command.
+        // Keep the original order history, but never revive this generation
+        // when an operator later makes a new deposit.
+        if flat_after_sale && r.loss == a.principal
+            && r.used_reinvestment.checked_add(r.returned_reinvestment)? == a.reinvested_profit
+        {
+            r.closed_contract_generation = self.capital.contract(&order.strategy)
+                .map_or(0, |c| c.generation);
+        }
+        Ok(Some((a.allocation_id.clone(), r)))
     }
 
     pub(super) fn verified_desk_principal(
@@ -230,7 +247,8 @@ impl EconomicCore {
                     what: "strategy outside approved task scope",
                 });
             }
-            let close = a.revolving.is_some() && a.trading_limit()?.is_zero();
+            let close = a.revolving.is_some() && (a.trading_limit()?.is_zero()
+                || self.capital_allocation(&a.allocation_id)?.trading_limit()?.is_zero());
             let r = a.revolving.get_or_insert_with(Default::default);
             if close {
                 r.closed_contract_generation = self
