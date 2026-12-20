@@ -2875,3 +2875,70 @@ fn desktop_receipts_are_read_only_and_bound_to_the_current_owner() {
 
 #[path = "t25_tests.rs"]
 mod t25_tests;
+
+#[test]
+fn parent_releases_all_orders_settled_by_one_spot_quote() {
+    use myrmeon_core::coordination::{BehaviorRule, GroupId, RuleKind};
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let rt = &mut sim.rt;
+    // Exercise native consideration rules with the in-memory venue only.
+    rt.config.mode = Mode::Live;
+    rt.config.limits.max_open_orders = 2;
+    rt.domains = install_lanes(std::slice::from_ref(&rt.config)).unwrap().0;
+    let sibling = StrategyId::new("sibling").unwrap();
+    let other = RiskDomainId::new("other").unwrap();
+    let rules = vec![CrossDomainRule {
+        domains: BTreeSet::from([rt.risk_domain.clone(), other.clone()]),
+        rule: BehaviorRule {
+            id: "flight".into(),
+            group: GroupId::new("flight").unwrap(),
+            scope: myrmeon_core::ids::ScopeId::new("spot").unwrap(),
+            version: 1,
+            kind: RuleKind::InFlightExclusive,
+            members: BTreeSet::from([strategy_of(&rt.config), sibling.clone()]),
+            assets: vec![],
+            opportunity: None,
+            release_when_settled: false,
+        },
+    }];
+    let mut owner = SharedBehaviorOwner::new();
+    owner.install_rules(rules.clone()).unwrap();
+    let shared = Arc::new(Mutex::new(GroupState { owner, pending: BTreeSet::new() }));
+    rt.groups.push(LiveGroup { rules, shared: shared.clone() });
+    let mut fills = Vec::new();
+    for slot in 0..2 {
+        let proposal = binance_limit(rt, slot, Side::Buy, "0.5", false);
+        let admission = admit_exit(rt, &proposal);
+        assert_eq!(admission.receipt.disposition, Disposition::Accepted, "{:?}", admission.receipt);
+        let order = &admission.submission_refs()[0];
+        let report = accept_order(rt, order);
+        fills.push(VenueReport {
+            kind: VenueReportKind::Filled,
+            qty: Qty::parse("0.5").unwrap(),
+            native_trade_id: Some((99 + slot).to_string()),
+            provenance: "binance:spot-full:order-transact-time".into(),
+            ..report
+        });
+    }
+    let id = rt.core().order_by_client_id(&fills[1].client_order_id).unwrap().id;
+    let (mut probe, _) = rt.core().order_behavior_claim(id).unwrap();
+    probe.strategy = sibling;
+    let domain = rt.risk_domain.clone();
+    for (index, paid) in [(0, false), (1, false), (1, true), (0, true)] {
+        let mut report = fills[index].clone();
+        if paid {
+            report.provenance = "binance:myTrades:trade-time".into();
+            report.gross_quote = Some(Cash::parse("50").unwrap());
+        }
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let result = rt.domains.apply_report(&domain, &report, &logical, &mono);
+        rt.core().report_outcome(&report, result).unwrap();
+        let reported = rt.core().order_by_client_id(&report.client_order_id).unwrap().id;
+        rt.observe_scoped_responsibility(reported);
+        flush_core_events_after_observation(rt, Some(reported));
+        let settled = paid && index == 0;
+        assert_eq!(rt.core().order_behavior_claim(id).unwrap().1, !settled);
+        assert_eq!(shared.lock().unwrap().owner.prepare(&other, &[probe.clone()]).is_ok(), settled);
+    }
+}

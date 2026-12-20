@@ -5247,6 +5247,13 @@ fn publish_recovery_progress(runtime: &mut Runtime) {
 }
 
 fn flush_core_events(runtime: &mut Runtime) {
+    flush_core_events_after_observation(runtime, None);
+}
+
+fn flush_core_events_after_observation(
+    runtime: &mut Runtime,
+    observed: Option<myrmeon_core::ids::LogicalOrderId>,
+) {
     if exit_journal::sync(runtime).is_err() {
         runtime.gateway.stop();
         runtime.stopped = true;
@@ -5259,6 +5266,18 @@ fn flush_core_events(runtime: &mut Runtime) {
     // unsupported: multi-stream JournalOutbox wiring is explicitly out of scope here.
     for mut batch in runtime.domains.drain_events() {
         if batch.risk_domain == runtime.risk_domain {
+            // A quote may settle other orders even before a later settlement fails.
+            // Refresh each additional order from final core obligations once. A
+            // FillApplied can still leave an in-flight claim after a partial fill.
+            if !runtime.groups.is_empty() || runtime.lifecycle.is_some() {
+                let additional: BTreeSet<_> = batch.events.iter()
+                    .filter(|e| e.event_type == myrmeon_core::event::DomainEventType::FillApplied && e.order_ref != observed)
+                    .filter_map(|e| e.order_ref)
+                    .collect();
+                for id in additional {
+                    runtime.observe_scoped_responsibility(id);
+                }
+            }
             protection::loss::financial(runtime,&batch.events);
             protection::refresh_resource(runtime);
             if !runtime.protection.guards.active.is_empty() {
@@ -10411,10 +10430,13 @@ fn run_lane(
                             .set("evidence", Json::object().set("logical_order_id", Json::str(order.hex()))));
                     }
                 }
-                if let Some(o) = runtime.core().order_by_client_id(&report.client_order_id) { let id=o.id; runtime.observe_scoped_responsibility(id); }
+                let reported = runtime.core().order_by_client_id(&report.client_order_id).map(|o| o.id);
+                if let Some(id) = reported {
+                    runtime.observe_scoped_responsibility(id);
+                }
                 archive_lane.financial_result(&mut runtime, applied, &logical, &mono);
                 capital::refresh_risk_fence(&mut runtime);
-                flush_core_events(&mut runtime);
+                flush_core_events_after_observation(&mut runtime, reported);
             }
             Ok(Event::GatewayFact(fact)) => {
                 let mono=runtime.authority.now();
