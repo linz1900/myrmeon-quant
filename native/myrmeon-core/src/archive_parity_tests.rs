@@ -185,7 +185,7 @@ fn round9_archive_rechecks_financial_liabilities_after_proof() {
     let mut pending = f.core.clone();
     let report = fill_report(&f, reference, VenueReportKind::Filled, "1", "100", "0.1", "held-native");
     let key = EconomicCore::fill_key(&report).unwrap();
-    pending.pending_fills.insert(key, (id, report.clone(), pending.seq()));
+    pending.pending_fills.insert(key, (id, report.clone(), pending.seq().into()));
     assert_retained(&mut pending);
     let mut outstanding = f.core.clone();
     outstanding.orders.get_mut(&id).unwrap().terminal_cumulative_qty = Some(Cash::parse("1").unwrap());

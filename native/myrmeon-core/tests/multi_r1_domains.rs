@@ -1237,3 +1237,68 @@ fn terminal_then_unsettled_late_fill_restores_parent_responsibility() {
         f.multi=MultiDomain::from_state_json(&f.multi.to_state_json()).unwrap();
     }
 }
+
+// Two independently tracked Spot orders can settle in one report callback.
+// Check the actual shared in-flight rule as well as the owning lane's balances.
+#[test]
+fn reverse_payments_release_both_shared_orders_only_after_fifo_settlement() {
+    use myrmeon_core::core::ReportOutcome;
+    let mut f = Fixture::new();
+    let mut multi = MultiDomain::new("fifo-owner", f.timeline.clone()).unwrap();
+    let lane = |name: &str, strategy: &StrategyId| {
+        let mut config = domain_config(name, name, name, INSTRUMENT, Product::Spot);
+        config.descriptor.mode = Mode::Live;
+        config.descriptor.venue = VenueId::new("binance").unwrap();
+        TrustedDomainConfig::new(config)
+            .with_authorization(StrategyDomainAuthorization::full(strategy.clone()))
+            .with_balance(asset(QUOTE), cash("500"))
+            .with_allocation(strategy.clone(), asset(QUOTE), cash("500"))
+    };
+    let domains = multi.install_trusted_domains(vec![lane("first", &f.a), lane("second", &f.c)], vec![]).unwrap();
+    multi.install_cross_domain_rules(vec![parent_rule(&domains, &[f.a.clone(), f.c.clone()])]).unwrap();
+    let (a, c) = (f.a.clone(), f.c.clone());
+    let logical = f.logical();
+    let clock = f.clock.clone();
+    let enter = |f: &mut Fixture, multi: &mut MultiDomain, domain: usize, owner: &StrategyId| {
+        let mut p = f.proposal_for(owner.clone(), INSTRUMENT, Product::Spot, Side::Buy, "100", "0.1", 1);
+        p.trigger_key.mode = Mode::Live;
+        p.decision_key.trigger_digest = p.trigger_key.digest();
+        let Action::PlaceIoc { venue, .. } = &mut p.actions[0] else { unreachable!() };
+        *venue = VenueId::new("binance").unwrap();
+        multi.admit(&domains[domain], &p, &f.logical(), &f.clock.now(), Some(Price::parse("100").unwrap())).unwrap().receipt
+    };
+    let mut reports = Vec::new();
+    for slot in 1..=2 {
+        let receipt = enter(&mut f, &mut multi, 0, &a);
+        assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+        let order = &receipt.order_refs[0];
+        multi.route_transport_fact(&TransportFact {
+            writer_id: "fifo".into(), writer_sequence: slot,
+            attempt_id: SendAttemptId::derive(order.logical_order_id, 1, 0),
+            logical_order_id: order.logical_order_id, kind: TransportKind::WriterStarted,
+            wire_digest: Digest::of(b"write"), clock: clock.now(), causal_ref: None,
+        }, &logical, &clock.now()).unwrap();
+        let mut row = f.cancel_report(order, "first", INSTRUMENT);
+        row.venue = order.venue.clone();
+        row.venue_order_id = slot.to_string();
+        row.kind = VenueReportKind::Filled;
+        row.native_trade_id = Some((slot + 98).to_string());
+        row.qty = Qty::parse("0.1").unwrap();
+        row.provenance = "binance:spot-full:order-transact-time".into();
+        reports.push(row);
+    }
+    let apply = |m: &mut MultiDomain, row: &VenueReport| {
+        let outcome = m.apply_report(&domains[0], row, &logical, &clock.now());
+        m.core(&domains[0]).unwrap().report_outcome(row, outcome).unwrap()
+    };
+    for row in &mut reports {
+        assert_eq!(apply(&mut multi, row), ReportOutcome::AwaitingSpotQuote);
+        row.gross_quote = Some(cash("10"));
+        row.provenance = "binance:myTrades:trade-time".into();
+    }
+    assert_eq!(apply(&mut multi, &reports[1]), ReportOutcome::AwaitingSpotQuote);
+    assert!(matches!(enter(&mut f, &mut multi, 1, &c).disposition, Disposition::Rejected { ref code } if code == "BEHAVIOR_CONFLICT"));
+    assert_eq!(apply(&mut multi, &reports[0]), ReportOutcome::Applied);
+    assert_eq!(multi.core(&domains[0]).unwrap().ledger().strategy(&a).unwrap().assets.balance(&asset(QUOTE)).free, cash("480"));
+    assert_eq!(enter(&mut f, &mut multi, 1, &c).disposition, Disposition::Accepted);
+}

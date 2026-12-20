@@ -7,6 +7,9 @@
 
 #[path = "account_observations.rs"]
 mod account_observations;
+#[path = "spot_pending.rs"]
+mod spot_pending;
+use spot_pending::PendingStamp;
 #[path = "compact_recovery_image.rs"]
 mod compact_recovery_image;
 #[path = "personal_market.rs"]
@@ -862,7 +865,7 @@ pub struct EconomicCore {
     applied_redemptions: std::collections::BTreeMap<Digest, Digest>,
     pending_redemptions: std::collections::BTreeMap<Digest, Json>,
     // Only attributed venue fills that could not yet be projected.
-    pending_fills: std::collections::BTreeMap<Digest, (LogicalOrderId, VenueReport, u64)>,
+    pending_fills: std::collections::BTreeMap<Digest, (LogicalOrderId, VenueReport, PendingStamp)>,
     behavior: BehaviorCoordinator,
     timeline: TimelineId,
     seq: u64,
@@ -908,11 +911,19 @@ pub enum ReportOutcome {
 }
 
 impl EconomicCore {
-    /// Only downgrade the *specific* missing consideration result after the
-    /// verified observation was journaled under this exact trade and owner.
+    /// Waiting for this payment or an earlier one is nonfatal only after
+    /// the exact observation has entered the owner's pending records.
     pub fn report_outcome(&self, report: &VenueReport, result: Result<()>) -> Result<ReportOutcome> {
         match result {
             Ok(()) => Ok(ReportOutcome::Applied),
+            Err(EconError::NotFound { what: spot_pending::WAITING })
+                if self.live_spot_payments() && Self::fill_key(report).is_ok_and(|key| {
+                    !self.account_observations.disputed_fill(key)
+                        && self.pending_fills.get(&key).is_some_and(|(_, stored, _)| {
+                            stored.same_fill_economics(report) && stored.gross_quote.is_some()
+                                && (report.gross_quote.is_none() || stored.gross_quote == report.gross_quote)
+                        })
+                }) => Ok(ReportOutcome::AwaitingSpotQuote),
             Err(EconError::NotFound { what: "finalized native consideration" })
                 if self.config.descriptor.mode == Mode::Live
                     && report.provenance == "binance:spot-full:order-transact-time"
@@ -1889,6 +1900,10 @@ impl EconomicCore {
 
     pub fn pending_event_count(&self) -> usize {
         self.outbox.len()
+    }
+
+    pub(crate) fn pending_events_since(&self, start: usize) -> &[DomainEvent] {
+        &self.outbox[start..]
     }
 
     fn next_sequence(&mut self) -> u64 {
@@ -4241,6 +4256,20 @@ impl EconomicCore {
         logical: &LogicalTime,
         mono: &MonoTime,
     ) -> Result<()> {
+        let result = self.apply_report_once(report, logical, mono);
+        if self.pending_fills.is_empty() || !self.live_spot_payments() || report.gross_quote.is_none()
+            || !matches!(report.kind, VenueReportKind::Filled | VenueReportKind::PartiallyFilled)
+        {
+            return result;
+        }
+        if matches!(result, Ok(()) | Err(EconError::NotFound { what: spot_pending::WAITING })) {
+            self.resume_paid_spot(report, logical, mono)?;
+            if self.fill_index.contains_key(&Self::fill_key(report)?) { return Ok(()); }
+        }
+        result
+    }
+
+    fn apply_report_once(&mut self, report: &VenueReport, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
         if self.report_already_installed(&report.report_digest()) {
             return Ok(());
         }
@@ -4346,20 +4375,16 @@ impl EconomicCore {
             // observation can have a different receipt time, source, or order status.
             // Retry the first complete observation so journal replay uses identical facts.
             pending_report = match self.pending_fills.get(&key) {
-                Some((id, stored, _)) if *id == order.id && stored.same_fill_economics(report)
+                Some((id, stored, stamp)) if *id == order.id && stored.same_fill_economics(report)
                     && (stored.gross_quote == report.gross_quote || (order.product == Product::PredictionClaim || self.config.descriptor.mode.requires_native_consideration(order.product)) &&
                         (stored.gross_quote.is_none() || report.gross_quote.is_none())) => {
                     let mut complete = stored.clone();
-                    if complete.gross_quote.is_none() && report.gross_quote.is_some() {
-                        complete.gross_quote = report.gross_quote;
-                        if self.config.descriptor.mode == Mode::Live && order.product == Product::Spot && report.provenance == "binance:myTrades:trade-time" {
-                            complete.time = report.time.clone();
-                            complete.provenance = report.provenance.clone();
-                        }
-                        self.pending_fills.get_mut(&key).expect("existing pending fill").1 = complete.clone();
-                        let payload = Json::object().set("disposition",Json::str("FILL_PENDING_QUOTE"))
-                            .set("observed",report.to_json());
-                        self.issue_account_observation(payload,Some(order.id),Some(key),logical,mono);
+                    let mut stamp = *stamp;
+                    if let Some(payload) = stamp.merge(&mut complete, report, self.live_spot_payments())? {
+                        let pending = self.pending_fills.get_mut(&key).expect("existing pending fill");
+                        pending.1 = complete.clone();
+                        pending.2 = stamp;
+                        self.issue_account_observation(payload, Some(order.id), Some(key), logical, mono);
                     }
                     Some(complete)
                 }
@@ -4382,6 +4407,9 @@ impl EconomicCore {
                 || self.config.descriptor.spot_fees != SpotFeePolicy::Quote;
             let (payload, released) =
                 match self.stage_order_fill(order, report).and_then(|staged| {
+                    if self.wait_for_predecessor(order, key, report) {
+                        return Err(EconError::NotFound { what: spot_pending::WAITING });
+                    }
                     self.post_fill(order, staged, report, key, fold_terminal, None)
                 }) {
                     Ok(result) => result,
@@ -4391,7 +4419,7 @@ impl EconomicCore {
                             self.next_sequence();
                             *self.pending_instruments.entry(report.instrument.clone()).or_default()+=1;
                             self.pending_fills
-                                .insert(key, (order.id, report.clone(), self.seq));
+                                .insert(key, (order.id, report.clone(), self.seq.into()));
                             let payload = Json::object()
                                 .set("disposition", Json::str("FILL_PENDING"))
                                 .set("report", report.to_json())
@@ -4617,6 +4645,12 @@ impl EconomicCore {
         fold_terminal: bool,
         expected: Option<&Json>,
     ) -> Result<(Json, Option<Cash>)> {
+        if let Some((_, _, stamp)) = self.pending_fills.get(&key) {
+            if let Some(ns) = stamp.order_transaction_ns {
+                let fill = staged.fills.last_mut().ok_or(EconError::NotFound { what: "staged spot execution" })?;
+                fill.order_transaction_ns = Some(ns);
+            }
+        }
         let base = self
             .instrument_base(&staged.instrument)
             .ok_or(EconError::NotFound {
@@ -5193,12 +5227,19 @@ impl EconomicCore {
         let mut pending: Vec<_> = self
             .pending_fills
             .iter()
-            .map(|(key, (_, r, seq))| (*seq, *key, r.clone()))
+            .map(|(key, (_, r, stamp))| (stamp.sequence, *key, r.clone()))
             .collect();
         pending.sort_by_key(|(seq, _, _)| *seq);
+        let mut paid = Vec::new();
         for (_, key, original) in pending {
             if consideration.contains_key(&key) && !disputed.contains(&key)
                 && !self.account_observations.disputed_fill(key) {
+                continue;
+            }
+            if self.live_spot_payments() && original.gross_quote.is_some()
+                && !disputed.contains(&key) && !self.account_observations.disputed_fill(key)
+            {
+                paid.push(original);
                 continue;
             }
             let id = original
@@ -5206,14 +5247,18 @@ impl EconomicCore {
                 .clone()
                 .expect("validated pending fill");
             if !disputed.contains(&key) && !self.account_observations.disputed_fill(key)
-                && self.apply_report(&original, logical, mono).is_ok() {
+                && self.apply_report_once(&original, logical, mono).is_ok() {
                 report.installed_fills.push(id);
             } else {
                 report.unresolved_fills.push(id);
             }
         }
         let retained = self.unclaimed_trades()?;
+        spot_pending::sort_payments(&mut paid);
         for trade in observed.trades.iter().chain(retained.iter()) {
+            if !paid.is_empty() {
+                self.retry_paid_before(&mut paid, Some(trade), &mut report, logical, mono);
+            }
             if trade.instrument.as_ref().is_none_or(|instrument| self.instrument_base(instrument).is_some()) {
                 self.ensure_historical_client(&trade.client_order_id, logical, mono)?;
             }
@@ -5338,7 +5383,7 @@ impl EconomicCore {
                 time: LogicalTime::new(logical.timeline_id.clone(), trade.at_ns),
                 provenance: "recovery-observed".into(),
             };
-            if let Err(error) = self.apply_report(&synthetic, logical, mono) {
+            if let Err(error) = self.apply_report_once(&synthetic, logical, mono) {
                 if self.pending_fills.contains_key(&composite) || matches!(error, EconError::DuplicateConflict { .. }) {
                     report.unresolved_fills.push(trade.native_trade_id.clone());
                     continue;
@@ -5366,6 +5411,7 @@ impl EconomicCore {
             self.emit(event);
             report.installed_fills.push(trade.native_trade_id.clone());
         }
+        self.retry_paid_before(&mut paid, None, &mut report, logical, mono);
         for client_id in &observed.open_client_order_ids {
             self.ensure_historical_client(client_id, logical, mono)?;
             match self.client_index.get(client_id) {
@@ -5685,11 +5731,11 @@ impl EconomicCore {
             let rows = self
                 .pending_fills
                 .values()
-                .map(|(order, report, seq)| {
-                    Json::object()
+                .map(|(order, report, stamp)| {
+                    stamp.write(Json::object()
                         .set("order", Json::str(order.hex()))
                         .set("report", report.to_json())
-                        .set("observed_sequence", Json::int(*seq as i64))
+                        .set("observed_sequence", Json::int(stamp.sequence as i64)))
                 })
                 .collect();
             body = body.set("pending_fills", Json::array(rows));
@@ -6190,10 +6236,11 @@ impl EconomicCore {
                         what: "invalid pending observation sequence",
                     });
                 }
+                let stamp = PendingStamp::read(row, seq as u64, &report, core.live_spot_payments())?;
                 *core.pending_instruments.entry(report.instrument.clone()).or_default()+=1;
                 if core
                     .pending_fills
-                    .insert(key, (id, report, seq as u64))
+                    .insert(key, (id, report, stamp))
                     .is_some()
                 {
                     return Err(EconError::Conflict {
@@ -6748,17 +6795,15 @@ impl EconomicCore {
                 if event.payload.get("disposition").and_then(Json::as_str)==Some("FILL_PENDING_QUOTE") {
                     let observation = VenueReport::from_json(event.payload.get("observed").ok_or(EconError::NotFound{what:"fill quote evidence"})?)?;
                     let key=Self::fill_key(&observation)?;
-                    let (owner,original,_)=self.pending_fills.get_mut(&key).ok_or(EconError::NotFound{what:"original fill pending quote"})?;
-                    if event.fill_ref!=Some(key) || event.order_ref!=Some(*owner) || original.gross_quote.is_some()
+                    let live_spot = self.live_spot_payments();
+                    let (owner, original, stamp) = self.pending_fills.get_mut(&key)
+                        .ok_or(EconError::NotFound { what: "original fill pending quote" })?;
+                    if event.fill_ref != Some(key) || event.order_ref != Some(*owner)
                         || observation.gross_quote.is_none() || !original.same_fill_economics(&observation)
                         || !(self.config.descriptor.product==Product::PredictionClaim || self.config.descriptor.mode.requires_native_consideration(self.config.descriptor.product)) {
                         return Err(EconError::Conflict{what:"invalid pending consideration evidence"});
                     }
-                    original.gross_quote=observation.gross_quote;
-                    if self.config.descriptor.mode == Mode::Live && self.config.descriptor.product == Product::Spot && observation.provenance == "binance:myTrades:trade-time" {
-                        original.time=observation.time;
-                        original.provenance=observation.provenance;
-                    }
+                    stamp.replay(original, &observation, &event.payload, live_spot)?;
                     self.financial_revision+=1;
                     return Ok(());
                 }
@@ -6772,7 +6817,7 @@ impl EconomicCore {
                         });
                     }
                     *self.pending_instruments.entry(report.instrument.clone()).or_default()+=1;
-                    self.pending_fills.insert(key, (order, report, event.sequence));
+                    self.pending_fills.insert(key, (order, report, event.sequence.into()));
                     self.financial_revision += 1;
                     self.update_local_position_claims(order);
                 }
@@ -8545,7 +8590,8 @@ mod tests {
     }
 
     fn check_direct_spot_payments(delivery: [usize; 2]) {
-        for restart in [true, false] {
+        for path in ["continuous", "restart", "tape", "equal-time", "reverse-full"] {
+            let restart = path != "continuous";
             let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
             let opening = f.core.to_state_json();
             f.core.drain_events();
@@ -8563,12 +8609,13 @@ mod tests {
                 fill.provenance = "binance:spot-full:order-transact-time".into();
                 buys.push((order.logical_order_id, fill, Cash::parse(price).unwrap()));
             }
-            for (i, (_, fill, quote)) in buys.iter_mut().enumerate() {
+            for i in if path == "reverse-full" { [1, 0] } else { [0, 1] } {
+                let (_, fill, quote) = &mut buys[i];
                 let missing = f.core.apply_report(fill, &f.logical, &f.mono);
                 assert!(matches!(f.core.report_outcome(fill, missing), Ok(ReportOutcome::AwaitingSpotQuote)));
                 fill.provenance = "binance:myTrades:trade-time".into();
                 fill.gross_quote = Some(*quote);
-                fill.time.ticks_ns = f.logical.ticks_ns - 2 + i as i64;
+                fill.time.ticks_ns = f.logical.ticks_ns - 2 + if path == "equal-time" { 0 } else { i as i64 };
             }
             let (id, first, _) = &buys[delivery[0]];
             let reserved = f.core.ledger().to_state_json();
@@ -8582,14 +8629,43 @@ mod tests {
                 assert_eq!(outcome, ReportOutcome::Applied);
                 assert_eq!(f.core.order(id).unwrap().fills.len(), 1);
             }
+            if delivery[0] == 1 {
+                let before = f.core.to_state_json();
+                let again = f.core.apply_report(first, &f.logical, &f.mono);
+                assert_eq!(f.core.report_outcome(first, again).unwrap(), ReportOutcome::AwaitingSpotQuote);
+                let mut wrong_time = first.clone();
+                wrong_time.time.ticks_ns += 1;
+                let conflict = f.core.apply_report(&wrong_time, &f.logical, &f.mono);
+                assert!(f.core.report_outcome(&wrong_time, conflict).is_err());
+                assert_eq!(f.core.to_state_json(), before);
+            }
             let mut events = f.core.drain_events();
             if restart {
                 f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
             }
             assert!(f.core.settlement_blocked(&f.strategy));
             let second = &buys[delivery[1]].1;
-            let result = f.core.apply_report(second, &f.logical, &f.mono);
-            assert_eq!(f.core.report_outcome(second, result).unwrap(), ReportOutcome::Applied);
+            if path == "tape" {
+                // The first payment was saved before the crash. The new
+                // venue page supplies only the other order's consideration.
+                let page = ObservedVenueState { trades: vec![VenueTrade {
+                    gross_quote: second.gross_quote, instrument: Some(second.instrument.clone()),
+                    fee_asset: Some(second.fee_asset.clone()), venue_order_id: second.venue_order_id.clone(),
+                    client_order_id: second.client_order_id.clone(), native_trade_id: second.native_trade_id.clone().unwrap(),
+                    side: Side::Buy, qty: second.qty, price: second.price, fee: second.fee, at_ns: second.time.ticks_ns,
+                }], open_client_order_ids: vec![] };
+                let response = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+                assert!(response.unresolved_fills.is_empty());
+                if delivery[0] == 1 {
+                    assert_eq!(response.installed_fills, vec!["99", "100"]);
+                } else {
+                    assert_eq!(response.installed_fills, vec!["100"]);
+                }
+                assert!(f.core.reconcile(&page, &f.logical, &f.mono).unwrap().installed_fills.is_empty());
+            } else {
+                let result = f.core.apply_report(second, &f.logical, &f.mono);
+                assert_eq!(f.core.report_outcome(second, result).unwrap(), ReportOutcome::Applied);
+            }
             assert!(!f.core.settlement_blocked(&f.strategy));
             let settled = f.core.ledger().to_state_json();
             for (_, report, _) in &buys {
@@ -8616,7 +8692,12 @@ mod tests {
             }
             events.extend(f.core.drain_events());
             let mut replay = EconomicCore::from_state_json(&opening).unwrap();
-            replay.replay_events(&events).unwrap();
+            for event in &events {
+                replay.replay_event(event).unwrap();
+                if event.payload.str_field("disposition") == Ok("FILL_PENDING_QUOTE") {
+                    replay = EconomicCore::from_state_json(&replay.to_state_json()).unwrap();
+                }
+            }
             assert_eq!(replay.to_state_json(), f.core.to_state_json());
         }
     }
@@ -9513,7 +9594,7 @@ mod tests {
         }
         performance_compare_full_folds(&f); // complete budget contributes zero
         let before = f.core.risk_view(&f.strategy).unwrap();
-        f.core.pending_fills.insert(key, (terminal, report, f.core.seq));
+        f.core.pending_fills.insert(key, (terminal, report, f.core.seq.into()));
         let after = f.core.risk_view(&f.strategy).unwrap();
         assert_eq!(after.open_orders, before.open_orders + 1);
         assert_eq!(after.in_flight_notional, before.in_flight_notional.checked_add(Cash::parse("80").unwrap()).unwrap());
