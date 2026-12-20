@@ -340,6 +340,8 @@ fn admit_spot(f: &mut Fixture, owner: &str, slot: u32, side: Side, price: &str) 
         Product::Spot,
         "BTCUSDT",
     );
+    proposal.trigger_key.mode = f.core.config().descriptor.mode;
+    proposal.decision_key.trigger_digest = proposal.trigger_key.digest();
     if let myrmeon_core::event::Action::PlaceIoc { venue, .. } = &mut proposal.actions[0] {
         *venue = VenueId::new("binance").unwrap();
     }
@@ -1537,4 +1539,237 @@ fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
     assert!(!f.core.desk_evidence_clear());
     assert!(submit(&mut f, give_back("exit", "A", "800")).is_err());
     replay(&mut f, &opening);
+}
+
+fn reviewed_exit(f: &Fixture, amount: &str) -> Json {
+    transfer("exit", "EXIT_PRINCIPAL", "A", amount)
+        .set(
+            "financial_revision",
+            Json::int(f.core.financial_revision() as i64),
+        )
+        .set("expires_at_ms", Json::int(1_100))
+}
+
+fn deny_at(f: &mut Fixture, row: Json, now: u64) {
+    let command = CapitalCommand::from_json(&row).unwrap();
+    let before = f.core.to_state_json();
+    let count = f.core.pending_event_count();
+    assert!(
+        f.core.preflight_capital_command(&command, now).is_err(),
+        "{row:?}"
+    );
+    assert!(
+        f.core
+            .propose_capital_command(&command, now, &f.logical, &f.mono)
+            .is_err(),
+        "{row:?}"
+    );
+    assert_eq!(f.core.to_state_json(), before);
+    assert_eq!(f.core.pending_event_count(), count);
+}
+
+#[test]
+fn operator_exit_consumes_one_review_after_expiry_or_revocation_without_reauthorizing() {
+    for revoked in [true, false] {
+        let mut f = desk_mode(Mode::LiveControlled);
+        let opening = f.core.to_state_json();
+        committed(
+            &mut f,
+            grant_mode("3000", "2000", true, Mode::LiveControlled),
+        );
+        committed(&mut f, allocate("start", "A", "1500", "main-task"));
+        let prior = reviewed_exit(&f, "500");
+        deny_at(&mut f, prior.clone(), 999);
+        let now = if revoked {
+            committed(&mut f, command("revoke", "REVOKE"));
+            deny_at(&mut f, prior, 101);
+            101
+        } else {
+            1000
+        };
+        let grant = f.core.capital().grant().cloned().unwrap();
+        let row = reviewed_exit(&f, "500");
+        let request = CapitalCommand::from_json(&row).unwrap();
+        assert!(request.is_operator_command());
+        assert_eq!(request.to_json(), row);
+        for (key, value) in [
+            ("other_cash", Json::str("0")),
+            ("destination", Json::str("B")),
+            ("strategy_id", Json::str("B")),
+        ] {
+            assert!(CapitalCommand::from_json(&row.clone().set(key, value)).is_err());
+        }
+        deny_at(&mut f, row.clone(), 1100);
+        deny_at(
+            &mut f,
+            row.clone().set("grant_generation", Json::int(2)),
+            now,
+        );
+        deny_at(&mut f, row.clone().set("grant_id", Json::str("wrong")), now);
+        deny_at(
+            &mut f,
+            row.clone().set("allocation_id", Json::str("B")),
+            now,
+        );
+        deny_at(&mut f, row.clone().set("amount", Json::str("0")), now);
+        deny_at(&mut f, row.clone().set("amount", Json::str("1501")), now);
+        deny_at(&mut f, give_back("ordinary", "A", "500"), now);
+        f.core.preflight_capital_command(&request, now).unwrap();
+        let CapitalSubmission::Pending(receipt) = f
+            .core
+            .propose_capital_command(&request, now, &f.logical, &f.mono)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(receipt.effect.str_field("returned_principal"), Ok("500"));
+        assert_eq!(receipt.effect.str_field("other_cash"), Ok("0"));
+        assert_eq!(free(&f, "desk-tickets"), cash("8500"));
+        assert_eq!(free(&f, "A"), cash("1000"));
+        assert_eq!(f.core.capital().remaining_principal(), cash("1500"));
+        assert_eq!(
+            f.core
+                .propose_capital_command(&request, 1100, &f.logical, &f.mono)
+                .unwrap(),
+            CapitalSubmission::Pending(receipt.clone())
+        );
+        let mut restart = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        restart
+            .ack_capital_command(receipt.epoch, receipt.sequence, receipt.event_id)
+            .unwrap();
+        ack(&mut f, &receipt);
+        assert_eq!(restart.semantic_digest(), f.core.semantic_digest());
+        assert_eq!(free(&f, "desk-tickets"), cash("9000"));
+        assert_eq!(f.core.capital().remaining_principal(), cash("2000"));
+        assert_eq!(
+            f.core.capital().remaining_task_principal("main-task"),
+            Some(cash("1000"))
+        );
+        assert_eq!(f.core.capital().grant(), Some(&grant));
+        assert!(!grant.contains_time(now));
+        let revision = f.core.financial_revision();
+        assert_eq!(
+            f.core
+                .propose_capital_command(&request, 1100, &f.logical, &f.mono)
+                .unwrap(),
+            CapitalSubmission::Durable(receipt)
+        );
+        assert_eq!(f.core.financial_revision(), revision);
+        for denied in [
+            row.clone().set("amount", Json::str("1")),
+            row.set("command_id", Json::str("stale")),
+            transfer("add", "ADD_PRINCIPAL", "A", "1"),
+            allocate("rotate", "B", "1", "main-task"),
+            give_back("ordinary", "A", "500"),
+        ] {
+            deny_at(&mut f, denied, now);
+        }
+        replay(&mut f, &opening);
+    }
+}
+
+#[test]
+fn operator_exit_preserves_fees_and_charged_loss_after_contract_deadline() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    committed(
+        &mut f,
+        grant_mode("3000", "3000", true, Mode::LiveControlled),
+    );
+    committed(&mut f, allocate("start", "A", "3000", "main-task"));
+    committed(&mut f, activate("run", "A", 1, None));
+    spot_trade(&mut f, "A", 1, Side::Buy, "1000", "1");
+    spot_trade(&mut f, "A", 2, Side::Sell, "500", "0.5");
+    committed(&mut f, command("revoke", "REVOKE"));
+    let row = reviewed_exit(&f, "2498.5");
+    deny_at(&mut f, row.clone(), 499);
+    deny_at(&mut f, row.clone().set("amount", Json::str("2500")), 500);
+    exit(&mut f, row);
+    let a = f.core.capital().allocation("A").unwrap();
+    assert_eq!(a.revolving.as_ref().unwrap().loss, cash("501.5"));
+    assert_eq!(a.principal, cash("501.5"));
+    assert_eq!(a.managed_principal().unwrap(), Cash::ZERO);
+    assert_eq!(a.net_inflow().unwrap(), cash("501.5"));
+    assert_eq!(f.core.capital().remaining_principal(), cash("2498.5"));
+    assert_eq!(free(&f, "desk-tickets"), cash("9498.5"));
+    assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
+    assert!(f.core.capital().grant().unwrap().revoked);
+    assert!(f
+        .core
+        .capital()
+        .confirmed_contract(&strategy("A"))
+        .is_none());
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn operator_exit_cannot_bypass_stop_protection_open_orders_inventory_or_fees() {
+    for case in [
+        "stop",
+        "protection",
+        "open",
+        "inventory",
+        "fee",
+        "legacy",
+        "paper",
+    ] {
+        let mode = if case == "paper" {
+            Mode::Paper
+        } else {
+            Mode::LiveControlled
+        };
+        let mut f = desk_mode(mode);
+        let approval = if case == "legacy" {
+            grant("3000", true, None)
+        } else {
+            grant_mode("3000", "2000", true, mode)
+        };
+        committed(&mut f, approval);
+        committed(&mut f, allocate("start", "A", "1500", "main-task"));
+        match case {
+            "stop" => {
+                f.core.stop("fixture", &f.logical, &f.mono).unwrap();
+            }
+            "protection" => {
+                f.core
+                    .change_risk(
+                        "fixture-lock",
+                        0,
+                        "risk-owner",
+                        "fixture",
+                        None,
+                        Json::object().set("locked", Json::Bool(true)),
+                        &f.logical,
+                        &f.mono,
+                    )
+                    .unwrap();
+            }
+            "open" => {
+                manual(&mut f, "gtc", "100").unwrap();
+            }
+            "inventory" => {
+                committed(&mut f, activate("run", "A", 1, None));
+                spot_trade(&mut f, "A", 1, Side::Buy, "1000", "1");
+            }
+            "fee" => {
+                let evidence = Json::parse(r#"{
+                    "schema":"myrmeon-account-witness/1","risk_domain":"risk-sim",
+                    "venue":"binance","product":"SPOT","account":"acct-sim","cutoff_ns":1000,
+                    "coverage":{"from_ns":0,"through_ns":1000,"complete":true},
+                    "positions":[],
+                    "settlements":[{"id":"account-cost","kind":"ACCOUNT_FEE","asset":"USDT","amount":"-1","at_ns":950}],
+                    "balances":[{"asset":"USDT","free":"14999","locked":"0"},{"asset":"BTC","free":"0","locked":"0"}]
+                }"#).unwrap();
+                assert!(f
+                    .core
+                    .reconcile_account_witness(&evidence, &f.logical, &f.mono)
+                    .unwrap()
+                    .is_empty());
+                assert!(!f.core.desk_evidence_clear());
+            }
+            _ => {}
+        }
+        let row = reviewed_exit(&f, "100");
+        deny_at(&mut f, row, 1000);
+    }
 }

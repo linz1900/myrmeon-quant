@@ -462,6 +462,15 @@ pub enum CapitalAction {
         amount: Cash,
         other_cash: Cash,
     },
+    /// A single operator-approved return after loss of funding authority.
+    /// Neither destination nor non-principal cash can be supplied by the caller.
+    ExitPrincipal {
+        grant: CapitalGrantRef,
+        allocation_id: String,
+        amount: Cash,
+        financial_revision: u64,
+        expires_at_ms: u64,
+    },
     Split {
         grant: CapitalGrantRef,
         source_allocation_id: String,
@@ -499,6 +508,7 @@ impl CapitalCommand {
             | CapitalAction::Allocate { grant, .. }
             | CapitalAction::AddPrincipal { grant, .. }
             | CapitalAction::ReturnPrincipal { grant, .. }
+            | CapitalAction::ExitPrincipal { grant, .. }
             | CapitalAction::Split { grant, .. }
             | CapitalAction::ActivateContract { grant, .. }
             | CapitalAction::SetProfitPolicy { grant, .. }
@@ -509,7 +519,7 @@ impl CapitalCommand {
     pub fn is_operator_command(&self) -> bool {
         matches!(
             self.action,
-            CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
+            CapitalAction::Authorize(_) | CapitalAction::Revoke(_) | CapitalAction::ExitPrincipal { .. }
         )
     }
 
@@ -533,6 +543,13 @@ impl CapitalCommand {
                 allocation_id: identifier(row.str_field("allocation_id")?)?,
                 amount: cash(row, "amount")?,
                 other_cash: cash(row, "other_cash")?,
+            },
+            "EXIT_PRINCIPAL" => CapitalAction::ExitPrincipal {
+                grant,
+                allocation_id: identifier(row.str_field("allocation_id")?)?,
+                amount: cash(row, "amount")?,
+                financial_revision: row.uint_field("financial_revision")?,
+                expires_at_ms: row.uint_field("expires_at_ms")?,
             },
             "SPLIT" => CapitalAction::Split {
                 grant,
@@ -606,6 +623,14 @@ impl CapitalCommand {
                 .set("allocation_id", Json::str(allocation_id))
                 .set("amount", cash_json(*amount))
                 .set("other_cash", cash_json(*other_cash)),
+            CapitalAction::ExitPrincipal {
+                allocation_id, amount, financial_revision, expires_at_ms, ..
+            } => row
+                .set("action", Json::str("EXIT_PRINCIPAL"))
+                .set("allocation_id", Json::str(allocation_id))
+                .set("amount", cash_json(*amount))
+                .set("financial_revision", Json::int(*financial_revision as i64))
+                .set("expires_at_ms", Json::int(*expires_at_ms as i64)),
             CapitalAction::Split {
                 source_allocation_id,
                 allocations,

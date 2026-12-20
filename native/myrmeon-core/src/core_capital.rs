@@ -538,6 +538,34 @@ impl EconomicCore {
                 self.stage_desk_return(&mut posting, allocation_id, *amount, *other_cash, now_ms)?;
                 remaining = remaining.checked_add(*amount)?;
             }
+            CapitalAction::ExitPrincipal {
+                allocation_id, amount, financial_revision, expires_at_ms, ..
+            } => {
+                // This one-shot approval is independent of the revoked or expired
+                // grant. Its financial revision is consumed by this very posting.
+                if !desk
+                    || self.config.descriptor.mode != Mode::LiveControlled
+                    || current_grant.expect("validated grant").contains_time(now_ms)
+                    || *financial_revision != self.financial_revision
+                    || now_ms >= *expires_at_ms
+                {
+                    return Err(EconError::Conflict {
+                        what: "desk exit requires an inactive grant and current operator review",
+                    });
+                }
+                // Revocation masks active_contract even before the original
+                // contract deadline. Never use that as proof of a clean exit.
+                let owner = &self.capital_allocation(allocation_id)?.strategy;
+                if capital.contract(owner).is_some_and(|c| now_ms < c.expires_at_ms)
+                    || self.active_orders().next().is_some()
+                {
+                    return Err(EconError::Conflict {
+                        what: "desk exit requires closed orders and an inactive contract",
+                    });
+                }
+                self.stage_desk_return(&mut posting, allocation_id, *amount, Cash::ZERO, now_ms)?;
+                remaining = remaining.checked_add(*amount)?;
+            }
             CapitalAction::Split {
                 source_allocation_id,
                 allocations,
