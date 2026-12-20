@@ -67,6 +67,45 @@ fn allocate_for_risk(sim: &mut Sim) {
     );
 }
 
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn historical_receipts_require_the_original_private_service() {
+    use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim_grant(&mut sim, false);
+    let mut grant = sim.rt.core().capital().grant().unwrap().clone();
+    let original = CapitalCommand {
+        command_id: "AUTHORIZE".into(),
+        action: CapitalAction::Authorize(grant.clone()),
+    }.to_json();
+    let lookup = |rt: &Runtime, request: Json| {
+        let query = cmd("STATUS").set("desktop_commands", Json::array(vec![request]));
+        capital::query(rt, PRINCIPAL, &query, None)
+    };
+    let before = lookup(&sim.rt, original.clone());
+    assert_eq!(before.str_field("status"), Ok("OK"));
+    assert_eq!(before.get("receipts").unwrap().as_array().unwrap().len(), 1);
+    grant.grant.generation += 1;
+    let renewal = CapitalCommand {
+        command_id: "extend".into(),
+        action: CapitalAction::Authorize(grant),
+    };
+    propose(&mut sim.rt, renewal.to_json());
+    sim.ack_events();
+    // Generic pools can change operator. Do not grant them the exception.
+    assert!(!sim.rt.config.personal_books());
+    assert_eq!(lookup(&sim.rt, original.clone()).str_field("status"), Ok("BLOCKED"));
+    sim.rt.config.recovery = Some(Json::object());
+    sim.rt.config.capital_fixture = Some((Digest::of(b"test credential revision"), sim._scratch.0.clone()));
+    assert!(sim.rt.config.personal_books());
+    assert_eq!(lookup(&sim.rt, original.clone()), before);
+    for (field, value) in [("principal", "other"), ("credential_binding", "changed")] {
+        let altered = original.clone().set(field, Json::str(value));
+        assert_eq!(lookup(&sim.rt, altered).str_field("status"), Ok("BLOCKED"));
+    }
+    assert!(sim.wire.try_recv().is_err());
+}
+
 #[test]
 fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     use myrmeon_core::capital::{CapitalAction, CapitalCommand};

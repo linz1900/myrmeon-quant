@@ -128,6 +128,22 @@ def exercise(out, peer, proc, control, bins):
 
     lookup = dict(action="STATUS", grant_generation=2, grant_id=grant_id,
                   desktop_commands=[renewal["request"]])
+
+    history = dict(lookup, grant_generation=1, desktop_commands=[first["request"], draw, returned])
+
+    def verify_history():
+        result = call(history)
+        assert result["status"] == "OK" and not result["workers"] and not result["current_contracts"]
+        original, allocation, full_return = result["receipts"]
+        assert original["status"] == "DURABLE" and original["receipt"] == grant_receipt
+        assert allocation == posted and full_return == reply
+
+    for invalid in (dict(history, grant_id="unrelated"), dict(history, grant_generation=3),
+                    dict(history, desktop_commands=[dict(draw, amount="801")]),
+                    dict(action="STATUS", grant_generation=1, grant_id=grant_id)):
+        assert call(invalid)["status"] == "BLOCKED"
+    assert call(history, "other")["status"] == "BLOCKED"
+
     def books_after(events):
         # The controlled peer produces one RecoveryObserved event per cold start.
         # Revoke advances the same revision once without making any cash posting.
@@ -140,6 +156,7 @@ def exercise(out, peer, proc, control, bins):
         receipt, = result["receipts"]
         assert receipt["status"] == "DURABLE" and receipt["receipt"] == renewed_receipt
         assert call(dict(lookup, grant_generation=1))["status"] == "BLOCKED"
+        verify_history()
         recovered = check(2000)
         assert recovered == dict(renewed, allocations=books_after(restarts)), (
             restarts, [b["financial_revision"] for b in recovered["allocations"]])
@@ -159,6 +176,7 @@ def exercise(out, peer, proc, control, bins):
             assert revoked["source_balance"] == dict(renewed["source_balance"], funding_evidence_ready=False)
             assert revoked["allocations"] == books_after(3)
             assert call(dict(top, command_id="revoked", grant_generation=2))["status"] == "BLOCKED"
+            verify_history()
             assert state() == revoked and not peer.submitted
             print("PASS two cold recoveries, durable renewal receipt and exact revoke, no new order", flush=True)
 

@@ -971,9 +971,10 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
                 && request
                     .get("grant_id")
                     .is_none_or(|id| id.as_str() == Some(grant.grant_id.as_str()))
-                && request.get("grant_generation").is_none_or(|generation| {
-                    generation.as_i64() == Some(grant.generation as i64)
-                }) => {}
+                && (request.get("desktop_commands").is_some()
+                    || request.get("grant_generation").is_none_or(|generation| {
+                        generation.as_i64() == Some(grant.generation as i64)
+                    })) => {}
         Some(_) => return result("BLOCKED").set("reason", Json::str("CAPITAL_PRINCIPAL_MISMATCH")),
         None => return result("UNBOUND"),
     }
@@ -986,7 +987,18 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         };
         if capability.is_some() || principal != "private-operator"
             || rt.capital_owner.as_ref().and_then(|o| o.credential_binding) != Some(grant.credential_binding)
-            || request.get("grant_id").is_none() || request.get("grant_generation").is_none()
+            || request.get("grant_id").is_none()
+        {
+            return result("BLOCKED");
+        }
+        let Ok(generation) = request.uint_field::<u64>("grant_generation") else {
+            return result("BLOCKED");
+        };
+        // Only personal services enforce this same private operator on every
+        // generation. A general pool can change principal during renewal.
+        let historical = generation < grant.generation;
+        if generation == 0 || generation > grant.generation
+            || (historical && (!rt.config.personal_books() || commands.is_empty()))
         {
             return result("BLOCKED");
         }
@@ -994,16 +1006,27 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         for row in commands {
             let mut raw = row.clone();
             if raw.str_field("action") == Ok("AUTHORIZE") {
+                if raw.get("credential_binding").is_some_and(|v| v.as_str() != Some(&grant.credential_binding.hex()))
+                    || raw.get("principal").is_some_and(|v| v.as_str() != Some(principal))
+                {
+                    return result("BLOCKED");
+                }
                 raw = raw.set("credential_binding", Json::str(grant.credential_binding.hex()))
                     .set("principal", Json::str(principal));
             }
             let Ok(command) = CapitalCommand::from_json(&raw) else { return result("BLOCKED"); };
-            if command.grant_ref() != &grant.grant { return result("BLOCKED"); }
+            if command.grant_ref().grant_id != grant.grant_id || command.grant_ref().generation != generation {
+                return result("BLOCKED");
+            }
             match rt.core().capital_command_receipt(&command) {
                 Ok(Some(submission)) => receipts.push(submission_json(&submission)),
                 Ok(None) => {}
                 Err(_) => return result("BLOCKED").set("reason", Json::str("COMMAND_MISMATCH")),
             }
+        }
+        if historical {
+            return result("OK").set("receipts", Json::array(receipts))
+                .set("current_contracts", Json::array(Vec::new())).set("workers", Json::array(Vec::new()));
         }
         let active = capital.contracts().map(|c| Json::str(&c.contract_id)).collect();
         return result("OK").set("receipts", Json::array(receipts))
