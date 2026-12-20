@@ -133,6 +133,10 @@ fn grant_and_source_are_explicit_and_immutable() {
 }
 
 fn manual(f: &mut Fixture, id: &str, cap: &str) -> Option<ApprovedOrderRef> {
+    manual_side(f, id, cap, Side::Buy)
+}
+
+fn manual_side(f: &mut Fixture, id: &str, cap: &str, side: Side) -> Option<ApprovedOrderRef> {
     let terms = Json::parse(
         r#"{
         "schema":"myrmeon-order-request/2","account_scope":"acct-sim",
@@ -152,6 +156,7 @@ fn manual(f: &mut Fixture, id: &str, cap: &str) -> Option<ApprovedOrderRef> {
     }"#,
         )
         .unwrap()
+        .set("side", Json::str(side.as_str()))
         .set("max_order", Json::str(cap)),
     );
     let confirm = Json::object()
@@ -1191,5 +1196,67 @@ fn first_grant_rejects_unresolved_history_unknown_orders_and_protection() {
             "{reason}"
         );
         assert_eq!(f.core.to_state_json(), before);
+    }
+}
+
+#[test]
+fn personal_reservation_survives_checkpoint_before_oms_installation() {
+    for (side, asset_name, reserve) in [(Side::Buy, "USDT", "100.1"), (Side::Sell, "BTC", "1")] {
+        for funded in [false, true] {
+            let mut f = desk_mode(Mode::LiveControlled);
+            if side == Side::Sell {
+                f.core.install_balance(&asset("BTC"), cash("1")).unwrap();
+                f.core
+                    .allocate_inventory(&f.strategy, &asset("BTC"), cash("1"), cash("99"))
+                    .unwrap();
+            }
+            if funded {
+                committed(
+                    &mut f,
+                    grant_mode("3000", "3000", true, Mode::LiveControlled),
+                );
+                committed(&mut f, allocate("draw", "A", "3000", "main-task"));
+                f.core.drain_events();
+            }
+            let mut prefix = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+            let order = manual_side(&mut f, "pending-order", "100", side).unwrap();
+            let events = f.core.drain_events();
+            let (installation, admitted) = events.split_last().unwrap();
+            assert_eq!(installation.event_type, DomainEventType::OrderInstalled);
+            prefix.replay_events(admitted).unwrap();
+            assert_eq!(prefix.pending_installations(), 1);
+            assert!(prefix.order(&order.logical_order_id).is_none());
+            assert_eq!(prefix.personal_order_ref("pending-order"), Some(&order));
+            let Json::Object(mut fields) = prefix.semantic_snapshot() else {
+                panic!()
+            };
+            assert!(fields.remove("pending_order_installations").is_some());
+            let incomplete = Json::Object(fields);
+            let digest = Digest::of_json(&incomplete);
+            assert!(EconomicCore::from_state_json(
+                &incomplete.set("digest", Json::str(digest.hex()))
+            )
+            .is_err());
+            for image in [
+                prefix.recovery_image().unwrap(),
+                prefix.compact_recovery_image().unwrap(),
+            ] {
+                let mut restored = EconomicCore::from_recovery_image(image).unwrap();
+                assert_eq!(restored.pending_installations(), 1);
+                assert_eq!(
+                    restored
+                        .ledger()
+                        .strategy(&f.strategy)
+                        .unwrap()
+                        .assets
+                        .balance(&asset(asset_name))
+                        .reserved,
+                    cash(reserve)
+                );
+                restored.replay_event(installation).unwrap();
+                assert_eq!(restored.pending_installations(), 0);
+                assert_eq!(restored.semantic_digest(), f.core.semantic_digest());
+            }
+        }
     }
 }

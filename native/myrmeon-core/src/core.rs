@@ -5436,37 +5436,42 @@ impl EconomicCore {
                 });
             }
         }
-        // DECISION_ACCEPTED reserves every leg before subsequent ORDER_INSTALLED
-        // events materialize their OMS rows. Such a durable prefix is also valid.
-        for decision in self
-            .decisions
-            .values()
-            .filter(|d| d.receipt.accepted_cursor > self.seq || d.receipt.order_refs.iter().any(|r|self.pending_installs.contains(&r.logical_order_id)))
-        {
-            for r in &decision.receipt.order_refs {
-                if self.orders.contains_key(&r.logical_order_id) {
-                    continue;
+        // Both DECISION_ACCEPTED and an admitted PERSONAL_REQUEST_CHANGED reserve
+        // assets before ORDER_INSTALLED creates the OMS row. Count only outstanding
+        // installations. A completed order's original reserve is no longer held.
+        let strategy_refs = self.decisions.values()
+            .filter(|d| d.receipt.accepted_cursor > self.seq || d.receipt.order_refs.iter()
+                .any(|r| self.pending_installs.contains(&r.logical_order_id)))
+            .flat_map(|d| &d.receipt.order_refs);
+        let personal_refs = (!self.pending_installs.is_empty())
+            .then(|| self.personal_requests.values())
+            .into_iter()
+            .flatten()
+            .filter_map(|request| request.approved.as_ref())
+            .filter(|r| self.pending_installs.contains(&r.logical_order_id));
+        for r in strategy_refs.chain(personal_refs) {
+            if self.orders.contains_key(&r.logical_order_id) {
+                continue;
+            }
+            let mut add = |asset: &AssetId, amount: Cash| -> Result<()> {
+                if amount.is_positive() {
+                    let sum = held
+                        .entry((&r.strategy_instance, asset.clone()))
+                        .or_insert(Cash::ZERO);
+                    *sum = sum.checked_add(amount)?;
                 }
-                let mut add = |asset: &AssetId, amount: Cash| -> Result<()> {
-                    if amount.is_positive() {
-                        let sum = held
-                            .entry((&r.strategy_instance, asset.clone()))
-                            .or_insert(Cash::ZERO);
-                        *sum = sum.checked_add(amount)?;
-                    }
-                    Ok(())
-                };
-                add(&self.config.quote, r.reserved_cash)?;
-                add(
-                    self.instrument_base(&r.instrument)
-                        .ok_or(EconError::NotFound {
-                            what: "order reference instrument",
-                        })?,
-                    Cash::from(r.reserved_qty),
-                )?;
-                if let SpotFeePolicy::Third { asset, .. } = &self.config.descriptor.spot_fees {
-                    add(asset, r.reserved_fee)?;
-                }
+                Ok(())
+            };
+            add(&self.config.quote, r.reserved_cash)?;
+            add(
+                self.instrument_base(&r.instrument)
+                    .ok_or(EconError::NotFound {
+                        what: "order reference instrument",
+                    })?,
+                Cash::from(r.reserved_qty),
+            )?;
+            if let SpotFeePolicy::Third { asset, .. } = &self.config.descriptor.spot_fees {
+                add(asset, r.reserved_fee)?;
             }
         }
         for (id, book) in self.ledger.strategies() {
