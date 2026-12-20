@@ -71,3 +71,70 @@ fn t17_order_lifecycle() {
         println!("ORDER,{batch},{slot},{lag},{admit},{cancel},{settle},{total}");
     }
 }
+
+// Synthetic, fixed exposure. Measure the checks separately from fixture construction.
+#[test]
+#[ignore = "manual T17 history scaling"]
+fn t17_history_scaling() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    fn sample(name: &str, count: usize, mut check: impl FnMut()) {
+        let mut times = Vec::new();
+        for i in 0..112 {
+            let start = Instant::now();
+            check();
+            if i >= 12 { times.push(start.elapsed().as_nanos()); }
+        }
+        times.sort_unstable();
+        println!("SCALE,{name},{count},{},{},{},{}", times[49], times[94], times[98], times[99]);
+    }
+    for estimated_history in [false, true] {
+        let mut f = fixture_for(Mode::LiveControlled, "binance", Product::Perpetual);
+        let symbol = InstrumentId::new("BTCUSDT").unwrap();
+        let price = Price::parse("100").unwrap();
+        let mut inserted = 0usize;
+        for history in [0, 10_000, 100_000] {
+            while inserted < 3 + history {
+                let i = inserted as u64 + 1;
+                let id = LogicalOrderId(Digest::of(&i.to_be_bytes()));
+                let mut entry = OrderEntry::install(id, ClientOrderId::new("test", i).unwrap(),
+                    f.strategy.clone(), VenueId::new("binance").unwrap(), symbol.clone(),
+                    Product::Perpetual, Side::Buy, price, Cash::parse("1").unwrap(),
+                    Cash::ZERO, Cash::ZERO, 1, i64::MAX, 1);
+                if estimated_history || i <= 3 {
+                    entry.perp_estimate = Some(crate::perp_execution::PerpEstimate {
+                        price, cut_digest: Digest::of(b"fixed"), authority_ref: "fixture".into(),
+                    });
+                }
+                if i > 3 {
+                    entry.state = OrderState::Canceled;
+                    entry.terminal_cumulative_qty = Some(Cash::ZERO);
+                }
+                f.core.orders.insert(id, entry);
+                inserted += 1;
+            }
+            assert_eq!(f.core.orders.obligations().count(), 3);
+            sample(if estimated_history { "estimates" } else { "ordinary" }, history, || {
+                let exceeded = black_box(&f.core).estimated_exposure_exceeds_authority(&f.strategy, &symbol).unwrap();
+                assert!(!black_box(exceeded));
+            });
+        }
+    }
+    for count in [1, 10_000, 100_000] {
+        let mut f = fixture_in(Mode::LiveControlled, "binance");
+        let book = f.core.ledger.strategy_mut(&f.strategy).unwrap();
+        let mut unit = book.lots[0].clone();
+        unit.qty = Cash::from_raw(unit.qty.raw() / count as i128);
+        unit.cost = Cash::from_raw(unit.cost.raw() / count as i128);
+        book.lots = vec![unit; count];
+        f.core.restore_managed_lot_basis(&f.strategy).unwrap();
+        let cost = Cash::parse("100").unwrap();
+        f.core.config.capital = CapitalAuthorization::fixed(Cash::parse("1000").unwrap());
+        let limit = Cash::parse("900").unwrap();
+        let check = |amount| f.core.check_capital(&f.strategy, amount, amount, Cash::ZERO, RiskView::default());
+        assert_eq!(f.core.ledger.strategy(&f.strategy).unwrap().lot_cost(&f.core.config.base).unwrap(), cost);
+        assert!(check(limit).is_ok());
+        assert!(check(limit.checked_add(Cash::from_raw(1)).unwrap()).is_err());
+        sample("fifo", count, || { black_box(check(black_box(limit))).unwrap(); });
+    }
+}
