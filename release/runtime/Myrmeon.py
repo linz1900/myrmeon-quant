@@ -2659,6 +2659,8 @@ def _confirm_personal_status(lane, before, deadline):
                             phase="account",component="service",retryable=True) from exc
     if (any(type(before.get(k)) is not int or type(current.get(k)) is not int or before[k]!=current[k]
             for k in ("restore_epoch","auth_generation"))
+            or type(current.get("gateway_auth_generation")) is not int
+            or current["gateway_auth_generation"] != current["auth_generation"]
             or before.get("writer_instance_id")!=current.get("writer_instance_id")):
         raise RecoveryFault("RECOVERY_SCOPE_BLOCKED","恢复期间服务身份或授权发生变化。 / Service identity or authorization changed during recovery.",
                             phase="account",component="service")

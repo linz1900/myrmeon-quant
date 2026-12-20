@@ -49,7 +49,7 @@ class OwnerLockTests(unittest.TestCase):
             def status(*args, **kwargs):
                 self.assertEqual(probe(), "busy")
                 return dict(restore_epoch=3, stopped=control.call_count<2,writer_instance_id="fixture",
-                            gateway_stopped=False,send_control="AUTHORIZED",auth_generation=1,economic_restore_complete=True)
+                            gateway_stopped=False,send_control="AUTHORIZED",auth_generation=1,gateway_auth_generation=1,economic_restore_complete=True)
             replies = iter(["WAITING_FOR_ACCOUNT_AND_JOURNAL", "READY"])
             def resume(_lane, operation, key, **kwargs):
                 self.assertEqual(operation, "RESUME_ACCOUNT")
@@ -90,7 +90,7 @@ class OwnerLockTests(unittest.TestCase):
                 if cli.document(report)["launch_id"]=="previous":
                     raise ValueError("owner exited")
                 return dict(stopped=cli.document(report)["state"]!="READY",restore_epoch=2,writer_instance_id="fixture",
-                            gateway_stopped=False,send_control="AUTHORIZED",auth_generation=1,economic_restore_complete=True)
+                            gateway_stopped=False,send_control="AUTHORIZED",auth_generation=1,gateway_auth_generation=1,economic_restore_complete=True)
             with patch.object(cli, "native", native), patch.object(cli.subprocess,"Popen",spawn), patch.object(
                     cli, "_recovery_database",return_value=dict(target={})), patch.object(
                     cli,"personal_control",return_value=dict(state="VENUE_RECONCILIATION_REQUIRED")) as control:
@@ -133,7 +133,7 @@ class OwnerLockTests(unittest.TestCase):
                                              status="BLOCKED" if state=="BLOCKED" else "READY")
                 path.write_text(json.dumps(dict(pid=pid,launch_id=launch,state=state,components=components)))
             save("BLOCKED",{"journal","service"})
-            state = dict(stopped=True,restore_epoch=2,writer_instance_id="fixture",auth_generation=1,gateway_stopped=False)
+            state = dict(stopped=True,restore_epoch=2,writer_instance_id="fixture",auth_generation=1,gateway_auth_generation=1,gateway_stopped=False)
             with patch.object(cli,"native",return_value=state), patch.object(
                     cli,"inspect_components",return_value=names), patch.object(
                     cli,"personal_control",return_value=dict(state="READY")) as resume, patch.object(
@@ -174,11 +174,11 @@ class OwnerLockTests(unittest.TestCase):
                 rows = {name:dict(status="READY",writer_instance_id="fixture") for name in names}
                 path.write_text(json.dumps(dict(pid=42,launch_id="current",state=state,components=rows,**kwargs)))
             ready = dict(stopped=False,restore_epoch=3,writer_instance_id="fixture",auth_generation=2,
-                         send_control="AUTHORIZED",gateway_stopped=False,economic_restore_complete=True)
+                         send_control="AUTHORIZED",gateway_stopped=False,gateway_auth_generation=2,economic_restore_complete=True)
             with patch.object(cli,"inspect_components",return_value=names), patch.object(
                     cli,"personal_control",return_value=dict(state="READY")) as resume:
                 for key,value in dict(stopped=True,gateway_stopped=True,restore_epoch=4,auth_generation=3,
-                                      writer_instance_id="other",economic_restore_complete=False,send_control="STOP").items():
+                                      gateway_auth_generation=3,writer_instance_id="other",economic_restore_complete=False,send_control="STOP").items():
                     report("STARTING")
                     before = dict(ready,stopped=True)
                     with patch.object(cli,"native",side_effect=[before,before,{**ready,key:value}]), patch.object(
