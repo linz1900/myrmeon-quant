@@ -182,11 +182,11 @@ def exercise(root,bins,reviewed_worker=None):
             components[name]=dict(config=str(out/(name+'.json')),program=str(binary('reader')),log=str(out/(name+'.log')))
         if empty:
             assert not binary("strategy-worker").exists() and not binary("replay").exists()
-            svc.update(capital_management=True,allocations=[],execution_authorizations=[],
+            svc.update(allocations=[],execution_authorizations=[],
                        execution_risk=dict(account_watch=True,refresh_ms=5000,valid_ms=20000))
             if personal:
                 del components["reader"]
-                svc.update(capital_management=False,allocations=[dict(strategy="desk-tickets",amount="18",asset="pUSD")])
+                svc.update(allocations=[dict(strategy="desk-tickets",amount="18",asset="pUSD")])
                 svc["execution_risk"]["manual_operator"]="personal-order-v1"
                 svc["limits"].update(max_order_notional="18",max_in_flight_notional="18")
                 if small:
@@ -194,6 +194,9 @@ def exercise(root,bins,reviewed_worker=None):
                     svc['capital']['cap']=svc['allocations'][0]['amount']="0.11"
                     cli['personal_wallet'](svc)
                     assert svc['allocations'][0]['amount']=="20"
+            else:
+                # Synthetic legacy unallocated owner, never a new Live approval.
+                svc["capital_management"] = True
         elif dynamic:
             # Keep only the first outcome in the actual boot configuration.
             # Supply each subsequent book only once its registration is durable.

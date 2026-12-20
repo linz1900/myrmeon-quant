@@ -15,10 +15,10 @@ def native(name,*a,**kw):
     assert name=='myrmeon-control',name
     if a[:2]==('credentials','status'): return dict(accounts=[account])
     if a[0]=='validate-lane': return dict(scope='fixture',reader_bindings=[],market_sources=[])
-    if a[:2]==('credentials','inspect-live'): return dict(strategy_grants=[],lane_sha256='c'*64)
+    if a[:2]==('credentials','inspect-live'): return dict(strategy_grants=[], manual_operator="personal-order-v1", funding_source="desk-tickets", required_components=["journal","reader","service"], lane_sha256="c"*64)
     if a[:2]==('credentials','authorize-live'):
         svc=c.document(Path(kw["request"]["service_config"]))
-        assert svc["execution_authorizations"]==[] and not svc["capital_management"]
+        assert svc["execution_authorizations"]==[] and "capital_management" not in svc
         assert svc["limits"]["price_band_bps"] is None
         assert svc["account_policy"]["sources"]["price_band_bps"]=="DEFAULT"
         assert svc["execution_risk"]["manual_operator"]=="personal-order-v1"
@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory() as tmp:
         print("M1 PASS CLI preview reuses receipt, unknown digest blocked")
     lane=Path(account["service_config"]).parent
     c.write(lane/"supervisor-report.json",dict(pid=123,launch_id="fixture",state="READY",components={k:dict(status="READY") for k in ["service","journal","reader"]}))
-    assert c.supervisor_phase(lane,123,restoring_account=True)=="READY"
+    assert c.supervisor_phase(lane,123,expected={"journal","reader","service"})=="READY"
     c.resume_owner(lane)
     assert calls.count("SUBMIT")==1
     print("M3 PASS original service reattach, no resubmit")

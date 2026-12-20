@@ -471,6 +471,10 @@ def authorization_expiry_ns(value):
     return expiry
 
 
+RETIRED_OPTION = ("--capital-management has been removed. Discard unapproved drafts and regenerate "
+                  "the account or strategy preview. Keep approved service files unchanged for recovery.")
+
+
 def prepare(args):
     lane = use_external(args.lane)
     if lane.exists():
@@ -481,6 +485,8 @@ def prepare(args):
     mode = spec["mode"]
     if mode not in ("PAPER", *NATIVE_MODE):
         raise ValueError("Select PAPER, LIVE_CONTROLLED or LIVE explicitly")
+    if "capital_management" in spec["service"] or hasattr(args, "capital_management"):
+        raise ValueError(RETIRED_OPTION)
     grant = spec.get("live_grant", {})
     single_id = getattr(args, "single_execution_id", None)
     if single_id is not None and (mode not in NATIVE_MODE or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", single_id)):
@@ -497,12 +503,6 @@ def prepare(args):
         raise ValueError("Paper delegation requires a new PAPER lane and positive hours")
     pg = private_pg(args.pg_config)
     service = spec["service"].copy()
-    capital_management = getattr(args, "capital_management", False) or service.get("capital_management") is True
-    if capital_management:
-        if (mode != "LIVE" or single_id is not None or grant or service.get("execution_authorizations")
-                or service.get("allocations") or service.get("inventory")):
-            raise ValueError("Capital management requires a new LIVE lane with empty allocations and inventory, and no static strategy grant")
-        service["capital_management"] = True
     band = getattr(args, "price_band_bps", None)
     if band is not None:
         if not 0 <= band <= 10_000:
@@ -538,17 +538,15 @@ def prepare(args):
         raise ValueError("Set service.domain.account to the exact local credential account ID")
     principal = spec["principal"]
     worker_request = args.strategy_request or spec.get("worker_request")
-    if capital_management and worker_request:
-        raise ValueError("Remove worker_request when preparing a capital-managed lane")
     if single_id is not None and not worker_request:
         raise ValueError("Single execution requires a composed native contract")
     if mode == "PAPER" and worker_request:
         raise ValueError("Paper workers require a scoped installation through submit_strategy_plan")
     personal = getattr(args,"personal_account",False)
-    if personal and (not getattr(args,"manual_operator",False) or worker_request or grant or capital_management
+    if personal and (not getattr(args,"manual_operator",False) or worker_request or grant
                      or service.get("execution_authorizations") or service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1"):
         raise ValueError("Invalid personal account configuration")
-    if mode == "LIVE" and not capital_management and not worker_request and not personal:
+    if mode == "LIVE" and not worker_request and not personal:
         raise ValueError("Set worker_request to a composed, reviewed native manifest and program JSON")
     journal_addr, service_addr, sim_addr = ports(3)
     token, control_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -733,9 +731,8 @@ def prepare(args):
     if mode == "LIVE":
         output["account_id"] = domain["account"]
         output["credential_revision"] = service["venue"]["credential_revision"]
-        output["capital_management"] = capital_management
         output["timeline"] = uid
-    if mode == "LIVE" and not capital_management and not personal:
+    if mode == "LIVE" and not personal:
         output["strategy_version"] = result["strategy_version"]
         output["sending_limits"]["strategy_order_deadline_ns"] = result["order_deadline_ns"]
         grant_expiry = prepared_grant.get("expires_at_ns")
@@ -937,11 +934,72 @@ def stop_lane(lane, config, command_id, reason):
         return reply
 
 
+def review_components(service, inspection):
+    """Cross-check the native inspection of the original document, never infer rights from absence."""
+    fields = {"manual_operator", "strategy_grants", "funding_source", "required_components"}
+    if not fields.issubset(inspection) or "capital_management" in inspection:
+        raise ValueError("Incompatible Live inspection. Use matching runtime and bridge versions")
+    grants = service.get("execution_authorizations", [])
+    operator = service.get("execution_risk", {}).get("manual_operator")
+    source = inspection["funding_source"]
+    projected = inspection["strategy_grants"]
+    legacy = service.get("capital_management", False)
+    if (type(legacy) is not bool or operator != inspection["manual_operator"]
+            or not isinstance(grants, list) or not isinstance(projected, list)
+            or len(grants) != len(projected)):
+        raise ValueError("Original Live identity mismatch")
+    expected = {"journal", "reader", "service"}
+    if grants:
+        if legacy or source is not None or operator == "personal-order-v1":
+            raise ValueError("Static grant identity mismatch")
+        fields = ("strategy_id", "strategy_version", "manifest_digest", "program_digest", "authorization_ref",
+                  "max_order_deadline_ns", "auth_generation", "expires_at_ns")
+        for original, reviewed in zip(grants, projected):
+            if (not isinstance(original, dict) or not isinstance(reviewed, dict) or not original.get("strategy_id")
+                    or any(original.get(key) != reviewed.get(key) for key in fields)
+                    or (original.get("single_execution") or {}).get("id") != reviewed.get("single_execution_id")):
+                raise ValueError("Static grant scope mismatch")
+        if not is_ticket_owner(service):
+            expected.add("worker")
+    elif source == "desk-tickets":
+        if legacy or operator != "personal-order-v1":
+            raise ValueError("Missing approved personal operator")
+    elif source != "UNALLOCATED" or not legacy or operator is not None:
+        raise ValueError("Missing approved funding source")
+    components = inspection["required_components"]
+    if not isinstance(components, list) or len(components) != len(expected) or set(components) != expected:
+        raise ValueError("Inconsistent approved components")
+    if operator:
+        for index, _ in enumerate(service.get("domain", {}).get("spot_instruments", []), 1):
+            expected.add(f"reader_route{index}")
+    return expected
+
+
+def validate_supervisor(lane, cfg, expected):
+    if (set(cfg["components"]) != expected or Path(cfg["work_dir"]) != lane
+            or Path(cfg["report_path"]) != lane / "supervisor-report.json"):
+        raise ValueError("Unexpected original supervisor configuration")
+    for name, component in cfg["components"].items():
+        program = binary(NATIVE_BINS["reader" if name.startswith("reader_route") else name])
+        if Path(component["config"]) != lane / (name + ".json") or Path(component["program"]) != Path(program):
+            raise ValueError("Original component binding changed")
+
+
+def inspect_supervisor(lane, service, cfg):
+    inspection = native("myrmeon-control", "credentials", "inspect-live",
+                        request={"service_config": str(lane / "service.json")})
+    expected = review_components(service, inspection)
+    validate_supervisor(lane, cfg, expected)
+    return expected
+
+
 def lane_command(args):
     lane = args.lane.resolve(strict=True)
     config = str(lane / "control.json")
     name = args.command
     if name == "start":
+        if document(lane / "service.json")["mode"] == "LIVE":
+            launch_components(lane)
         return subprocess.call([binary("myrmeon-supervisor"), "--config", str(lane / "supervisor.json")])
     if name == "stop":
         reply = stop_lane(lane, config, args.command_id, args.reason)
@@ -986,14 +1044,16 @@ def lane_command(args):
     account = {"account_id": service["domain"]["account"], "expected_revision": service["venue"]["credential_revision"]}
     if name == "live-verify":
         return native("myrmeon-control", "credentials", "verify", request=account)
+    if name == "live-authorize" and "capital_management" in service:
+        raise ValueError(RETIRED_OPTION)
     inspection = native("myrmeon-control", "credentials", "inspect-live", request=lane_request)
-    capital_management = service.get("capital_management") is True
+    expected = review_components(service, inspection)
 
-    personal = service.get("execution_risk",{}).get("manual_operator") == "personal-order-v1"
     def inspect_worker():
-        if capital_management or personal:
-            if (lane / "worker.json").exists() or inspection["strategy_grants"]:
-                raise ValueError("A capital-managed lane requires an empty static Worker and grant baseline")
+        validate_supervisor(lane, document(lane / "supervisor.json"), expected)
+        if not inspection["strategy_grants"]:
+            if (lane / "worker.json").exists():
+                raise ValueError("Unexpected static Worker on an account without strategy grants")
             return None
         return native("myrmeon-control", "inspect-live-worker", str(lane / "worker.json"))
 
@@ -1025,7 +1085,7 @@ def lane_command(args):
             raise ValueError("The stored Live review is missing or changed. Run live-inspect to review the current lane")
         import ctypes
         zh = os.name == "nt" and ctypes.windll.kernel32.GetUserDefaultUILanguage() & 1023 == 4
-        detail = None if capital_management or personal else document(lane / "worker.json")
+        detail = None if worker is None else document(lane / "worker.json")
         if not local_live_confirm(live_review_text(summary, detail, zh), zh):
             return {"status": "CANCELLED"}
     elif args.reviewed_sha256 != inspection["lane_sha256"]:
@@ -1206,9 +1266,9 @@ def live_review_text(summary, worker, zh=False):
              f'{label(lane["account_id"])} · {label(lane["endpoint"])} · {label(lane["instrument"])}',
              f'{tr("资金上限", "Capital cap")} {label(lane["capital_cap"])} {quote}  /  '
              f'{tr("单笔上限", "Order cap")} {label(lane["max_order_notional"])} {quote}']
-    if worker is None and not lane["capital_management"]:
+    if worker is None and lane["funding_source"] == "desk-tickets":
         lines.append(tr("启用个人账户，不提交订单。","Activate personal account without submitting orders."))
-    elif lane["capital_management"]:
+    elif worker is None and lane["funding_source"] == "UNALLOCATED":
         lines.append(tr("仅绑定资金管理服务，未授予本金。", "Service binding only. No capital grant."))
     else:
         grant, = lane["strategy_grants"]
@@ -2588,7 +2648,7 @@ def personal_account(args, lane, intent, account, expiry, replacement=None):
         spec.pop("worker_request", None)
         spec.pop("live_grant", None)
         spec["principal"] = "private-operator"
-        svc.update(execution_authorizations=[], capital_management=False)
+        svc["execution_authorizations"] = []
         svc.setdefault("execution_risk", {}).update(manual_operator="personal-order-v1", account_watch=True)
         original = reviewed_wallet_input(args.config_root,Path(replacement["service_config"]).parent) if replacement else None
         personal_wallet(svc,prior,intent=intent,original=original)
@@ -2951,7 +3011,7 @@ def connect_locked(args, root, lane, intent, account, expiry):
     inspected = summary["lane"]
     grant, = inspected["strategy_grants"]
     if (grant["expires_at_ns"] != expiry or grant.get("single_execution_id") != intent.get("execution_id")
-            or inspected["account_id"] != account["account_id"] or inspected["capital_management"]):
+            or inspected["account_id"] != account["account_id"]):
         raise ValueError("Execution scope mismatch")
     zh = args.language == "zh"
     display = live_review_text(summary, worker, zh) + ticket_risk_summary(service,zh)
@@ -3113,20 +3173,8 @@ def resume_owner(lane):
                     continue
                 raise ValueError("Previous process still present")
         cfg=document(lane/"supervisor.json")
-        routes = account_readers(cfg)
-        expected={"journal","reader","service",*routes}
         original = document(lane/"service.json")
-        personal = original.get("execution_risk",{}).get("manual_operator")=="personal-order-v1"
-        if personal and original.get("execution_authorizations", []) != []:
-            raise ValueError("Personal account has unexpected static grants")
-        if not personal and not is_ticket_owner(original):
-            expected.add("worker")
-        if set(cfg["components"])!=expected or Path(cfg["work_dir"])!=lane:
-            raise ValueError("Unexpected original supervisor configuration")
-        for name, component in cfg["components"].items():
-            if Path(component["config"])!=lane/(name+".json"):
-                raise ValueError("Original component binding changed")
-            component["program"]=str(binary(NATIVE_BINS["reader" if name in routes else name]))
+        expected = inspect_supervisor(lane, original, cfg)
         # This action recovers the account, not strategy execution. A crashed
         # Worker cannot prove a clean cross-service checkpoint. Keep its
         # original files intact for separate, verified strategy recovery.
@@ -3134,17 +3182,21 @@ def resume_owner(lane):
         if service != original:
             raise ValueError("Original service changed during recovery")
         risk = service.get("execution_risk",{})
-        account_only = personal or bool(sole_execution_grant(service).get("single_execution")) or (
+        account_only = "worker" not in expected or bool(sole_execution_grant(service).get("single_execution")) or (
             risk.get("manual_operator") and service.get("recovery") and
             (service["domain"]["product"] != "PERP" or service["domain"].get("spot_instruments")
              or service["domain"].get("margin_policy") == "FIXED_USDM_BOOKS_V1"))
         if account_only:
+            expected.discard("worker")
             cfg["components"].pop("worker",None)
             if "auto_restart" in cfg:
                 policy=cfg["auto_restart"]
                 policy["components"]=[n for n in policy["components"] if n!="worker"]
                 if not policy["components"]:
                     del cfg["auto_restart"]
+        validate_supervisor(lane, cfg, expected)
+        previous_launch = report["launch_id"]
+        launch_id = None
         restart=lane/("resume-"+uuid4().hex+".json")
         write(restart,cfg)
         # Check the exact saved Journal target before starting a new Supervisor.
@@ -3163,10 +3215,11 @@ def resume_owner(lane):
             if report is not None:
                 current, rows = report[0], report[0].get("components")
                 rows = rows if isinstance(rows, dict) else {}
+                launch_id = pin_launch(current, previous_launch, launch_id)
                 state = current.get("state")
                 if state == "FAILED":
                     raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
-                phase = supervisor_phase(lane, proc.pid, restoring_account=account_only)
+                phase = supervisor_phase(lane, proc.pid, expected=expected, launch_id=launch_id)
                 if phase == "READY":
                     return
                 # A recovered personal account deliberately reports its Service
@@ -3177,7 +3230,8 @@ def resume_owner(lane):
                 # different failed/blocked component is still a startup failure.
                 blocking = [name for name, row in rows.items()
                             if not isinstance(row, dict) or row.get("status") != "READY"]
-                if state == "BLOCKED" and blocking == ["service"]:
+                if (state == "BLOCKED" and set(rows) == expected and blocking == ["service"]
+                        and isinstance(rows["service"], dict) and rows["service"].get("status") == "BLOCKED"):
                     try:
                         native("myrmeon-control", "--config", str(lane / "control.json"),
                                "--action", "status", timeout=2)
@@ -3196,7 +3250,15 @@ def resume_owner(lane):
         raise _start_timeout(lane, proc.pid, proc.poll() is None)
 
 
-def supervisor_phase(lane, pid, *, restoring_account=False):
+def pin_launch(report, previous_launch, launch_id):
+    current = report.get("launch_id")
+    if (not isinstance(current, str) or not current or current == previous_launch
+            or (launch_id is not None and launch_id != current)):
+        raise ValueError("Unexpected Supervisor launch identity")
+    return current
+
+
+def supervisor_phase(lane, pid, *, expected=None, launch_id=None):
     try:
         report = document(lane / "supervisor-report.json")
     except (OSError, ValueError):
@@ -3208,15 +3270,24 @@ def supervisor_phase(lane, pid, *, restoring_account=False):
     rows = report.get("components")
     if report.get("state") != "READY" or not isinstance(rows, dict):
         return "WAIT"
-    expected = {"journal", "reader", "service", "worker"}
-    if "worker" not in rows and (restoring_account or document(lane / "service.json").get("capital_management") is True):
-        expected.remove("worker")
-    if not expected.issubset(rows):
+    if launch_id is not None and report["launch_id"] != launch_id:
+        return "BLOCKED"
+    if expected is None:
+        expected = {"journal", "reader", "service", "worker"}
+    if set(rows) != expected:
         return "WAIT"
     return "READY" if all(isinstance(r, dict) and r.get("status") == "READY" for r in rows.values()) else "BLOCKED"
 
 
+def launch_components(lane):
+    return inspect_supervisor(lane, document(lane / "service.json"), document(lane / "supervisor.json"))
+
+
 def launch_reviewed(lane, result, grant, *, callback_root=None):
+    expected = launch_components(lane)
+    if (lane / "supervisor-report.json").exists():
+        raise ValueError("Unexpected previous launch. Inspect the original service before recovery")
+    launch_id = None
     # The durable marker prevents a repeated host invocation from launching a second owner.
     write(lane / "launch.json", {"review": result["review_sha256"], "at_ns": time.time_ns()})
     with (lane / "supervisor.log").open("ab") as log:
@@ -3230,6 +3301,9 @@ def launch_reviewed(lane, result, grant, *, callback_root=None):
     while time.monotonic() < until and time.time_ns() < grant["expires_at_ns"]:
         if proc.poll() is not None:
             return dict(result, status="SUPERVISOR_EXITED_CHECK_LANE")
+        report = _report_for(lane, proc.pid)
+        if report is not None:
+            launch_id = pin_launch(report[0], None, launch_id)
         try:
             state = native("myrmeon-control", "--config", config, "--action", "status", timeout=3)
         except (ValueError, subprocess.TimeoutExpired):
@@ -3238,7 +3312,7 @@ def launch_reviewed(lane, result, grant, *, callback_root=None):
         if state.get("stopped") is not False or state.get("gateway_stopped") is not False:
             return dict(result, status="STOPPED")
         if state.get("economic_restore_complete") is True and state.get("send_control") == "AUTHORIZED":
-            phase = supervisor_phase(lane, proc.pid, restoring_account=True) if result.get("book") or result.get("strategy")=="personal-account" else supervisor_phase(lane, proc.pid)
+            phase = supervisor_phase(lane, proc.pid, expected=expected, launch_id=launch_id) if launch_id else "WAIT"
             if phase == "BLOCKED":
                 return dict(result, status="SUPERVISOR_BLOCKED_CHECK_LANE", pid=proc.pid)
             if phase != "READY" or proc.poll() is not None or time.time_ns() >= grant["expires_at_ns"]:
@@ -3304,6 +3378,8 @@ def contract_status(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if any(arg.partition("=")[0] == "--capital-management" for arg in sys.argv[1:]):
+        parser.error(RETIRED_OPTION)
     commands = parser.add_subparsers(dest="command", required=True)
     approval = commands.add_parser("approve-paper")
     approval.add_argument("--lane", required=True, type=Path)
@@ -3357,7 +3433,6 @@ def main():
                         help="Explicit offset, e.g. 2026-12-27T12:00:00-05:00 or 2026-12-27 12:00 PM EST")
     lane.add_argument("--delegate-paper-hours", type=int, metavar="HOURS",
                       help="Explicitly delegate first Paper installs for this new simulated lane for HOURS")
-    lane.add_argument("--capital-management", action="store_true", help="Prepare a Live capital management baseline without static strategies")
     lane.set_defaults(run=prepare)
     capital = commands.add_parser("capital", help="Review and operate a native Live capital grant")
     capital_actions = capital.add_subparsers(dest="capital_action", required=True)

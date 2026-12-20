@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     save(report, dict(pid=222, launch_id="current-launch", state="READY",
         components={k: {"status": "READY"} for k in ("journal", "reader", "service")}))
-    assert cli.supervisor_phase(lane, 222, restoring_account=True) == "READY"
+    assert cli.supervisor_phase(lane, 222, expected={"journal","reader","service"}) == "READY"
     save(lane / "service-status.recovery.json", {"current_epoch": 2, "witness_differences": [
         "VENUE_TAPE: missing", "ACCOUNT_WITNESS: missing"], "writer_instance_id": "current-writer"})
     assert cli._missing_recovery_evidence(lane, 2, "current-writer") == ["VENUE_TAPE", "ACCOUNT_WITNESS"]
@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory() as tmp:
     save(home / "config/pg.json", target)
     save(lane / "launch.json", {"review": "fixture"})
     save(lane / "supervisor.json", {"product_lane": True, "work_dir": str(lane), "report_path": str(report),
-        "components": {k: {"program": k, "config": str(lane / (k + ".json"))} for k in ("journal", "service", "reader")}})
+        "components": {k: {"program": cli.NATIVE_BINS[k], "config": str(lane / (k + ".json"))} for k in ("journal", "service", "reader")}})
     save(lane / "supervisor-report.json", {**base, "pid": 99, "launch_id": "older", "state": "FAILED"})
 
     class FakeProcess:
@@ -127,6 +127,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     self_pid = 4242
     def unavailable(*_args, **_kwargs):
+        if _args[1:3] == ("credentials", "inspect-live"):
+            return dict(strategy_grants=[], manual_operator="personal-order-v1", funding_source="desk-tickets", required_components=["journal","reader","service"], lane_sha256="c"*64)
         raise ValueError("fixture owner not running")
 
     with patch.object(cli, "native", unavailable), patch.object(cli, "binary", lambda name: name), \

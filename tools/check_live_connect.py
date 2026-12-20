@@ -540,7 +540,9 @@ def spawn(*args,**kwargs):
                       creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
 cli['launch_reviewed'].__globals__['subprocess'].Popen=spawn
 cli['launch_reviewed'].__globals__['binary']=lambda n:n
-cli['launch_reviewed'].__globals__['supervisor_phase']=lambda *a:'READY'
+cli['launch_reviewed'].__globals__['launch_components']=lambda lane:{"journal","service","reader","worker"}
+cli['launch_reviewed'].__globals__['_report_for']=lambda lane,pid:({"launch_id":"fixture"},0)
+cli['launch_reviewed'].__globals__['supervisor_phase']=lambda *a,**kw:'READY'
 cli['launch_reviewed'].__globals__['native']=lambda *a,**kw:dict(stopped=False,gateway_stopped=False,economic_restore_complete=True,send_control='AUTHORIZED')
 result=cli['launch_reviewed'](lane,dict(review_sha256='a'*64),dict(expires_at_ns=time.time_ns()+10000000000))
 assert result['status']=='SERVICE_AUTHORIZED'
@@ -734,6 +736,7 @@ print('independent synthetic owner launched')
         self.assertIn("FOK", result["summary"])
         self.assertNotIn("approval", self.calls)
 
+    @patch.object(cli, "launch_components", lambda lane: {"journal","service","reader","worker"})
     def test_launch_stop_and_lost_reply(self):
         self.lane.mkdir(parents=True)
         grant = dict(expires_at_ns=2_000_000_000_000_000_000, single_execution_id="id",
@@ -750,8 +753,11 @@ print('independent synthetic owner launched')
             self.assertEqual(spawn.call_count, 1)
             other = self.root / "separate"
             other.mkdir()
-            (other / "supervisor-report.json").write_text(json.dumps(dict(pid=1,launch_id="fixture",state="READY",
-                components={key:dict(status="READY") for key in ("journal","service","reader","worker")})))
+            def start_fixture(*args, **kwargs):
+                rows = {key: dict(status="READY") for key in ("journal", "service", "reader", "worker")}
+                cli.write(other / "supervisor-report.json", dict(pid=1, launch_id="fixture", state="READY", components=rows))
+                return child
+            spawn.side_effect = start_fixture
             ok = dict(economic_restore_complete=True, send_control="AUTHORIZED", stopped=False, gateway_stopped=False)
             with patch.object(cli, "native", side_effect=[ok, OSError()]) as control:
                 self.assertEqual(launch(other, result, grant)["status"], "SUBMISSION_UNKNOWN")

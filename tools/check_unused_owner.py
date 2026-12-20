@@ -34,6 +34,7 @@ def migration(root, db, tester):
         old.update(logical_run="demo",inventory=[],capital=dict(cap="0.05"),limits=dict(min_order_notional="0",max_order_notional="0.05",max_in_flight_notional="0.05",price_band_bps=500,max_open_orders=1),
             execution_risk=dict(manual_operator="test"),execution_authorizations=[dict(strategy_id="single-order",single_execution=dict(principal="private-operator"),authorization_ref="test",expires_at_ns=1)])
         if wallet:
+            # Legacy explicit-false identity. Removing this key changes the original approval.
             old.update(execution_authorizations=[],allocations=[dict(strategy="desk-tickets",amount="20",asset="pUSD")],
                        capital_management=False,execution_risk=dict(manual_operator="personal-order-v1",account_watch=True))
             old["limits"].update(price_band_bps=275,max_open_orders=7,max_order_notional="31",max_in_flight_notional="47")

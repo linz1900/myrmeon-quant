@@ -60,6 +60,31 @@ class Launcher(unittest.TestCase):
                           funding_source=None, manual_operator=None)
         self.assertEqual(cli.review_components(static, projection), set(BASE+["worker"]))
 
+        projection["strategy_grants"][0]["auth_generation"] = 2
+        with self.assertRaises(ValueError):
+            cli.review_components(static, projection)
+
+    def test_supervisor_bindings(self):
+        names = set(BASE + ["reader_route1", "worker"])
+        entries = {name: dict(config=str(self.lane / (name + ".json")),
+                              program=str(cli.binary(cli.NATIVE_BINS["reader" if name.startswith("reader") else name])))
+                   for name in names}
+        cfg = dict(work_dir=str(self.lane), report_path=str(self.lane / "supervisor-report.json"), components=entries)
+        cli.validate_supervisor(self.lane, cfg, names)
+        for name in names:
+            with self.assertRaises(ValueError):
+                cli.validate_supervisor(self.lane, cfg, names - {name})
+            for key in ("config", "program"):
+                with patch.dict(entries[name], {key: "other"}), self.assertRaises(ValueError):
+                    cli.validate_supervisor(self.lane, cfg, names)
+        del entries["worker"]
+        cli.validate_supervisor(self.lane, cfg, names - {"worker"})
+        with self.assertRaises(ValueError):
+            cli.validate_supervisor(self.lane, cfg, names)
+        for batch in ("previous", "replaced", None):
+            with self.assertRaises(ValueError):
+                cli.pin_launch(dict(launch_id=batch), "previous", "current")
+
     def test_report_matches_launch(self):
         rows = {name: dict(status="READY") for name in BASE}
         def phase(names, launch="active"):

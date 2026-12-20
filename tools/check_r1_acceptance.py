@@ -368,7 +368,7 @@ class Fixture:
                    capital_fixture_authority_dir=str(profile),
                    allocations=[dict(strategy="desk-tickets", amount=allocation_amount, asset="pUSD")],
                    recovery=dict(pg=read(self.root / "test.json")["pg"]),
-                   capital_management=False, execution_authorizations=[])
+                   execution_authorizations=[])
         svc["capital"]["cap"] = str(self.scenario.get("capital_cap", allocation_amount))
         svc["limits"].update(price_band_bps=10000, max_order_notional=max_order,
                              max_in_flight_notional=max_in_flight)
