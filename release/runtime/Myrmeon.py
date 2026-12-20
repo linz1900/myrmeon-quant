@@ -2125,6 +2125,29 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
         raise ValueError("Incomplete desk authorization or native status") from error
 
 
+def _desk_return_limit(capital, task_id, book):
+    """Cross-check the native flat-book projection. Do not release losses or other cash."""
+    revolving = book["revolving"]
+    principal = decimal_cash(book["principal"])
+    managed = decimal_cash(book["managed_principal"])
+    trading = decimal_cash(book["trading_limit"])
+    free = decimal_cash(book["free_cash"])
+    committed = decimal_cash(capital["task_committed"][task_id])
+    allocated = decimal_cash(capital["allocated_principal"])
+    grant = capital["grant"]
+    task_limit = decimal_cash(grant["task_limits"][task_id]["max_principal"])
+    if (not principal <= committed <= allocated
+            or decimal_cash(capital["remaining_principal"]) != max(0, decimal_cash(grant["principal_limit"]) - allocated)
+            or decimal_cash(capital["task_remaining"][task_id]) != max(0, task_limit - committed)
+            or principal != managed + decimal_cash(revolving["principal_loss"])
+            or trading != managed + decimal_cash(book["available_reinvestment"])
+            or free != trading + decimal_cash(revolving["protected_recovery"])
+            or decimal_cash(book["cash_within_book_limit"]) != trading
+            or decimal_cash(book["unsettled_profit"])):
+        raise ValueError("Inconsistent desk principal evidence or unsettled cash")
+    return managed
+
+
 def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amount,
                         task_id=None, strategy_id=None, allow_additional_principal=None):
     """Review principal only. Native admission rechecks time, contracts, obligations and cash at posting."""
@@ -2167,7 +2190,8 @@ def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amoun
                     or (strategy_id is not None and strategy_id != book["strategy_id"])):
                 raise ValueError("Existing allocation ownership changed")
             task_id, strategy_id = _desk_label(book["task_id"]), _desk_id(book["strategy_id"])
-            if (book.get("financial_view_unavailable_reason") or book.get("net_realized_profit") is None
+            if (type(book["financial_revision"]) is not int or book["financial_revision"] != balance["financial_revision"]
+                    or book.get("financial_view_unavailable_reason") or book.get("net_realized_profit") is None
                     or decimal_cash(book["deployed_capital"]) or decimal_cash(book["revolving"]["deficit"])):
                 raise ValueError("Reconcile the existing book before moving principal")
         scope = grant["principal_source"]
@@ -2184,8 +2208,7 @@ def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amoun
         task_remaining = decimal_cash(capital["task_remaining"][task_id])
         free = decimal_cash(balance["free"])
         if action == "RETURN_PRINCIPAL":
-            if (decimal_cash(book["unsettled_profit"]) or value > min(decimal_cash(book["free_cash"]),
-                    decimal_cash(book["cash_within_book_limit"]), decimal_cash(book["managed_principal"]))):
+            if value > _desk_return_limit(capital, task_id, book):
                 raise ValueError("Return exceeds confirmed idle principal or requires settlement")
             request["other_cash"] = "0"
         else:

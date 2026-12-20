@@ -232,6 +232,17 @@ class DeskPosting(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan("ADD_PRINCIPAL")
 
+    def test_original_return_requires_consistent_projection(self):
+        row = self.book()
+        for changes in (dict(managed_principal="800"), dict(free_cash="699"), dict(financial_revision=5),
+                        dict(trading_limit="701"), dict(cash_within_book_limit="701")):
+            with patch.dict(row, changes), self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.plan("RETURN_PRINCIPAL", "1")
+        # Other task commitments and losses remain occupied, even after this return.
+        self.cap.update(allocated_principal="2100", remaining_principal="900",
+                        task_committed={"trend":"2100"}, task_remaining={"trend":"0"})
+        self.plan("RETURN_PRINCIPAL", "100")
+
     def test_return_never_sweeps_profit_or_unverified_cash(self):
         row = self.book()
         for changes in (dict(net_realized_profit=None), dict(deployed_capital="1"), dict(unsettled_profit="1"),
