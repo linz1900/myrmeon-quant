@@ -307,8 +307,21 @@ fn seed_unused_owner_fixture() {
         let mut catalogue=store.read().unwrap();
         let row=catalogue.rows_mut().unwrap().get_mut("mock").unwrap();
         let data=object(row).unwrap();
-        data.insert("owner".into(),Json::str("fixture-owner"));
-        data.insert("live_origin".into(),Json::str("fixture-origin"));
+        if std::env::var("MYRMEON_TEST_APPROVED_ORIGINAL").as_deref() == Ok("1") {
+            let lane = crate::service::ServiceConfig::load(&root.join("expired.json")).unwrap();
+            assert_eq!(lane.account, "mock");
+            assert_eq!(lane.product, Product::PredictionClaim);
+            assert_eq!(lane.venue_name, "polymarket");
+            assert_eq!(lane.live_credential_ref().unwrap().revision, 1);
+            let origin = Json::array(["logical_run","timeline","domain","base","quote","balances",
+                "allocations","inventory","client_namespace"].iter()
+                .map(|key| old.get(key).cloned().unwrap_or(Json::Null)).collect());
+            data.insert("owner".into(),Json::str(Reference::live_owner(&lane).hex()));
+            data.insert("live_origin".into(),Json::str(Digest::of_json(&origin).hex()));
+        } else {
+            data.insert("owner".into(),Json::str("fixture-owner"));
+            data.insert("live_origin".into(),Json::str("fixture-origin"));
+        }
         let Some(Json::Array(slots))=data.get_mut("slots") else {panic!()};
         object(&mut slots[0]).unwrap().insert("used".into(),Json::Bool(true));
         store.save(&catalogue).unwrap();
