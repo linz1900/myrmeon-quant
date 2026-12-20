@@ -1206,6 +1206,27 @@ fn scheduled_profit_cursor_survives_checkpoint_coalesces_missed_periods_and_expi
 }
 
 #[test]
+fn loss_cannot_be_stranded_by_splitting_all_legacy_cash() {
+    let mut f = spot_core();
+    committed(&mut f, grant("5000", true, None));
+    committed(&mut f, allocate("initial", "A", "3000", "main-task"));
+    committed(&mut f, activate("active", "A", 1, None));
+    let buy = order(&mut f, "A", 1, Side::Buy, "100", "10");
+    post(&mut f, &buy, "100", "10", "0", "buy");
+    let sell = order(&mut f, "A", 2, Side::Sell, "50", "10");
+    post(&mut f, &sell, "50", "10", "0", "sell");
+    let split = command("all", "SPLIT").set("source_allocation_id", Json::str("A"))
+        .set("allocations", Json::array(vec![
+            spec(Json::object(), "B", "1250"), spec(Json::object(), "C", "1250"),
+        ]));
+    let cmd = CapitalCommand::from_json(&split).unwrap();
+    let before = f.core.to_state_json();
+    assert!(f.core.preflight_capital_command(&cmd, 100).is_err());
+    assert!(submit(&mut f, split).unwrap_err().to_string().contains("full split requires verified"));
+    assert_eq!(before, f.core.to_state_json());
+}
+
+#[test]
 fn full_split_rejects_unpriced_cost_without_changing_book_or_receipt() {
     let mut f = spot_core();
     committed(&mut f, grant("500", true, None));

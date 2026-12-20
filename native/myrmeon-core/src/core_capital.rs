@@ -70,11 +70,13 @@ impl EconomicCore {
             CapitalAction::Split { source_allocation_id, allocations, .. } => {
                 let a = self.capital_allocation(source_allocation_id)?;
                 let total = allocations.iter().try_fold(Cash::ZERO, |sum, leg| sum.checked_add(leg.amount))?;
-                if total == a.principal && a.retained_profit.is_zero() {
-                    let (free, _) = self.capital_book_amounts(&a.strategy)?;
-                    if free == total {
+                if a.retained_profit.is_zero() {
+                    let (free, deployed) = self.capital_book_amounts(&a.strategy)?;
+                    // A loss can leave less cash than principal. Emptying that cash
+                    // without a verified closing flow strands the valuation scope.
+                    if free == total && (deployed.is_zero() || total == a.principal) {
                         self.require_capital_book_clear(&a.strategy, true)?;
-                        if !self.verified_principal_cash(a)? {
+                        if total != a.principal || !self.verified_principal_cash(a)? {
                             return Err(EconError::Conflict { what: "full split requires verified principal and settlement" });
                         }
                     }
