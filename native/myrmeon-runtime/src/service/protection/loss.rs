@@ -1302,7 +1302,7 @@ fn control(
             .capital()
             .allocation_for_strategy(strategy)
             .ok_or_else(denied)?;
-        let grant = rt.core().capital().grant().ok_or_else(denied)?;
+        let grant = rt.core().capital().confirmed_grant().ok_or_else(denied)?;
         if !cap.risk_select
             || !cap.covers(grant)
             || grant.revoked
@@ -1391,14 +1391,15 @@ fn control(
             let strategy = target.as_ref().ok_or_else(denied)?;
             let mut after = Json::object().set("active", Json::Bool(action == "RISK_DELEGATE"));
             if action == "RISK_DELEGATE" {
+                crate::credentials::capital_access::require_delegable_source(&rt.config)?;
                 let allocation = rt
                     .core()
                     .capital()
                     .allocation_for_strategy(strategy)
                     .ok_or_else(denied)?;
-                let grant = rt.core().capital().grant().ok_or_else(denied)?;
+                let grant = rt.core().capital().confirmed_grant().ok_or_else(denied)?;
                 let expires = req.uint_field::<u64>("expires_at_ms")?;
-                if grant.revoked
+                if grant.desk_source.is_some()
                     || expires <= at_ms
                     || expires > grant.expires_at_ms
                     || req.str_field("task_id")? != allocation.task_id

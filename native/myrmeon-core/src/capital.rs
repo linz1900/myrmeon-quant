@@ -948,6 +948,15 @@ impl CapitalState {
         self.grant.as_ref()
     }
 
+    /// Durable grant identity for delegation. A pending grant change fences
+    /// every task, but a posting to a single book does not replace the grant.
+    pub fn confirmed_grant(&self) -> Option<&CapitalGrant> {
+        if self.pending.as_ref().is_some_and(|pending| pending.all_managed) {
+            return None;
+        }
+        self.grant().filter(|grant| !grant.revoked)
+    }
+
     pub fn remaining_principal(&self) -> Cash {
         self.grant.as_ref().map_or(Cash::ZERO, |grant| {
             Cash::from_raw(

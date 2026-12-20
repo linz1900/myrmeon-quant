@@ -109,7 +109,7 @@ fn key(token: &str) -> String { Digest::of(token.as_bytes()).hex() }
 
 // The only original approvals permitting task delegation used unallocated
 // funds. A personal or static book never grants a bearer access to the desk.
-fn require_delegable_source(lane: &ServiceConfig) -> Result<()> {
+pub(crate) fn require_delegable_source(lane: &ServiceConfig) -> Result<()> {
     if lane.opening_book != Some(crate::service::OpeningBook::Unallocated) {
         return Err(error("CAPITAL_DELEGATION_NOT_AUTHORIZED"));
     }

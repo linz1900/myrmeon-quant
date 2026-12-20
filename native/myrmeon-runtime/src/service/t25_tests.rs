@@ -55,6 +55,118 @@ fn t25_retained_session_requires_current_grant() {
     assert!(sim.wire.try_recv().is_err());
 }
 
+fn allocate_for_risk(sim: &mut Sim) {
+    propose(
+        &mut sim.rt,
+        cmd("ALLOCATE")
+            .set("strategy_id", Json::str("A"))
+            .set("allocation_id", Json::str("desk-tickets"))
+            .set("task_id", Json::str("desktop"))
+            .set("amount", Json::str("100"))
+            .set("allow_additional_principal", Json::Bool(false)),
+    );
+}
+
+#[test]
+fn t25_session_and_risk_wait_for_grant_acknowledgment() {
+    use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let row = delegation().set("risk_select", Json::Bool(true));
+    let old = simulated_capability(&row).unwrap();
+    let next = simulated_capability(&row.set("grant_generation", Json::int(2))).unwrap();
+    let accepts = |rt: &Runtime, cap| accepts_capital_session(rt, PeerRole::Control, cap);
+    sim_grant(&mut sim, false);
+    sim.rt.config.opening_book = Some(OpeningBook::DeskTickets);
+    assert!(!accepts(&sim.rt, &old));
+    sim.rt.config.opening_book = Some(OpeningBook::Unallocated);
+    assert!(accepts(&sim.rt, &old));
+    assert!(!accepts(&sim.rt, &next));
+    assert!(!accepts_capital_session(&sim.rt, PeerRole::Reader, &old));
+    allocate_for_risk(&mut sim);
+    // A pending allocation does not change the durable grant.
+    assert!(accepts(&sim.rt, &old));
+    sim.ack_events();
+    let status = cmd("RISK_STATUS").set("scope", Json::str("strategy:A"));
+    let risk = |rt: &mut Runtime, cap, request: &Json| {
+        protection::loss::command(rt, PRINCIPAL, Some(cap), request)
+    };
+    assert!(risk(&mut sim.rt, &old, &status).is_ok());
+    let mut renewed = sim.rt.core().capital().grant().unwrap().clone();
+    renewed.grant.generation += 1;
+    let renewal = CapitalCommand {
+        command_id: "renew".into(),
+        action: CapitalAction::Authorize(renewed),
+    };
+    propose(&mut sim.rt, renewal.to_json());
+    let future = status.clone().set("grant_generation", Json::int(2));
+    assert!(!accepts(&sim.rt, &old));
+    assert!(!accepts(&sim.rt, &next));
+    assert!(risk(&mut sim.rt, &old, &status).is_err());
+    assert!(risk(&mut sim.rt, &next, &future).is_err());
+    sim.ack_events();
+    assert!(!accepts(&sim.rt, &old));
+    assert!(accepts(&sim.rt, &next));
+    assert!(risk(&mut sim.rt, &old, &status).is_err());
+    assert!(risk(&mut sim.rt, &next, &future).is_ok());
+    propose(
+        &mut sim.rt,
+        cmd("REVOKE").set("grant_generation", Json::int(2)),
+    );
+    assert!(!accepts(&sim.rt, &next));
+    sim.ack_events();
+    assert!(!accepts(&sim.rt, &next));
+    assert!(sim.wire.try_recv().is_err());
+}
+
+#[test]
+fn t25_risk_delegation_requires_pool_but_revocation_survives_loss_of_authority() {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim_grant(&mut sim, false);
+    allocate_for_risk(&mut sim);
+    sim.ack_events();
+    let delegate = cmd("RISK_DELEGATE")
+        .set("scope", Json::str("strategy:A"))
+        .set("principal", Json::str(PRINCIPAL))
+        .set("task_id", Json::str("desktop"))
+        .set(
+            "expires_at_ms",
+            Json::int(jsonutil::now_ns() / 1_000_000 + 30000),
+        )
+        .set("metric", Json::str("daily_loss"))
+        .set("min", Json::str("1"))
+        .set("max", Json::str("2"))
+        .set("expected_revision", Json::int(0))
+        .set("reason", Json::str("test"));
+    let operator =
+        |rt: &mut Runtime, request: &Json| protection::loss::command(rt, PRINCIPAL, None, request);
+    sim.rt.config.opening_book = Some(OpeningBook::DeskTickets);
+    assert!(operator(&mut sim.rt, &delegate).is_err());
+    assert!(sim.wire.try_recv().is_err());
+    sim.rt.config.opening_book = Some(OpeningBook::Unallocated);
+    let receipt = operator(&mut sim.rt, &delegate).unwrap();
+    sim.ack_events();
+    let revision = receipt
+        .get("receipt")
+        .unwrap()
+        .int_field("sequence")
+        .unwrap();
+    propose(&mut sim.rt, cmd("REVOKE"));
+    sim.ack_events();
+    let repeat = delegate
+        .set("command_id", Json::str("renew"))
+        .set("expected_revision", Json::int(revision));
+    assert!(operator(&mut sim.rt, &repeat).is_err());
+    assert!(sim.wire.try_recv().is_err());
+    let revoke = repeat.set("action", Json::str("RISK_REVOKE"));
+    assert!(operator(&mut sim.rt, &revoke).is_ok());
+    sim.ack_events();
+    assert_eq!(
+        operator(&mut sim.rt, &revoke).unwrap().str_field("status"),
+        Ok("DURABLE")
+    );
+    assert!(sim.wire.try_recv().is_err());
+}
+
 #[test]
 fn t25_grant_deadline_precedes_delegation_deadline() {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
@@ -70,15 +182,7 @@ fn t25_grant_deadline_precedes_delegation_deadline() {
 fn t25_risk_only_does_not_read_capital_or_account() {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim_grant(&mut sim, false);
-    propose(
-        &mut sim.rt,
-        cmd("ALLOCATE")
-            .set("strategy_id", Json::str("A"))
-            .set("allocation_id", Json::str("desk-tickets"))
-            .set("task_id", Json::str("desktop"))
-            .set("amount", Json::str("100"))
-            .set("allow_additional_principal", Json::Bool(false)),
-    );
+    allocate_for_risk(&mut sim);
     sim.ack_events();
     let row = delegation()
         .set("manage", Json::Bool(false))

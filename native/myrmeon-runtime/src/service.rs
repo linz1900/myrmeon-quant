@@ -8560,6 +8560,17 @@ fn final_stop_tick(runtime: &mut Runtime) {
     }
 }
 
+fn accepts_capital_session(
+    runtime: &Runtime,
+    role: PeerRole,
+    cap: &crate::credentials::capital_access::Capability,
+) -> bool {
+    role == PeerRole::Control
+        && runtime.capital_owner.is_some()
+        && crate::credentials::capital_access::require_delegable_source(&runtime.config).is_ok()
+        && runtime.core().capital().confirmed_grant().is_some_and(|grant| cap.covers(grant))
+}
+
 fn handle_session_message(runtime: &mut Runtime, session_id: u64, message: &Json) -> bool {
     let session = match runtime.sessions.get(&session_id) {
         Some(session) => session,
@@ -10499,6 +10510,13 @@ fn run_lane(
                 );
             }
             Ok(Event::SessionAccepted(id, role, _managed_reader, stream, capital_capability, _closed)) => {
+                // Only the event loop can check the current Journal-confirmed
+                // grant. Shut down both socket handles before any WELCOME.
+                if capital_capability.as_ref().is_some_and(|cap| !accepts_capital_session(&runtime, role, cap)) {
+                    _closed.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = shutdown_session_socket(&stream);
+                    continue;
+                }
                 let session = Session {
                     #[cfg(feature="interval")]
                     reader_closed:_closed,
