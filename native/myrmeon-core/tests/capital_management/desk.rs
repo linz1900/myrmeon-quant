@@ -1339,3 +1339,202 @@ fn inactive_desk_grant_preserves_receipts_and_cash_without_exit_authority() {
         replay(&mut f, &opening);
     }
 }
+
+fn cancel_personal_gtc(f: &mut Fixture, retry: bool, report_first: bool) {
+    use myrmeon_core::event::TransportKind::*;
+    let terms = Json::parse(r#"{"schema":"myrmeon-order-request/2","account_scope":"acct-sim",
+        "book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"request_id":"gtc",
+        "deadline_ns":"60000000000","wait_policy":"NO_WAIT","order":{"venue":"binance","product":"SPOT",
+        "instrument":"BTCUSDT","side":"BUY","order_type":"LIMIT","quantity_kind":"BASE","quantity":"1",
+        "fee_upper_bps":10,"max_order":"100","price":"100","time_in_force":"GTC"}}"#).unwrap();
+    let confirm = Json::object()
+        .set("request_id", Json::str("gtc"))
+        .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+    let (t, m) = (&f.logical, &f.mono);
+    f.core
+        .submit_personal_request(&terms, &confirm, t, m)
+        .unwrap();
+    let approved = f
+        .core
+        .admit_personal_request(
+            "gtc",
+            &f.strategy,
+            1,
+            Price::parse("100").unwrap(),
+            &Default::default(),
+            t,
+            m,
+        )
+        .unwrap()
+        .unwrap();
+    let target = approved.logical_order_id;
+    let mut fact = transport_start(f, &approved, "writer", 1);
+    f.core.install_transport_fact(&fact, t, m).unwrap();
+    let mut report = fill_report(
+        f,
+        &approved,
+        VenueReportKind::Accepted,
+        "0",
+        "0",
+        "0",
+        "17",
+        "BTCUSDT",
+    );
+    report.venue = approved.venue.clone();
+    report.venue_order_id = "123".into();
+    report.native_trade_id = None;
+    f.core.apply_report(&report, t, m).unwrap();
+    assert!(f.core.desk_evidence_clear());
+    let exit = CapitalCommand::from_json(&give_back("exit", "A", "800")).unwrap();
+    let cancel = |core: &mut EconomicCore, id: &str| {
+        let fingerprint = Digest::of_json(&core.order(&target).unwrap().to_state_json());
+        core.operator_cancel(
+            &f.strategy,
+            target,
+            1,
+            fingerprint,
+            id,
+            Digest::of(id.as_bytes()),
+            m.ticks_ns + 100,
+            t,
+            m,
+        )
+        .unwrap()
+    };
+    if retry {
+        fact.attempt_id = cancel(&mut f.core, "unsent").1.unwrap().attempt();
+        fact.kind = CancelProvenNotSent;
+        fact.writer_sequence += 1;
+        f.core.install_transport_fact(&fact, t, m).unwrap();
+        assert!(!f.core.desk_evidence_clear());
+    }
+    let (seq, intent) = cancel(&mut f.core, "cancel");
+    fact.attempt_id = intent.unwrap().attempt();
+    report.kind = VenueReportKind::Canceled;
+    for kind in [
+        CancelWriterStarted,
+        if report_first {
+            CancelHandedOff
+        } else {
+            CancelPossiblySent
+        },
+    ] {
+        assert!(!f.core.desk_evidence_clear());
+        assert!(f.core.preflight_capital_command(&exit, 100).is_err());
+        fact.kind = kind;
+        fact.writer_sequence += 1;
+        f.core.install_transport_fact(&fact, t, m).unwrap();
+        if kind == CancelWriterStarted && report_first {
+            f.core.apply_report(&report, t, m).unwrap();
+        }
+    }
+    if !report_first {
+        assert!(!f.core.desk_evidence_clear());
+        // The fill may win the race. It is not proof of a successful cancellation.
+        let mut filled = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        assert!(!filled.desk_evidence_clear());
+        let mut trade = report.clone();
+        trade.kind = VenueReportKind::Filled;
+        trade.qty = Qty::parse("1").unwrap();
+        trade.price = Price::parse("100").unwrap();
+        trade.native_trade_id = Some("18".into());
+        filled.apply_report(&trade, t, m).unwrap();
+        assert_eq!(filled.order(&target).unwrap().state, OrderState::Filled);
+        assert!(!filled.desk_evidence_clear());
+        f.core.apply_report(&report, t, m).unwrap();
+    }
+    assert_eq!(cancel(&mut f.core, "cancel"), (seq, None));
+    assert_eq!(f.core.order(&target).unwrap().state, OrderState::Canceled);
+    assert_eq!(f.core.risk_states().count(), 1);
+    assert!(f.core.desk_evidence_clear());
+    let mut corrected = f.core.clone();
+    report.qty = Qty::parse("0.5").unwrap();
+    corrected.apply_report(&report, t, m).unwrap();
+    assert!(corrected.has_unresolved_settlement());
+    assert!(!corrected.desk_evidence_clear());
+}
+
+#[test]
+fn confirmed_personal_cancel_preserves_audit_and_allows_desk_return() {
+    for retry in [false, true] {
+        let mut f = desk_mode(Mode::LiveControlled);
+        let opening = f.core.to_state_json();
+        committed(
+            &mut f,
+            grant_mode("3000", "2000", true, Mode::LiveControlled),
+        );
+        committed(&mut f, allocate("initial", "A", "800", "main-task"));
+        cancel_personal_gtc(&mut f, retry, retry);
+        assert_eq!(free(&f, "desk-tickets"), cash("9200"));
+        let mut checkpoint = f.core.clone();
+        checkpoint.drain_events();
+        assert!(checkpoint.desk_evidence_clear());
+        for image in [
+            checkpoint.recovery_image().unwrap(),
+            checkpoint.compact_recovery_image().unwrap(),
+        ] {
+            let restored = EconomicCore::from_recovery_image(image).unwrap();
+            assert!(restored.desk_evidence_clear());
+            assert_eq!(
+                restored.risk_receipt("cancel"),
+                f.core.risk_receipt("cancel")
+            );
+            assert_eq!(restored.risk_receipt("unsent").is_some(), retry);
+        }
+        committed(&mut f, give_back("exit", "A", "800"));
+        assert_eq!(free(&f, "desk-tickets"), cash("10000"));
+        assert_eq!(free(&f, "A"), Cash::ZERO);
+        replay(&mut f, &opening);
+    }
+}
+
+#[test]
+fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    committed(
+        &mut f,
+        grant_mode("3000", "2000", true, Mode::LiveControlled),
+    );
+    committed(&mut f, allocate("initial", "A", "800", "main-task"));
+    cancel_personal_gtc(&mut f, false, false);
+    let body = f.core.semantic_snapshot();
+    let risk = body.get("risk_protection").unwrap();
+    let receipt = f.core.risk_receipt("cancel").unwrap();
+    let exit = CapitalCommand::from_json(&give_back("exit", "A", "800")).unwrap();
+    for receipts in [
+        Json::object(),
+        Json::object().set("different-command", receipt.clone()),
+        Json::object().set(
+            "cancel",
+            receipt
+                .clone()
+                .set("scope", Json::str("operator-cancel/unknown")),
+        ),
+    ] {
+        let incomplete = body
+            .clone()
+            .set("risk_protection", risk.clone().set("receipts", receipts));
+        let digest = Digest::of_json(&incomplete);
+        let restored =
+            EconomicCore::from_state_json(&incomplete.set("digest", Json::str(digest.hex())))
+                .unwrap();
+        assert!(!restored.desk_evidence_clear());
+        assert!(restored.preflight_capital_command(&exit, 100).is_err());
+    }
+    f.core
+        .change_risk(
+            "fixture-lock",
+            0,
+            "risk-owner",
+            "fixture",
+            None,
+            Json::object().set("locked", Json::Bool(true)),
+            &f.logical,
+            &f.mono,
+        )
+        .unwrap();
+    assert!(!f.core.desk_evidence_clear());
+    assert!(submit(&mut f, give_back("exit", "A", "800")).is_err());
+    replay(&mut f, &opening);
+}

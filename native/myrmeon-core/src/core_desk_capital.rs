@@ -104,7 +104,7 @@ impl EconomicCore {
     /// This is a prerequisite, not permission to dispatch a command.
     pub fn desk_evidence_clear(&self) -> bool {
         !self.stopped
-            && self.risk_states().next().is_none()
+            && self.desk_risk_clear()
             && self.held_historical_input().is_none()
             && self.account_observations.unattributed_cost_count() == 0
             && self.pending_installs.is_empty()

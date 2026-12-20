@@ -557,11 +557,18 @@ mod order_scan_index {
         pub(super) edits: BTreeMap<u64, LogicalOrderId>,
         pub(super) instruments: BTreeMap<InstrumentId, usize>,
         pub(super) removed: Option<LogicalOrderId>,
+        pub(super) desk_cancel_attempts: usize,
+        pub(super) desk_cancel_settled: usize,
         pub(super) fees: BTreeMap<super::AssetId, usize>,
     }
     impl Clone for Changes {
         fn clone(&self) -> Self {
-            Self { instruments: self.instruments.clone(), fees: self.fees.clone(), ..Self::default() }
+            Self {
+                instruments: self.instruments.clone(), fees: self.fees.clone(),
+                desk_cancel_attempts: self.desk_cancel_attempts,
+                desk_cancel_settled: self.desk_cancel_settled,
+                ..Self::default()
+            }
         }
     }
     impl Changes {
@@ -571,11 +578,19 @@ mod order_scan_index {
                 *n -= 1;
                 if *n == 0 { counts.remove(k); }
             }
+            if entry.cancel_attempt.is_some() && entry.strategy.as_str() == crate::capital::DESK {
+                self.desk_cancel_attempts -= 1;
+                self.desk_cancel_settled -= usize::from(super::risk_records::settled_desk_cancel(entry));
+            }
             dec(&mut self.instruments, &entry.instrument);
             for f in &entry.fills { dec(&mut self.fees, &f.fee_asset); }
         }
         fn record(&mut self, id: LogicalOrderId, entry: &OrderEntry) {
             if self.removed == Some(id) { self.removed = None; }
+            if entry.cancel_attempt.is_some() && entry.strategy.as_str() == crate::capital::DESK {
+                self.desk_cancel_attempts += 1;
+                self.desk_cancel_settled += usize::from(super::risk_records::settled_desk_cancel(entry));
+            }
             *self.instruments.entry(entry.instrument.clone()).or_default() += 1;
             for f in &entry.fills { *self.fees.entry(f.fee_asset.clone()).or_default() += 1; }
             self.revision = self.revision.checked_add(1).expect("order revision exhausted");
@@ -6114,7 +6129,7 @@ impl EconomicCore {
             for r in &d.receipt.order_refs{if !core.orders.contains_key(&r.logical_order_id){core.pending_installs.insert(r.logical_order_id);}}
         }
         core.evidence_sequence=core.seq;
-        if let Some(row)=state.get("risk_protection"){core.risk_records=Some(Box::new(risk_records::Records::restore(row,core.seq)?));}
+        if let Some(row)=state.get("risk_protection"){core.risk_records=Some(Box::new(risk_records::Records::restore(row,&core)?));}
         core.financial_revision = state.int_field("financial_revision")? as u64;
         core.stream_epoch = state.int_field("stream_epoch")? as u64;
         if let Some(capital) = state.get("capital_management") {
