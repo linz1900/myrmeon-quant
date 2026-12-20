@@ -136,6 +136,16 @@ def exercise(out, peer, proc, control, bins):
     check(2000)
     renewal = cli["desk_authorization_plan"](svc, status(), command_id="renew",
                                              expires_at_ms=now + 900_000, now_ms=now)
+    unsigned = renewal["request"]
+    for wrong in ({k: v for k, v in unsigned.items() if k != "principal_source"},
+                  dict(unsigned, task_limits=dict(trend=dict(unsigned["task_limits"]["trend"], max_principal="1999"))),
+                  dict(unsigned, principal_source=dict(unsigned["principal_source"], rotation_tasks=[]))):
+        try:
+            grant_call(wrong)
+        except subprocess.CalledProcessError:
+            assert check(2000)["grant"] == empty["grant"]
+        else:
+            raise AssertionError("an unusable renewal reserved its generation")
     renewed_receipt = approve(renewal)
     renewed = check(2000)
     assert renewed["grant"] == dict(empty["grant"], grant_generation=2, expires_at_ms=now + 900_000)
@@ -187,13 +197,22 @@ def exercise(out, peer, proc, control, bins):
     pending = {}
 
     def restart(current, count):
+        def stopped_review():
+            # The stopped owner can prove its current durable grant, but cannot
+            # install the next one. Recovery must retain the previous generation.
+            if count == 1:
+                pending.update(command_id="stopped-approval", expires_at_ms=time.time_ns() // 1_000_000 + 5000)
+                stopped = grant_call(dict(next_review["request"], **pending))
+                assert stopped["status"] == "INCOMPLETE" and stopped["operator_review_recorded"], stopped
+
         def refresh():
             if count == 1:
-                # Record a short-lived exact review with the owner offline.
-                # The owner must still be at generation 2 after recovery.
-                pending.update(command_id="offline-approval", expires_at_ms=time.time_ns() // 1_000_000 + 3000)
-                offline = grant_call(dict(next_review["request"], **pending))
-                assert offline["status"] == "INCOMPLETE" and offline["operator_review_recorded"]
+                try:
+                    grant_call(next_review["request"])
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise AssertionError("renewal accepted without the owner")
             write_feed(out, "SPOT", None, 250, lead=8, tail=240)
 
         def inspect(child):
@@ -201,7 +220,7 @@ def exercise(out, peer, proc, control, bins):
             if count > 1:
                 restart(child, count - 1)
                 return
-            assert pending["expires_at_ms"] < time.time_ns() // 1_000_000
+            wait_for(lambda: time.time_ns() // 1_000_000, lambda t: pending["expires_at_ms"] < t, seconds=6)
             request = next_review["request"]
             for changed, extra in ((request, {}),
                                    (request, dict(replace_expired=dict(pending, command_id="not-the-original"))),
@@ -234,7 +253,7 @@ def exercise(out, peer, proc, control, bins):
             print("PASS two cold recoveries, durable renewal receipt and exact revoke, no new order", flush=True)
 
         cold_recovery(out, bins, current, control, refresh,
-                      lambda: peer.submitted, delayed=False, after_recovery=inspect)
+                      lambda: peer.submitted, delayed=False, after_recovery=inspect, after_stop=stopped_review)
 
     verify_renewal(0)
     restart(proc, 2)

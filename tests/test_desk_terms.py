@@ -154,6 +154,30 @@ class DeskTerms(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.renew(self.status(), expiry=2000)
 
+    def test_one_original_renewal_is_evidence_only(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        raw = dict(command_id="new", grant_generation=2, expires_at="2032-01-01T00:00:00Z",
+                   principal_limit="50", task_limits={"trend": {"max_principal":"50"}})
+        older = dict(raw, command_id="old", expires_at="2020-02-01T12:00:00Z",
+                     task_limits={"trend":{"max_principal":"39"}})
+        lane = dict(lane=str(Path(__file__).parent), request=raw, instrument="BTCUSDT")
+        data = dict(batch_id="owner", lanes=[lane], asset_limits={"USDT":"50"}, replace_expired=older)
+        args = Namespace(capital_action="grant", input="approval.json")
+        with patch.object(cli, "document", return_value=data), patch.object(cli, "native") as send:
+            cli.capital_command(args)
+            sent = send.call_args.kwargs["request"]
+            replacement = sent["replace_expired"]
+            self.assertEqual(replacement["command_id"], "old")
+            self.assertEqual(replacement["request"]["instruments"], ["BTCUSDT"])
+            self.assertEqual(replacement["request"]["task_limits"], older["task_limits"])
+            self.assertEqual(sent["lanes"][0]["request"]["task_limits"], raw["task_limits"])
+            self.assertEqual(sent["lanes"][0]["request"]["command_id"], "new")
+            data["lanes"].append(lane)
+            with self.assertRaises(ValueError):
+                cli.capital_command(args)
+            send.assert_called_once()
+
     def test_no_live_or_mixed_owner(self):
         for changes in (dict(mode="LIVE"),dict(mode="PAPER"),dict(allocations=[]),
                         dict(execution_authorizations=[{}]),dict(spot_fees=dict(basis="BASE"))):

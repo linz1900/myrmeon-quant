@@ -38,8 +38,10 @@ between preview and confirmation must invalidate the original preview. Direct
 unreviewed postings, a wrong settlement asset or account, an oversized task,
 and a missing source must all be refused.
 
-The second maintenance window leaves a reviewed renewal undelivered until it
-expires. After recovery the probe explicitly requests replacement by referencing
+The second maintenance window allows a durable read while STOP prevents a
+reviewed renewal from taking effect. The probe also checks that the offline
+owner cannot supply the evidence needed to record another approval. After
+expiry and recovery the probe explicitly requests replacement by referencing
 the original command ID and expiry. Only an uninstalled, expired single-account
 renewal can be replaced this way. The grant, credential, generation and terms
 must match. Both the old command proof and its retirement link are retained.

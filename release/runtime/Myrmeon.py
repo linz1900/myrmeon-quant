@@ -1191,22 +1191,39 @@ def capital_command(args):
     if not isinstance(request, dict):
         raise ValueError("Expected a JSON object for capital management")
     if action == "grant":
-        if set(request) != {"batch_id", "asset_limits", "lanes"} or not isinstance(request["lanes"], list) or not 1 <= len(request["lanes"]) <= 32:
+        if (set(request) - {"replace_expired"} != {"batch_id", "asset_limits", "lanes"}
+                or not isinstance(request["lanes"], list) or not 1 <= len(request["lanes"]) <= 32):
             raise ValueError("Provide a batch_id, asset_limits and 1 to 32 explicit lane shares")
-        members = []
-        for raw in request["lanes"]:
-            member = capital_member(raw)
-            command = member["request"].copy()
-            if "expires_at_ms" in command or "action" in command or "grant_id" in command:
+
+        def grant_request(raw):
+            if (not isinstance(raw, dict) or not isinstance(raw.get("expires_at"), str)
+                    or {"expires_at_ms", "action", "grant_id", "credential_binding", "principal"} & raw.keys()):
                 raise ValueError("Specify expires_at with a time zone. The batch determines action and grant ID")
+            command = raw.copy()
             try:
                 expiry = authorization_expiry_ns(command.pop("expires_at")) // 1_000_000
             except argparse.ArgumentTypeError as error:
                 raise ValueError(str(error)) from error
-            members.append({**member, "request": {**command, "action": "AUTHORIZE", "grant_id": request["batch_id"],
-                                                    "expires_at_ms": expiry}})
-        return native("myrmeon-control", "capital", "grant", request={**request, "lanes": members},
-                      timeout=15 + 11 * len(members))
+            return dict(command, action="AUTHORIZE", grant_id=request["batch_id"], expires_at_ms=expiry)
+
+        members = []
+        for raw in request["lanes"]:
+            member = capital_member(raw)
+            members.append(dict(member, request=grant_request(member["request"])))
+        bundle = dict(request, lanes=members)
+        if "replace_expired" in request:
+            if len(members) != 1:
+                raise ValueError("An expired renewal requires a single account")
+            old = grant_request(request["replace_expired"])
+            new = members[0]["request"]
+            if (not old.get("command_id") or old["command_id"] == new.get("command_id")
+                    or old.get("grant_generation") != new.get("grant_generation")
+                    or old["expires_at_ms"] >= new["expires_at_ms"]):
+                raise ValueError("Supply the original expired renewal and review the same generation")
+            old.setdefault("instruments", [members[0]["instrument"]])
+            bundle["replace_expired"] = dict(command_id=old["command_id"], expires_at_ms=old["expires_at_ms"],
+                                              request=old)
+        return native("myrmeon-control", "capital", "grant", request=bundle, timeout=15 + 11 * len(members))
     if action == "revoke":
         member = capital_member(request)
         if "action" in member["request"]:

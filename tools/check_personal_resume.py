@@ -12,7 +12,7 @@ from check_supervised_execution import EXE, cli, database, read, save, stop_test
 from check_supervised_retirement import Retirement, wait_for
 
 
-def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None):
+def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None, after_stop=None):
     service = read(out / "service.json")
     assert service["mode"] == "LIVE_CONTROLLED" and service["venue"]["addr"].startswith("127.0.0.1:")
     report = out / "supervisor-report.json"
@@ -22,6 +22,8 @@ def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=No
     ack = control("--config", str(out / "control.json"), "--action", "stop",
                   "--command-id", uuid.uuid4().hex, "--reason", "maintenance-upgrade-reader")
     assert ack["durable_ack"] and not posts()
+    if after_stop is not None:
+        after_stop()
     stop_test_supervisor(proc)
     refresh()
 
