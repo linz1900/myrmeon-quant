@@ -961,9 +961,8 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         Some(_) => return result("BLOCKED").set("reason", Json::str("CAPITAL_PRINCIPAL_MISMATCH")),
         None => return result("UNBOUND"),
     }
-    // A status read must never enter dispatch_verified (even a duplicate
-    // activation there can relaunch a failed worker). Only the authenticated
-    // owner may inspect command metadata, never a delegated capability.
+    // Only the authenticated owner may inspect command metadata.
+    // Keep this read independent of command dispatch and Worker lifecycle.
     if let Some(rows) = request.get("desktop_commands") {
         let grant = capital.grant().expect("checked grant");
         let Some(commands) = rows.as_array().filter(|v| v.len() <= 3) else {
@@ -1254,13 +1253,8 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     }
     if !preflight {
         if let Some(previous) = rt.core().capital_command_receipt(&request)? {
-            if let (
-                CapitalSubmission::Durable(receipt),
-                CapitalAction::ActivateContract { contract, .. },
-            ) = (&previous, &request.action)
-            {
-                retry_failed_worker(rt, contract, receipt.epoch);
-            }
+            // Network redelivery acknowledges the original command. It is
+            // never fresh permission to launch or resume a failed worker.
             return Ok(Some(submission_json(&previous)));
         }
     }
@@ -1692,41 +1686,6 @@ fn launch_and_log(
             &protocol::error_message("CAPITAL_WORKER_START_FAILED", &error.to_string()),
         );
     }
-}
-
-fn retry_failed_worker(rt: &mut Runtime, contract: &CapitalContract, installed_epoch: u64) {
-    let strategy = &contract.strategy;
-    if !management_ready(rt)
-        || rt.stopped_strategies.contains(strategy)
-        || rt.gateway.identity_conflicted(strategy)
-        || rt.durable_fences.contains_key(strategy)
-        || rt.core().capital().active_contract(strategy, now_ms()) != Some(contract)
-    {
-        return;
-    }
-    let Some(owner) = rt.capital_owner.as_ref() else {
-        return;
-    };
-    // A repeated activation must not bypass the pending proof.
-    if owner.expired_ticket.get(strategy) == Some(&contract.config_digest)
-        || owner.waiting_ticket.get(strategy).is_some_and(|(digest,_)| *digest == contract.config_digest) {
-        return;
-    }
-    let (restart_release, resume_allowed) = match owner.workers.get(strategy) {
-        Some(worker)
-            if worker.error.is_some()
-                && worker.child.is_none()
-                && (!worker.ordered || !worker.ordered_ready && worker.recovery.is_none()) =>
-        {
-            (worker.restart_release, worker.resume_allowed)
-        }
-        None => (
-            rt.restore.epoch <= 1,
-            installed_epoch == rt.restore.epoch || contract.kind == CapitalContractKind::Continuous,
-        ),
-        _ => return,
-    };
-    launch_and_log(rt, contract, restart_release, resume_allowed);
 }
 
 fn launch(
@@ -2939,4 +2898,13 @@ pub(super) fn simulate_worker_row(rt: &mut Runtime, id: StrategyId) {
         restart_release: false, resume_allowed: false, ordered: false, ordered_ready: false,
         recovery: None, error: None,
     });
+}
+
+#[cfg(test)]
+pub(super) fn simulate_redelivery(rt: &mut Runtime, row: &Json) -> Result<Option<Json>> {
+    apply(rt, Verified {
+        session: 0, principal: "private-operator".into(),
+        request: CapitalCommand::from_json(row)?, preflight: false,
+        binding: Ok(Digest::of(b"test credential revision")), capability: None,
+    })
 }

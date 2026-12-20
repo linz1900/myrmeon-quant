@@ -2628,7 +2628,7 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
     };
     check(&mut sim.rt, "0");
     let definition = Json::object().set("instrument", Json::str("BTCUSDT"));
-    propose(&mut sim.rt, cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
+    let activation = cmd("ACTIVATE_CONTRACT").set("contract", Json::object()
         .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B"))
         .set("contract_id", Json::str("after-split")).set("generation", Json::int(1))
         .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
@@ -2636,8 +2636,17 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
         .set("config_digest", Json::str(Digest::of_json(&definition).hex()))
         .set("definition", definition).set("kind", Json::str("CONTINUOUS"))
         .set("execution_id", Json::Null)
-        .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000))));
+        .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000)));
+    propose(&mut sim.rt, activation.clone());
     log.extend(sim.ack_events());
+    let before = sim.rt.core().semantic_digest();
+    for _ in 0..2 {
+        let result = capital::simulate_redelivery(&mut sim.rt, &activation).unwrap().unwrap();
+        assert_eq!(result.str_field("status"), Ok("DURABLE"));
+        assert_eq!(sim.rt.core().semantic_digest(), before);
+        assert!(capital::worker_pid(&sim.rt, &StrategyId::new("B").unwrap()).is_none());
+        assert!(sim.wire.try_recv().is_err());
+    }
     let mut buy = binance_limit(&sim.rt, 0, Side::Buy, "0.1", false);
     buy.strategy_instance = StrategyId::new("B").unwrap();
     buy.decision_key.strategy_id = buy.strategy_instance.clone();
