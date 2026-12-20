@@ -1290,6 +1290,74 @@ fn t08_ambiguous_personal_write_blocks_siblings_before_and_after_service_observa
 }
 
 #[test]
+fn t08_no_wait_personal_handoff_rechecks_before_first_write() {
+    for case in ["clear", "stop", "absent", "deadline"] {
+        let mut sim = v09_fixture(false);
+        let barrier = BoundaryBarrier::armed();
+        let probe = Arc::new(ProbeVenue::default());
+        let rx = install_probe_gateway(&mut sim, barrier.clone(), probe.clone(), 1);
+        install_watch(&mut sim, observation(
+            Cash::parse("6").unwrap(), Cash::parse("5").unwrap(), Cash::parse("10000").unwrap(),
+        ));
+        let rt = &mut sim.rt;
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let id = "t08-no-wait";
+        let terms = Json::parse(r#"{
+            "schema":"myrmeon-order-request/2","request_id":"t08-no-wait",
+            "account_scope":"synthetic","book":"personal","origin":"PERSONAL",
+            "authorization_generation":1,"policy_version":1,"wait_policy":"NO_WAIT",
+            "order":{"venue":"polymarket","product":"PREDICTION_CLAIM",
+            "instrument":"synthetic-outcome","side":"BUY","order_type":"GTC",
+            "quantity_kind":"SHARES","quantity":"2","price":"0.5","fee_upper_bps":1000}
+        }"#).unwrap().set("deadline_ns", Json::str((logical.ticks_ns + 1_000_000_000).to_string()));
+        let proof = Json::object().set("request_id", Json::str(id))
+            .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+        let owner = strategy_of(&rt.config);
+        rt.core_mut().submit_personal_request(&terms, &proof, &logical, &mono).unwrap();
+        let order = rt.core_mut().admit_personal_request(id, &owner, 1, Price::parse("0.5").unwrap(),
+            &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
+        assert!(order.deadline_mono_ns <= mono.ticks_ns + 1_000_000_000);
+        personal_gateway::enqueue(rt, id, order.clone(), None).unwrap();
+        flush_core_events(rt);
+        personal_gateway::release_confirmed(rt);
+        assert_eq!(rt.gateway.attempted_count(), 0);
+        sim.ack();
+        assert!(barrier.wait_entered(1, Duration::from_secs(3)), "{case}");
+        let denial = match case {
+            "stop" => {
+                sim.rt.gateway.stop();
+                Some(NotSentReason::StopClosed)
+            }
+            "absent" => {
+                sim.rt.gateway.set_risk_fence(Default::default());
+                Some(NotSentReason::RiskRestricted)
+            }
+            "deadline" => {
+                let remaining = order.deadline_mono_ns - sim.rt.authority.now().ticks_ns;
+                std::thread::sleep(Duration::from_nanos(remaining.max(0) as u64));
+                Some(NotSentReason::DeadlineExpired)
+            }
+            _ => None,
+        };
+        barrier.release();
+        let facts = collect_facts(&rx, Duration::from_secs(3), |facts| !facts.is_empty());
+        assert_eq!(facts[0].logical_order_id, order.logical_order_id);
+        if let Some(reason) = denial {
+            assert_eq!(facts[0].kind, TransportKind::ProvenNotSent, "{case}");
+            assert_eq!(facts[0].wire_digest, reason.wire_digest(), "{case}");
+            route_fact(&mut sim, &facts[0]);
+            personal_gateway::release_confirmed(&mut sim.rt);
+            assert_eq!(sim.rt.core().personal_request(id).unwrap().str_field("write"), Ok("PROVEN_NOT_SENT"));
+            assert_eq!(probe.first_bytes(), 0);
+        } else {
+            assert_eq!(facts[0].kind, TransportKind::WriterStarted);
+            assert_eq!(probe.first_bytes(), 1);
+        }
+    }
+}
+
+#[test]
 fn t08_personal_first_byte_requires_current_proof_and_clear_account_even_on_sales() {
     for side in [Side::Buy, Side::Sell] {
         for case in ["clear", "unknown", "resolved", "expired", "absent"] {

@@ -1201,6 +1201,25 @@ struct EnqueueGrant {
     strategy: u64,
 }
 
+impl EnqueueGrant {
+    fn deadline_expired(self, cancel: bool, now: i64, deadline: i64) -> bool {
+        // Personal placements expire at the deadline, just as at journal release.
+        // Preserve the existing inclusive window for other writer operations.
+        now > deadline || (now == deadline && !cancel && self.personal_epoch.is_some())
+    }
+}
+
+#[test]
+fn t08_only_personal_placements_exclude_the_deadline_tick() {
+    let personal = EnqueueGrant { personal_epoch: Some(0), risk: (0, 0), lane: 0, strategy: 0 };
+    let ordinary = EnqueueGrant { personal_epoch: None, ..personal };
+    assert!(!personal.deadline_expired(false, 9, 10));
+    assert!(personal.deadline_expired(false, 10, 10));
+    assert!(!personal.deadline_expired(true, 10, 10));
+    assert!(!ordinary.deadline_expired(false, 10, 10));
+    assert!(ordinary.deadline_expired(false, 11, 10));
+}
+
 #[derive(Debug, Clone, Copy)]
 struct StrategyLease {
     approval: Digest,
@@ -1470,7 +1489,7 @@ impl LaneGate {
         } else if !(cancel && grant.personal_epoch.is_some()) && self.strategy_leases.get(order.strategy_instance.as_str())
             .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), clock.ticks_ns)) {
             Some(NotSentReason::StrategyAuthorizationExpired)
-        } else if clock.ticks_ns > order.deadline_mono_ns {
+        } else if grant.deadline_expired(cancel, clock.ticks_ns, order.deadline_mono_ns) {
             Some(NotSentReason::DeadlineExpired)
         } else if order.auth_generation != auth_generation {
             Some(NotSentReason::StaleAuthGeneration)
