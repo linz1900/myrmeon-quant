@@ -197,9 +197,6 @@ def exercise(root,bins,reviewed_worker=None):
                     svc['capital']['cap']=svc['allocations'][0]['amount']="0.11"
                     cli['personal_wallet'](svc)
                     assert svc['allocations'][0]['amount']=="20"
-            else:
-                # Synthetic legacy unallocated owner, never a new Live approval.
-                svc["capital_management"] = True
         elif dynamic:
             # Keep only the first outcome in the actual boot configuration.
             # Supply each subsequent book only once its registration is durable.
