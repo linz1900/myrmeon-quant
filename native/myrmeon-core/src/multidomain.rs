@@ -37,7 +37,7 @@ use crate::core::{
     LocalNotSentReceipt, LocalNotSentReason, UnknownObligationHeld, UnsubmittedOrderView,
 };
 use crate::error::{EconError, Result};
-use crate::event::{Action, DecisionProposal, DomainEvent, VenueReport};
+use crate::event::{Action, DecisionProposal, DomainEvent, DomainEventType, VenueReport};
 use crate::fixed::Cash;
 use crate::ids::{
     AccountId, ActionIndex, AssetId, DomainId, InstrumentId, LogicalOrderId, Mode, Product,
@@ -1103,6 +1103,15 @@ pub struct MultiDomain {
     authorizations: BTreeMap<RiskDomainId, BTreeMap<StrategyId, StrategyDomainAuthorization>>,
     shared: SharedBehaviorOwner,
     metrics: MultiDomainMetrics,
+}
+
+// A quote can unblock several previously observed fills. Project the final
+// state of each additional order once, even when it had multiple pending fills.
+fn additional_fill_orders(events: &[DomainEvent], reported: Option<LogicalOrderId>) -> BTreeSet<LogicalOrderId> {
+    events.iter()
+        .filter(|event| event.event_type == DomainEventType::FillApplied && event.order_ref != reported)
+        .filter_map(|event| event.order_ref)
+        .collect()
 }
 
 impl MultiDomain {
@@ -2241,10 +2250,16 @@ impl MultiDomain {
         mono: &MonoTime,
     ) -> Result<()> {
         let lane = self.lanes.get_mut(domain).ok_or(EconError::NotFound { what: "risk domain" })?;
+        let start = lane.core().pending_event_count();
         let result = lane.core_mut().apply_report(report, logical, mono);
-        // Failed settlement may have installed FILL_PENDING on an earlier terminal order.
-        // Project the kernel's actual responsibilities, including after an error.
-        if let Some(id) = lane.core().order_by_client_id(&report.client_order_id).map(|order| order.id) {
+        if self.shared.is_empty() {
+            return result;
+        }
+        // A failed call can leave FILL_PENDING on the reported order or commit
+        // earlier fills before a subsequent pending settlement fails.
+        let reported = lane.core().order_by_client_id(&report.client_order_id).map(|order| order.id);
+        let additional = additional_fill_orders(lane.core().pending_events_since(start), reported);
+        for id in reported.into_iter().chain(additional) {
             self.observe_order_position(domain, id);
         }
         result
@@ -2545,5 +2560,31 @@ impl MultiDomain {
             }
         }
         Ok(domain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{Digest, LogicalRunId};
+
+    #[test]
+    fn one_report_refreshes_each_additional_fill_owner_once() {
+        let id = |byte| LogicalOrderId(Digest::from_bytes([byte; 32]));
+        let event = |seq, kind, owner| DomainEvent::issue(
+            RiskDomainId::new("spot").unwrap(), 1, seq, kind, Json::object(), Some(owner),
+            None, None, None, LogicalRunId::new("test").unwrap(), 1, seq, vec![],
+            LogicalTime::new(TimelineId::new("test").unwrap(), 1), MonoTime::new("test", 1), "test",
+        );
+        let events = [
+            event(1, DomainEventType::FillApplied, id(1)),
+            event(2, DomainEventType::FillApplied, id(2)),
+            event(3, DomainEventType::FillApplied, id(2)),
+            event(4, DomainEventType::FillApplied, id(3)),
+            event(5, DomainEventType::RecoveryObserved, id(4)),
+        ];
+        assert!(additional_fill_orders(&events[..1], Some(id(1))).is_empty());
+        assert_eq!(additional_fill_orders(&events, Some(id(1))), BTreeSet::from([id(2), id(3)]));
+        assert_eq!(additional_fill_orders(&events[..2], None), BTreeSet::from([id(1), id(2)]));
     }
 }
