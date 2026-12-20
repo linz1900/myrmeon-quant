@@ -5386,6 +5386,14 @@ impl EconomicCore {
                 provenance: "recovery-observed".into(),
             };
             if let Err(error) = self.apply_report_once(&synthetic, logical, mono) {
+                // A later row can supply the missing cross-sequence time.
+                // Retry paid observations in execution order after the page.
+                if matches!(error, EconError::NotFound { what: spot_pending::WAITING }) {
+                    if let Some((_, row, _)) = self.pending_fills.get(&composite) {
+                        paid.push(row.clone());
+                        continue;
+                    }
+                }
                 if self.pending_fills.contains_key(&composite) || matches!(error, EconError::DuplicateConflict { .. }) {
                     report.unresolved_fills.push(trade.native_trade_id.clone());
                     continue;
@@ -5413,6 +5421,7 @@ impl EconomicCore {
             self.emit(event);
             report.installed_fills.push(trade.native_trade_id.clone());
         }
+        spot_pending::sort_payments(&mut paid);
         self.retry_paid_before(&mut paid, None, &mut report, logical, mono);
         for client_id in &observed.open_client_order_ids {
             self.ensure_historical_client(client_id, logical, mono)?;
@@ -7598,6 +7607,7 @@ mod tests {
 
     include!("compact_recovery_image_tests.rs");
     include!("archive_parity_tests.rs");
+    include!("spot_settlement_tests.rs");
 
     struct Fixture {
         core: EconomicCore,

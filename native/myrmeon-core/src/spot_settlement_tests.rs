@@ -1,0 +1,137 @@
+// Cross-order delivery is independent of exchange execution order.
+fn spot_pair(f: &mut Fixture, second_id: &str) -> Vec<VenueReport> {
+    let mut reports = Vec::new();
+    for (slot, id, price) in [(0, "99", "100"), (1, second_id, "110")] {
+        let mut buy = make_proposal(f, slot, Side::Buy, "110", "1");
+        let sor = id.starts_with("sor:");
+        if sor {
+            buy.actions = vec![Action::PlaceNative {
+                venue: VenueId::new("binance").unwrap(),
+                instrument: InstrumentId::new("BTCUSDT").unwrap(),
+                product: Product::Spot,
+                side: Side::Buy,
+                price: Price::parse("110").unwrap(),
+                qty: Qty::parse("1").unwrap(),
+                total_pusd: None,
+                reduce_only: false,
+                native_order: crate::native_order::NativeOrder {
+                    order_type: "LIMIT".into(),
+                    time_in_force: Some("IOC".into()),
+                    sor: Some(true),
+                    ..Default::default()
+                },
+            }];
+        }
+        let admitted = f.core.admit(&buy, &f.logical, &f.mono, None).unwrap();
+        let order = &admitted.order_refs[0];
+        let start = transport_start(f, order, u64::from(slot) + 1);
+        f.core
+            .install_transport_fact(&start, &f.logical, &f.mono)
+            .unwrap();
+        let mut fill = fill_report(f, order, VenueReportKind::Filled, "1", price, "0", id);
+        fill.venue = order.venue.clone();
+        fill.venue_order_id = (29 + slot).to_string();
+        fill.provenance = if sor {
+            "binance:myAllocations:allocation-time"
+        } else {
+            "binance:myTrades:trade-time"
+        }
+        .into();
+        fill.gross_quote = Some(Cash::parse(price).unwrap());
+        fill.time.ticks_ns = 100 + i64::from(slot);
+        reports.push(fill);
+    }
+    reports
+}
+
+fn pending_full(f: &mut Fixture, report: &VenueReport) {
+    let mut full = report.clone();
+    full.provenance = "binance:spot-full:order-transact-time".into();
+    full.time.ticks_ns = 120;
+    full.gross_quote = None;
+    let result = f.core.apply_report(&full, &f.logical, &f.mono);
+    assert_eq!(
+        f.core.report_outcome(&full, result).unwrap(),
+        ReportOutcome::AwaitingSpotQuote
+    );
+}
+
+fn spot_page(reports: &[VenueReport]) -> ObservedVenueState {
+    let mut trades: Vec<_> = reports
+        .iter()
+        .map(|fill| VenueTrade {
+            gross_quote: fill.gross_quote,
+            instrument: Some(fill.instrument.clone()),
+            fee_asset: Some(fill.fee_asset.clone()),
+            venue_order_id: fill.venue_order_id.clone(),
+            client_order_id: fill.client_order_id.clone(),
+            native_trade_id: fill.native_trade_id.clone().unwrap(),
+            side: Side::Buy,
+            qty: fill.qty,
+            price: fill.price,
+            fee: fill.fee,
+            at_ns: fill.time.ticks_ns,
+        })
+        .collect();
+    trades.sort_by_key(|t| t.at_ns);
+    ObservedVenueState {
+        trades,
+        open_client_order_ids: vec![],
+    }
+}
+
+#[test]
+fn live_spot_tape_orders_mixed_pending_payments_after_restart() {
+    for sor_time in [99, 100, 101] {
+        let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let mut reports = spot_pair(&mut f, "sor:2000");
+        reports[1].time.ticks_ns = sor_time;
+        pending_full(&mut f, &reports[0]);
+        let result = f.core.apply_report(&reports[1], &f.logical, &f.mono);
+        assert_eq!(
+            f.core.report_outcome(&reports[1], result).unwrap(),
+            ReportOutcome::AwaitingSpotQuote
+        );
+        let mut events = f.core.drain_events();
+        f.core =
+            EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+        let page = spot_page(&reports);
+        let result = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+        assert_eq!(
+            result.installed_fills,
+            page.trades
+                .iter()
+                .map(|t| t.native_trade_id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(result.unresolved_fills.is_empty() && result.can_send);
+        let first = &f
+            .core
+            .order_by_client_id(&reports[0].client_order_id)
+            .unwrap()
+            .fills[0];
+        assert_eq!(
+            (
+                first.at_ns,
+                first.order_transaction_ns,
+                first.trade_occurrence_ns
+            ),
+            (100, Some(120), None)
+        );
+        let repeated = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+        assert!(repeated.installed_fills.is_empty() && repeated.can_send);
+        events.extend(f.core.drain_events());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        for event in &events {
+            replay.replay_event(event).unwrap();
+            if event.payload.str_field("disposition") == Ok("FILL_PENDING_QUOTE") {
+                replay =
+                    EconomicCore::from_recovery_image(replay.compact_recovery_image().unwrap())
+                        .unwrap();
+            }
+        }
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    }
+}

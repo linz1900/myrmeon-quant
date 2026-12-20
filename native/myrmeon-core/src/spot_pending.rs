@@ -3,6 +3,7 @@
 use super::*;
 
 const FULL: &str = "binance:spot-full:order-transact-time";
+const TAPE: &str = "recovery-observed";
 const TRADES: &str = "binance:myTrades:trade-time";
 const ALLOCATIONS: &str = "binance:myAllocations:allocation-time";
 pub(super) const WAITING: &str = "earlier native spot consideration";
@@ -38,7 +39,10 @@ impl PendingStamp {
     ) -> Result<Self> {
         let mut stamp = Self::from(sequence);
         if row.get("order_transaction_ns").is_some() {
-            if !live_spot || report.provenance != TRADES || report.gross_quote.is_none() {
+            if !live_spot
+                || !matches!(report.provenance.as_str(), TRADES | TAPE)
+                || report.gross_quote.is_none()
+            {
                 return Err(EconError::Conflict {
                     what: "unexpected pending order time",
                 });
@@ -57,12 +61,15 @@ impl PendingStamp {
         incoming: &VenueReport,
         live_spot: bool,
     ) -> Result<Option<Json>> {
-        let precise = live_spot && incoming.provenance == TRADES;
+        // A verified recovery tape supplies an execution time too. Keep
+        // its provenance separate from authenticated myTrades evidence.
+        let precise = live_spot
+            && (incoming.provenance == TRADES
+                || (incoming.provenance == TAPE && stored.provenance == FULL));
         if live_spot {
             let known = match incoming.provenance.as_str() {
-                TRADES | FULL if incoming.provenance == stored.provenance => {
-                    Some(stored.time.ticks_ns)
-                }
+                TRADES | ALLOCATIONS | TAPE => trade_time(stored),
+                FULL if stored.provenance == FULL => Some(stored.time.ticks_ns),
                 FULL => self.order_transaction_ns,
                 _ => None,
             };
@@ -103,7 +110,7 @@ impl PendingStamp {
         if payload.get("order_transaction_ns").is_some() {
             if !live_spot
                 || stored.provenance != FULL
-                || incoming.provenance != TRADES
+                || !matches!(incoming.provenance.as_str(), TRADES | TAPE)
                 || stored.time.ticks_ns != payload.int_field("order_transaction_ns")?
                 || stored.gross_quote.is_some() && stored.gross_quote != incoming.gross_quote
             {
@@ -119,7 +126,10 @@ impl PendingStamp {
         }
         // Old events did not retain both times. Preserve their exact state.
         stored.gross_quote = incoming.gross_quote;
-        if live_spot && incoming.provenance == TRADES {
+        if live_spot
+            && (incoming.provenance == TRADES
+                || (incoming.provenance == TAPE && payload.get("order_transaction_ns").is_some()))
+        {
             stored.time = incoming.time.clone();
             stored.provenance = incoming.provenance.clone();
         }
@@ -128,11 +138,8 @@ impl PendingStamp {
 }
 
 fn trade_time(report: &VenueReport) -> Option<i64> {
-    matches!(
-        report.provenance.as_str(),
-        TRADES | ALLOCATIONS | "recovery-observed"
-    )
-    .then_some(report.time.ticks_ns)
+    matches!(report.provenance.as_str(), TRADES | ALLOCATIONS | TAPE)
+        .then_some(report.time.ticks_ns)
 }
 
 fn sequence(id: &str) -> Option<(bool, u64)> {
@@ -177,7 +184,9 @@ impl EconomicCore {
         report: &VenueReport,
     ) -> bool {
         if self.pending_fills.is_empty()
-            || report.gross_quote.is_none_or(|amount| !amount.is_positive())
+            || report
+                .gross_quote
+                .is_none_or(|amount| !amount.is_positive())
             || !self.live_spot_payments()
         {
             return false;
