@@ -8544,6 +8544,93 @@ mod tests {
         }
     }
 
+    fn check_direct_spot_payments(delivery: [usize; 2]) {
+        for restart in [true, false] {
+            let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+            let opening = f.core.to_state_json();
+            f.core.drain_events();
+            // Both buys are already admitted when the first incomplete FULL arrives.
+            let mut buys = vec![];
+            for (slot, id, price) in [(0, "99", "100"), (1, "100", "110")] {
+                let buy = make_proposal(&f, slot, Side::Buy, "110", "1");
+                let admitted = f.core.admit(&buy, &f.logical, &f.mono, None).unwrap();
+                let order = &admitted.order_refs[0];
+                let start = transport_start(&f, order, u64::from(slot) + 1);
+                f.core.install_transport_fact(&start, &f.logical, &f.mono).unwrap();
+                let mut fill = fill_report(&f, order, VenueReportKind::Filled, "1", price, "0", id);
+                fill.venue = order.venue.clone();
+                fill.venue_order_id = (29 + slot).to_string();
+                fill.provenance = "binance:spot-full:order-transact-time".into();
+                buys.push((order.logical_order_id, fill, Cash::parse(price).unwrap()));
+            }
+            for (i, (_, fill, quote)) in buys.iter_mut().enumerate() {
+                let missing = f.core.apply_report(fill, &f.logical, &f.mono);
+                assert!(matches!(f.core.report_outcome(fill, missing), Ok(ReportOutcome::AwaitingSpotQuote)));
+                fill.provenance = "binance:myTrades:trade-time".into();
+                fill.gross_quote = Some(*quote);
+                fill.time.ticks_ns = f.logical.ticks_ns - 2 + i as i64;
+            }
+            let (id, first, _) = &buys[delivery[0]];
+            let reserved = f.core.ledger().to_state_json();
+            let result = f.core.apply_report(first, &f.logical, &f.mono);
+            let outcome = f.core.report_outcome(first, result).unwrap();
+            if delivery[0] == 1 {
+                assert_eq!(outcome, ReportOutcome::AwaitingSpotQuote);
+                assert!(f.core.order(id).unwrap().fills.is_empty());
+                assert_eq!(f.core.ledger().to_state_json(), reserved);
+            } else {
+                assert_eq!(outcome, ReportOutcome::Applied);
+                assert_eq!(f.core.order(id).unwrap().fills.len(), 1);
+            }
+            let mut events = f.core.drain_events();
+            if restart {
+                f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+            }
+            assert!(f.core.settlement_blocked(&f.strategy));
+            let second = &buys[delivery[1]].1;
+            let result = f.core.apply_report(second, &f.logical, &f.mono);
+            assert_eq!(f.core.report_outcome(second, result).unwrap(), ReportOutcome::Applied);
+            assert!(!f.core.settlement_blocked(&f.strategy));
+            let settled = f.core.ledger().to_state_json();
+            for (_, report, _) in &buys {
+                f.core.apply_report(report, &f.logical, &f.mono).unwrap();
+            }
+            assert_eq!(f.core.ledger().to_state_json(), settled);
+
+            let sell = make_proposal(&f, 2, Side::Sell, "105", "1");
+            let admitted = f.core.admit(&sell, &f.logical, &f.mono, None).unwrap();
+            let order = &admitted.order_refs[0];
+            f.core.install_transport_fact(&transport_start(&f, order, 3), &f.logical, &f.mono).unwrap();
+            let mut sale = fill_report(&f, order, VenueReportKind::Filled, "1", "105", "0", "101");
+            sale.venue = order.venue.clone();
+            sale.gross_quote = Some(Cash::parse("105").unwrap());
+            f.core.apply_report(&sale, &f.logical, &f.mono).unwrap();
+            let book = f.core.ledger().strategy(&f.strategy).unwrap();
+            assert_eq!(book.realized_pnl, Cash::parse("5").unwrap(), "delivery={delivery:?} restart={restart}");
+            assert_eq!(book.lot_cost(&AssetId::new("BTC").unwrap()).unwrap(), Cash::parse("110").unwrap());
+            for (id, report, _) in &buys {
+                let fills = &f.core.order(id).unwrap().fills;
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].trade_occurrence_ns, Some(report.time.ticks_ns));
+                assert_eq!(fills[0].order_transaction_ns, Some(f.logical.ticks_ns));
+            }
+            events.extend(f.core.drain_events());
+            let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+            replay.replay_events(&events).unwrap();
+            assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        }
+    }
+
+    #[test]
+    fn direct_spot_payments_keep_full_and_trade_times() {
+        check_direct_spot_payments([0, 1]);
+    }
+
+    #[test]
+    fn reversed_direct_spot_payments_preserve_cross_order_fifo() {
+        check_direct_spot_payments([1, 0]);
+    }
+
     #[test]
     fn live_spot_pending_payment_keeps_cross_order_fifo_and_distinct_times() {
         for conflict in [false, true] {
