@@ -63,6 +63,10 @@ impl Capability {
         grant.desk_source.is_none() && now < self.expires_at_ms && grant.contains_time(now)
             && self.grant == grant.grant && self.principal == grant.principal
             && self.credential_binding == grant.credential_binding && grant.task_limits.contains_key(&self.task_id)
+            // An empty bearer list adds no restriction. A legacy grant with
+            // no approved routes cannot establish any delegation, even for
+            // task-level commands that carry no instrument of their own.
+            && grant.instruments.iter().any(|route| self.permits_instrument(route.as_str()))
     }
 
     pub(crate) fn permits_allocation(&self, id: &str) -> bool {
@@ -174,4 +178,37 @@ pub(super) fn issue(
 #[cfg(test)]
 pub(crate) fn simulated_capability(row: &Json) -> Result<Capability> {
     Capability::parse(row)
+}
+
+#[cfg(test)]
+#[test]
+fn t25_capability_needs_a_current_instrument_intersection() {
+    use myrmeon_core::capital::{CapitalAction, CapitalCommand};
+    let expiry = crate::jsonutil::now_ns() / 1_000_000 + 60_000;
+    let fields = Json::parse(r#"{"grant_id":"owner","grant_generation":1,
+        "principal":"private-operator","task_id":"desktop","allocation_ids":[],
+        "manage":true,"use_contracts":true,"risk_select":true}"#).unwrap()
+        .set("expires_at_ms", Json::int(expiry))
+        .set("credential_binding", Json::str(Digest::of(b"t25-intersection").hex()));
+    let command = Json::parse(r#"{"action":"AUTHORIZE","command_id":"authorize",
+        "grant_id":"owner","grant_generation":1,"principal":"private-operator",
+        "principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+        "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}}}"#).unwrap()
+        .set("expires_at_ms", Json::int(expiry))
+        .set("credential_binding", fields.get("credential_binding").unwrap().clone());
+    let CapitalAction::Authorize(mut grant) = CapitalCommand::from_json(&command).unwrap().action
+        else { unreachable!() };
+    let cap = |names: &[&str]| Capability::parse(&fields.clone().set("instruments",
+        Json::array(names.iter().map(|name| Json::str(*name)).collect()))).unwrap();
+    let eth = cap(&["ETHUSDT"]);
+    assert!(!eth.covers(&grant));
+    assert!(cap(&[]).covers(&grant));
+    assert!(cap(&["BTCUSDT"]).covers(&grant));
+    assert!(cap(&["ETHUSDT", "BTCUSDT"]).covers(&grant));
+    grant.instruments.insert(myrmeon_core::ids::InstrumentId::new("ETHUSDT").unwrap());
+    assert!(eth.covers(&grant));
+    assert!(!eth.permits_instrument("BTCUSDT"));
+    grant.instruments.clear();
+    assert!(!eth.covers(&grant));
+    assert!(!cap(&[]).covers(&grant));
 }
