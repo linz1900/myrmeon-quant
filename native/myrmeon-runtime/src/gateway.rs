@@ -1194,7 +1194,8 @@ enum Admission {
 /// The lane gate state. STOP records are a *set of scoped records*, never one global bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EnqueueGrant {
-    personal_cancel: bool,
+    // Only personal placements and their bound cancels carry this stamp.
+    personal_epoch: Option<u64>,
     risk:(u64,u64),
     lane: u64,
     strategy: u64,
@@ -1242,6 +1243,7 @@ struct LaneGate {
     strategy_grants: BTreeMap<String,u64>,
     strategy_leases: BTreeMap<String, StrategyLease>,
     capital_leases: BTreeMap<StrategyId, Option<StrategyLease>>,
+    personal_epoch: u64,
     capital_risk_blocked: bool,
     capital_unobserved_attempts: BTreeSet<SendAttemptId>,
     identity_conflicts: BTreeSet<StrategyId>,
@@ -1273,6 +1275,7 @@ impl LaneGate {
             strategy_grants: BTreeMap::new(),
             strategy_leases: BTreeMap::new(),
             capital_leases: BTreeMap::new(),
+            personal_epoch: 0,
             capital_risk_blocked: false,
             capital_unobserved_attempts: BTreeSet::new(),
             identity_conflicts: BTreeSet::new(),
@@ -1309,7 +1312,7 @@ impl LaneGate {
     }
 
     fn grant_for(&self, strategy: &StrategyId) -> EnqueueGrant {
-        EnqueueGrant { personal_cancel:false, risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
+        EnqueueGrant { personal_epoch:None, risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
     }
 
     fn clear_stops(&mut self, lane: &LaneIdentity, target: &StopTarget) -> usize {
@@ -1452,12 +1455,19 @@ impl LaneGate {
         } else if current.lane!=grant.lane || current.strategy!=grant.strategy || self.is_blocked(order, lane) {
             Some(NotSentReason::StopClosed)
         } else if !cancel && (current.risk!=grant.risk
+            || grant.personal_epoch.is_some_and(|epoch| {
+                epoch != self.personal_epoch || self.capital_risk_blocked
+                    || !self.capital_unobserved_attempts.is_empty()
+                    || self.risk.as_ref().is_none_or(|f| f.valid_until.is_none()
+                        || f.proof_generation != Some(order.auth_generation)
+                        || f.stale(order.auth_generation, clock.ticks_ns))
+            })
             || self.usdm_scope.is_some_and(|scope| !scope.valid())
             || self.risk.as_ref().is_some_and(|r|r.order(order,clock.ticks_ns))) {
             Some(NotSentReason::RiskRestricted)
         } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
             Some(NotSentReason::StrategyAuthorizationExpired)
-        } else if !(cancel && grant.personal_cancel) && self.strategy_leases.get(order.strategy_instance.as_str())
+        } else if !(cancel && grant.personal_epoch.is_some()) && self.strategy_leases.get(order.strategy_instance.as_str())
             .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), clock.ticks_ns)) {
             Some(NotSentReason::StrategyAuthorizationExpired)
         } else if clock.ticks_ns > order.deadline_mono_ns {
@@ -1744,6 +1754,15 @@ impl GatewayWriter {
         self.submit_with_capital_lease(order, market, queued_mono_ns, None)
     }
 
+    pub(crate) fn submit_personal_order(
+        &self, order: ApprovedOrderRef, market: Option<MarketTicket>, queued_mono_ns: i64,
+    ) -> SubmitAttemptOutcome {
+        if self.is_sealed(&order.logical_order_id) {
+            return SubmitAttemptOutcome::Sealed;
+        }
+        self.enqueue(order, None, true, market, queued_mono_ns, None, #[cfg(feature = "interval")] None)
+    }
+
     pub(crate) fn submit_with_capital_lease(
         &self,
         order: ApprovedOrderRef,
@@ -1786,7 +1805,7 @@ impl GatewayWriter {
         &self,
         order: ApprovedOrderRef,
         cancel: Option<CancelIntent>,
-        personal_cancel: bool,
+        personal: bool,
         market: Option<MarketTicket>,
         queued_mono_ns: i64,
         capital_lease: Option<Digest>,
@@ -1800,7 +1819,11 @@ impl GatewayWriter {
                 cancel,
                 market,
                 capital_lease,
-                grant: EnqueueGrant { personal_cancel, ..self.lock_gate().grant_for(&order.strategy_instance) },
+                grant: {
+                    let gate = self.lock_gate();
+                    EnqueueGrant { personal_epoch: personal.then_some(gate.personal_epoch),
+                        ..gate.grant_for(&order.strategy_instance) }
+                },
                 order,
                 queued_mono_ns,
             }),
@@ -1961,11 +1984,18 @@ impl GatewayWriter {
     }
 
     pub(crate) fn set_capital_risk_blocked(&self, blocked: bool) {
-        self.lock_gate().capital_risk_blocked = blocked;
+        let mut gate = self.lock_gate();
+        if gate.capital_risk_blocked != blocked {
+            gate.personal_epoch = gate.personal_epoch.saturating_add(1);
+            gate.capital_risk_blocked = blocked;
+        }
     }
 
     pub(crate) fn record_capital_attempt_observed(&self, attempt: SendAttemptId) {
-        self.lock_gate().capital_unobserved_attempts.remove(&attempt);
+        let mut gate = self.lock_gate();
+        if gate.capital_unobserved_attempts.remove(&attempt) {
+            gate.personal_epoch = gate.personal_epoch.saturating_add(1);
+        }
     }
 
     pub(crate) fn bind_capital_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64, scope_deadline: Option<std::time::Instant>) {
@@ -2652,7 +2682,7 @@ fn writer_loop(
                         // A writer on a different instrument may enter as soon as
                         // this guard drops. Fence known partial failures first,
                         // even when the adapter has yet to return to the gateway.
-                        if started && !state.capital_leases.is_empty()
+                        if started && (grant.personal_epoch.is_some() || !state.capital_leases.is_empty())
                             && result.as_ref().is_err_and(|e| !matches!(e.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
                         {
@@ -2703,7 +2733,8 @@ fn writer_loop(
                     }
                     {
                         let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
-                        if started && write_result.is_err() && !state.capital_leases.is_empty() {
+                        if started && write_result.is_err()
+                            && (grant.personal_epoch.is_some() || !state.capital_leases.is_empty()) {
                             state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
                         }
                         match (started, denied) {

@@ -1254,6 +1254,87 @@ fn v09_stop_cancel_and_ambiguous_reserve_semantics_are_preserved() {
 
 
 #[test]
+fn t08_ambiguous_personal_write_blocks_siblings_before_and_after_service_observation() {
+    for observe_first in [false, true] {
+        let mut sim = v09_fixture(false);
+        let barrier = BoundaryBarrier::armed();
+        barrier.release();
+        let probe = Arc::new(ProbeVenue::default());
+        let rx = install_probe_gateway(&mut sim, barrier, probe.clone(), 1);
+        let a = claim_order(&mut sim, 0, CLAIM, Side::Buy, "2");
+        let b = claim_order(&mut sim, 1, CLAIM, Side::Buy, "2");
+        let mut fence = crate::account_watch::Fence::default();
+        fence.proof_generation = Some(a.auth_generation);
+        fence.valid_until = Some(i64::MAX);
+        sim.rt.gateway.set_risk_fence(fence);
+        probe.fail_next_write_after_prefix();
+        assert_eq!(sim.rt.gateway.submit_personal_order(a.clone(), None, 0), SubmitAttemptOutcome::PendingHandoff);
+        let first = collect_facts(&rx, Duration::from_secs(3), |facts|
+            facts.iter().any(|f| f.kind == TransportKind::PossiblySent));
+        if observe_first {
+            for fact in &first {
+                route_fact(&mut sim, fact);
+                sim.rt.gateway.set_capital_risk_blocked(sim.rt.core().capital_domain_uncertain());
+                if fact.kind == TransportKind::PossiblySent {
+                    sim.rt.gateway.record_capital_attempt_observed(fact.attempt_id);
+                }
+            }
+            assert!(sim.rt.core().capital_domain_uncertain());
+        }
+        assert_eq!(sim.rt.gateway.submit_personal_order(b.clone(), None, 0), SubmitAttemptOutcome::PendingHandoff);
+        let second = collect_facts(&rx, Duration::from_secs(3), |facts| !facts.is_empty());
+        assert_eq!(second[0].logical_order_id, b.logical_order_id);
+        assert_eq!(second[0].kind, TransportKind::ProvenNotSent);
+        assert_eq!(probe.first_bytes(), 1);
+    }
+}
+
+#[test]
+fn t08_personal_first_byte_requires_current_proof_and_clear_account_even_on_sales() {
+    for side in [Side::Buy, Side::Sell] {
+        for case in ["clear", "unknown", "resolved", "expired", "absent"] {
+            let mut sim = v09_fixture(false);
+            let barrier = BoundaryBarrier::armed();
+            let probe = Arc::new(ProbeVenue::default());
+            let rx = install_probe_gateway(&mut sim, barrier.clone(), probe.clone(), 1);
+            let order = claim_order(&mut sim, 0, CLAIM, side, "2");
+            let mut fence = crate::account_watch::Fence::default();
+            fence.proof_generation = Some(order.auth_generation);
+            fence.valid_until = Some(i64::MAX);
+            sim.rt.gateway.set_risk_fence(fence.clone());
+            let now = sim.rt.authority.now().ticks_ns;
+            assert_eq!(sim.rt.gateway.submit_personal_order(order.clone(), None, now),
+                SubmitAttemptOutcome::PendingHandoff);
+            assert!(barrier.wait_entered(1, Duration::from_secs(3)));
+            match case {
+                "unknown" => sim.rt.gateway.set_capital_risk_blocked(true),
+                "resolved" => {
+                    sim.rt.gateway.set_capital_risk_blocked(true);
+                    sim.rt.gateway.set_capital_risk_blocked(false);
+                }
+                "expired" => {
+                    fence.valid_until = Some(now);
+                    sim.rt.gateway.set_risk_fence(fence);
+                }
+                "absent" => sim.rt.gateway.set_risk_fence(Default::default()),
+                _ => {}
+            }
+            barrier.release();
+            let facts = collect_facts(&rx, Duration::from_secs(3), |facts| !facts.is_empty());
+            assert_eq!(facts[0].logical_order_id, order.logical_order_id);
+            if case == "clear" {
+                assert_eq!(facts[0].kind, TransportKind::WriterStarted);
+                assert_eq!(probe.first_bytes(), 1);
+            } else {
+                assert_eq!(facts[0].kind, TransportKind::ProvenNotSent, "{case} {side:?}");
+                assert_eq!(facts[0].wire_digest, NotSentReason::RiskRestricted.wire_digest());
+                assert_eq!(probe.first_bytes(), 0, "{case} {side:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
     use crate::binance::CapitalWalletEvidenceError::Contradiction;
     static EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -6983,6 +6983,11 @@ fn submit_placement_with_capital(runtime: &mut Runtime, order: &myrmeon_core::ev
     };
     #[cfg(not(feature = "interval"))]
     let result = runtime.gateway.submit_with_capital_lease(order.clone(), ticket, queued_mono_ns, lease);
+    record_placement_handoff(runtime, order, queued_mono_ns, result);
+}
+
+fn record_placement_handoff(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
+    queued_mono_ns: i64, result: gateway::SubmitAttemptOutcome) {
     match result {
         gateway::SubmitAttemptOutcome::PendingHandoff => {
             // The single legal pending handoff with the same identity.

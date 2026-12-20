@@ -2042,6 +2042,8 @@ fn w3_personal_placement_and_bound_cancel() {
     assert_eq!(original.get("reserved_cash"), row.get("reserved_cash"));
     assert!(Cash::parse(original.str_field("reserved_cash").unwrap()).unwrap().is_positive());
     assert!(sim.cancels.try_recv().is_err());
+    // Account uncertainty must not stop an already bound cancellation.
+    sim.rt.gateway.set_capital_risk_blocked(true);
     sim.ack();
     assert_eq!(
         sim.cancels.recv_timeout(Duration::from_secs(3)).unwrap(),

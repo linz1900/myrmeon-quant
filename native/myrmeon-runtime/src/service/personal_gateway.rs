@@ -130,7 +130,8 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
             }
             rt.observe_scoped_responsibility(order.logical_order_id);
         } else {
-            submit_placement(rt, &order, ticket, mono.ticks_ns);
+            let result = rt.gateway.submit_personal_order(order.clone(), ticket, mono.ticks_ns);
+            record_placement_handoff(rt, &order, mono.ticks_ns, result);
         }
         flush_core_events(rt);
     }
