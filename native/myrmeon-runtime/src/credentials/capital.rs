@@ -6,7 +6,7 @@ use super::{
 };
 use crate::control_client::{self, ControlClientConfig};
 use crate::jsonutil;
-use crate::service::ServiceConfig;
+use crate::service::{OpeningBook, ServiceConfig};
 use myrmeon_core::capital::{CapitalAccountLiability, CapitalAction, CapitalCommand};
 use myrmeon_core::error::Result;
 use myrmeon_core::fixed::Cash;
@@ -36,7 +36,12 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
     #[cfg(feature = "capital-controlled-fixtures")]
     if lane.mode == Mode::LiveControlled {
         let (binding, _) = lane.capital_fixture.as_ref().ok_or_else(|| error("CAPITAL_CONTROLLED_AUTHORITY_REQUIRED"))?;
-        return Ok(Identity { owner: Reference::live_owner(lane), binding: *binding, revision: 1,
+        let revision = match lane.live_credential_ref() {
+            Some(reference) if reference.id == lane.account => reference.revision,
+            Some(_) => return Err(error("CREDENTIAL_ACCOUNT_MISMATCH")),
+            None => 1, // Legacy loopback fixtures may have only fixture_credentials.
+        };
+        return Ok(Identity { owner: Reference::live_owner(lane), binding: *binding, revision,
             venue_account: Digest::of_json(&Json::array(vec![Json::str(&lane.venue_name), Json::str(lane.product.as_str()), Json::str(&lane.account)])) });
     }
     if lane.mode != Mode::Live {
@@ -141,6 +146,12 @@ fn proof(binding: Digest, request: &Json) -> Json {
     )
 }
 
+fn exact_review(reviewed: &Json, identity: &Identity, command_id: &str, request: &Json) -> bool {
+    let key = review_key(identity.owner, command_id);
+    reviewed.get("commands").and_then(|commands| commands.get(&key))
+        == Some(&proof(identity.binding, request))
+}
+
 pub(crate) fn verify_capital_operator(
     lane: &ServiceConfig,
     action: &str,
@@ -155,12 +166,7 @@ pub(crate) fn verify_capital_operator(
     }
     let store = Store::local()?;
     let identity = identity(&store, lane, action == "REVOKE")?;
-    let key = review_key(identity.owner, command_id);
-    if reviews(&store)?
-        .get("commands")
-        .and_then(|commands| commands.get(&key))
-        != Some(&proof(identity.binding, request))
-    {
+    if !exact_review(&reviews(&store)?, &identity, command_id, request) {
         return Err(error("CAPITAL_OPERATOR_REVIEW_REQUIRED"));
     }
     Ok(identity.binding)
@@ -248,15 +254,32 @@ fn member(store: &Store, entry: &Json, revoke: bool) -> Result<Member> {
         {
             return Err(error("CAPITAL_REVIEW_INSTRUMENT_OUTSIDE_LANE"));
         }
-        let cap = Cash::parse(request.str_field("principal_limit")?)?;
-        if cap.raw() <= 0 || cap > lane.capital.cap {
-            return Err(error("CAPITAL_REVIEW_LIMIT_EXCEEDS_LANE_CAP"));
-        }
     }
     let command = CapitalCommand::from_json(&request)?;
     if let CapitalAction::Authorize(grant) = &command.action {
-        if grant.desk_source.is_some() && !lane.accepts_desk_grant(grant) {
+        if grant.desk_source.is_some()
+            && (!lane.accepts_desk_grant(grant) || lane.live_credential_ref().is_none())
+        {
             return Err(error("DESK_CAPITAL_NOT_ENABLED"));
+        }
+        let admission = if lane.opening_book == Some(OpeningBook::DeskTickets)
+            && grant.generation == 1 && grant.desk_source.is_none()
+        {
+            Err(error("DESK_CAPITAL_SOURCE_REQUIRED"))
+        } else {
+            grant.validate_new_principal_limits(lane.capital.cap)
+        };
+        if let Err(reason) = admission {
+            // An exact historical retry must already have all three records.
+            // record_batch checks the complete envelope and generation proof.
+            let reviewed = reviews(store)?;
+            let key = generation_key(&grant.grant_id, request.int_field("grant_generation")?);
+            if !exact_review(&reviewed, &identity, &command.command_id, &request)
+                || reviewed.get("batches").and_then(|rows| rows.get(&grant.grant_id)).is_none()
+                || reviewed.get("generations").and_then(|rows| rows.get(&key)).is_none()
+            {
+                return Err(reason);
+            }
         }
         match (lane.product, grant.account_liability) {
             (Product::Perpetual, CapitalAccountLiability::AllocatedCapital) => {
@@ -629,5 +652,116 @@ mod tests {
         let exact = following(["300", "200"]);
         let (generation, envelope) = validate_batch(&exact, &limits, "batch-1").unwrap();
         record_batch(document, &exact, "batch-1", generation, envelope).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+mod controlled_reviews {
+    use super::*;
+
+    fn fixture(label: &str) -> (Store, Json, Json) {
+        let dir = std::env::temp_dir().join(format!(
+            "myrmeon-review-{label}-{}-{}", std::process::id(), jsonutil::now_ns()
+        ));
+        let store = Store { path: dir.clone() };
+        let _edit = store.edit_lock().unwrap();
+        let lane = Json::parse(r#"{
+            "mode":"LIVE_CONTROLLED","bind":"127.0.0.1:1111","token":"fixture","control_token":"separate",
+            "boot_file":"boot","logical_run":"run","timeline":"timeline","order_deadline_ns":500000,
+            "domain":{"venue":"binance","domain_id":"d","risk_domain":"risk","product":"SPOT","instrument":"BTCUSDT","account":"example"},
+            "venue":{"adapter":"BINANCE_NATIVE_LOOPBACK","credential_ref":"example","credential_revision":2,"addr":"127.0.0.1:3333","ca_der":"test"},
+            "journal":{"addr":"127.0.0.1:2222","token":"test"},"recovery":{},
+            "risk_contract_version":"myrmeon-risk/2","client_namespace":"test","base":"BTC","quote":"USDT",
+            "fee_bps":10,"balances":{"USDT":"50"},"capital":{"policy":"FIXED_CAPITAL","cap":"50"},
+            "limits":{"max_order_notional":"50","min_order_notional":"0","max_in_flight_notional":"50",
+            "max_open_orders":1,"price_band_bps":null},"ready_file":"ready","status_file":"status","stop_file":"stop",
+            "execution_authorizations":[],"allocations":[{"strategy":"desk-tickets","asset":"USDT","amount":"50"}],
+            "execution_risk":{"manual_operator":"personal-order-v1","account_watch":true}
+        }"#).unwrap().set("capital_fixture_authority_dir", Json::str(dir.to_str().unwrap()));
+        let control = Json::parse(r#"{"control_addr":"127.0.0.1:1111","token":"fixture","control_token":"separate",
+            "boot_file":"boot","mode":"LIVE_CONTROLLED","scope":"binance-BTCUSDT","timeline":"timeline"}"#).unwrap();
+        jsonutil::save(&dir.join("lane.json"), &lane).unwrap();
+        jsonutil::save(&dir.join("control.json"), &control).unwrap();
+        let command = Json::parse(r#"{"command_id":"first","grant_id":"owner","grant_generation":1,"action":"AUTHORIZE",
+            "principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+            "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}},
+            "principal_source":{"schema":"myrmeon-desk-principal/1","book":"desk-tickets","venue":"binance","product":"SPOT",
+            "mode":"LIVE_CONTROLLED","account":"example","settlement_asset":"USDT","rule":"REVOLVING",
+            "rotation_tasks":[],"strategies_by_task":{"desktop":["A"]}}}"#).unwrap().set("expires_at_ms", Json::int(i64::MAX));
+        let entry = Json::parse(r#"{"account_id":"example","credential_revision":2,"venue":"binance","product":"SPOT",
+            "instrument":"BTCUSDT","asset":"USDT","principal":"private-operator"}"#).unwrap()
+            .set("service_config", Json::str(dir.join("lane.json").to_str().unwrap()))
+            .set("control_config", Json::str(dir.join("control.json").to_str().unwrap()))
+            .set("request", command);
+        (store, lane, entry)
+    }
+
+    fn persist(store: &Store, item: Member) -> Result<()> {
+        let limits = Json::object().set("USDT", Json::str("50"));
+        let entries = [item];
+        let (generation, envelope) = validate_batch(&entries, &limits, "owner")?;
+        record_reviews(store, &entries, Some(("owner", generation, envelope)))
+    }
+
+    #[test]
+    fn bad_limits_and_missing_desk_source_do_not_consume_a_generation() {
+        let (store, _, entry) = fixture("limits");
+        let request = entry.get("request").unwrap().clone();
+        let mut missing = request.clone();
+        object(&mut missing).unwrap().remove("principal_source");
+        for invalid in [
+            request.clone().set("principal_limit", Json::str("49")),
+            request.clone().set("principal_limit", Json::str("51")),
+            missing,
+        ] {
+            let bad = entry.clone().set("request", invalid);
+            assert!(member(&store, &bad, false).and_then(|item| persist(&store, item)).is_err());
+            assert!(!store.path.join("capital-reviews.sec").exists());
+        }
+        let item = member(&store, &entry, false).unwrap();
+        let CapitalAction::Authorize(mut grant) = CapitalCommand::from_json(&item.request).unwrap().action else { unreachable!() };
+        grant.principal_limit = Cash::from_raw(10_i128.pow(26) - 1);
+        assert!(grant.validate_new_principal_limits(grant.principal_limit).is_err());
+        grant.principal_limit = Cash::from_raw(grant.principal_limit.raw() - 1);
+        assert!(grant.validate_new_principal_limits(grant.principal_limit).is_ok());
+        persist(&store, item).unwrap();
+        persist(&store, member(&store, &entry, false).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn exact_legacy_review_can_be_retried_but_cannot_authorize_edits() {
+        let (store, _, mut entry) = fixture("history");
+        let mut original = member(&store, &entry, false).unwrap();
+        let mut command = entry.get("request").unwrap().clone().set("principal_limit", Json::str("49"));
+        object(&mut command).unwrap().remove("principal_source");
+        original.request = command.clone()
+            .set("credential_binding", Json::str(original.identity.binding.hex()))
+            .set("principal", Json::str(&original.principal));
+        persist(&store, original).unwrap();
+        let before = reviews(&store).unwrap();
+        entry = entry.set("request", command.clone());
+        persist(&store, member(&store, &entry, false).unwrap()).unwrap();
+        let changed = command.set("expires_at_ms", Json::int(i64::MAX - 1));
+        assert!(member(&store, &entry.set("request", changed), false).is_err());
+        assert_eq!(reviews(&store).unwrap(), before);
+    }
+
+    #[test]
+    fn controlled_desk_uses_the_declared_account_and_revision() {
+        let (store, lane, entry) = fixture("revision");
+        assert_eq!(member(&store, &entry, false).unwrap().identity.revision, 2);
+        let stale = entry.clone().set("credential_revision", Json::int(1));
+        assert!(member(&store, &stale, false).is_err());
+        let path = store.path.join("lane.json");
+        let mut venue = lane.get("venue").unwrap().clone().set("credential_ref", Json::str("other"));
+        jsonutil::save(&path, &lane.clone().set("venue", venue.clone())).unwrap();
+        assert!(member(&store, &entry, false).is_err());
+        object(&mut venue).unwrap().remove("credential_ref");
+        object(&mut venue).unwrap().remove("credential_revision");
+        let fixture = venue.set("fixture_credentials", Json::str("not-opened"));
+        jsonutil::save(&path, &lane.set("venue", fixture)).unwrap();
+        let legacy = ServiceConfig::load(&path).unwrap();
+        assert_eq!(identity(&store, &legacy, false).unwrap().revision, 1);
+        assert!(member(&store, &stale, false).is_err());
     }
 }

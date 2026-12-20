@@ -30,6 +30,20 @@ struct CapitalPosting {
     all_managed: bool,
 }
 
+impl CapitalGrant {
+    /// Admission policy for a new grant or principal increase. Historical
+    /// commands and receipts retain their original decoding rules.
+    pub fn validate_new_principal_limits(&self, account_cap: Cash) -> Result<()> {
+        if self.principal_limit.raw() >= crate::core::ACCOUNT_LIMIT_PLACEHOLDER_RAW
+            || self.principal_limit > account_cap
+            || self.task_limits.values().any(|task| task.max_principal > self.principal_limit)
+        {
+            return Err(EconError::Conflict { what: "finite grant and task limits within account policy required" });
+        }
+        Ok(())
+    }
+}
+
 impl EconomicCore {
     pub fn capital(&self) -> &CapitalState {
         &self.capital
@@ -95,13 +109,7 @@ impl EconomicCore {
             }
             _ => return Ok(()),
         };
-        if grant.principal_limit.raw() >= crate::core::ACCOUNT_LIMIT_PLACEHOLDER_RAW
-            || grant.principal_limit > self.config.capital.cap
-            || grant.task_limits.values().any(|task| task.max_principal > grant.principal_limit)
-        {
-            return Err(EconError::Conflict { what: "finite grant and task limits within account policy required" });
-        }
-        Ok(())
+        grant.validate_new_principal_limits(self.config.capital.cap)
     }
 
     pub fn preflight_capital_command(&self, command: &CapitalCommand, now_ms: u64) -> Result<()> {
