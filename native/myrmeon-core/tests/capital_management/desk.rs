@@ -962,3 +962,234 @@ fn deficit_blocks_top_up_even_when_the_venue_has_no_debt() {
     assert_eq!(free(&f, "desk-tickets"), cash("9900"));
     replay(&mut f, &opening);
 }
+
+fn filled_manual_before_grant(f: &mut Fixture) -> ApprovedOrderRef {
+    let order = manual(f, "manual-origin", "100").unwrap();
+    let mut report = fill_report(
+        f,
+        &order,
+        VenueReportKind::Filled,
+        "1",
+        "99",
+        "0.05",
+        "manual-fill",
+        "BTCUSDT",
+    );
+    report.venue = order.venue.clone();
+    f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+    assert_eq!(
+        f.core.order(&order.logical_order_id).unwrap().state,
+        OrderState::Filled
+    );
+    assert_eq!(f.core.personal_order_ref("manual-origin"), Some(&order));
+    assert!(f.core.historical_decision_keys(None, 1).is_empty());
+    order
+}
+
+#[test]
+fn completed_manual_history_preserves_inventory_across_first_grant_and_restart() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    let first = filled_manual_before_grant(&mut f);
+    let manual_events = f.core.drain_events();
+    assert!(manual_events
+        .iter()
+        .all(|e| !matches!(e.event_type, DomainEventType::DecisionAccepted)));
+    let image = f.core.compact_recovery_image().unwrap();
+    f.core = EconomicCore::from_recovery_image(image).unwrap();
+    assert_eq!(free(&f, "desk-tickets"), cash("9900.95"));
+    committed(
+        &mut f,
+        grant_mode("3000", "3000", true, Mode::LiveControlled),
+    );
+    committed(&mut f, allocate("first-draw", "A", "3000", "main-task"));
+    assert_eq!(free(&f, "desk-tickets"), cash("6900.95"));
+    assert_eq!(free(&f, "A"), cash("3000"));
+    let desk = f.core.ledger().strategy(&f.strategy).unwrap();
+    assert_eq!(desk.assets.balance(&asset("BTC")).free, cash("1"));
+    assert_eq!(desk.lots[0].cost, cash("99"));
+    assert_eq!(desk.fees_paid, cash("0.05"));
+    assert_eq!(f.core.personal_order_ref("manual-origin"), Some(&first));
+    assert!(f
+        .core
+        .capital()
+        .order_owner(&first.logical_order_id)
+        .is_none());
+    assert!(f
+        .core
+        .capital()
+        .allocation_for_strategy(&f.strategy)
+        .is_none());
+    let tail = f.core.drain_events();
+    for image in [
+        f.core.compact_recovery_image().unwrap(),
+        f.core.recovery_image().unwrap(),
+    ] {
+        let restored = EconomicCore::from_recovery_image(image).unwrap();
+        assert_eq!(restored.semantic_digest(), f.core.semantic_digest());
+        assert_eq!(restored.personal_order_ref("manual-origin"), Some(&first));
+    }
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    for event in manual_events.iter().chain(tail.iter()) {
+        replay.replay_event(event).unwrap();
+    }
+    assert_eq!(replay.semantic_digest(), f.core.semantic_digest());
+}
+
+#[test]
+fn first_grant_leaves_active_manual_reservation_unavailable() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    let opening = f.core.to_state_json();
+    let order = manual(&mut f, "held-order", "8000").unwrap();
+    assert_eq!(order.reserved_cash, cash("8008"));
+    committed(
+        &mut f,
+        grant_mode("3000", "3000", true, Mode::LiveControlled),
+    );
+    assert!(submit(&mut f, allocate("over", "A", "1992.00000001", "main-task")).is_err());
+    committed(&mut f, allocate("remaining", "A", "1992", "main-task"));
+    assert_eq!(free(&f, "desk-tickets"), Cash::ZERO);
+    assert_eq!(
+        f.core.order(&order.logical_order_id).unwrap().reserved_cash,
+        cash("8008")
+    );
+    replay(&mut f, &opening);
+}
+
+#[test]
+fn first_grant_requires_original_personal_evidence_for_installed_desk_orders() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    filled_manual_before_grant(&mut f);
+    // Model an older snapshot with an OMS record but no personal request registry.
+    // A digest by itself cannot identify who approved the original order.
+    let Json::Object(mut fields) = f.core.semantic_snapshot() else {
+        panic!()
+    };
+    assert!(fields.remove("personal_requests_v1").is_some());
+    let body = Json::Object(fields);
+    let digest = Digest::of_json(&body);
+    f.core = EconomicCore::from_state_json(&body.set("digest", Json::str(digest.hex()))).unwrap();
+    let before = f.core.to_state_json();
+    let approval = grant_mode("3000", "3000", true, Mode::LiveControlled)
+        .set("instruments", Json::array(vec![Json::str("BTCUSDT")]));
+    let command = CapitalCommand::from_json(&approval).unwrap();
+    assert!(f.core.preflight_capital_command(&command, 100).is_err());
+    assert!(submit(&mut f, approval).is_err());
+    assert_eq!(f.core.to_state_json(), before);
+}
+
+#[test]
+fn strategy_history_cannot_be_reclassified_as_personal_by_reusing_the_desk_name() {
+    let mut f = desk_fixture();
+    spot_trade(&mut f, "desk-tickets", 1, Side::Buy, "99", "0.05");
+    assert!(!f.core.historical_decision_keys(None, 1).is_empty());
+    let before = f.core.to_state_json();
+    assert!(submit(&mut f, desk_grant("3000", "3000", true)).is_err());
+    assert_eq!(f.core.to_state_json(), before);
+}
+
+#[test]
+fn restore_of_granted_desk_rechecks_every_personal_order_not_just_the_first() {
+    let mut f = desk_mode(Mode::LiveControlled);
+    filled_manual_before_grant(&mut f);
+    manual(&mut f, "second", "200").unwrap();
+    committed(
+        &mut f,
+        grant_mode("3000", "3000", true, Mode::LiveControlled),
+    );
+    let body = f.core.semantic_snapshot();
+    let only_first = body
+        .get("personal_requests_v1")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .clone();
+    let incomplete = body.set("personal_requests_v1", Json::array(vec![only_first]));
+    let digest = Digest::of_json(&incomplete);
+    assert!(
+        EconomicCore::from_state_json(&incomplete.set("digest", Json::str(digest.hex())))
+            .unwrap_err()
+            .to_string()
+            .contains("matching personal admission")
+    );
+}
+
+#[test]
+fn first_grant_rejects_unresolved_history_unknown_orders_and_protection() {
+    for reason in ["held", "unknown", "risk", "fee"] {
+        let mut f = desk_mode(Mode::LiveControlled);
+        let order = if reason == "unknown" {
+            manual(&mut f, "unknown-order", "200").unwrap()
+        } else {
+            filled_manual_before_grant(&mut f)
+        };
+        let mut report = fill_report(
+            &f,
+            &order,
+            VenueReportKind::Unknown,
+            "0",
+            "99",
+            "0",
+            "",
+            "BTCUSDT",
+        );
+        report.venue = order.venue.clone();
+        report.native_trade_id = None;
+        report.venue_order_id.clear();
+        match reason {
+            "held" => {
+                let input = Json::object()
+                    .set("kind", Json::str("VENUE_REPORT"))
+                    .set("body", report.to_json())
+                    .set("received_boot", Json::str("fixture"))
+                    .set("received_ticks", Json::int(1));
+                f.core
+                    .hold_historical_input(input, &f.logical, &f.mono)
+                    .unwrap();
+            }
+            "unknown" => {
+                f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+                assert!(f.core.capital_domain_uncertain());
+            }
+            "risk" => {
+                f.core
+                    .change_risk(
+                        "fixture-lock",
+                        0,
+                        "risk-owner",
+                        "fixture",
+                        None,
+                        Json::object().set("locked", Json::Bool(true)),
+                        &f.logical,
+                        &f.mono,
+                    )
+                    .unwrap();
+            }
+            _ => {
+                let evidence = Json::parse(r#"{
+                    "schema":"myrmeon-account-witness/1","risk_domain":"risk-sim",
+                    "venue":"binance","product":"SPOT","account":"acct-sim","cutoff_ns":1000,
+                    "coverage":{"from_ns":0,"through_ns":1000,"complete":true},
+                    "positions":[],
+                    "settlements":[{"id":"account-cost","kind":"ACCOUNT_FEE","asset":"USDT","amount":"-1","at_ns":950}],
+                    "balances":[{"asset":"USDT","free":"14899.95","locked":"0"},{"asset":"BTC","free":"1","locked":"0"}]
+                }"#).unwrap();
+                assert!(f
+                    .core
+                    .reconcile_account_witness(&evidence, &f.logical, &f.mono)
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+        let before = f.core.to_state_json();
+        assert!(
+            submit(
+                &mut f,
+                grant_mode("3000", "3000", true, Mode::LiveControlled)
+            )
+            .is_err(),
+            "{reason}"
+        );
+        assert_eq!(f.core.to_state_json(), before);
+    }
+}

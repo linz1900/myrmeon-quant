@@ -49,15 +49,53 @@ impl EconomicCore {
             || self.ledger.strategies().any(|(owner, _)| {
                 owner != &desk && self.capital.allocation_for_strategy(owner).is_none()
             })
-            || !self.desk_source_active()
-                && self
-                    .decisions
-                    .values()
-                    .any(|d| d.strategy.as_ref() == Some(&desk))
+            || !self.desk_source_active() && !self.decisions.is_empty()
         {
             return Err(EconError::Conflict {
                 what: "verified isolated spot desk origin required",
             });
+        }
+        Ok(())
+    }
+
+    // Personal admissions never create strategy decisions. A historical OMS
+    // order on a book named desk-tickets still needs its own personal proof.
+    // Check this join only on first authorization and snapshot restore.
+    fn check_desk_history(&self) -> Result<()> {
+        let conflict = || EconError::Conflict {
+            what: "desk order is missing its matching personal admission",
+        };
+        let mut proven = BTreeSet::new();
+        for approved in self.personal_requests.values().filter_map(|r| r.approved.as_ref()) {
+            let id = approved.logical_order_id;
+            if approved.strategy_instance.as_str() != DESK || self.capital.order_owner(&id).is_some() {
+                return Err(conflict());
+            }
+            if self.pending_installs.contains(&id) {
+                continue;
+            }
+            let order = self.order(&id).ok_or_else(conflict)?;
+            // Compare immutable terms only. Fills and cancellations consume
+            // the original reserve without changing the approval.
+            if order.strategy != approved.strategy_instance
+                || order.client_order_id != approved.client_order_id
+                || order.auth_generation != approved.auth_generation
+                || order.deadline_mono_ns != approved.deadline_mono_ns
+                || order.buy_budget != approved.buy_budget
+                || order.instrument != approved.instrument
+                || order.product != approved.product
+                || order.venue != approved.venue
+                || order.side != approved.side
+                || order.price != approved.price
+                || order.qty != Cash::from(approved.qty)
+                || order.native_order != approved.native_order
+                || !proven.insert(id)
+            {
+                return Err(conflict());
+            }
+        }
+        if self.orders.values().any(|o| o.strategy.as_str() == DESK && !proven.contains(&o.id)) {
+            return Err(conflict());
         }
         Ok(())
     }
@@ -68,10 +106,14 @@ impl EconomicCore {
             _ => self.capital_grant(command.grant_ref())?,
         };
         self.check_desk_origin(grant)?;
+        if !self.desk_source_active() {
+            self.check_desk_history()?;
+        }
         // Protection integration is intentionally unavailable on this prototype.
         if !matches!(command.action, CapitalAction::Revoke(_))
             && (self.risk_states().next().is_some()
                 || self.stopped
+                || self.held_historical_input().is_some()
                 || self.account_observations.unattributed_cost_count() != 0
                 || !self.pending_installs.is_empty()
                 || self.ledger.suspense(&self.config.quote) != Cash::ZERO)
@@ -306,6 +348,7 @@ impl EconomicCore {
         let grant = self.capital.grant().expect("grant checked");
         if let Some(scope) = &grant.desk_source {
             self.check_desk_origin(grant)?;
+            self.check_desk_history()?;
             if self
                 .decisions
                 .values()
