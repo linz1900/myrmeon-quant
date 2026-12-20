@@ -635,7 +635,15 @@ mod order_scan_index {
 
     fn sync_extra(discrepancies: &mut BTreeSet<LogicalOrderId>, estimates: &mut BTreeSet<LogicalOrderId>, id: LogicalOrderId, entry: &OrderEntry) {
         if entry.close_position_discrepancy { discrepancies.insert(id); } else { discrepancies.remove(&id); }
-        if entry.perp_estimate.is_some() { estimates.insert(id); } else { estimates.remove(&id); }
+        // A signed zero-fill cancellation cannot contribute notional or a
+        // position epoch. Keep every partial, shortfall, uncertain terminal,
+        // and filled estimate, even after the OMS order has closed.
+        let empty_cancel = entry.state == OrderState::Canceled
+            && entry.terminal_cumulative_qty == Some(Cash::ZERO) && entry.filled_qty.is_zero()
+            && entry.estimated_position_epoch.is_none() && entry.estimated_fill_notional.is_zero()
+            && entry.estimated_reserve_shortfall.is_zero()
+            && entry.reserved_cash.is_zero() && entry.reserved_qty.is_zero() && entry.reserved_fee.is_zero();
+        if entry.perp_estimate.is_some() && !empty_cancel { estimates.insert(id); } else { estimates.remove(&id); }
     }
 
     impl Deref for OrderTable {
@@ -9261,6 +9269,41 @@ mod tests {
         assert!(f.core.strategy_position(&f.strategy, &f.core.config.descriptor.instrument).unwrap().1.is_none());
         f.core.pending_fills.remove(&key);
         performance_compare_full_folds(&f);
+    }
+
+    #[test]
+    fn estimate_index_keeps_held_and_unsettled_terminals_after_edits() {
+        let mut f = fixture_for(Mode::LiveControlled, "binance", Product::Perpetual);
+        let id = LogicalOrderId(Digest::of(b"estimated-order"));
+        let price = Price::parse("100").unwrap();
+        let mut order = OrderEntry::install(id, ClientOrderId::new("est", 1).unwrap(),
+            f.strategy.clone(), VenueId::new("binance").unwrap(), InstrumentId::new("BTCUSDT").unwrap(),
+            Product::Perpetual, Side::Buy, price, Cash::parse("1").unwrap(),
+            Cash::ZERO, Cash::ZERO, 1, i64::MAX, 1);
+        order.perp_estimate = Some(crate::perp_execution::PerpEstimate {
+            price, cut_digest: Digest::of(b"cut"), authority_ref: "fixture".into(),
+        });
+        order.state = OrderState::Canceled;
+        let orders = &mut f.core.orders;
+        orders.insert(id, order);
+        assert_eq!(orders.estimated_orders().count(), 1);
+        orders.get_mut(&id).unwrap().terminal_cumulative_qty = Some(Cash::ZERO);
+        assert_eq!(orders.estimated_orders().count(), 0);
+        orders.get_mut(&id).unwrap().estimated_reserve_shortfall = Cash::from_raw(1);
+        assert_eq!(orders.estimated_orders().count(), 1);
+        {
+            let mut row = orders.get_mut(&id).unwrap();
+            row.estimated_reserve_shortfall = Cash::ZERO;
+            row.terminal_cumulative_qty = Some(Cash::parse("0.5").unwrap());
+        }
+        assert_eq!(orders.estimated_orders().count(), 1);
+        {
+            let mut row = orders.get_mut(&id).unwrap();
+            row.filled_qty = Cash::parse("0.5").unwrap();
+            row.estimated_position_epoch = Some(1);
+        }
+        assert_eq!(orders.estimated_orders().count(), 1);
+        assert_eq!(orders.clone().estimated_orders().count(), 1);
     }
 
     #[test]
