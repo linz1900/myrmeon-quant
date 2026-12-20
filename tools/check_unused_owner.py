@@ -20,8 +20,23 @@ def migration(root, db, tester):
     pg=read(root/'test.json')['pg']
     cursor=db.cursor()
     cursor.execute("CREATE SCHEMA myrmeon_journal")
-    cursor.execute("CREATE TABLE myrmeon_journal.journal_events(stream_id text)")
-    cursor.execute("CREATE TABLE myrmeon_journal.journal_streams(stream_id text, durable_prefix bigint)")
+    cursor.execute("""CREATE TABLE myrmeon_journal.journal_events(
+        stream_id text NOT NULL, epoch bigint NOT NULL, sequence bigint NOT NULL, event_id text NOT NULL,
+        event_type text NOT NULL, payload jsonb NOT NULL, logical_run text NOT NULL,
+        auth_generation bigint NOT NULL, financial_revision bigint NOT NULL,
+        recorded_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(stream_id,epoch,sequence))""")
+    cursor.execute("""CREATE TABLE myrmeon_journal.journal_streams(
+        stream_id text NOT NULL, epoch bigint NOT NULL, durable_prefix bigint NOT NULL, durable_digest text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(stream_id,epoch))""")
+
+    def watermark(prefix, digest):
+        cursor.execute("""INSERT INTO myrmeon_journal.journal_streams(stream_id,epoch,durable_prefix,durable_digest)
+            VALUES ('domain:unused',1,%s,%s)""", (prefix,digest))
+
+    def uncommitted_event():
+        cursor.execute("""INSERT INTO myrmeon_journal.journal_events(
+            stream_id,epoch,sequence,event_id,event_type,payload,logical_run,auth_generation,financial_revision)
+            VALUES ('domain:unused',1,1,%s,'STOP_EFFECTIVE','{}','demo',1,0)""", ("0"*64,))
     old=dict(mode='LIVE',timeline='unused',boot_file=str(root/'boot'),domain=dict(venue='polymarket',
         account='mock',product='PREDICTION_CLAIM',risk_domain='unused'),execution_authorizations=[dict(expires_at_ns=1)],
         venue=dict(credential_ref='mock',credential_revision=1),fee_bps=1000,recovery=dict(pg=pg))
@@ -43,8 +58,6 @@ def migration(root, db, tester):
                        capital_management=False,execution_risk=dict(manual_operator="personal-order-v1",account_watch=True))
             old["limits"].update(price_band_bps=275,max_open_orders=7,max_order_notional="31",max_in_flight_notional="47")
             old["capital"]["cap"]="51"
-        cursor.execute("ALTER TABLE myrmeon_journal.journal_events ADD epoch bigint DEFAULT 1, ADD sequence bigint, ADD event_type text, ADD logical_run text DEFAULT 'demo', ADD payload jsonb")
-        cursor.execute("ALTER TABLE myrmeon_journal.journal_streams ADD epoch bigint DEFAULT 1")
     save(root/'expired.json',old)
     profile=root/'isolated-operator'
     subprocess.run([tester,'--ignored','--exact','credentials::tests::seed_unused_owner_fixture'],
@@ -105,9 +118,9 @@ def migration(root, db, tester):
     with patch.dict(os.environ,dict(LOCALAPPDATA=str(profile),XDG_DATA_HOME=str(profile))),patch.object(cli,'native',local),patch.object(cli,'launch_reviewed',capture):
         assert cli.live_account(old['domain'],'mock')["live_enabled"]
         if retired:
-            cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',5)")
             events = json.loads((root / "rejected.json").read_text(encoding="utf-8"))
             assert len(events) == 5
+            watermark(len(events),events[-1]["event_id"])
             def binding():
                 return real("myrmeon-control", "credentials", "inspect-binding",
                             request=dict(account_id="mock", expected_revision=1, service_config=str(previous)))["state"]
@@ -117,11 +130,27 @@ def migration(root, db, tester):
                 return [(n, kind, json.loads(payload)) for n, kind, payload in cursor.fetchall()]
             for n, payload in enumerate(events, 1):
                 kind = payload["type"]
-                cursor.execute("""INSERT INTO myrmeon_journal.journal_events(stream_id,sequence,event_type,payload)
-                    VALUES ('domain:unused',%s,%s,%s::jsonb)""", (n, kind, json.dumps(payload)))
+                cursor.execute("""INSERT INTO myrmeon_journal.journal_events(
+                    stream_id,epoch,sequence,event_id,event_type,payload,logical_run,auth_generation,financial_revision)
+                    VALUES ('domain:unused',1,%s,%s,%s,%s::jsonb,%s,%s,%s)""",
+                    (n, payload["event_id"], kind, json.dumps(payload), payload["logical_run"],
+                     payload["auth_generation"], payload["financial_revision"]))
             baseline = history()
             assert [n for n, _, _ in baseline] == list(range(1,6))
             assert baseline[-1][1] == "STOP_EFFECTIVE"
+            assert binding() == "EXPIRED_REJECTED"
+            # Change only the stored columns. Keep every JSON envelope and its digest intact.
+            for key in ("event_id", "auth_generation", "financial_revision"):
+                value = events[1][key]
+                changed = "0"*64 if key == "event_id" else value + 1
+                statement = f"UPDATE myrmeon_journal.journal_events SET {key}=%s WHERE sequence=2"
+                cursor.execute(statement, (changed,))
+                assert binding() == "OWNED", key
+                cursor.execute(statement, (value,))
+                assert binding() == "EXPIRED_REJECTED", key
+            cursor.execute("UPDATE myrmeon_journal.journal_streams SET durable_digest=%s", (events[0]["event_id"],))
+            assert binding() == "OWNED"
+            cursor.execute("UPDATE myrmeon_journal.journal_streams SET durable_digest=%s", (events[-1]["event_id"],))
             assert binding() == "EXPIRED_REJECTED"
             if wallet:
                 assert all(row["domain_id"] == old["domain"]["risk_domain"] != old["domain"]["domain_id"]
@@ -166,10 +195,10 @@ def migration(root, db, tester):
             assert len(workers)==len(calls)==1 and previous.read_bytes()==before and history()==baseline
             print("PASS", "wallet" if wallet else "ticket", "five closed events, changed history blocked, one replacement")
             return None
-        cursor.execute("INSERT INTO myrmeon_journal.journal_streams VALUES ('domain:unused',1)")
+        watermark(1,"0"*64)
         rejected(review,'LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED')
         cursor.execute("TRUNCATE myrmeon_journal.journal_streams")
-        cursor.execute("INSERT INTO myrmeon_journal.journal_events VALUES ('domain:unused')")
+        uncommitted_event()
         rejected(review,'LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED')
         cursor.execute("TRUNCATE myrmeon_journal.journal_events")
         save(previous,dict(old,fee_bps=1))
@@ -185,7 +214,7 @@ def migration(root, db, tester):
         rejected(lambda:confirm(r),'Reconcile open orders')
         data['open_orders']['data']=[]
         r=review()
-        cursor.execute("INSERT INTO myrmeon_journal.journal_events VALUES ('domain:unused')")
+        uncommitted_event()
         rejected(lambda:confirm(r),'LIVE_OWNER_JOURNAL_RECOVERY_REQUIRED')
         cursor.execute("TRUNCATE myrmeon_journal.journal_events")
         first,second=review(),review()

@@ -319,15 +319,21 @@ fn check_stream(service: &Json, domain: &Json, history: History) -> Result<()> {
             "event_type='DECISION_REJECTED' OR (event_type='CAPITAL_MANAGEMENT_INSTALLED'
              AND payload#>>'{payload,command,action}' IN ('AUTHORIZE','ALLOCATE','ACTIVATE_CONTRACT'))"
         };
-        // Only closed streams without any admitted request, fill, external movement or unknown event.
+        // Match the recovery reader's outer columns and terminal watermark
+        // in this same statement snapshot. owner_event then verifies each
+        // event's identity and economic payload before retirement.
         let rows=conn.simple_query(&format!(
             "WITH events AS (SELECT * FROM myrmeon_journal.journal_events WHERE stream_id={key})
              SELECT payload::text FROM events
              WHERE (SELECT count(*)=1 AND min(epoch)=1 AND min(durable_prefix)=(SELECT count(*) FROM events)
+                    AND min(durable_digest)=(SELECT event_id FROM events ORDER BY sequence DESC LIMIT 1)
                     FROM myrmeon_journal.journal_streams WHERE stream_id={key})
                AND (SELECT min(sequence)=1 AND max(sequence)=count(*) AND count(DISTINCT sequence)=count(*)
                     AND bool_and((epoch=1 AND logical_run={run} AND payload->>'domain_id'={domain_id}
                        AND payload->>'type'=event_type AND payload->>'sequence'=sequence::text
+                       AND payload->>'event_id'=event_id AND payload->>'logical_run'=logical_run
+                       AND auth_generation>=0 AND payload->>'auth_generation'=auth_generation::text
+                       AND financial_revision>=0 AND payload->>'financial_revision'=financial_revision::text
                        AND CASE WHEN sequence=(SELECT max(sequence) FROM events) THEN event_type='STOP_EFFECTIVE'
                                 ELSE ({allowed}) END) IS TRUE) FROM events)
              ORDER BY sequence"
