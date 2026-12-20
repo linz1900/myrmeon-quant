@@ -4416,9 +4416,6 @@ impl EconomicCore {
                 || self.config.descriptor.spot_fees != SpotFeePolicy::Quote;
             let (payload, released) =
                 match self.stage_order_fill(order, report).and_then(|staged| {
-                    if self.live_spot_payments() && report.gross_quote.is_some() {
-                        self.posted_spot.check(order, report)?;
-                    }
                     if self.wait_for_predecessor(order, key, report) {
                         return Err(EconError::NotFound { what: spot_pending::WAITING });
                     }
@@ -4669,6 +4666,13 @@ impl EconomicCore {
                 what: "fill instrument",
             })?
             .clone();
+        // Old posted events are immutable. A new out-of-order buy names
+        // the following lot, and replay must independently prove that anchor.
+        let insertion = if self.live_spot_payments() && report.gross_quote.is_some()
+            && expected.is_none_or(|recorded| recorded.get("spot_fifo_before_v1").is_some())
+        {
+            self.spot_fifo_insertion(order, report, &base)?
+        } else { None };
         let sale_qty = if staged.product != Product::Perpetual && staged.side == Side::Sell {
             Cash::from(report.qty).checked_add(if report.fee_asset == base {
                 report.fee
@@ -4765,6 +4769,9 @@ impl EconomicCore {
             Self::revalue_estimated_reserve(&mut ledger, &mut staged, &self.config.quote, self.perp_params, self.config.fee_bps)?;
         }
         let mut payload = self.fill_event_payload(&staged, report, key, settlement)?;
+        if let Some((_, anchor)) = insertion {
+            payload = payload.set("spot_fifo_before_v1", Json::str(anchor.hex()));
+        }
         if let Some(epoch) = position_epoch {
             payload = payload.set("perp_estimate_epoch", Json::int(epoch as i64));
         }
@@ -4830,6 +4837,12 @@ impl EconomicCore {
             self.capital.allocations.get_mut(&id).expect("staged book").revolving = Some(counters);
         }
         self.ledger.commit_fill(&order.strategy, ledger, lots);
+        if let Some((index, _)) = insertion {
+            // The prepared purchase appended exactly one lot. Moving it
+            // changes neither inventory totals nor the managed cost basis.
+            let book = self.ledger.strategy_mut(&order.strategy).expect("committed fill book");
+            book.lots[index..].rotate_right(1);
+        }
         self.refresh_position_inventory(&order.strategy, &base);
         if order.product == Product::Perpetual {
             self.perp.commit_position(&order.strategy, perp);

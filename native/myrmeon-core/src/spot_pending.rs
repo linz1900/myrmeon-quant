@@ -226,6 +226,9 @@ struct LastExecution {
     // Ordinary trades and SOR allocations have separate native sequences.
     sequence: [Option<u64>; 2],
     timed: Option<(i64, bool, u64)>,
+    sale: Option<(i64, bool, u64)>,
+    sale_id: [Option<u64>; 2],
+    unknown_sale: bool,
 }
 
 fn occurrence(fill: &crate::oms::FillRecord) -> Option<i64> {
@@ -236,45 +239,30 @@ fn occurrence(fill: &crate::oms::FillRecord) -> Option<i64> {
 
 impl PostedSpot {
     pub(super) fn observe(&mut self, order: &OrderEntry, fill: &crate::oms::FillRecord) {
-        let Some((sor, id)) = sequence(&fill.native_trade_id) else {
-            return;
-        };
         let last = self
             .books
             .entry(order.strategy.clone())
             .or_default()
             .entry(order.instrument.clone())
             .or_default();
+        let Some((sor, id)) = sequence(&fill.native_trade_id) else {
+            last.unknown_sale |= order.side == Side::Sell;
+            return;
+        };
+        if order.side == Side::Sell {
+            let sale_id = &mut last.sale_id[usize::from(sor)];
+            *sale_id = (*sale_id).max(Some(id));
+            if let Some(ns) = occurrence(fill) {
+                last.sale = last.sale.max(Some((ns, sor, id)));
+            } else {
+                last.unknown_sale = true;
+            }
+        }
         let cursor = &mut last.sequence[usize::from(sor)];
         *cursor = (*cursor).max(Some(id));
         if let Some(ns) = occurrence(fill) {
             last.timed = last.timed.max(Some((ns, sor, id)));
         }
-    }
-
-    pub(super) fn check(&self, order: &OrderEntry, report: &VenueReport) -> Result<()> {
-        let Some(last) = self
-            .books
-            .get(&order.strategy)
-            .and_then(|books| books.get(&order.instrument))
-        else {
-            return Ok(());
-        };
-        let Some((sor, id)) = report.native_trade_id.as_deref().and_then(sequence) else {
-            return Ok(());
-        };
-        let earlier = last.sequence[usize::from(sor)].is_some_and(|n| id < n)
-            || trade_time(report)
-                .zip(last.timed)
-                .is_some_and(|(ns, prior)| (ns, sor, id) < prior);
-        if earlier {
-            // The normal pending path journals the exact observation, retains
-            // reservations and blocks new risk. Never rewrite a settled prefix.
-            return Err(EconError::Conflict {
-                what: "native spot execution precedes settled FIFO history",
-            });
-        }
-        Ok(())
     }
 }
 
@@ -282,6 +270,128 @@ impl EconomicCore {
     pub(super) fn live_spot_payments(&self) -> bool {
         let d = &self.config.descriptor;
         d.mode == Mode::Live && d.product == Product::Spot && d.venue.as_str() == "binance"
+    }
+
+    // A new purchase can precede posted purchases without revising past
+    // earnings only when every displaced lot is still intact. Walk the
+    // affected inventory only on an out-of-order arrival. The current
+    // order is temporarily detached from the OMS by the calling writer.
+    pub(super) fn spot_fifo_insertion(
+        &self,
+        order: &OrderEntry,
+        report: &VenueReport,
+        base: &AssetId,
+    ) -> Result<Option<(usize, Digest)>> {
+        let Some(last) = self
+            .posted_spot
+            .books
+            .get(&order.strategy)
+            .and_then(|books| books.get(&order.instrument))
+        else {
+            return Ok(None);
+        };
+        let Some((sor, id)) = report.native_trade_id.as_deref().and_then(sequence) else {
+            return Ok(None);
+        };
+        let time = trade_time(report);
+        let earlier = last.sequence[usize::from(sor)].is_some_and(|n| id < n)
+            || time
+                .zip(last.timed)
+                .is_some_and(|(ns, prior)| (ns, sor, id) < prior);
+        if !earlier {
+            return Ok(None);
+        }
+        const CONFLICT: EconError = EconError::Conflict {
+            what: "native spot execution precedes settled FIFO history",
+        };
+        let incoming = (time.ok_or(CONFLICT)?, sor, id);
+        if order.side != Side::Buy
+            || last.unknown_sale
+            || last.sale.is_some_and(|sale| sale >= incoming)
+            || last.sale_id[usize::from(sor)].is_some_and(|n| n >= id)
+            || self.account_observations.unresolved()
+        {
+            return Err(CONFLICT);
+        }
+        let book = self.ledger.strategy(&order.strategy).ok_or(CONFLICT)?;
+        let mut parts = std::collections::BTreeMap::new();
+        let mut target = None;
+        let mut prior = None;
+        for (index, lot) in book
+            .lots
+            .iter()
+            .enumerate()
+            .filter(|(_, lot)| &lot.asset == base)
+        {
+            let Some(key) = lot.fill_ref else {
+                // Opening inventory may precede this account's executions.
+                if prior.is_some() {
+                    return Err(CONFLICT);
+                }
+                continue;
+            };
+            let owner = self.fill_index.get(&key).ok_or(CONFLICT)?;
+            let old = if *owner == order.id {
+                order
+            } else {
+                self.order(owner).ok_or(CONFLICT)?
+            };
+            if old.strategy != order.strategy
+                || old.instrument != order.instrument
+                || old.side != Side::Buy
+            {
+                return Err(CONFLICT);
+            }
+            let fill = self.lot_fill(old, key, &mut parts).ok_or(CONFLICT)?;
+            let (stream, number) = sequence(&fill.native_trade_id).ok_or(CONFLICT)?;
+            let current = (occurrence(fill).ok_or(CONFLICT)?, stream, number);
+            if prior.is_some_and(|before| before >= current)
+                || (stream == sor && (number < id) != (current < incoming))
+            {
+                return Err(CONFLICT);
+            }
+            prior = Some(current);
+            if current > incoming {
+                let delivered = if &fill.fee_asset == base {
+                    fill.qty.checked_sub(fill.fee)?
+                } else {
+                    fill.qty
+                };
+                if lot.qty != delivered || fill.gross_quote != Some(lot.cost) {
+                    return Err(CONFLICT);
+                }
+                target.get_or_insert((index, key));
+            }
+        }
+        // Never move an execution into an unproven gap in inventory.
+        if prior != last.timed {
+            return Err(CONFLICT);
+        }
+        target.map(Some).ok_or(CONFLICT)
+    }
+
+    fn lot_fill<'a>(
+        &self,
+        order: &'a OrderEntry,
+        key: Digest,
+        parts: &mut std::collections::BTreeMap<Digest, &'a crate::oms::FillRecord>,
+    ) -> Option<&'a crate::oms::FillRecord> {
+        if let [one] = order.fills.as_slice() {
+            return Some(one);
+        }
+        if !parts.contains_key(&key) {
+            for part in &order.fills {
+                let id = crate::ids::NativeFillKey {
+                    venue: order.venue.clone(),
+                    account: self.config.descriptor.account.clone(),
+                    instrument: order.instrument.clone(),
+                    native_trade_id: part.native_trade_id.clone(),
+                }
+                .digest();
+                parts.insert(id, part);
+            }
+        }
+        parts.get(&key).copied()
     }
 
     // A previously installed, inverted pair must not pass reconciliation
@@ -305,26 +415,8 @@ impl EconomicCore {
                 if &order.strategy != owner || order.side != Side::Buy {
                     continue;
                 }
-                let fill = match order.fills.as_slice() {
-                    [one] => one,
-                    many => {
-                        if !parts.contains_key(&key) {
-                            for part in many {
-                                let id = crate::ids::NativeFillKey {
-                                    venue: order.venue.clone(),
-                                    account: self.config.descriptor.account.clone(),
-                                    instrument: order.instrument.clone(),
-                                    native_trade_id: part.native_trade_id.clone(),
-                                }
-                                .digest();
-                                parts.insert(id, part);
-                            }
-                        }
-                        let Some(&part) = parts.get(&key) else {
-                            continue;
-                        };
-                        part
-                    }
+                let Some(fill) = self.lot_fill(order, key, &mut parts) else {
+                    continue;
                 };
                 let Some(id) = sequence(&fill.native_trade_id) else {
                     continue;

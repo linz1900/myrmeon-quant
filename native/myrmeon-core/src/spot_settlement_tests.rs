@@ -136,8 +136,25 @@ fn live_spot_tape_orders_mixed_pending_payments_after_restart() {
     }
 }
 
+fn spot_sale(f: &mut Fixture, qty: &str) {
+    let sell = make_proposal(f, 2, Side::Sell, "105", qty);
+    let admitted = f.core.admit(&sell, &f.logical, &f.mono, None).unwrap();
+    let order = &admitted.order_refs[0];
+    let start = transport_start(f, order, 3);
+    f.core
+        .install_transport_fact(&start, &f.logical, &f.mono)
+        .unwrap();
+    let mut sale = fill_report(f, order, VenueReportKind::Filled, qty, "105", "0", "101");
+    sale.venue = order.venue.clone();
+    sale.venue_order_id = "31".into();
+    sale.provenance = "binance:myTrades:trade-time".into();
+    sale.time.ticks_ns = 102;
+    sale.gross_quote = Some(Cash::parse(if qty == "1" { "105" } else { "52.5" }).unwrap());
+    f.core.apply_report(&sale, &f.logical, &f.mono).unwrap();
+}
+
 #[test]
-fn live_spot_unseen_earlier_execution_stays_fenced_across_restart() {
+fn live_spot_unseen_earlier_buy_reorders_intact_inventory_across_restart() {
     for path in ["direct", "checkpoint", "tape", "same-time", "sor"] {
         let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
         let opening = f.core.to_state_json();
@@ -157,37 +174,97 @@ fn live_spot_unseen_earlier_execution_stays_fenced_across_restart() {
             f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
                 .unwrap();
         }
-        let ledger = f.core.ledger().to_state_json();
         let page = spot_page(&reports);
         if path != "tape" {
             pending_full(&mut f, &reports[0]);
-            let err = f
-                .core
+            f.core
                 .apply_report(&reports[0], &f.logical, &f.mono)
-                .unwrap_err();
-            assert!(err.to_string().contains("precedes settled FIFO history"));
+                .unwrap();
         }
-        for _ in 0..2 {
+        for pass in 0..2 {
             let result = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
-            assert!(!result.can_send && result.unresolved_fills.contains(&"99".to_owned()));
-            assert!(result.installed_fills.is_empty());
-            assert!(f.core.settlement_blocked(&f.strategy));
-            assert_eq!(f.core.ledger().to_state_json(), ledger);
-            assert!(f
+            assert!(
+                result.can_send && result.unresolved_fills.is_empty(),
+                "{path} {result:?}"
+            );
+            assert_eq!(
+                result.installed_fills.len(),
+                usize::from(pass == 0 && path == "tape")
+            );
+            assert!(!f.core.settlement_blocked(&f.strategy));
+            let costs: Vec<_> = f
                 .core
-                .order_by_client_id(&reports[0].client_order_id)
+                .ledger()
+                .strategy(&f.strategy)
                 .unwrap()
-                .fills
-                .is_empty());
+                .lots
+                .iter()
+                .map(|l| l.cost.to_canonical())
+                .collect();
+            assert_eq!(costs, ["100", "110"]);
             events.extend(f.core.drain_events());
             f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
                 .unwrap();
         }
-        let sell = make_proposal(&f, 2, Side::Sell, "105", "1");
-        let denied = f.core.admit(&sell, &f.logical, &f.mono, None).unwrap();
-        assert!(matches!(denied.disposition, Disposition::Rejected { .. }));
-        assert!(denied.order_refs.is_empty());
+        spot_sale(&mut f, "1");
+        let book = f.core.ledger().strategy(&f.strategy).unwrap();
+        assert_eq!(book.realized_pnl, Cash::parse("5").unwrap());
+        assert_eq!(
+            book.lot_cost(&AssetId::new("BTC").unwrap()).unwrap(),
+            Cash::parse("110").unwrap()
+        );
         events.extend(f.core.drain_events());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.payload.get("spot_fifo_before_v1").is_some())
+                .count(),
+            1
+        );
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        for event in &events {
+            replay.replay_event(event).unwrap();
+            if event.payload.get("spot_fifo_before_v1").is_some() {
+                replay =
+                    EconomicCore::from_recovery_image(replay.compact_recovery_image().unwrap())
+                        .unwrap();
+            }
+        }
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    }
+}
+
+#[test]
+fn live_spot_unseen_earlier_execution_stays_fenced_after_a_sale() {
+    for qty in ["0.5", "1"] {
+        let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let reports = spot_pair(&mut f, "100");
+        pending_full(&mut f, &reports[1]);
+        f.core
+            .apply_report(&reports[1], &f.logical, &f.mono)
+            .unwrap();
+        spot_sale(&mut f, qty);
+        let ledger = f.core.ledger().to_state_json();
+        let page = spot_page(&reports);
+        let mut events = f.core.drain_events();
+        f.core =
+            EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+        pending_full(&mut f, &reports[0]);
+        let err = f
+            .core
+            .apply_report(&reports[0], &f.logical, &f.mono)
+            .unwrap_err();
+        assert!(err.to_string().contains("precedes settled FIFO history"));
+        for _ in 0..2 {
+            let result = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+            assert!(!result.can_send && result.unresolved_fills.contains(&"99".to_owned()));
+            assert_eq!(f.core.ledger().to_state_json(), ledger);
+            events.extend(f.core.drain_events());
+            f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
+                .unwrap();
+        }
         let mut replay = EconomicCore::from_state_json(&opening).unwrap();
         replay.replay_events(&events).unwrap();
         assert!(replay.settlement_blocked(&f.strategy));
