@@ -11,7 +11,7 @@
     <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">下载 Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">发行说明</a> ·
     <a href="#快速开始">快速开始</a> ·
-    <a href="#自主交易与资本管理">自主交易</a> ·
+    <a href="#个人交易与策略授权">交易授权</a> ·
     <a href="#系统架构">系统架构</a> ·
     <a href="#本机交易性能实测">性能</a> ·
     <a href="INSTALL.md">安装文档</a> ·
@@ -38,7 +38,7 @@
 
 Myrmeon Quant 是一个开源、本地优先的 AI 原生量化研究与交易平台，采用 **Rust 原生交易内核**。它将行情数据、策略开发、机器学习、回测与实盘执行整合到个人电脑上。
 
-你可以与 AI Agent 共同探索市场、验证假设和开发策略，也可以让它自主开展研究。在准备交易时，你可以授权 Agent 管理预算并部署策略。数据、账户与交易权限始终由用户掌控。
+你可以与 AI Agent 共同探索市场、验证假设和开发策略，也可以让它自主开展研究。你可以授权 Agent 管理 Paper 策略或提交实盘提案。数据、账户与交易权限始终由用户掌控。
 
 Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工作。**
 
@@ -109,21 +109,13 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 
 [Agent 指引](AGENTS.md) · [RSI 基本原则](RSI-CHARTER.md) · [RSI 工作区](RSI-WORKSPACE.md) · [策略与在线学习](docs/capabilities/Strategy-and-learning.md)
 
-## 自主交易与资本管理
+## 个人交易与策略授权
 
-**个人交易由你确认。** 策略预算须单独审批。推送提案不提供本金池授权，也不允许 Agent 修改或撤销个人订单。
+个人订单和策略共用账户账本与账户总限额。账本分别记录个人交易和各策略占用的资金、订单与成交。**记账归属不授予交易权限。** 新个人账户在桌面端核对钱包和限额后启用，逐笔确认订单。策略须单独审核预算、任务范围、复投规则和有效期。Agent 提案不能修改或撤销个人订单。
 
-<p align="center">
-  <img src="assets/03-capital-management-cn.svg" alt="500 USDT 授权本金示例：200 独立资金、200 共同管理资金、100 未分配；已确认净盈利 20 USDT 的一半用于复投，另一半留存。" width="100%">
-</p>
+**旧版 `capital_management` 独立资金池运行机制已废弃。** 新账户无需选择此开关或创建资金池。已有账户请保留原审批文件、摘要和交易日志，原配置中该字段为真、为假或缺省都应保持原样。旧资金池仍按原授权和未分配资金来源核对，不会自动转为个人余额。受控环境中的动态分账试验不代表实盘已开放该功能。
 
-支持单次交易与持续策略，可选择固定资本、全额或部分复投符合条件的已确认净盈利，以及是否允许追加本金。并行执行取决于市场支持，本金不会重复分配。
-
-**在桌面端启用新个人账户。** 先核对钱包和限额。连接账户不会授权策略划款或下单。已有钱包应保留原服务、日志和批准文件，详见[实盘账户升级与回退](docs/live-account-upgrades.md)。
-
-对于已审核且符合条件的账户，本机操作员通过 `Myrmeon.py capital grant --input FILE` 发放授权，通过 `Myrmeon.py capital revoke --input FILE` 撤销授权。
-
-[本金管理与实盘操作](docs/lane-operations.md#set-up-a-capital-managed-live-owner) · [MCP 权限配置](mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant) · [USD-M 账户责任](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
+[实盘账户升级与回退](docs/live-account-upgrades.md) · [Agent 权限](mcp/README.md#ai-access-model-current) · [USD-M 账户责任](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 
 ## 支持的市场与交易模式
 
@@ -142,7 +134,7 @@ Myrmeon 希望实现的是：**更高质量的研究，更少重复的工程工�
 | **资金** | 模拟 | 模拟 | 明确授权的真实资金 |
 | **用途** | 验证研究假设 | 不使用真实资金，观察策略实际运行 | 执行已授权的交易活动 |
 
-三种模式共享策略与金融语义，但时钟和执行假设有所区别。桌面工作台用于查看行情、策略、报告及交易记录，实盘界面保持只读。[执行模式](docs/capabilities/Modes-and-operations.md)
+三种模式共享策略与金融语义，但时钟和执行假设有所区别。桌面工作台用于查看行情、策略、报告及交易记录，实盘订单可在桌面端审核并确认。[执行模式](docs/capabilities/Modes-and-operations.md)
 
 ## 行情数据与可复现研究
 
@@ -204,7 +196,7 @@ Rust 原生交易内核将行情采集、策略计算、订单执行与持久化
 
 官方预编译发行包面向 **Windows x86-64**。Linux 和 macOS 可自行尝试源码构建，暂不提供正式兼容性保证、预编译包或发布日期承诺。详见 [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases)。
 
-回测、Paper 及指定 Live 和资本管理路径已通过受控环境验证。当前发行证据不包含真实私有账户资格验证、真实资金下单或 Live 历史正向数据验证。详见[发行说明与限制](RELEASE-NOTES.md)。
+回测、Paper 及部分 Live 和账本核算路径已通过受控环境验证。当前发行证据不包含真实私有账户资格验证、真实资金下单或 Live 历史正向数据验证。详见[发行说明与限制](RELEASE-NOTES.md)。
 
 ## 文档与开发
 

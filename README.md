@@ -10,7 +10,7 @@
     <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">Download Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">Release notes</a> ·
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#autonomous-trading-and-capital-management">Autonomous Trading</a> ·
+    <a href="#personal-trading-and-strategy-permissions">Trading Permissions</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#local-execution-benchmarks">Performance</a> ·
     <a href="INSTALL.md">Documentation</a> ·
@@ -37,7 +37,7 @@ One personal service can host reviewed Binance Spot symbols, Polymarket outcomes
 
 Myrmeon Quant is an open-source, local-first platform for quantitative research and algorithmic trading, powered by a **native Rust trading engine**. It brings market data, strategy development, machine learning, backtesting, and live execution together on your own computer.
 
-Work with an AI agent to explore markets, test hypotheses, and develop strategies, or let it pursue a research question independently. When you are ready to trade, you can give it a budget and authorize it to deploy strategies. Your data, accounts, and trading permissions stay under your control.
+Work with an AI agent to explore markets, test hypotheses, and develop strategies, or let it pursue a research question independently. You can authorize it to manage Paper strategies or submit Live proposals. Your data, accounts, and trading permissions stay under your control.
 
 The aim is simple: **better research, less repetitive engineering.**
 
@@ -110,21 +110,13 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 [Agent guide](AGENTS.md) · [RSI charter](RSI-CHARTER.md) · [RSI workspace](RSI-WORKSPACE.md) · [Strategies and learning](docs/capabilities/Strategy-and-learning.md)
 
-## Autonomous trading and capital management
+## Personal trading and strategy permissions
 
-**You confirm personal trades.** Strategy budgets require separate approval. Sending a proposal grants no authority to use a pool, change personal orders or cancel them.
+Personal orders and strategies share an account ledger and an overall limit. The ledger tracks funds, orders and fills separately for personal trades and each strategy. **A ledger entry grants no trading authority.** To activate a new personal account, verify the wallet and limits in the desktop. Confirm each order separately. Review strategy budgets, task scope, reinvestment and expiry separately. An Agent proposal cannot change or cancel a personal order.
 
-<p align="center">
-  <img src="assets/03-capital-management.svg" alt="Example of a 500 USDT budget: 200 allocated independently, 200 managed jointly, and 100 available for future allocations. A 50 percent reinvestment policy splits 20 USDT of confirmed net profit equally between reinvestment and retained profit." width="100%">
-</p>
+**The dedicated pool mechanism behind `capital_management` is deprecated.** Skip this switch and pool setup for new accounts. For existing accounts, preserve the original approval file, digest and Journal. Leave the field exactly as approved, whether true, false or absent. Reconcile existing pools against their original grants and unallocated funding source. There is no automatic conversion to a personal balance. Controlled tests of dynamic allocation do not establish Live availability.
 
-Approved contracts can run independently. A pool can retain or reinvest confirmed net profits according to its policy. Funds can be split among strategies or managed jointly, with parallel execution where the market supports it. The same capital cannot be allocated twice.
-
-**Enable a new personal account in the desktop.** Confirm its wallet and limits first. Connecting an account gives no strategy permission to move funds or send orders. For an existing wallet, keep the original Service, Journal and approval files. See [Live account upgrades](docs/live-account-upgrades.md).
-
-On an eligible, reviewed account the local operator issues a separate grant with `Myrmeon.py capital grant --input FILE` and revokes it with `Myrmeon.py capital revoke --input FILE`.
-
-[Capital management and Live setup](docs/lane-operations.md#set-up-a-capital-managed-live-owner) · [Agent permissions](mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant) · [USD-M wallet requirements](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
+[Live account upgrades and rollback](docs/live-account-upgrades.md) · [Agent permissions](mcp/README.md#ai-access-model-current) · [USD-M wallet requirements](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 
 ## Supported markets and trading modes
 
@@ -143,7 +135,7 @@ All three markets use the same research and execution infrastructure, with accou
 | **Capital** | Simulated | Simulated | Real, with explicit authorization |
 | **Best for** | Testing an idea | Testing a running strategy without risking money | Trading real funds |
 
-The three modes share core strategy and accounting logic, with different clocks and execution models. View data, strategies, reports, and trading records in the desktop app. Its Live view is read-only. [More about execution modes](docs/capabilities/Modes-and-operations.md)
+The three modes share core strategy and accounting logic, with different clocks and execution models. View data, strategies, reports, and trading records in the desktop app. Review and confirm Live orders in the desktop app. [More about execution modes](docs/capabilities/Modes-and-operations.md)
 
 ## Market data and reproducible research
 
@@ -205,7 +197,7 @@ The current platform lays the groundwork for further research. Three directions 
 
 The official prebuilt release targets **Windows x86-64**. You can try building from source on Linux or macOS, but neither platform has been fully validated. There are no official packages or announced release dates for either platform. See [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases).
 
-Backtesting, paper trading, and selected Live and capital-management workflows have been tested in controlled environments. These tests do not cover real private-account qualification, real-money orders, or successful retrieval of live trading history from real accounts. See [release notes and limitations](RELEASE-NOTES.md).
+Backtesting, paper trading, and selected Live and ledger workflows have been tested in controlled environments. These tests do not cover real private-account qualification, real-money orders, or successful retrieval of live trading history from real accounts. See [release notes and limitations](RELEASE-NOTES.md).
 
 ## Documentation & development
 
