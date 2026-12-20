@@ -57,6 +57,27 @@ def exercise(out, peer, proc, control, bins, scenario):
         assert result["status"] == "OK", result
         return result["members"][0]["reply"]["receipt"]
 
+    def recover_lost_reply(submit, payload, command):
+        # Let the real control process finish, but discard its output before
+        # the caller can parse or save a receipt. Only STATUS may resolve it.
+        def drop_output(args, **kwargs):
+            subprocess.run(args, stdout=subprocess.DEVNULL, check=True, **kwargs)
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+        with patch.object(subprocess, "check_output", drop_output):
+            try:
+                submit(payload)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                raise AssertionError("caller unexpectedly received a reply")
+        result = call(dict(action="STATUS", grant_id=grant_id, grant_generation=1,
+                           desktop_commands=[command]))
+        assert result["status"] == "OK" and not result["workers"] and not result["current_contracts"]
+        receipt, = result["receipts"]
+        assert receipt["status"] == "DURABLE" and receipt["receipt"]["command_id"] == command["command_id"]
+        return receipt
+
     def state():
         row = status()
         assert row["status"] == "OK" and not row["workers"], row.get("status")
@@ -99,7 +120,10 @@ def exercise(out, peer, proc, control, bins, scenario):
             assert status()["status"] == "UNBOUND"
         else:
             raise AssertionError("wrong source was accepted")
-    grant_receipt = approve(first)
+    if scenario == "lifecycle":
+        grant_receipt = recover_lost_reply(grant_call, request, request)["receipt"]
+    else:
+        grant_receipt = approve(first)
     assert grant_receipt == approve(first)
     empty = check(0)
     assert empty["grant"]["credential_binding"] == first["service_sha256"]
@@ -120,7 +144,7 @@ def exercise(out, peer, proc, control, bins, scenario):
     assert call(draw["command"])["status"] == "BLOCKED"
     assert call(dict(draw, review_sha256="0"*64))["status"] == "BLOCKED"
     assert check(0) == empty
-    posted = call(draw)
+    posted = recover_lost_reply(call, draw, draw["command"]) if scenario == "lifecycle" else call(draw)
     assert posted["status"] == "DURABLE", posted
     assert call(draw) == posted
     check(800)
@@ -292,6 +316,15 @@ def exercise(out, peer, proc, control, bins, scenario):
         def inspect(child):
             verify_renewal(3 - count)
             if count > 1:
+                # A is now empty and B is funded under a renewed grant.
+                # Redelivery of either original command must only acknowledge
+                # the old receipt, even after the service lost volatile state.
+                before = check(2000)
+                assert call(draw, "other")["status"] == "BLOCKED"
+                assert call(dict(draw, command=dict(original, amount="801")))["status"] == "BLOCKED"
+                assert approve(first) == grant_receipt and call(draw) == posted
+                assert check(2000) == before
+                print("PASS lost grant and draw replies recovered by STATUS, cold historical retry unchanged", flush=True)
                 restart(child, count - 1)
                 return
             wait_for(lambda: time.time_ns() // 1_000_000, lambda t: pending["expires_at_ms"] < t, seconds=6)
