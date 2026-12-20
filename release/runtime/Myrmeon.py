@@ -2285,7 +2285,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
                 execution_id=intent.get('execution_id'))
 
 
-def desktop_binding(root, account):
+def desktop_binding(root, account, *, deadline=None):
     """The approved digest selects the owner, even before a Supervisor was launched."""
     matches = []
     parent = root / "live" / ("owner-" + account["account_id"])
@@ -2298,8 +2298,9 @@ def desktop_binding(root, account):
                 continue
             if path.resolve() != path or not path.is_file():
                 raise ValueError("Unexpected account configuration path")
+            limits = {} if deadline is None else {"timeout": _recovery_budget(deadline,45)}
             check = native("myrmeon-control", "credentials", "inspect-binding", request=dict(
-                account_id=account["account_id"], expected_revision=account["revision"], service_config=str(path)))
+                account_id=account["account_id"], expected_revision=account["revision"], service_config=str(path)), **limits)
             if check["state"] != "OTHER":
                 matches.append((path, check))
     if len(matches) != 1:
@@ -2670,12 +2671,14 @@ def _confirm_personal_status(lane, before, deadline):
                             else "RECOVERY_ACCOUNT_NOT_READY","账户尚未就绪，请核对停止保护和恢复状态。 / Account not ready. Check STOP and recovery status.",
                             phase="account",component="service")
     _recovery_budget(deadline,3)
+    return current
 
 
-def resume_personal_account(lane):
+def resume_personal_account(lane, *, deadline=None):
     """Explicit private workbench recovery. Never create or repeat an order."""
+    if deadline is None:
+        deadline = time.monotonic()+112
     with _owner_recovery_lock(lane):
-        deadline = time.monotonic()+112  # leave room for the desktop's 120s request timeout
         launch = _resume_owner_locked(lane, personal=True, deadline=deadline-3)
         if launch is None:
             # Already running. Pin its report before issuing explicit recovery,
@@ -2687,7 +2690,7 @@ def resume_personal_account(lane):
             launch = report.get("pid"), report.get("launch_id"), None
         before = _resume_personal_locked(lane, deadline)
         _await_personal_readers(lane, launch, before.get("writer_instance_id"), min(deadline-3,time.monotonic()+35))
-        _confirm_personal_status(lane, before, deadline)
+        return _confirm_personal_status(lane, before, deadline)
 
 
 def _check_reader_error(report, launch_id):
@@ -3424,10 +3427,10 @@ def connect_locked(args, root, lane, intent, account, expiry):
     return started
 
 
-def resume_owner(lane):
+def resume_owner(lane, *, deadline=None):
     """Reattach to a healthy owner or restart its exact journal. Never re-arm an order."""
     with _owner_recovery_lock(lane):
-        _resume_owner_locked(lane)
+        _resume_owner_locked(lane, deadline=deadline)
 
 
 @contextmanager

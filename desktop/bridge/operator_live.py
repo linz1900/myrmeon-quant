@@ -66,6 +66,13 @@ def validate_security(policy, evidence):
             raise ValueError("Operator files are accessible outside the operator identity")
 
 
+def _remaining_timeout(deadline, limit):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("RECOVERY_SYNC_TIMEOUT: Check the original account status before retrying.")
+    return min(remaining, limit)
+
+
 class Operator:
     def __init__(self, root, program):
         self.root, self.program = Path(root).resolve(), Path(program).resolve()
@@ -266,15 +273,19 @@ class Operator:
         return dict(id=identity, account=service["domain"]["account"], fields=fields, expires_at=intent["expires_at"])
 
     def manage(self, params):
-        self.check()
         action = params.get("operation")
+        # One budget for catalogue, binding, recovery and the final status.
+        # Leave time for transport within the desktop's 120 second request.
+        deadline = (time.monotonic()+112 if isinstance(self, PersonalOperator)
+                    and action in ("RESUME_ACCOUNT","RESUME_OWNER") else None)
+        self.check()
         if (isinstance(self, PersonalOperator) and action == "RESUME_ACCOUNT"
                 and set(params) == {"id", "operation"}):
-            return self.resume_account(params["id"])
+            return self.resume_account(params["id"], deadline=deadline)
         if (isinstance(self, PersonalOperator) and action == "RESUME_OWNER"
                 and set(params) == {"id", "operation"}):
             try:
-                return self.resume_account(params["id"])
+                return self.resume_account(params["id"], deadline=deadline)
             except ValueError as error:
                 if str(error) != "Account not found":
                     raise
@@ -329,8 +340,9 @@ class Operator:
                     or cli.personal_fingerprint(lane,pin)!=recorded["review"] or action not in ("STATUS","RESUME_OWNER")):
                 raise ValueError("Account activation record unavailable")
             if action=="RESUME_OWNER":
-                cli.resume_personal_account(lane)
-            snapshot = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
+                snapshot = cli.resume_personal_account(lane,deadline=deadline)
+            else:
+                snapshot = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
             domain = cli.document(lane/"service.json")["domain"]
             return dict(id=identity,revision=recorded["review"],account=domain["account"],strategy="personal-account",
                         venue=domain["venue"],instrument=domain["instrument"],orders=[],continuous=False,
@@ -349,7 +361,7 @@ class Operator:
             if action == "TICKET_TEMPLATE":
                 return self.ticket_template(cli,folder,identity,intent,service)
             if action=="RESUME_OWNER":
-                cli.resume_owner(lane)
+                cli.resume_owner(lane,deadline=deadline)
                 action="STATUS"
             if action=="HISTORY":
                 status = self.manage(dict(id=identity,operation="STATUS"))
@@ -372,6 +384,8 @@ class Operator:
                     if not any(o["id"]==extra["order"] and o["revision"]==extra["order_revision"]
                                and o["cancelable"] for o in before["orders"]):
                         raise ValueError("Stale cancellation request")
+            if deadline is not None:
+                extra["timeout"] = _remaining_timeout(deadline,45)
             response = cli.personal_control(lane,action,request_id,**extra)
             if action != "STATUS":
                 return self.manage(dict(id=identity,operation="STATUS"))
@@ -432,7 +446,7 @@ class Operator:
         if action == "TICKET_TEMPLATE":
             return self.ticket_template(cli,folder,identity,intent,service)
         if action == "RESUME_OWNER":
-            cli.resume_owner(lane)
+            cli.resume_owner(lane,deadline=deadline)
             action = "STATUS"
         if action == "STOP_STRATEGY":
             if intent["kind"]!="CONTINUOUS":
@@ -468,7 +482,7 @@ class Operator:
                 cli.write(target, request)
             reply = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
                                "--action", "operator-contract", "--request", str(target),
-                               "--command-id", cmd, timeout=12)
+                               "--command-id", cmd, timeout=12 if deadline is None else _remaining_timeout(deadline,12))
         if action != "STATUS":
             cli.write(folder / (identity + "." + cmd + ".reply.json"), reply)
         if reply.get("status") != "OK" or reply.get("contract") != contract or reply.get("strategy") != recorded["strategy"]:
@@ -571,10 +585,12 @@ class PersonalOperator(Operator):
                 continue
         return matches[0] if len(matches) == 1 else None
 
-    def _binding_for(self, cli, account):
+    def _binding_for(self, cli, account, *, deadline=None):
         """Use the native verified service record; scan history only for old approvals."""
         configured = account.get("service_config")
         if configured is None:
+            if deadline is not None:
+                return cli.desktop_binding(self.root, account, deadline=deadline)
             return cli.desktop_binding(self.root, account)
         if not isinstance(configured, str) or not configured:
             raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
@@ -750,17 +766,19 @@ class PersonalOperator(Operator):
                 summary["allowed_actions"] = []
         return {"schema": "myrmeon-personal-accounts/1", "accounts": sorted(rows, key=lambda r: r["account_id"])}
 
-    def resume_account(self, account_id):
+    def resume_account(self, account_id, *, deadline=None):
         """Explicit recovery for the verified current account, never receipt authority."""
         if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
             raise ValueError("Invalid account identity")
+        if deadline is None:
+            deadline = time.monotonic()+112
         cli = self.cli()
-        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=10)
+        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=_remaining_timeout(deadline,10))
         account = next((row for row in catalogue.get("accounts", [])
                         if isinstance(row, dict) and row.get("account_id") == account_id), None)
         if account is None:
             raise ValueError("Account not found")
-        lane, _replacement = self._binding_for(cli, account)
+        lane, _replacement = self._binding_for(cli, account, deadline=deadline)
         if lane is None:
             raise ValueError("Current account binding unavailable")
         service = cli.document(lane / "service.json")
@@ -768,7 +786,7 @@ class PersonalOperator(Operator):
                 or service.get("domain", {}).get("account") != account_id
                 or service.get("venue", {}).get("credential_revision") != account.get("revision")):
             raise ValueError("Binding scope or credential revision differs")
-        cli.resume_personal_account(lane)
+        cli.resume_personal_account(lane, deadline=deadline)
         return {"schema": "myrmeon-personal-resume/1", "account_id": account_id, "status": "OK"}
 
     def account_order_action(self, params):
