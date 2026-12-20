@@ -2692,128 +2692,232 @@ fn desk_return_replay(redeploy: bool) {
     }
 }
 
-#[test]
-fn revolving_exit_with_loss_replays_protection_and_requires_flat_inventory() {
-    use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
-    for split in [false, true] {
-        let (mut sim, opening, mut log) = funded_desk();
-        let owner = Some(StrategyId::new("A").unwrap());
-        let (initial, _) = protection::loss::cash_reading(&sim.rt, owner.clone(), None).unwrap();
-        let mut state = initial.set("daily_loss", Json::str("1")).set("drawdown_bps", Json::int(2));
-        propose(&mut sim.rt, desk_activation("A", "before-exit").set("command_id", Json::str("activate-a")));
-        log.extend(sim.ack_events());
-        log.extend(desk_fill(&mut sim, "A", 0, Side::Buy, "701", "0"));
-        let leg = |id| Json::object().set("allocation_id", Json::str(id))
-            .set("strategy_id", Json::str(id)).set("amount", Json::str("39.996"))
-            .set("allow_additional_principal", Json::Bool(true));
-        let row = if split {
-            cmd("SPLIT").set("source_allocation_id", Json::str("A"))
-                .set("allocations", Json::array(vec![leg("B"), leg("C")]))
-        } else {
-            cmd("RETURN_PRINCIPAL").set("allocation_id", Json::str("A"))
-                .set("amount", Json::str("79.992")).set("other_cash", Json::str("0"))
-        };
-        // Use the same post-contract timestamp before and after settling the inventory.
-        let after = (jsonutil::now_ns() / 1_000_000 + 31000) as u64;
-        let exit = |rt: &mut Runtime| {
-            let mono = rt.authority.now();
-            let logical = rt.visible_time(&mono, None);
-            rt.core_mut().propose_capital_command(&CapitalCommand::from_json(&row).unwrap(),
-                after, &logical, &mono)
-        };
-        let before = sim.rt.core().semantic_digest();
-        assert!(matches!(exit(&mut sim.rt), Err(EconError::Conflict { what })
-            if what.contains("settlement responsibility")));
-        assert_eq!(sim.rt.core().semantic_digest(), before);
-        log.extend(desk_fill(&mut sim, "A", 1, Side::Sell, "702", "0.008"));
-        // The desk rejects durable risk records. Keep the valuation witness
-        // separate and pass it through the production cash-only valuation path.
-        let check = |rt: &Runtime, prior: &Json, equity: &str| {
-            let (state, reading) = protection::loss::cash_reading(rt, owner.clone(), Some(prior)).unwrap();
-            assert_eq!(reading.str_field("equity"), Ok(equity));
-            assert_eq!(reading.str_field("net_daily_loss"), Ok("0.008"));
-            assert_eq!(reading.int_field("drawdown_bps"), Ok(1));
-            assert_eq!(reading.str_field("unit_nav"), Ok("0.9999"));
-            assert_eq!(reading.bool_field("currently_over"), Ok(false));
-            assert_eq!(state.get("dormant").is_some(), equity == "0");
-            state
-        };
-        state = check(&sim.rt, &state, "79.992");
-        assert!(matches!(exit(&mut sim.rt).unwrap(), CapitalSubmission::Pending(_)));
-        flush_core_events(&mut sim.rt);
-        assert!(protection::loss::cash_reading(&sim.rt, owner.clone(), Some(&state)).is_err());
-        log.extend(sim.ack_events());
-        state = check(&sim.rt, &state, "0");
-        if !split {
-            propose(&mut sim.rt, cmd("ALLOCATE").set("command_id", Json::str("allocate-b"))
-                .set("task_id", Json::str("desktop")).set("strategy_id", Json::str("B"))
-                .set("allocation_id", Json::str("B")).set("amount", Json::str("40"))
-                .set("allow_additional_principal", Json::Bool(true)));
-            log.extend(sim.ack_events());
-        }
-        propose(&mut sim.rt, b_activation("after-exit"));
-        log.extend(sim.ack_events());
-        log.extend(fill_b(&mut sim, 2, Side::Buy, "703"));
-        state = check(&sim.rt, &state, "0");
-        for equity in ["0", "19.998"] {
-            if equity != "0" {
-                propose(&mut sim.rt, cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A"))
-                    .set("amount", Json::str(equity)));
-                log.extend(sim.ack_events());
-                state = check(&sim.rt, &state, equity);
+fn install_desk_bid(rt: &mut Runtime) {
+    use myrmeon_core::event::{Level, MarketCut};
+    let mono = rt.authority.now();
+    let time = rt.visible_time(&mono, None);
+    let instrument = InstrumentId::new("BTCUSDT").unwrap();
+    let cut_ref = myrmeon_core::core::cut_ref("desk-price", time.ticks_ns as u64, &rt.timeline).unwrap();
+    rt.execution_books.insert(instrument.clone(), MarketCut {
+        venue: VenueId::new(&rt.config.venue_name).unwrap(),
+        instrument,
+        cut_ref,
+        bids: vec![Level { price: Price::parse("100").unwrap(), qty: Qty::parse("1").unwrap() }],
+        asks: vec![Level { price: Price::parse("101").unwrap(), qty: Qty::parse("1").unwrap() }],
+        last_price: Some(Price::parse("100").unwrap()),
+    });
+}
+
+fn settle_protected_desk(sim: &mut Sim, log: &mut Vec<DomainEvent>) {
+    // A confirmed capital posting may itself cause a valuation journal append.
+    for _ in 0..4 {
+        if sim.rt.journal.pending_events() == 0 {
+            protection::tick(&mut sim.rt);
+            if sim.rt.journal.pending_events() == 0 {
+                return;
             }
-            let mut restart = Sim::product_fixture(Product::Spot, false, None, false);
-            *restart.rt.core_mut() = opening.clone();
-            restart.rt.core_mut().replay_events(&log).unwrap();
-            assert_eq!(restart.rt.core().semantic_digest(), sim.rt.core().semantic_digest());
-            check(&restart.rt, &state, equity);
         }
+        log.extend(sim.ack_events());
+    }
+    panic!("desk journal did not settle");
+}
+
+fn replay_protected_desk(previous: &Sim, opening: &EconomicCore, log: &[DomainEvent]) -> Sim {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    sim.rt.config.allocations = previous.rt.config.allocations.clone();
+    sim.rt.config.execution_authorizations.clear();
+    sim.rt.config.execution_risk = previous.rt.config.execution_risk.clone();
+    sim.rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None,
+        Some(Digest::of(b"test credential revision")), None));
+    *sim.rt.core_mut() = opening.clone();
+    sim.rt.core_mut().replay_events(log).unwrap();
+    assert_eq!(sim.rt.core().semantic_digest(), previous.rt.core().semantic_digest());
+    // Restore the serialized replay result too, so derived evidence is rebuilt
+    // from current journal rows, not in-memory counters from the first run.
+    let restored = EconomicCore::from_state_json(&sim.rt.core().to_state_json()).unwrap();
+    assert_eq!(restored.semantic_digest(), previous.rt.core().semantic_digest());
+    assert_eq!(restored.desk_evidence_clear(), previous.rt.core().desk_evidence_clear());
+    *sim.rt.core_mut() = restored;
+    let last = log.last().unwrap();
+    sim.rt.journal.resume_from_durable(last.sequence, last.event_id).unwrap();
+    install_desk_bid(&mut sim.rt);
+    protection::init(&mut sim.rt, None).unwrap();
+    sim
+}
+
+fn desk_exit_request(split: bool, amount: &str, half: &str) -> Json {
+    let leg = |id| Json::object().set("allocation_id", Json::str(id))
+        .set("strategy_id", Json::str(id)).set("amount", Json::str(half))
+        .set("allow_additional_principal", Json::Bool(true));
+    if split {
+        cmd("SPLIT").set("source_allocation_id", Json::str("A"))
+            .set("allocations", Json::array(vec![leg("B"), leg("C")]))
+    } else {
+        cmd("RETURN_PRINCIPAL").set("allocation_id", Json::str("A"))
+            .set("amount", Json::str(amount)).set("other_cash", Json::str("0"))
     }
 }
 
+fn protected_desk_status(rt: &mut Runtime, scope: &str) -> Json {
+    protection::loss::command(rt, "operator", None, &Json::object()
+        .set("action", Json::str("RISK_STATUS")).set("scope", Json::str(scope))).unwrap()
+}
+
+fn check_desk_loss(rt: &mut Runtime, equity: &str, locked: bool) {
+    let account = protected_desk_status(rt, "account");
+    let total = account.get("policy").unwrap().get("valuation").unwrap();
+    assert_eq!(total.str_field("equity"), Ok("9999.992"));
+    assert_eq!(total.str_field("net_daily_loss"), Ok("0.008"));
+    let status = protected_desk_status(rt, "strategy:A");
+    let policy = status.get("policy").unwrap();
+    assert_eq!(policy.bool_field("valuation_fresh"), Ok(true), "{policy:?}");
+    assert_eq!(policy.bool_field("durable"), Ok(true));
+    assert_eq!(policy.bool_field("loss_latched"), Ok(locked));
+    assert_eq!(policy.bool_field("restricted"), Ok(locked));
+    let reading = policy.get("valuation").unwrap();
+    assert_eq!(reading.str_field("equity"), Ok(equity));
+    assert_eq!(reading.str_field("net_daily_loss"), Ok("0.008"));
+    assert_eq!(reading.int_field("drawdown_bps"), Ok(1));
+    assert_eq!(reading.str_field("unit_nav"), Ok("0.9999"));
+    let record = rt.core().risk_record("loss/strategy:A").unwrap().get("value").unwrap();
+    assert_eq!(record.get("dormant").is_some(), equity == "0");
+    assert_eq!(record.get("trigger").is_some(), locked);
+    assert!(rt.core().risk_record("valuation-complete").unwrap().uint_field::<u64>("sequence").unwrap()
+        >= rt.core().pnl_cut());
+    assert_eq!(protection::loss::funding_allowed(rt, &StrategyId::new("A").unwrap()), !locked);
+}
+
 #[test]
-fn desk_exit_stays_restricted_with_persisted_protection_even_below_limits() {
-    use myrmeon_core::capital::CapitalCommand;
-    for statistics_only in [false, true] {
-        let (mut sim, mut opening, mut log) = funded_desk();
-        assert!(sim.rt.core().desk_evidence_clear());
-        sim.rt.config.execution_risk = Some(if statistics_only {
-            Json::object().set("statistics", Json::Bool(true))
-        } else {
-            Json::object().set("policies", Json::array(vec![Json::object()
-                .set("scope", Json::str("strategy:A")).set("daily_loss", Json::str("1"))
-                .set("drawdown_bps", Json::int(2))]))
-        });
-        protection::init(&mut sim.rt, None).unwrap();
-        log.extend(sim.ack_events());
-        protection::tick(&mut sim.rt);
-        assert!(protection::loss::split_allowed(&sim.rt, &StrategyId::new("A").unwrap()));
-        opening.replay_events(&log).unwrap();
-        let leg = |id| Json::object().set("allocation_id", Json::str(id))
-            .set("strategy_id", Json::str(id)).set("amount", Json::str("40"))
-            .set("allow_additional_principal", Json::Bool(true));
-        let mono = sim.rt.authority.now();
-        let logical = sim.rt.visible_time(&mono, None);
-        for core in [sim.rt.core_mut(), &mut opening] {
-            assert!(core.risk_record(if statistics_only { "loss/account" } else { "loss/strategy:A" }).is_some());
-            assert_eq!(core.pnl_cut(), 0);
-            assert!(core.risk_record("valuation-complete").is_none());
-            assert!(!core.desk_evidence_clear());
-            let before = core.semantic_digest();
-            for row in [
-                cmd("RETURN_PRINCIPAL").set("allocation_id", Json::str("A"))
-                    .set("amount", Json::str("80")).set("other_cash", Json::str("0")),
-                cmd("SPLIT").set("source_allocation_id", Json::str("A"))
-                    .set("allocations", Json::array(vec![leg("B"), leg("C")])),
-            ] {
-                let result = core.propose_capital_command(&CapitalCommand::from_json(&row).unwrap(),
-                    (jsonutil::now_ns() / 1_000_000) as u64, &logical, &mono);
-                assert!(matches!(result, Err(EconError::Conflict {
-                    what: "desk funding requires explicit risk and cost clearance"
-                })));
-                assert_eq!(core.semantic_digest(), before);
-            }
+fn revolving_exit_with_loss_replays_protection_and_requires_flat_inventory() {
+    exercise_protected_exit(false, None);
+    exercise_protected_exit(true, None);
+}
+
+#[test]
+fn desk_exit_stays_restricted_at_daily_or_drawdown_threshold_after_replay() {
+    for trigger in ["DAILY_LOSS", "DRAWDOWN"] {
+        exercise_protected_exit(false, Some(trigger));
+        exercise_protected_exit(true, Some(trigger));
+    }
+}
+
+fn exercise_protected_exit(split: bool, trigger: Option<&str>) {
+    use myrmeon_core::capital::{CapitalCommand, CapitalSubmission};
+    let locked = trigger.is_some();
+    let (mut sim, opening, mut log) = funded_desk();
+    sim.rt.config.execution_risk = Some(Json::object().set("policies", Json::array(vec![Json::object()
+        .set("scope", Json::str("strategy:A"))
+        .set("daily_loss", Json::str(if trigger == Some("DAILY_LOSS") { "0.008" } else { "1" }))
+        .set("drawdown_bps", Json::int(if trigger == Some("DRAWDOWN") { 1 } else { 2 })),
+        Json::object().set("scope", Json::str("account")).set("daily_loss", Json::str("1"))])));
+    install_desk_bid(&mut sim.rt);
+    protection::init(&mut sim.rt, None).unwrap();
+    settle_protected_desk(&mut sim, &mut log);
+    propose(&mut sim.rt, desk_activation("A", "before-exit").set("command_id", Json::str("activate-a")));
+    settle_protected_desk(&mut sim, &mut log);
+    log.extend(desk_fill(&mut sim, "A", 0, Side::Buy, "701", "0"));
+    settle_protected_desk(&mut sim, &mut log);
+    let status = protected_desk_status(&mut sim.rt, "strategy:A");
+    assert_eq!(status.get("policy").unwrap().bool_field("valuation_fresh"), Ok(true));
+    let row = desk_exit_request(split, "79.992", "39.996");
+    // Use the same post-contract timestamp before and after settling the inventory.
+    let after = (jsonutil::now_ns() / 1_000_000 + 31000) as u64;
+    let exit = |rt: &mut Runtime| {
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        rt.core_mut().propose_capital_command(&CapitalCommand::from_json(&row).unwrap(),
+            after, &logical, &mono)
+    };
+    let before = sim.rt.core().semantic_digest();
+    assert!(matches!(exit(&mut sim.rt), Err(EconError::Conflict { what })
+        if what.contains("settlement responsibility")));
+    assert_eq!(sim.rt.core().semantic_digest(), before);
+    log.extend(desk_fill(&mut sim, "A", 1, Side::Sell, "702", "0.008"));
+    settle_protected_desk(&mut sim, &mut log);
+    check_desk_loss(&mut sim.rt, "79.992", locked);
+    if locked {
+        let mut restart = replay_protected_desk(&sim, &opening, &log);
+        for rt in [&mut sim.rt, &mut restart.rt] {
+            check_desk_loss(rt, "79.992", true);
+            assert_eq!(rt.core().risk_record("loss/strategy:A").unwrap()
+                .get("value").unwrap().str_field("trigger").ok(), trigger);
+            let before = rt.core().semantic_digest();
+            assert!(exit(rt).is_err());
+            assert_eq!(rt.core().semantic_digest(), before);
         }
+        return;
+    }
+    assert!(matches!(exit(&mut sim.rt).unwrap(), CapitalSubmission::Pending(_)));
+    flush_core_events(&mut sim.rt);
+    assert!(sim.rt.core().pending_capital_receipt().is_some());
+    assert!(!sim.rt.core().verified_revolving_cash(&StrategyId::new("A").unwrap()).unwrap());
+    // The exit itself is durable. Its valuation is still in flight. B has no
+    // local policy, so this check specifically exercises the global cut.
+    log.extend(sim.ack_events());
+    assert!(sim.rt.core().pending_capital_receipt().is_none());
+    let marker = sim.rt.core().risk_record("valuation-complete").unwrap()
+        .uint_field::<u64>("sequence").unwrap();
+    assert!(marker > sim.rt.journal.durable_prefix());
+    let b = StrategyId::new("B").unwrap();
+    assert!(!protection::loss::funding_allowed(&sim.rt, &b));
+    settle_protected_desk(&mut sim, &mut log);
+    assert!(marker <= sim.rt.journal.durable_prefix());
+    assert!(protection::loss::funding_allowed(&sim.rt, &b));
+    check_desk_loss(&mut sim.rt, "0", false);
+    if !split {
+        propose(&mut sim.rt, cmd("ALLOCATE").set("command_id", Json::str("allocate-b"))
+            .set("task_id", Json::str("desktop")).set("strategy_id", Json::str("B"))
+            .set("allocation_id", Json::str("B")).set("amount", Json::str("40"))
+            .set("allow_additional_principal", Json::Bool(true)));
+        settle_protected_desk(&mut sim, &mut log);
+    }
+    propose(&mut sim.rt, b_activation("after-exit"));
+    settle_protected_desk(&mut sim, &mut log);
+    let before_fill = sim.rt.core().pnl_cut();
+    log.extend(fill_b(&mut sim, 2, Side::Buy, "703"));
+    settle_protected_desk(&mut sim, &mut log);
+    assert!(sim.rt.core().pnl_cut() > before_fill);
+    check_desk_loss(&mut sim.rt, "0", false);
+    let mut restart = replay_protected_desk(&sim, &opening, &log);
+    check_desk_loss(&mut restart.rt, "0", false);
+    assert_eq!(restart.rt.core().ledger().strategy(&StrategyId::new("B").unwrap()).unwrap()
+        .assets.balance(&AssetId::new("USDT").unwrap()).free,
+        Cash::parse(if split { "29.996" } else { "30" }).unwrap());
+    propose(&mut restart.rt, cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A"))
+        .set("amount", Json::str("19.998")));
+    settle_protected_desk(&mut restart, &mut log);
+    check_desk_loss(&mut restart.rt, "19.998", false);
+    let mut again = replay_protected_desk(&restart, &opening, &log);
+    check_desk_loss(&mut again.rt, "19.998", false);
+}
+
+#[test]
+fn desk_exit_stays_available_with_statistics_only_and_no_unsettled_inventory() {
+    for split in [false, true] {
+        let (mut sim, opening, mut log) = funded_desk();
+        sim.rt.config.execution_risk = Some(Json::object().set("statistics", Json::Bool(true)));
+        protection::init(&mut sim.rt, None).unwrap();
+        settle_protected_desk(&mut sim, &mut log);
+        assert!(sim.rt.core().risk_record("loss/account").is_some());
+        let mut restart = replay_protected_desk(&sim, &opening, &log);
+        let excess = myrmeon_core::capital::CapitalCommand::from_json(
+            &desk_exit_request(split, "82", "41")).unwrap();
+        let mono = restart.rt.authority.now();
+        let logical = restart.rt.visible_time(&mono, None);
+        let before = restart.rt.core().semantic_digest();
+        assert!(restart.rt.core_mut().propose_capital_command(&excess,
+            (jsonutil::now_ns() / 1_000_000) as u64, &logical, &mono).is_err());
+        assert_eq!(restart.rt.core().semantic_digest(), before);
+        propose(&mut restart.rt, desk_exit_request(split, "80", "40"));
+        settle_protected_desk(&mut restart, &mut log);
+        let mut again = replay_protected_desk(&restart, &opening, &log);
+        let status = protected_desk_status(&mut again.rt, "account");
+        let policy = status.get("policy").unwrap();
+        assert_eq!(policy.bool_field("loss_latched"), Ok(false));
+        let reading = policy.get("valuation").unwrap();
+        assert_eq!(reading.str_field("equity"), Ok("10000"));
+        assert_eq!(reading.str_field("net_daily_loss"), Ok("0"));
+        assert!(again.rt.core().verified_revolving_cash(&StrategyId::new("A").unwrap()).unwrap());
     }
 }
 
@@ -2833,10 +2937,10 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
     sim.rt.config.execution_risk = Some(policies.clone());
     protection::init(&mut sim.rt, None).unwrap();
     let a = StrategyId::new("A").unwrap();
-    assert!(!protection::loss::split_allowed(&sim.rt, &a));
+    assert!(!protection::loss::funding_allowed(&sim.rt, &a));
     log.extend(sim.ack_events());
     protection::tick(&mut sim.rt);
-    assert!(protection::loss::split_allowed(&sim.rt, &a));
+    assert!(protection::loss::funding_allowed(&sim.rt, &a));
     propose(&mut sim.rt, cmd("SPLIT").set("source_allocation_id", Json::str("A"))
         .set("allocations", Json::array(vec![book("B", "40"), book("C", "40")])));
     log.extend(sim.ack_events());
