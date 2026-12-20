@@ -214,7 +214,7 @@ export function ManualLive({ language, initialPage }: { language: Language; init
   const selection=useTicketSelection();
   const {activeAccount:a,ticketDefaults:d}=selection;
   const account=JSON.stringify([a?.account_id,a?.environment,a?.venue,a?.product,a?.credential_revision]);
-  const market=d?JSON.stringify([d.instrument,d.base,d.quote,d.spot_pair_review,
+  const market=d?JSON.stringify([d.instrument,d.base,d.quote,d.spot_pair_scope??d.spot_pair_review,
     d.max_position_notional,d.max_account_position_notional,d.fee_upper_bps,d.sources,d.claims.map(c=>[c.market.id,c.asset_id])]):null;
   // A first binding appears while activating a new account. Keep that ticket
   // for its separate order review. Replacing a binding always starts fresh.
@@ -276,6 +276,8 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
   const kind=first?.kind==="CUSTOM_STRATEGY"?String(first.language):"Calculation Graph";
   const digest=String(first?.source_sha256??"");
   const external=kind==="PYTHON"||kind==="RUST_PROCESS";
+  const candidatePaused=ticket && ticketDefaults?.spot_pair_scope && !spotReview &&
+    !!form.base && form.base.trim().toUpperCase()!==ticketDefaults.base;
   const disabled=busy||attempted||!!review;
   function clear(){setReview(undefined);setMessage("");}
   function chooseProduct(product:string){
@@ -394,9 +396,43 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       setReview(await manualLiveReview(intent,chosen,language));
     } catch(e){setMessage(String(e));} finally{setBusy(false);}
   }
+  async function prepareMarket(approval:ManualLiveReview){
+    setBusy(true);
+    setMessage(t("正在准备行情，不会排队或提交订单。","Preparing market data. No order will be queued or submitted."));
+    let outcome="";
+    try {
+      const reply=await manualLiveConfirm(approval.id,approval.review_sha256);
+      const labels:Record<string,string>={
+        MARKET_CHECKING:t("正在核验交易规则。","Market checks in progress."),
+        MARKET_JOURNAL:t("市场登记正在等待日志确认。","Market registration awaits journal confirmation."),
+        MARKET_SUBSCRIBED:t("已订阅行情，数据就绪情况将在订单审核时核验。","Subscribed. The order review will check market data readiness."),
+        MARKET_PENDING:t("行情准备尚未完成。","Market preparation pending."),
+      };
+      if(reply.market_only!==true || !Object.hasOwn(labels,reply.status))throw Error("MARKET_RESULT_UNVERIFIED");
+      outcome=[labels[reply.status],reply.request_id].filter(Boolean).join(" · ");
+    } catch(e) {
+      outcome=t("行情准备结果未确认。","Market preparation unconfirmed.")+" "+String(e);
+    } finally {
+      if(mounted.current){
+        const fresh=crypto.randomUUID();
+        setOrderId(fresh);
+        if(ticket)setForm(v=>({...v,wait:"no"}));
+        else if(parsed){
+          const single=parsed.single_execution as Contract|undefined;
+          if(single)setText(JSON.stringify({...parsed,single_execution:{...single,id:fresh}},null,2));
+          else if(parsed.kind==="SINGLE_EXECUTION")setText(JSON.stringify({...parsed,execution_id:fresh},null,2));
+        }
+        setReview(undefined);
+        setMessage(outcome+" "+t("未排队或提交订单。请核对草稿，重新检查订单并单独确认。",
+          "No order queued or submitted. Check the draft, review the order again and confirm separately."));
+        setBusy(false);
+      }
+    }
+  }
   async function confirm(){
     if (!review||busy||attempted||submitting.current===review.id) return;
     submitting.current=review.id;
+    if(review.market_only===true)return prepareMarket(review);
     receipts.set(account,review.id);
     setConfirmedTicket(false);
     setBusy(true);setAttempted(true);
@@ -421,6 +457,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
             const chosen=activeAccount?.account_id;
             if(!chosen)throw Error("Account reference unavailable");
             const next=await manualLiveReview(intent,chosen,language);
+            if(next.market_only){setReview(next);setMessage("");return;}
             if(!next.account_only){setReview(next);setMessage(t("账户已启用，尚未提交订单。请核对并确认这一笔。","Account enabled; no order submitted. Review and confirm this order."));return;}
           }catch(e){
             setMessage(t("账户已启用，但订单预览未完成；尚未提交。","Account enabled, but the order preview is incomplete; nothing was submitted. ")+String(e));
@@ -546,7 +583,7 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
           <p><strong>{asset}</strong><br/><small>{t("计价币固定。候选交易对须经服务核验规则、归属和行情，完成登记后方可交易。","Quote asset is fixed. Trading requires service checks of rules, ownership and market data, plus registration.")}</small></p>
           {form.base && form.base.trim().toUpperCase()!==ticketDefaults.base &&
             <p className="wide" role="status">{t("候选交易对尚未核验。缺少行情时无法立即提交。仅限价挂单可明确选择等待，仍须通过服务审核。","Unverified candidate. Immediate submission requires market data. Only a resting limit order can opt into waiting, subject to service review.")}</p>}
-        </>:boundPolicy?<p className="wide"><strong>{form.base?.toUpperCase()} / {form.quote?.toUpperCase()}</strong><br/><small>{t("交易对来自所选账户；要更换市场请选择相应账户。","The pair comes from the selected account. Choose the matching account to change market.")}</small></p>:<>{field("base")}{field("quote")}</>}</>}<label>{t("方向","Side")}<select value={form.side} onChange={e=>update("side",e.target.value)}><option value="BUY">{t("买入","Buy")}</option><option value="SELL">{t("卖出","Sell")}</option></select></label>
+        </>:boundPolicy?<p className="wide"><strong>{form.base?.toUpperCase()} / {form.quote?.toUpperCase()}</strong><br/><small>{candidatePaused?t("账户尚未就绪。保留候选交易对草稿，暂停审核。","Account not ready. Candidate draft retained. Review paused."):t("交易对来自所选账户；要更换市场请选择相应账户。","The pair comes from the selected account. Choose the matching account to change market.")}</small></p>:<>{field("base")}{field("quote")}</>}</>}<label>{t("方向","Side")}<select value={form.side} onChange={e=>update("side",e.target.value)}><option value="BUY">{t("买入","Buy")}</option><option value="SELL">{t("卖出","Sell")}</option></select></label>
         <label>{t("交易方式","Order type")}<select value={form.tif} onChange={e=>update("tif",e.target.value)}>{(pm?["FAK","FOK","GTC"]:["MARKET","GTC","IOC","FOK"]).map(k=><option key={k} value={k}>{k==="MARKET"?t("市价","Market"):k==="GTC"?t("限价挂单","Resting limit"):t("立即成交","Immediate")} · {k}</option>)}</select></label>
         <small className="wide">{form.tif==="MARKET"?t("按市场流动性成交，不指定限价，可能有滑点。","No limit price. Slippage possible."):form.tif==="GTC"?t("可立即成交，余量持续挂单，授权到期不会自动撤单。","May fill immediately. Remainder stays open beyond authorization expiry."):form.tif==="FOK"?t("按限价或更优价格全部成交，否则取消。","Fill in full at limit or better, otherwise cancel."):t("按限价或更优价格立即成交，未成交部分取消。","Fill immediately at limit or better. Cancel remainder.")}</small>
         {form.tif!=="MARKET"&&field("price")}{field(budget?"total_pusd":"quantity")}
@@ -585,12 +622,12 @@ function ScopedManualLive({language,page,setPage,selection,account,market,activa
       {parseError&&<p className="wide" role="alert">{parseError}</p>}
       </fieldset></section>
       <aside className="panel"><h2>{review?t("最终确认","Confirm details"):t("提交预览","Preview")}</h2>
-        {review?<><pre>{review.summary}</pre><p>{review.account_only?t("本次仅启用账户","Account activation only"):t("确认将使用真实资金","Confirmation uses real funds")}</p>
-          <button className="deal-primary" disabled={busy} onClick={confirm}>{review.account_only?t("确认启用账户","Enable account"):t("确认并提交","Confirm and submit")}</button>
+        {review?<><pre>{review.summary}</pre><p>{review.market_only?t("仅准备行情，不会排队或提交订单。下单前须另行审核和确认。","Prepare market data only. No order will be queued or submitted. Trading requires a separate review and confirmation."):review.account_only?t("本次仅启用账户","Account activation only"):t("确认将使用真实资金","Confirmation uses real funds")}</p>
+          <button className="deal-primary" disabled={busy||candidatePaused} onClick={confirm}>{review.market_only?t("确认准备行情","Prepare market data"):review.account_only?t("确认启用账户","Enable account"):t("确认并提交","Confirm and submit")}</button>
           <button disabled={busy} className="ghost" onClick={clear}>{t("返回编辑","Edit")}</button></>:<>
           <dl>{info.map(([k,v])=><div key={String(k)}><dt>{String(k)}</dt><dd>{String(v||"—")}</dd></div>)}</dl>
           <p>{t("检查时不会下单。核对摘要后，由你确认提交。请勿粘贴密钥。","Review sends no order. Confirm after checking the summary. Keep keys out of this form.")}</p>
-          <button className="deal-primary" disabled={disabled} onClick={prepare}>{ticket?t("检查订单","Review order"):t("检查合同","Review contract")}</button>
+          <button className="deal-primary" disabled={disabled||candidatePaused} onClick={prepare}>{ticket?t("检查订单","Review order"):t("检查合同","Review contract")}</button>
         </>}
         {busy&&<p role="status">{t("正在处理…","Working…")}</p>}
         {message&&<p role="alert">{message}</p>}

@@ -454,7 +454,7 @@ export type PersonalAccountStatus = {
   } | null;
   ticket_defaults?: {
     venue: string; product: string; base: string | null; quote: string | null; instrument: string | null;
-    spot_pair_review?: boolean; max_account_position_notional?: string | null;
+    spot_pair_scope?: boolean; spot_pair_review?: boolean; max_account_position_notional?: string | null;
     capital: string | null; max_order: string | null; max_position_notional: string | null;
     min_order_notional: string | null; max_in_flight_notional: string | null;
     max_open_orders: number | null; price_band_bps: number | null;
@@ -701,7 +701,7 @@ export function paperActivate(laneId: string, taskId: string, approvalRef: strin
   });
 }
 
-export type ManualLiveReview = { account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
+export type ManualLiveReview = { market_only?: boolean; account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
 export type OperatorOrder = {
   id: string; revision: string; instrument: string; side: string; order_type: string;
   state: string; price: string; filled: string; quantity: string | null;
@@ -761,5 +761,5 @@ export function manualLiveReview(intent: Record<string, unknown>, account: strin
   return invoke<ManualLiveReview>("manual_live_review", { intent, account, language }).catch(error => { throw normalise(error); });
 }
 export function manualLiveConfirm(id: string, reviewSha256: string) {
-  return invoke<{status: string; execution_id?: string}>("manual_live_confirm", { id, reviewSha256 }).catch(error => { throw normalise(error); });
+  return invoke<{status: string; execution_id?: string; market_only?: boolean; request_id?: string}>("manual_live_confirm", { id, reviewSha256 }).catch(error => { throw normalise(error); });
 }

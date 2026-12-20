@@ -58,10 +58,21 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
   };
   if(name==="personal_accounts") return {accounts:structuredClone(accounts)};
   if(name==="manual_live_confirm"){
+    if(args.id.startsWith("market-")){
+      window.marketConfirms=(window.marketConfirms??0)+1;
+      return new Promise((resolve,reject)=>window.finishMarket=status=>{
+        delete window.finishMarket;
+        if(status==="TIMEOUT")reject({code:"BRIDGE_TIMEOUT"});
+        else resolve({status,market_only:true,request_id:"market-request"});
+      });
+    }
+    window.orderConfirms=(window.orderConfirms??0)+1;
     return new Promise(resolve=>window.completeSubmit=()=>resolve({status:"ACCEPTED",execution_id:"submitted-on-eth"}));
   }
   if(name==="manual_live_review"){
     window.requests.push(args);
+    if(window.marketPreview)return {market_only:true,id:"market-"+args.intent.single_execution.id,
+      summary:"SOL market",review_sha256:"synthetic-market",status:"REVIEW_REQUIRED"};
     if(args.intent.execution.instrument==="SOLUSDT" && args.account==="ETH" &&
        args.intent.single_execution.order.order_type==="LIMIT" && !args.intent.single_execution.wait_policy)
       throw Error("EXECUTION_BOOK_SOURCE_PENDING");
@@ -110,7 +121,7 @@ def check(page):
     expect(account).to_have_value("ETH")
     base = label("Base asset")
     expect(base).to_have_count(0)
-    page.evaluate("""rebind({ticket_defaults:{...accountsForTest(),spot_pair_review:true,
+    page.evaluate("""rebind({ticket_defaults:{...accountsForTest(),spot_pair_scope:true,spot_pair_review:true,
         max_account_position_notional:'9007199254740993.00000001'}})""")
     expect(base).to_have_value("ETH")
     expect(label("Quote asset")).to_have_count(0)
@@ -149,11 +160,60 @@ def check(page):
     assert candidate["intent"]["execution"] == dict(venue="binance", product="SPOT",
         instrument="SOLUSDT", base="SOL", quote="USDT")
     assert candidate["intent"]["limits"]["max_position_notional"] == "500"
+    page.evaluate("window.marketPreview=true")
+    previous = None
+    for status, message in [("MARKET_CHECKING","Market checks in progress"),
+                            ("MARKET_JOURNAL","awaits journal confirmation"),
+                            ("MARKET_PENDING","Market preparation pending"),
+                            ("TIMEOUT","Market preparation unconfirmed"),
+                            ("MARKET_SUBSCRIBED","Subscribed.")]:
+        button("Review order").click()
+        expect(button("Confirm and submit")).to_have_count(0)
+        button("Prepare market data").click()
+        execution = page.evaluate("requests.pop().intent.single_execution")
+        assert execution["id"] != previous
+        previous = execution["id"]
+        page.evaluate("s=>finishMarket(s)",status)
+        expect(page.get_by_role("alert")).to_contain_text(message)
+        expect(page.get_by_role("alert")).to_contain_text("No order queued or submitted")
+        expect(button("Prepare market data")).to_have_count(0)
+        expect(button("Review order")).to_be_enabled()
+        expect(label("Quantity")).to_have_value("2")
+        expect(label("Limit price")).to_have_value("11")
+        assert not page.evaluate("requests.length || window.orderConfirms")
+    page.evaluate("rebind({service_status:'sync_unverified',ticket_defaults:{...accountsForTest(),spot_pair_review:false}})")
+    expect(button("Review order")).to_be_disabled()
+    expect(label("Quantity")).to_have_value("2")
+    page.evaluate("rebind({service_status:'available',ticket_defaults:{...accountsForTest(),spot_pair_review:true}})")
+    expect(base).to_have_value("sol")
+    page.evaluate("window.marketPreview=false")
+    page.get_by_role("checkbox", name="Allow automatic submission").check()
+    button("Review order").click()
+    page.wait_for_function("requests.length===1")
+    assert page.evaluate("requests.pop().intent.single_execution.id") != previous
+    page.evaluate("completeReview()")
+    expect(button("Confirm and submit")).to_be_enabled()
+    button("Edit").click()
+    page.evaluate("window.marketPreview=true")
+    button("Review order").click()
+    button("Prepare market data").click()
+    page.evaluate("requests.pop();choose('BTC')")
+    expect(account).to_have_value("BTC")
+    page.evaluate("finishMarket('MARKET_SUBSCRIBED');window.marketPreview=false")
+    expect(page.get_by_text("Subscribed.",exact=False)).to_have_count(0)
+    page.evaluate("choose('ETH')")
+    expect(account).to_have_value("ETH")
+    expect(page.get_by_text("Last submission",exact=False)).to_have_count(0)
+    assert page.evaluate("marketConfirms===6 && !window.orderConfirms")
+    base.fill("sol")
+    label("Quantity").fill("2")
+    label("Limit price").fill("11")
+    print("PASS separate market review, timeout, fresh order approval and late response")
     page.get_by_role("checkbox", name="Allow automatic submission").check()
     button("Review order").click()
     page.wait_for_function("requests.length===1")
     assert page.evaluate("requests.pop().intent.single_execution.wait_policy") == "UNTIL_DEADLINE"
-    page.evaluate("rebind({ticket_defaults:{...accountsForTest(),spot_pair_review:false}})")
+    page.evaluate("rebind({ticket_defaults:{...accountsForTest(),spot_pair_scope:false,spot_pair_review:false}})")
     expect(base).to_have_count(0)
     page.evaluate("completeReview()")
     expect(button("Confirm and submit")).to_have_count(0)

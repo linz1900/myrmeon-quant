@@ -157,11 +157,16 @@ class Operator:
         if result.get("status") != "REVIEW_REQUIRED":
             raise ValueError("Existing contract requires its original recovery procedure")
         lane = Path(result["lane"]).resolve(strict=True)
+        market = result.get("market_only") is True
+        if market and (result["strategy"] != "personal-market" or result.get("personal") or result.get("execution_id")):
+            raise ValueError("Invalid market preparation review")
         cli.write(folder / (identity + ".review.json"),
                   {"review": result["review_sha256"], "account": account, "language": language,
+                   **({"market_only": True} if market else {}),
                    "lane": lane.relative_to(self.root).as_posix(), "strategy": result["strategy"], "book":result.get("book"),
                    "replacement":result.get("replacement"),"personal":result.get("personal")})
         return {"id": identity, "review_sha256": result["review_sha256"],
+                **({"market_only": True} if market else {}),
                 "summary": result["summary"], "account_only":result["strategy"]=="personal-account", "status": "REVIEW_REQUIRED"}
 
     def confirm(self, identity, digest):
@@ -182,6 +187,30 @@ class Operator:
             request = intent["strategy"]
             cli.verified_python_source(self.root, request.get("request", request))
         args = self.args(folder / (identity + ".json"), recorded["account"], digest, recorded.get("language","en"))
+        def reject_domain():
+            raise ValueError("Review purpose changed. Start a new review")
+
+        if recorded.get("market_only") is True:
+            # No submission marker, even on timeout. Separate exclusive claim
+            # also prevents a second bridge process from reusing this approval.
+            marker = folder / (identity + ".market.json")
+            if recorded["strategy"] != "personal-market" or marker.exists():
+                raise ValueError("Market review unavailable. Start a new review")
+            args.begin_submission = reject_domain
+            cli.write(marker, {"review_sha256": digest})
+            started = folder / (identity + ".market-started.json")
+            args.begin_market_preparation = lambda: cli.write(started, {"review_sha256": digest})
+            result = cli.connect_live(args)
+            if (not started.exists() or result.get("market_only") is not True
+                    or result.get("review_sha256") != digest or result.get("execution_id")
+                    or result.get("status") not in ("MARKET_CHECKING", "MARKET_JOURNAL",
+                                                   "MARKET_SUBSCRIBED", "MARKET_PENDING")):
+                raise ValueError("Market preparation outcome unverified")
+            outcome = {"id": identity, "market_only": True, "status": result["status"],
+                       "request_id": result.get("request_id")}
+            cli.write(folder / (identity + ".market-result.json"), outcome)
+            return outcome
+        args.begin_market_preparation = reject_domain
         # The owner lock protects preflight. Exclusive creation precedes the first
         # mutating command, so ambiguous replies cannot turn into automatic retries.
         args.begin_submission = lambda: cli.write(receipt, {"state":"SUBMISSION_PENDING","review_sha256":digest})
@@ -210,6 +239,8 @@ class Operator:
                 continue
             try:
                 review = json.loads((folder / (identity + ".review.json")).read_text(encoding="utf8"))
+                if review.get("market_only") is True:
+                    continue
                 label = review["strategy"]
                 state = "SUBMISSION_UNKNOWN"
                 receipt = folder / (identity + ".result.json")
@@ -646,6 +677,19 @@ class PersonalOperator(Operator):
                     "max_position_notional", "max_account_position_notional")},
                 "claims": claims,
             }
+            watch_required = service.get("execution_risk", {}).get("account_watch") is True
+            # A candidate can be proposed for native review. This says nothing
+            # about registration, ownership, venue rules or current market data.
+            defaults = summary["ticket_defaults"]
+            defaults["spot_pair_scope"] = (
+                watch_required
+                and account.get("venue") == defaults["venue"] == "binance"
+                and account.get("product") == defaults["product"] == "SPOT"
+                and (service.get("account_policy") or {}).get("schema") == "personal-policy/1"
+                and all(isinstance(asset, str) and re.fullmatch("[A-Z0-9]{1,20}", asset)
+                        for asset in (defaults["base"], defaults["quote"]))
+                and defaults["instrument"] == defaults["base"] + defaults["quote"]
+                and defaults["base"] != defaults["quote"])
             try:
                 status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
                                     "--action", "status", timeout=3)
@@ -668,7 +712,6 @@ class PersonalOperator(Operator):
             watch = watch if isinstance(watch, dict) else {}
             # as_of_ns describes the local report, even if the venue query failed.
             summary["last_sync_at_ns"] = watch.get("last_match_ns")
-            watch_required = service.get("execution_risk", {}).get("account_watch") is True
             summary["service_control"] = {
                 "send_control": status.get("send_control"),
                 "stopped": status.get("stopped"),
@@ -702,18 +745,7 @@ class PersonalOperator(Operator):
                 summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
             else:
                 summary["service_status"] = "available"
-            # A candidate can be proposed for native review. This says nothing
-            # about registration, ownership, venue rules or current market data.
-            defaults = summary["ticket_defaults"]
-            defaults["spot_pair_review"] = (
-                summary["service_status"] == "available" and watch_required
-                and account.get("venue") == defaults["venue"] == "binance"
-                and account.get("product") == defaults["product"] == "SPOT"
-                and (service.get("account_policy") or {}).get("schema") == "personal-policy/1"
-                and all(isinstance(asset, str) and re.fullmatch("[A-Z0-9]{1,20}", asset)
-                        for asset in (defaults["base"], defaults["quote"]))
-                and defaults["instrument"] == defaults["base"] + defaults["quote"]
-                and defaults["base"] != defaults["quote"])
+            defaults["spot_pair_review"] = defaults["spot_pair_scope"] and summary["service_status"] == "available"
             if summary["allowed_actions"] and summary["service_status"] == "available":
                 summary["allowed_actions"] = []
         return {"schema": "myrmeon-personal-accounts/1", "accounts": sorted(rows, key=lambda r: r["account_id"])}
