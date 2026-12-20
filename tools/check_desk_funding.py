@@ -220,6 +220,9 @@ def exercise(out, peer, proc, control, bins, scenario, db):
         assert refused["status"] == "BLOCKED" and "DESK_CONTRACT_REVIEW_CHANGED" in refused["reason"], refused
         confirm = review(revised)
         assert confirm["review_sha256"] != old["review_sha256"]
+        collision = dict(command, contract=dict(contract, contract_id="another-contract"))
+        refused = call(dict(preflight, command=collision))
+        assert refused["status"] == "BLOCKED" and "CAPITAL_COMMAND_ID_ALREADY_USED" in refused["reason"], refused
         assert call(confirm, "other")["status"] == "BLOCKED"
         for bad in (command, dict(confirm, action="CONFIRM_PRINCIPAL"), dict(confirm, command=changed),
                     dict(confirm, review_sha256=top["review_sha256"]), old):
