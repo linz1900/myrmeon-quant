@@ -135,3 +135,62 @@ fn live_spot_tape_orders_mixed_pending_payments_after_restart() {
         assert_eq!(replay.to_state_json(), f.core.to_state_json());
     }
 }
+
+#[test]
+fn live_spot_unseen_earlier_execution_stays_fenced_across_restart() {
+    for path in ["direct", "checkpoint", "tape", "same-time", "sor"] {
+        let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let mut reports = spot_pair(&mut f, if path == "sor" { "sor:2000" } else { "100" });
+        if path == "same-time" {
+            reports[0].time.ticks_ns = reports[1].time.ticks_ns;
+        }
+        if path != "sor" {
+            pending_full(&mut f, &reports[1]);
+        }
+        f.core
+            .apply_report(&reports[1], &f.logical, &f.mono)
+            .unwrap();
+        let mut events = f.core.drain_events();
+        if path != "direct" {
+            f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
+                .unwrap();
+        }
+        let ledger = f.core.ledger().to_state_json();
+        let page = spot_page(&reports);
+        if path != "tape" {
+            pending_full(&mut f, &reports[0]);
+            let err = f
+                .core
+                .apply_report(&reports[0], &f.logical, &f.mono)
+                .unwrap_err();
+            assert!(err.to_string().contains("precedes settled FIFO history"));
+        }
+        for _ in 0..2 {
+            let result = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+            assert!(!result.can_send && result.unresolved_fills.contains(&"99".to_owned()));
+            assert!(result.installed_fills.is_empty());
+            assert!(f.core.settlement_blocked(&f.strategy));
+            assert_eq!(f.core.ledger().to_state_json(), ledger);
+            assert!(f
+                .core
+                .order_by_client_id(&reports[0].client_order_id)
+                .unwrap()
+                .fills
+                .is_empty());
+            events.extend(f.core.drain_events());
+            f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap())
+                .unwrap();
+        }
+        let sell = make_proposal(&f, 2, Side::Sell, "105", "1");
+        let denied = f.core.admit(&sell, &f.logical, &f.mono, None).unwrap();
+        assert!(matches!(denied.disposition, Disposition::Rejected { .. }));
+        assert!(denied.order_refs.is_empty());
+        events.extend(f.core.drain_events());
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&events).unwrap();
+        assert!(replay.settlement_blocked(&f.strategy));
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    }
+}

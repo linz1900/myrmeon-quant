@@ -859,6 +859,7 @@ pub struct EconomicCore {
     writer_sequences: std::collections::BTreeMap<String, u64>,
     installed_reports: std::collections::BTreeSet<Digest>,
     fill_index: std::collections::BTreeMap<Digest, LogicalOrderId>,
+    posted_spot: spot_pending::PostedSpot,
     personal_book: Option<StrategyId>,
     personal_requests: std::collections::BTreeMap<String, personal_request::Record>,
     account_observations: AccountObservations,
@@ -1029,6 +1030,7 @@ impl EconomicCore {
             writer_sequences: Default::default(),
             installed_reports: Default::default(),
             fill_index: Default::default(),
+            posted_spot: Default::default(),
             personal_book: None,
             personal_requests: Default::default(),
             account_observations: Default::default(),
@@ -4349,6 +4351,11 @@ impl EconomicCore {
                 // and the transport envelope may differ when the actual report follows.
                 if owner == order.id && self.match_settled_fill(order, report).is_some() {
                     if Self::install_fill_time(order, report)? {
+                        if self.live_spot_payments() {
+                            if let Some(fill) = report.native_trade_id.as_deref().and_then(|id| order.has_fill(id)) {
+                                self.posted_spot.observe(order, fill);
+                            }
+                        }
                         let payload = Json::object().set("disposition", Json::str("FILL_TIME_EVIDENCE"))
                             .set("report", report.to_json());
                         self.issue_account_observation(payload, Some(order.id), Some(key), logical, mono);
@@ -4409,6 +4416,9 @@ impl EconomicCore {
                 || self.config.descriptor.spot_fees != SpotFeePolicy::Quote;
             let (payload, released) =
                 match self.stage_order_fill(order, report).and_then(|staged| {
+                    if self.live_spot_payments() && report.gross_quote.is_some() {
+                        self.posted_spot.check(order, report)?;
+                    }
                     if self.wait_for_predecessor(order, key, report) {
                         return Err(EconError::NotFound { what: spot_pending::WAITING });
                     }
@@ -4828,6 +4838,9 @@ impl EconomicCore {
         std::mem::swap(&mut order.fills, &mut staged.fills);
         *order = staged;
         self.fill_index.insert(key, order.id);
+        if self.live_spot_payments() {
+            self.posted_spot.observe(order, order.fills.last().expect("posted fill"));
+        }
         if let Some(balances) = suspense {
             self.ledger.commit_suspense(balances);
             self.account_observations.remove_unclaimed(key);
@@ -6003,6 +6016,11 @@ impl EconomicCore {
             let entry = OrderEntry::from_state_json(order)?;
             if entry.product == Product::Perpetual && core.perp_hedge_mode != (entry.perp_position_side()? != PositionSide::Both) {
                 return Err(EconError::InvalidJson("perpetual order disagrees with account mode".into()));
+            }
+            if core.live_spot_payments() {
+                for fill in &entry.fills {
+                    core.posted_spot.observe(&entry, fill);
+                }
             }
             if core.orders.insert(entry.id, entry).is_some() {
                 return Err(EconError::InvalidJson("duplicate order in snapshot".into()));

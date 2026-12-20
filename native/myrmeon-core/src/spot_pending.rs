@@ -171,6 +171,71 @@ fn precedes(first: &VenueReport, later_id: &str, later_ns: Option<i64>) -> bool 
     }
 }
 
+// Derived solely from posted OMS fills. One position per book and symbol,
+// independent of order count. Neither snapshots nor old events gain a field.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PostedSpot {
+    books: std::collections::BTreeMap<
+        StrategyId,
+        std::collections::BTreeMap<InstrumentId, LastExecution>,
+    >,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LastExecution {
+    // Ordinary trades and SOR allocations have separate native sequences.
+    sequence: [Option<u64>; 2],
+    timed: Option<(i64, bool, u64)>,
+}
+
+impl PostedSpot {
+    pub(super) fn observe(&mut self, order: &OrderEntry, fill: &crate::oms::FillRecord) {
+        let Some((sor, id)) = sequence(&fill.native_trade_id) else {
+            return;
+        };
+        let last = self
+            .books
+            .entry(order.strategy.clone())
+            .or_default()
+            .entry(order.instrument.clone())
+            .or_default();
+        let cursor = &mut last.sequence[usize::from(sor)];
+        *cursor = (*cursor).max(Some(id));
+        // A legacy FULL transaction time is not execution evidence.
+        if let Some(ns) = fill
+            .trade_occurrence_ns
+            .or_else(|| (fill.order_transaction_ns != Some(fill.at_ns)).then_some(fill.at_ns))
+        {
+            last.timed = last.timed.max(Some((ns, sor, id)));
+        }
+    }
+
+    pub(super) fn check(&self, order: &OrderEntry, report: &VenueReport) -> Result<()> {
+        let Some(last) = self
+            .books
+            .get(&order.strategy)
+            .and_then(|books| books.get(&order.instrument))
+        else {
+            return Ok(());
+        };
+        let Some((sor, id)) = report.native_trade_id.as_deref().and_then(sequence) else {
+            return Ok(());
+        };
+        let earlier = last.sequence[usize::from(sor)].is_some_and(|n| id < n)
+            || trade_time(report)
+                .zip(last.timed)
+                .is_some_and(|(ns, prior)| (ns, sor, id) < prior);
+        if earlier {
+            // The normal pending path journals the exact observation, retains
+            // reservations and blocks new risk. Never rewrite a settled prefix.
+            return Err(EconError::Conflict {
+                what: "native spot execution precedes settled FIFO history",
+            });
+        }
+        Ok(())
+    }
+}
+
 impl EconomicCore {
     pub(super) fn live_spot_payments(&self) -> bool {
         let d = &self.config.descriptor;

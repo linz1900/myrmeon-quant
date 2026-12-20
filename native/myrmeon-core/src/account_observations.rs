@@ -1098,6 +1098,7 @@ impl EconomicCore {
                         what: "timestamp evidence ownership",
                     });
                 }
+                let spot = self.live_spot_payments();
                 let mut order =
                     self.orders
                         .get_mut(&event.order_ref.unwrap())
@@ -1108,6 +1109,11 @@ impl EconomicCore {
                     return Err(EconError::Conflict {
                         what: "duplicate timestamp evidence",
                     });
+                }
+                if spot {
+                    if let Some(fill) = report.native_trade_id.as_deref().and_then(|id| order.has_fill(id)) {
+                        self.posted_spot.observe(&order, fill);
+                    }
                 }
                 self.installed_reports.insert(report.report_digest());
             }
