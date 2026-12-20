@@ -6349,7 +6349,6 @@ impl EconomicCore {
             let reference = self.personal_order_ref(id).ok_or(EconError::Conflict { what: "unapproved personal order" })?;
             if event.strategy_instance.is_some() || payload.get("decision_key").is_some()
                 || payload.get("strategy").is_some() || reference.logical_order_id != order_id
-                || payload.bool_field("reduce_only")? != reference.perp_options.reduce_only
                 || reference.strategy_instance.as_str()!=payload.str_field("personal_book")? {
                 return Err(EconError::Conflict { what: "personal order owner mismatch" });
             }
