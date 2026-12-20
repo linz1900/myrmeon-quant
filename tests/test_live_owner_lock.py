@@ -39,6 +39,9 @@ class OwnerLockTests(unittest.TestCase):
             lane = Path(tmp).resolve() / "live" / "owner-demo" / ("0" * 24)
             lane.mkdir(parents=True)
             cli.write(lane/"service.json", dict(domain=dict(risk_domain="demo")))
+            names = {"journal","service","reader"}
+            cli.write(lane/"supervisor-report.json",dict(pid=42,launch_id="current",state="READY",
+                      components={name:dict(status="READY") for name in names}))
             def probe():
                 return subprocess.check_output(
                     [sys.executable, "-B", __file__, "probe", str(lane.parent.parent/"demo.lock")],
@@ -51,8 +54,12 @@ class OwnerLockTests(unittest.TestCase):
                 self.assertEqual(operation, "RESUME_ACCOUNT")
                 self.assertEqual(probe(), "busy")
                 return dict(state=next(replies))
+            def components(*args):
+                self.assertEqual(probe(), "busy")
+                return names
             with patch.object(cli, "native", side_effect=status) as query, patch.object(
-                    cli, "personal_control", side_effect=resume) as control:
+                    cli, "personal_control", side_effect=resume) as control, patch.object(
+                    cli, "inspect_components", side_effect=components):
                 cli.resume_personal_account(lane)
                 self.assertEqual(query.call_count, 2)
                 self.assertEqual(control.call_count, 2)
@@ -71,7 +78,7 @@ class OwnerLockTests(unittest.TestCase):
                 components={k:dict(config=str(lane/(k+".json")),program=str(cli.component_program(k))) for k in names}))
             cli.write(lane/"service-status.recovery.json",dict(current_epoch=2,writer_instance_id="fixture",
                       witness_differences=["VENUE_TAPE: missing"]))
-            rows = dict(service=dict(status="BLOCKED"),journal=dict(status="READY"))
+            rows = dict(service=dict(status="BLOCKED",writer_instance_id="fixture"),journal=dict(status="READY"))
             def spawn(*args,**kwargs):
                 report.write_text(json.dumps(dict(pid=42,launch_id="current",state="BLOCKED",components=rows)))
                 return SimpleNamespace(pid=42,poll=lambda:None)
@@ -99,6 +106,58 @@ class OwnerLockTests(unittest.TestCase):
                         self.assertEqual(error.exception.context["missing_evidence"], ["VENUE_TAPE"])
                     self.assertEqual(cli.supervisor_phase(lane,42,expected=names,launch_id="current"),"BLOCKED")
                 control.assert_called_once()
+                control.reset_mock()
+                control.return_value = dict(state="READY")
+                report.write_text(json.dumps(dict(launch_id="previous",components={})))
+                def readers_ready(_):
+                    control.assert_called_once()
+                    ready = {name:dict(status="READY") for name in names}
+                    ready["service"]["writer_instance_id"] = "fixture"
+                    report.write_text(json.dumps(dict(pid=42,launch_id="current",state="READY",components=ready)))
+                with patch.object(cli.time,"sleep",side_effect=readers_ready) as wait:
+                    cli.resume_personal_account(lane)
+                    wait.assert_called_once()
+
+    def test_service_ready_waits_for_same_launch_readers_without_resubmission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = Path(tmp).resolve() / "live" / "owner-demo" / ("0" * 24)
+            lane.mkdir(parents=True)
+            cli.write(lane/"service.json", dict(domain=dict(risk_domain="demo")))
+            path = lane/"supervisor-report.json"
+            names = {"journal","service","reader","reader_route1"}
+            def save(state, rows, launch="current", pid=42, writer="fixture"):
+                components = {name:dict(status="READY") for name in rows}
+                components["service"].update(writer_instance_id=writer,
+                                             status="BLOCKED" if state=="BLOCKED" else "READY")
+                path.write_text(json.dumps(dict(pid=pid,launch_id=launch,state=state,components=components)))
+            save("BLOCKED",{"journal","service"})
+            state = dict(stopped=True,restore_epoch=2,writer_instance_id="fixture")
+            with patch.object(cli,"native",return_value=state), patch.object(
+                    cli,"inspect_components",return_value=names), patch.object(
+                    cli,"personal_control",return_value=dict(state="READY")) as resume, patch.object(
+                    cli.subprocess,"Popen") as spawn:
+                def progress(_):
+                    resume.assert_called_once()
+                    save("READY",names)
+                with patch.object(cli.time,"sleep",side_effect=progress) as wait:
+                    cli.resume_personal_account(lane)
+                    wait.assert_called_once()
+                state.update(stopped=False,send_control="AUTHORIZED",economic_restore_complete=True)
+                for args in [("READY",names-{"reader"}),("READY",names-{"reader_route1"}),
+                             ("READY",names,"current",42,"stale")]:
+                    save(*args)
+                    with self.assertRaises(cli.RecoveryFault) as fault:
+                        cli.resume_personal_account(lane)
+                    self.assertEqual(fault.exception.code,"RECOVERY_READERS_NOT_READY")
+                for launch,pid in [("new",42),("current",43)]:
+                    save("BLOCKED",{"journal","service"})
+                    with patch.object(cli.time,"sleep",side_effect=lambda _: save("READY",names,launch,pid)), self.assertRaises(cli.RecoveryFault):
+                        cli.resume_personal_account(lane)
+                save("BLOCKED",{"journal","service"})
+                with patch.object(cli.time,"monotonic",side_effect=[0,0,0,36]), self.assertRaises(cli.RecoveryFault):
+                    cli.resume_personal_account(lane)
+                resume.assert_called_once()
+                spawn.assert_not_called()
 
     def test_connect_and_resume_reject_busy_owner_then_retry(self):
         with tempfile.TemporaryDirectory() as tmp:

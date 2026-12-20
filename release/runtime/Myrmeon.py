@@ -2643,8 +2643,50 @@ def control_query_fault(error):
 def resume_personal_account(lane):
     """Explicit private workbench recovery. Never create or repeat an order."""
     with _owner_recovery_lock(lane):
-        _resume_owner_locked(lane, personal=True)
-        _resume_personal_locked(lane)
+        deadline = time.monotonic()+112  # leave room for the desktop's 120s request timeout
+        launch = _resume_owner_locked(lane, personal=True)
+        if launch is None:
+            # Already running. Pin its report before issuing explicit recovery,
+            # but let the service diagnose missing evidence even without a report.
+            try:
+                report = document(lane/"supervisor-report.json")
+            except (OSError, ValueError):
+                report = {}
+            launch = report.get("pid"), report.get("launch_id"), None
+        writer = _resume_personal_locked(lane)
+        _await_personal_readers(lane, launch, writer, min(deadline,time.monotonic()+35))
+
+
+def _await_personal_readers(lane, launch, writer, deadline):
+    """Service READY alone cannot prove the original market readers started."""
+    pid, launch_id, expected = launch
+    if expected is None:
+        expected = inspect_components(lane, document(lane/"service.json"))
+    while type(pid) is int and pid > 0 and isinstance(launch_id,str) and launch_id:
+        observed = _report_for(lane, pid)
+        if not observed or observed[0]["launch_id"] != launch_id:
+            break
+        report = observed[0]
+        rows = report.get("components")
+        if (report.get("state") not in ("STARTING","BLOCKED","READY")
+                or not isinstance(rows,dict) or not set(rows) <= expected
+                or any(not isinstance(row,dict) or row.get("status")=="FAILED"
+                       or row.get("process_state") in ("EXITED","COMPLETED") for row in rows.values())):
+            break
+        if writer and rows.get("service",{}).get("writer_instance_id") != writer:
+            break
+        if _supervisor_report_phase(report,pid,expected,launch_id)=="READY":
+            return
+        if report.get("state")=="READY" or time.monotonic() >= deadline:
+            break
+        time.sleep(.25)
+    raise RecoveryFault(
+        "RECOVERY_READERS_NOT_READY",
+        "账户恢复已确认，尚未核实全部服务和行情进程就绪。请先核对行情恢复状态。本次未提交或重发订单。 / "
+        "Account recovery acknowledged. Full service and market reader readiness is unconfirmed. "
+        "Check market data recovery before trading. No order was submitted or replayed.",
+        phase="launch",component="reader",retryable=True,launch_id=launch_id,
+    )
 
 
 def _resume_personal_locked(lane):
@@ -2659,14 +2701,14 @@ def _resume_personal_locked(lane):
             phase="account", component="service", retryable=True, submitted=False,
         ) from error
     if state.get("send_control")=="AUTHORIZED" and not state.get("stopped") and state.get("economic_restore_complete"):
-        return
+        return state.get("writer_instance_id")
     epoch = state.get("restore_epoch",0)
     key = "resume-" + sha256(f"{domain}:{epoch}".encode()).hexdigest()[:24]
     while True:
         result = personal_control(lane,"RESUME_ACCOUNT",key,epoch=epoch,risk_domain=domain)
         reason = result.get("state")
         if reason=="READY":
-            return
+            return state.get("writer_instance_id")
         if reason=="WAITING_FOR_ACCOUNT_AND_JOURNAL" and time.monotonic()<deadline:
             time.sleep(.4)
             continue
@@ -3425,7 +3467,7 @@ def _resume_owner_locked(lane, *, personal=False):
                 raise _failed_start(lane, proc.pid, database=database["target"].get("database"))
             phase = _supervisor_report_phase(current, proc.pid, expected, launch_id)
             if phase == "READY":
-                return
+                return proc.pid, launch_id, expected
             # A recovered personal account deliberately reports its Service
             # as BLOCKED until the owner sends RESUME_ACCOUNT. That is not a
             # failed startup: once this exact Service answers STATUS, return
@@ -3444,7 +3486,7 @@ def _resume_owner_locked(lane, *, personal=False):
                 try:
                     native("myrmeon-control", "--config", str(lane / "control.json"),
                            "--action", "status", timeout=2)
-                    return
+                    return proc.pid, launch_id, expected
                 except (OSError, ValueError, subprocess.SubprocessError):
                     pass
             elif phase == "BLOCKED":
