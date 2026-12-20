@@ -10087,6 +10087,9 @@ fn run_lane(
     if let Some(venue) = ticket_transport {
         capital::restore_ticket_markets(&mut runtime, venue)?;
     }
+    if config.product == Product::Perpetual && config.binance.is_some() && runtime.capital_owner.is_some() {
+        runtime.gateway.set_usdm_scope(capital_usdm_scope);
+    }
     if let Some(venue)=personal_binance {
         capital::restore_symbols(&mut runtime,venue)?;
     }

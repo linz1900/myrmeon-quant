@@ -79,11 +79,7 @@ struct PendingSend {
     sequence: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct WalletScopeDeadline {
-    at: Instant,
-    utc_ns: i64,
-}
+pub(super) use crate::gateway::WalletScopeDeadline;
 
 #[derive(Clone, Copy)]
 pub(super) struct WalletScopeTiming {
@@ -105,6 +101,8 @@ impl WalletScopeTiming {
 
     pub(super) fn deadline(self) -> WalletScopeDeadline {
         WalletScopeDeadline {
+            #[cfg(test)]
+            clock: None,
             at: Instant::now() + self.validity,
             utc_ns: jsonutil::now_ns().saturating_add(self.validity.as_nanos() as i64),
         }
@@ -224,7 +222,7 @@ fn sends_open(rt: &Runtime) -> bool {
 }
 
 fn wallet_scope_valid(owner: &Owner) -> bool {
-    owner.venue_funding_verified && owner.usdm_scope.is_none_or(|scope| Instant::now() < scope.at)
+    owner.venue_funding_verified && owner.usdm_scope.is_none_or(WalletScopeDeadline::valid)
 }
 
 fn close_usd_m_wallet_scope(rt: &mut Runtime, reason: &'static str) {
@@ -232,6 +230,7 @@ fn close_usd_m_wallet_scope(rt: &mut Runtime, reason: &'static str) {
         if !owner.venue_funding_verified {
             return;
         }
+        rt.gateway.set_usdm_scope(None);
         owner.venue_funding_verified = false;
         owner.usdm_scope = None;
         owner.usdm_funding_available = false;
@@ -256,7 +255,7 @@ pub(super) fn usd_m_wallet_scope_checked(
                 &Json::object().set("type", Json::str("CAPITAL_USDM_WALLET_REFRESH_UNAVAILABLE"))
                     .set("reason", Json::str(reason)).set("prior_scope_still_valid", Json::Bool(retained)));
         }
-        Ok(()) if Instant::now() < deadline.at => {
+        Ok(()) if deadline.valid() => {
             let Some(owner) = rt.capital_owner.as_mut() else { return; };
             let reopening = !wallet_scope_valid(owner);
             if reopening {
@@ -271,6 +270,7 @@ pub(super) fn usd_m_wallet_scope_checked(
                     ]));
                 }
             }
+            rt.gateway.set_usdm_scope(Some(deadline));
             owner.usdm_scope = Some(deadline);
             owner.venue_funding_verified = true;
             let books: Vec<_> = owner.workers.keys().cloned().collect();
@@ -288,7 +288,7 @@ pub(super) fn usd_m_wallet_scope_checked(
 }
 
 fn expire_usd_m_wallet_scope(rt: &mut Runtime) {
-    if rt.capital_owner.as_ref().is_some_and(|owner| owner.usdm_scope.is_some_and(|scope| Instant::now() >= scope.at)) {
+    if rt.capital_owner.as_ref().is_some_and(|owner| owner.usdm_scope.is_some_and(|scope| !scope.valid())) {
         close_usd_m_wallet_scope(rt, "CAPITAL_USDM_MODE_PROOF_EXPIRED");
         write_status(rt);
     }

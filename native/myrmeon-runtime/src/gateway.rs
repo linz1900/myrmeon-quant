@@ -1213,7 +1213,27 @@ impl StrategyLease {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WalletScopeDeadline {
+    pub(crate) at: std::time::Instant,
+    pub(crate) utc_ns: i64,
+    #[cfg(test)]
+    pub(crate) clock: Option<fn() -> std::time::Instant>,
+}
+
+impl WalletScopeDeadline {
+    pub(crate) fn valid(self) -> bool {
+        #[cfg(test)]
+        let now = self.clock.unwrap_or(std::time::Instant::now)();
+        #[cfg(not(test))]
+        let now = std::time::Instant::now();
+        now < self.at && crate::jsonutil::now_ns() < self.utc_ns
+    }
+}
+
 struct LaneGate {
+    // None only on lanes without a wallet qualification requirement.
+    usdm_scope: Option<WalletScopeDeadline>,
     risk: Option<crate::account_watch::Fence>,
     risk_epoch:u64,
     risk_strategy_epoch:BTreeMap<StrategyId,u64>,
@@ -1247,7 +1267,7 @@ struct LaneGate {
 impl LaneGate {
     fn new(config: &GatewayWriterConfig, now_ns: i64) -> LaneGate {
         LaneGate {
-            risk:None,risk_epoch:0,risk_strategy_epoch:Default::default(),
+            usdm_scope: None, risk:None,risk_epoch:0,risk_strategy_epoch:Default::default(),
             canceled: BTreeSet::new(),
             lane_grant: 0,
             strategy_grants: BTreeMap::new(),
@@ -1431,7 +1451,9 @@ impl LaneGate {
             Some(NotSentReason::DecisionIdentityConflict)
         } else if current.lane!=grant.lane || current.strategy!=grant.strategy || self.is_blocked(order, lane) {
             Some(NotSentReason::StopClosed)
-        } else if !cancel && (current.risk!=grant.risk || self.risk.as_ref().is_some_and(|r|r.order(order,clock.ticks_ns))) {
+        } else if !cancel && (current.risk!=grant.risk
+            || self.usdm_scope.is_some_and(|scope| !scope.valid())
+            || self.risk.as_ref().is_some_and(|r|r.order(order,clock.ticks_ns))) {
             Some(NotSentReason::RiskRestricted)
         } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
             Some(NotSentReason::StrategyAuthorizationExpired)
@@ -1864,6 +1886,26 @@ impl GatewayWriter {
                 } else {state.risk_epoch=state.risk_epoch.saturating_add(1);}
             }
         }
+    }
+
+    pub(crate) fn set_usdm_scope(&self, deadline: Option<WalletScopeDeadline>) {
+        let mut gate = self.lock_gate();
+        // A continuous refresh preserves queued work. A gap or contradiction
+        // invalidates the old grant even if a fresh proof precedes the write.
+        if deadline.is_none() || gate.usdm_scope.is_some_and(|prior| !prior.valid()) {
+            gate.risk_epoch = gate.risk_epoch.saturating_add(1);
+        }
+        gate.usdm_scope = Some(deadline.unwrap_or_else(|| WalletScopeDeadline {
+            at: std::time::Instant::now(),
+            utc_ns: 0,
+            #[cfg(test)]
+            clock: None,
+        }));
+    }
+
+    pub(crate) fn usdm_scope_epoch(&self) -> Option<u64> {
+        let gate = self.lock_gate();
+        gate.usdm_scope.filter(|scope| scope.valid()).map(|_| gate.risk_epoch)
     }
 
     pub(crate) fn set_risk_fence(&self,next:crate::account_watch::Fence){

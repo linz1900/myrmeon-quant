@@ -1251,3 +1251,90 @@ fn v09_stop_cancel_and_ambiguous_reserve_semantics_are_preserved() {
             ),
     );
 }
+
+
+#[test]
+fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
+    use crate::binance::CapitalWalletEvidenceError::Contradiction;
+    static EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    for case in ["current", "contradiction", "expiry", "renewed", "ack-expiry", "ack-contradiction"] {
+        EXPIRED.store(false, Ordering::SeqCst);
+        let mut sim = Sim::product_fixture(Product::Perpetual, true, None, true);
+        let rt = &mut sim.rt;
+        rt.config.allocations[0].0 = OWNER.into();
+        rt.config.execution_authorizations.clear();
+        rt.config.execution_risk = Some(Json::object()
+            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("account_watch", Json::Bool(true))
+            .set("refresh_ms", Json::int(5000)).set("valid_ms", Json::int(10000)));
+        rt.config.recovery = Some(Json::object());
+        rt.config.capital_fixture = Some((Digest::of(b"t26"), sim._scratch.0.clone()));
+        let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
+        rt.domains = domains;
+        rt.risk_domain = lanes.pop().unwrap();
+        let barrier = BoundaryBarrier::armed();
+        let probe = Arc::new(ProbeVenue::default());
+        let rx = install_probe_gateway(&mut sim, barrier.clone(), probe.clone(), 1);
+        let rt = &mut sim.rt;
+        observe(rt, "10000", Cash::ZERO);
+        await_match(rt);
+        let mut deadline = capital::WalletScopeTiming::for_lane(&rt.config).deadline();
+        deadline.clock = Some(|| {
+            Instant::now() + Duration::from_secs(if EXPIRED.load(Ordering::SeqCst) { 600 } else { 0 })
+        });
+        rt.gateway.set_usdm_scope(Some(deadline));
+        rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0,
+            true, Some(deadline), None, None));
+        assert!(capital::personal_ready(rt));
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let id = "usdm-scope";
+        let request = Json::parse(r#"{"schema":"myrmeon-order-request/1","request_id":"usdm-scope","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"UNTIL_DEADLINE","order":{"venue":"binance","product":"PERP","instrument":"BTCUSDT","side":"BUY","order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"1","price":"100","fee_upper_bps":1000}}"#).unwrap()
+            .set("deadline_ns", Json::str((logical.ticks_ns+30_000_000_000).to_string()));
+        let confirmation = Json::object().set("request_id", Json::str(id))
+            .set("terms_sha256", Json::str(Digest::of_json(&request).hex()));
+        rt.core_mut().submit_personal_request(&request, &confirmation, &logical, &mono).unwrap();
+        let owner = strategy_of(&rt.config);
+        let order = rt.core_mut().admit_personal_request(id, &owner, 1, Price::parse("100").unwrap(),
+            &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
+        personal_gateway::enqueue(rt, id, order.clone(), None).unwrap();
+        flush_core_events(rt);
+        if case == "ack-expiry" {
+            EXPIRED.store(true, Ordering::SeqCst);
+        } else if case == "ack-contradiction" {
+            capital::usd_m_wallet_scope_checked(rt, deadline, Err(Contradiction("T26")));
+            capital::usd_m_wallet_scope_checked(rt, deadline, Ok(()));
+        }
+        sim.ack();
+        if case.starts_with("ack-") {
+            barrier.release();
+            assert_eq!(sim.rt.gateway.attempted_count(), 0);
+            assert_eq!(sim.rt.core().order(&order.logical_order_id).unwrap().state,
+                myrmeon_core::oms::OrderState::ProvenNotSent);
+            assert_eq!(probe.first_bytes(), 0);
+            continue;
+        }
+        assert!(barrier.wait_entered(1, Duration::from_secs(3)));
+        if case == "contradiction" {
+            capital::usd_m_wallet_scope_checked(&mut sim.rt, deadline, Err(Contradiction("T26")));
+        } else if matches!(case, "expiry" | "renewed") {
+            EXPIRED.store(true, Ordering::SeqCst);
+            if case == "renewed" {
+                let fresh = capital::WalletScopeTiming::for_lane(&sim.rt.config).deadline();
+                capital::usd_m_wallet_scope_checked(&mut sim.rt, fresh, Ok(()));
+            }
+        }
+        barrier.release();
+        if case == "renewed" { assert!(capital::personal_ready(&sim.rt)); }
+        let facts = collect_facts(&rx, Duration::from_secs(3), |facts| !facts.is_empty());
+        assert_eq!(facts[0].logical_order_id, order.logical_order_id);
+        if case == "current" {
+            assert_eq!(facts[0].kind, TransportKind::WriterStarted);
+            assert_eq!(probe.first_bytes(), 1);
+        } else {
+            assert_eq!(probe.first_bytes(), 0, "{case}");
+            assert_eq!(facts[0].kind, TransportKind::ProvenNotSent);
+            assert_eq!(facts[0].wire_digest, NotSentReason::RiskRestricted.wire_digest());
+        }
+    }
+}
