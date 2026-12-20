@@ -722,8 +722,7 @@ fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
 }
 
 
-#[test]
-fn t16_prepare_market_is_separate_from_order_authority() {
+fn spot_personal_fixture() -> Sim {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     let rt = &mut sim.rt;
     rt.config.allocations[0].0 = "desk-tickets".into();
@@ -746,7 +745,47 @@ fn t16_prepare_market_is_separate_from_order_authority() {
     rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, None, None));
     observe(rt, "10000", Cash::ZERO);
     await_match(rt);
+    sim
+}
 
+#[test]
+fn t08_spot_limit_preview_and_submit_reject_known_shortfalls_even_when_waiting() {
+    let mut sim = spot_personal_fixture();
+    let rt = &mut sim.rt;
+    let before = rt.core().semantic_digest();
+    let order = Json::parse(r#"{"venue":"binance","product":"SPOT","instrument":"BTCUSDT","side":"BUY",
+        "order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"100",
+        "price":"100","max_order":"10000","fee_upper_bps":10}"#).unwrap();
+    let msg = v06_preview_message(rt);
+    let req = msg.get("request").unwrap();
+    for (side, quantity, reason) in [
+        // The account holds 10000, but only 5000 belongs to desk-tickets.
+        ("BUY", "50", "INSUFFICIENT_FUNDS"),
+        ("SELL", "1", "INSUFFICIENT_INVENTORY"),
+    ] {
+        let terms = req.get("terms").unwrap().clone().set("schema", Json::str("myrmeon-order-request/2"))
+            .set("deadline_ns", Json::str(i64::MAX.to_string()))
+            .set("order", order.clone().set("quantity", Json::str(quantity)).set("side", Json::str(side)));
+        let call = |op: &str| msg.clone().set("request", req.clone()
+            .set("terms", terms.clone()).set("operation", Json::str(op))
+            .set("review_sha256", Json::str(Digest::of_json(&terms).hex())));
+        let preview = personal::dispatch(rt, &call("PREVIEW")).unwrap();
+        assert_eq!(preview.str_field("reason"), Ok(reason), "{preview:?}");
+        assert_eq!(preview.str_field("verdict"), Ok("BLOCKED"));
+        if side == "BUY" {
+            assert_eq!(preview.str_field("reserve"), Ok("5005"));
+            assert_eq!(preview.str_field("available"), Ok("5000"));
+        }
+        assert!(matches!(personal::dispatch(rt, &call("SUBMIT")), Err(EconError::Unsupported(code)) if code == reason));
+    }
+    assert_eq!(rt.core().semantic_digest(), before);
+    assert_eq!(rt.gateway.attempted_count(), 0);
+}
+
+#[test]
+fn t16_prepare_market_is_separate_from_order_authority() {
+    let mut sim = spot_personal_fixture();
+    let rt = &mut sim.rt;
     let spec = Json::object().set("base", Json::str("ETH")).set("quote", Json::str("USDT"))
         .set("fee_upper_bps", Json::int(10));
     let terms = Json::parse(r#"{"schema":"myrmeon-order-request/2","request_id":"spot-market","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"NO_WAIT","deadline_ns":"9223372036854775807","order":{"venue":"binance","product":"SPOT","instrument":"ETHUSDT","side":"BUY","order_type":"MARKET","quantity_kind":"BASE","quantity":"0.02","max_order":"50","fee_upper_bps":10}}"#).unwrap();

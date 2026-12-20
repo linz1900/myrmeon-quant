@@ -3176,23 +3176,11 @@ impl EconomicCore {
                                 Some(cap) => cap,
                                 None => price.mul_qty_ceil(*qty)?,
                             };
-                            if self.config.descriptor.spot_fees == SpotFeePolicy::Quote {
-                                principal.checked_add(principal.fee_ceil(ticket_fee)?)?
-                            } else {
-                                principal
-                            }
+                            self.spot_buy_hold(principal, ticket_fee)?.1
                         },
                         Cash::ZERO,
                     ),
-                    Side::Sell => {
-                        let q = Cash::from(*qty);
-                        let reserve = if self.config.descriptor.spot_fees == SpotFeePolicy::Base {
-                            q.checked_add(q.fee_ceil(self.config.fee_bps)?)?
-                        } else {
-                            q
-                        };
-                        (Cash::ZERO, reserve)
-                    }
+                    Side::Sell => (Cash::ZERO, self.spot_sell_hold(Cash::from(*qty))?),
                 }
             };
             // Accumulate the exact reservation requirement for this sub-account.
@@ -3791,6 +3779,23 @@ impl EconomicCore {
             }
         }
         Ok(())
+    }
+
+    fn spot_buy_hold(&self, principal: Cash, rate: Bps) -> Result<(Cash, Cash)> {
+        let fee = if self.config.descriptor.spot_fees == SpotFeePolicy::Quote {
+            principal.fee_ceil(rate)?
+        } else {
+            Cash::ZERO
+        };
+        Ok((fee, principal.checked_add(fee)?))
+    }
+
+    fn spot_sell_hold(&self, amount: Cash) -> Result<Cash> {
+        if self.config.descriptor.spot_fees == SpotFeePolicy::Base {
+            amount.checked_add(amount.fee_ceil(self.config.fee_bps)?)
+        } else {
+            Ok(amount)
+        }
     }
 
     /// Asset that carries a released reservation for this order.

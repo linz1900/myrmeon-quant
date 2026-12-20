@@ -564,7 +564,12 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
             .set("reserve", Json::str(total.to_canonical()))
             .set("quote", Json::str(&rt.config.quote))
             .set("available", free.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null));
-        budget_reason = if spot_payment_exceeds_cap(order, reference, principal)?
+        let exceeds_cap = if order.str_field("order_type")? == "MARKET" {
+            spot_payment_exceeds_cap(order, reference, principal)?
+        } else {
+            order.config_str("max_order")?.map(Cash::parse).transpose()?.is_some_and(|cap| principal > cap)
+        };
+        budget_reason = if exceeds_cap
             || principal > limits.max_order_notional
             || principal > limits.max_in_flight_notional || principal < limits.min_order_notional
         {
@@ -576,6 +581,21 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
         } else {
             None
         };
+    }
+    if rt.config.product == Product::Spot && budget_reason.is_none() {
+        let core = rt.core();
+        let book = core.ledger().strategy(&owner);
+        if book.is_none() {
+            budget_reason = Some("PERSONAL_BOOK_UNAVAILABLE");
+        } else if order.str_field("side")? == "SELL" && core.instrument_base(&symbol).is_some()
+            && !core.personal_reduction_available(&owner, terms, None)? {
+            budget_reason = Some("INSUFFICIENT_INVENTORY");
+        } else if let myrmeon_core::event::SpotFeePolicy::Third { asset, max_per_order } =
+            &core.config().descriptor.spot_fees {
+            if book.is_some_and(|b| b.assets.balance(asset).free < *max_per_order) {
+                budget_reason = Some("INSUFFICIENT_FEE_ASSET");
+            }
+        }
     }
     // A missing observation cannot turn a definite rejection into permission to queue.
     let causes = [control, budget_reason, protection, resources, market_reason];

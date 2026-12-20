@@ -529,30 +529,29 @@ impl EconomicCore {
         Ok(deadline)
     }
 
-    /// Principal, quote-denominated fee and total hold for a fixed BASE market buy.
+    /// Principal, quote-denominated fee and total hold for a fixed BASE spot buy.
     /// Keep decoding historical records separate from admission of new tickets.
     pub fn personal_spot_buy_reserve(&self, request: &Json) -> Result<Option<(Cash, Cash, Cash)>> {
         let o = request.get("order").ok_or_else(invalid)?;
         if o.str_field("venue")? != "binance" || o.str_field("product")? != "SPOT"
-            || o.str_field("side")? != "BUY" || o.str_field("order_type")? != "MARKET"
-            || o.str_field("quantity_kind")? != "BASE"
+            || o.str_field("side")? != "BUY" || o.str_field("quantity_kind")? != "BASE"
         {
             return Ok(None);
         }
-        let cap = o.config_str("max_order")?.map(Cash::parse).transpose()?
-            .filter(|amount| amount.is_positive() && amount.raw() < ACCOUNT_LIMIT_PLACEHOLDER_RAW)
-            .ok_or(EconError::Unsupported("PERSONAL_PAYMENT_CAP_REQUIRED"))?;
+        let principal = match o.str_field("order_type")? {
+            "MARKET" => o.config_str("max_order")?.map(Cash::parse).transpose()?
+                .filter(|amount| amount.is_positive() && amount.raw() < ACCOUNT_LIMIT_PLACEHOLDER_RAW)
+                .ok_or(EconError::Unsupported("PERSONAL_PAYMENT_CAP_REQUIRED"))?,
+            "LIMIT" => Price::parse(o.str_field("price")?)?.mul_qty_ceil(Qty::parse(o.str_field("quantity")?)?)?,
+            _ => return Ok(None),
+        };
         let instrument = InstrumentId::new(o.str_field("instrument")?)?;
         let rate = match self.personal_markets.get(&instrument) {
             Some(row) => Bps::new(row.int_field("fee_upper_bps")?)?,
             None => self.config.fee_bps,
         };
-        let fee = if self.config.descriptor.spot_fees == SpotFeePolicy::Quote {
-            cap.fee_ceil(rate)?
-        } else {
-            Cash::ZERO
-        };
-        Ok(Some((cap, fee, cap.checked_add(fee)?)))
+        let (fee, total) = self.spot_buy_hold(principal, rate)?;
+        Ok(Some((principal, fee, total)))
     }
 
     pub fn personal_terms(&self, id: &str) -> Option<&Json> {
@@ -598,6 +597,7 @@ impl EconomicCore {
             let Some(base) = self.instrument_base(&instrument) else { return Ok(false) };
             let Some(book) = self.ledger.strategy(owner) else { return Ok(false) };
             let balance = book.assets.balance(base);
+            let amount = self.spot_sell_hold(amount)?;
             return Ok(side == Side::Sell && match installed {
                 None => balance.free >= amount,
                 Some(o) => o.reserved_qty >= amount && balance.reserved >= o.reserved_qty,

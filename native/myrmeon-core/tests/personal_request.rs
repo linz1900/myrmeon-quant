@@ -367,6 +367,31 @@ fn spot_quantity_market_buy_reserves_cap_plus_fee_then_releases_only_remainder()
 }
 
 #[test]
+fn spot_limit_preview_matches_exact_hold_at_admission() {
+    use myrmeon_core::{Cash, Price};
+    let cash = |v| Cash::parse(v).unwrap();
+    for (funds, allowed) in [("100.09999999", false), ("100.1", true)] {
+        let (mut f, terms) = spot_ticket(funds);
+        let order = terms.get("order").unwrap().clone().set("order_type", Json::str("LIMIT"))
+            .set("time_in_force", Json::str("GTC")).set("quantity", Json::str("1"))
+            .set("price", Json::str("100")).set("max_order", Json::str("120"));
+        let terms = terms.set("order", order);
+        let id = terms.str_field("request_id").unwrap();
+        assert_eq!(f.core.personal_spot_buy_reserve(&terms).unwrap(),
+            Some((cash("100"), cash("0.1"), cash("100.1"))));
+        f.core.submit_personal_request(&terms, &confirmation(&terms), &f.logical, &f.mono).unwrap();
+        let approved = f.core.admit_personal_request(id, &f.strategy, 1, Price::parse("101").unwrap(),
+            &Default::default(), &f.logical, &f.mono).unwrap();
+        assert_eq!(approved.is_some(), allowed);
+        if let Some(order) = approved {
+            assert_eq!(order.reserved_cash, cash("100.1"));
+        } else {
+            assert_eq!(f.core.personal_request(id).unwrap().str_field("reason"), Ok("INSUFFICIENT_FUNDS"));
+        }
+    }
+}
+
+#[test]
 fn terminal_spot_order_discloses_book_debt_after_fee_overrun() {
     use myrmeon_core::{Cash, Price};
     use myrmeon_core::event::VenueReportKind;
