@@ -1,4 +1,58 @@
 // Release-only timing probe. No transport, database or external account.
+fn t17_spot_order(f: &Fixture, slot: u32, price: Price, qty: Qty) -> DecisionProposal {
+    let mut proposal = make_proposal(f, slot, Side::Buy, "100", "0.01");
+    proposal.actions = vec![Action::PlaceNative {
+        venue: VenueId::new("binance").unwrap(),
+        instrument: InstrumentId::new("BTCUSDT").unwrap(),
+        product: Product::Spot, side: Side::Buy, price, qty,
+        total_pusd: None, reduce_only: false,
+        native_order: crate::native_order::NativeOrder {
+            order_type: "LIMIT".into(), time_in_force: Some("GTC".into()),
+            ..Default::default()
+        },
+    }];
+    proposal
+}
+
+// STOP is terminal. Give every measurement a fresh core with a live reservation,
+// and check that a duplicate stop and a new proposal cannot consume it.
+#[test]
+#[ignore = "manual T17 first STOP with outstanding order"]
+fn t17_stop_with_hold() {
+    use std::time::Instant;
+    let price = Price::parse("100").unwrap();
+    let qty = Qty::parse("0.01").unwrap();
+    let mut samples = Vec::with_capacity(4096);
+    for i in 0..4352 {
+        let mut f = fixture_in(Mode::LiveControlled, "binance");
+        let proposal = t17_spot_order(&f, 0, price, qty);
+        let deadline = f.mono.ticks_ns + 5_000_000_000;
+        let first = f.core.admit_inner(&proposal, &f.logical, &f.mono,
+            |_| Some(price), &[], Some(deadline)).unwrap();
+        let id = first.receipt.order_refs[0].logical_order_id;
+        let held = f.core.order(&id).unwrap().reserved_cash;
+        assert!(held.is_positive());
+        f.core.drain_events();
+
+        let start = Instant::now();
+        let sequence = f.core.stop("T17", &f.logical, &f.mono).unwrap();
+        let elapsed = start.elapsed().as_nanos();
+
+        assert_eq!(f.core.stop("T17", &f.logical, &f.mono).unwrap(), sequence);
+        assert_eq!(f.core.drain_events().len(), 1);
+        let next = t17_spot_order(&f, 1, price, qty);
+        let blocked = f.core.admit_inner(&next, &f.logical, &f.mono,
+            |_| Some(price), &[], Some(deadline)).unwrap();
+        assert!(matches!(blocked.receipt.disposition, Disposition::Rejected { ref code }
+            if code == "STOP_EFFECTIVE"));
+        assert_eq!(f.core.order(&id).unwrap().reserved_cash, held);
+        if i >= 256 { samples.push(elapsed); }
+    }
+    for (i, ns) in samples.iter().enumerate() {
+        println!("STOP_HOLD,{i},{ns}");
+    }
+}
+
 #[test]
 #[ignore = "manual T17 release sampling"]
 fn t17_order_lifecycle() {
@@ -10,17 +64,7 @@ fn t17_order_lifecycle() {
         let mut f = fixture_in(Mode::LiveControlled, "binance");
         let epoch = Instant::now();
         for slot in 0..256 {
-            let mut proposal = make_proposal(&f, slot, Side::Buy, "100", "0.01");
-            proposal.actions = vec![Action::PlaceNative {
-                venue: VenueId::new("binance").unwrap(),
-                instrument: InstrumentId::new("BTCUSDT").unwrap(),
-                product: Product::Spot, side: Side::Buy, price, qty,
-                total_pusd: None, reduce_only: false,
-                native_order: crate::native_order::NativeOrder {
-                    order_type: "LIMIT".into(), time_in_force: Some("GTC".into()),
-                    ..Default::default()
-                },
-            }];
+            let proposal = t17_spot_order(&f, slot, price, qty);
             let deadline = f.mono.ticks_ns + 5_000_000_000;
             let arrival = epoch + Duration::from_micros(1000 * u64::from(slot));
             while Instant::now() < arrival { std::hint::spin_loop(); }
