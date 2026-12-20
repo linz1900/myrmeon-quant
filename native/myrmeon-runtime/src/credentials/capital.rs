@@ -423,7 +423,7 @@ struct Replacement {
     previous: Json,
 }
 
-fn check_replacement(entry: &Member, expired: &Json, status: &Json, now: i64) -> Result<Replacement> {
+fn expired_request(entry: &Member, expired: &Json) -> Result<Json> {
     if expired.get("request").is_some() {
         fields(expired, &["command_id", "expires_at_ms", "request"])?;
     } else {
@@ -432,24 +432,6 @@ fn check_replacement(entry: &Member, expired: &Json, status: &Json, now: i64) ->
     let invalid = || error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN");
     let original_id = expired.str_field("command_id")?;
     let until = expired.int_field("expires_at_ms")?;
-    let next = CapitalCommand::from_json(&entry.request)?;
-    let CapitalAction::Authorize(mut prior) = next.action else { return Err(invalid()); };
-    if next.command_id == original_id || prior.generation < 2 || until <= 0 || until > now
-        || entry.request.int_field("expires_at_ms")? <= now || status.str_field("status")? != "OK"
-    {
-        return Err(invalid());
-    }
-    let capital = status.get("capital").ok_or_else(invalid)?;
-    let current = capital.get("grant").ok_or_else(invalid)?;
-    prior.grant.generation -= 1;
-    let expiry = current.uint_field("expires_at_ms")?;
-    if prior.expires_at_ms <= expiry { return Err(invalid()); }
-    prior.expires_at_ms = expiry;
-    if capital.str_field("projection")? != "DURABLE" || capital.get("pending") != Some(&Json::Null)
-        || current != &prior.to_json()
-    {
-        return Err(invalid());
-    }
     // A rejected historical approval can itself have invalid terms, such
     // as a missing source. It may prove the old receipt, never the new terms.
     let previous = if let Some(raw) = expired.get("request") {
@@ -468,6 +450,32 @@ fn check_replacement(entry: &Member, expired: &Json, status: &Json, now: i64) ->
         entry.request.clone().set("command_id", Json::str(original_id))
             .set("expires_at_ms", Json::int(until))
     };
+    Ok(previous)
+}
+
+fn check_replacement(entry: &Member, expired: &Json, status: &Json, now: i64) -> Result<Replacement> {
+    let previous = expired_request(entry, expired)?;
+    let invalid = || error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN");
+    let original_id = previous.str_field("command_id")?;
+    let until = previous.int_field("expires_at_ms")?;
+    let next = CapitalCommand::from_json(&entry.request)?;
+    let CapitalAction::Authorize(mut prior) = next.action else { return Err(invalid()); };
+    if next.command_id == original_id || prior.generation < 2 || until <= 0 || until > now
+        || entry.request.int_field("expires_at_ms")? <= now || status.str_field("status")? != "OK"
+    {
+        return Err(invalid());
+    }
+    let capital = status.get("capital").ok_or_else(invalid)?;
+    let current = capital.get("grant").ok_or_else(invalid)?;
+    prior.grant.generation -= 1;
+    let expiry = current.uint_field("expires_at_ms")?;
+    if prior.expires_at_ms <= expiry { return Err(invalid()); }
+    prior.expires_at_ms = expiry;
+    if capital.str_field("projection")? != "DURABLE" || capital.get("pending") != Some(&Json::Null)
+        || current != &prior.to_json()
+    {
+        return Err(invalid());
+    }
     Ok(Replacement { proposed: proof(entry.identity.binding, &entry.request), previous })
 }
 
@@ -530,8 +538,23 @@ fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option
         let request = lane.get("request").ok_or_else(|| error("CAPITAL_REVIEW_COMMAND_REQUIRED"))?;
         if request.int_field("grant_generation")? == 1 && expired.is_none() { continue; }
         let entry = member(store, lane, false)?;
-        if expired.is_none() && exact_review(&reviews(store)?, &entry.identity,
-            entry.request.str_field("command_id")?, &entry.request) { continue; }
+        let reviewed = reviews(store)?;
+        if exact_review(&reviewed, &entry.identity, entry.request.str_field("command_id")?, &entry.request) {
+            if let Some(old) = expired {
+                // The previous replacement may have committed locally before
+                // the IPC reply was lost. Require both exact proofs and link.
+                let previous = expired_request(&entry, old)?;
+                let key = review_key(entry.identity.owner, previous.str_field("command_id")?);
+                if reviewed.get("retired").and_then(|rows| rows.get(&key))
+                    != Some(&proof(entry.identity.binding, &entry.request))
+                    || reviewed.get("commands").and_then(|rows| rows.get(&key))
+                        != Some(&proof(entry.identity.binding, &previous))
+                {
+                    return Err(error("CAPITAL_EXPIRED_RENEWAL_NOT_PROVEN"));
+                }
+            }
+            continue;
+        }
         let boot = boot_namespace(&entry.client.boot_file)
             .map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
         let query = Json::object().set("action", Json::str("STATUS"))

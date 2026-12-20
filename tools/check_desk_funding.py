@@ -233,6 +233,13 @@ def exercise(out, peer, proc, control, bins):
                     raise AssertionError("replaced an unproven review or changed its terms")
             replaced = grant_call(request, replace_expired=pending)
             assert replaced["status"] == "OK" and replaced == grant_call(request), replaced
+            assert replaced == grant_call(request, replace_expired=pending)
+            try:
+                grant_call(request, replace_expired=dict(pending, expires_at_ms=pending["expires_at_ms"] - 1))
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError("a retry accepted different evidence")
             updated = check(2000)
             assert updated["allocations"] == books_after(3)
             assert updated["grant"] == dict(renewed["grant"], grant_generation=3,
