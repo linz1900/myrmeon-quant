@@ -366,6 +366,10 @@ fn check_live_plan(path: &Path, config: &SupervisorConfig) -> Result<()> {
     // their market on startup. Never perform discovery in the Supervisor.
     #[cfg(feature="interval")]
     if raw.get("series_authority").is_some() {
+        // A field name alone cannot establish the separate series workflow.
+        // The existing offline review validates both templates and the window.
+        crate::interval_rollover::authority::inspect(&raw)
+            .map_err(|e| EconError::InvalidInput(e.to_string()))?;
         return Ok(());
     }
     let lane = crate::service::ServiceConfig::load(&service.config)?;
@@ -384,7 +388,8 @@ fn check_live_plan(path: &Path, config: &SupervisorConfig) -> Result<()> {
         let original = SupervisorConfig::load(&original_path)?;
         let prior_bin = original.components.get("service")
             .and_then(|spec| spec.program.parent())
-            .filter(|p| p.is_absolute() && p.file_name().is_some_and(|name| name == "bin"))
+            .filter(|p| p.is_absolute() && p.file_name().is_some_and(|name| name == "bin")
+                && !p.components().any(|part| part == std::path::Component::ParentDir))
             .ok_or(EconError::Unsupported("invalid original runtime directory"))?;
         // Validate historical names and paths, but launch only this Supervisor's siblings.
         check_live_components(&original, &lane, prior_bin, false)?;
