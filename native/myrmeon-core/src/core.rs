@@ -5099,9 +5099,9 @@ impl EconomicCore {
         // An independent tape can disagree with a still-unposted observation.
         // Check it before the retry, while both OMS and assets are untouched.
         let mut disputed = std::collections::BTreeSet::new();
-        // Validate every matching tape row before any posting. The subsequent
-        // trade pass deliberately skips pending keys, so complete an absent
-        // payment here, in original pending-event order.
+        // Validate the entire tape before posting. A pending FULL report can
+        // arrive before an earlier trade on another order. Settle matched
+        // payments in tape order, including a restart after FILL_PENDING_QUOTE.
         let mut consideration = std::collections::BTreeMap::<Digest, &VenueTrade>::new();
         let live_spot = self.config.descriptor.mode == Mode::Live
             && self.config.descriptor.product == Product::Spot;
@@ -5139,7 +5139,7 @@ impl EconomicCore {
                         _ => self.report_observation(original, self.order(owner).map(|o| o.side)),
                     };
                     self.record_fill_conflict(key, Some(*owner), original_fact, self.trade_observation(trade), logical, mono);
-                } else if live_spot && original.gross_quote.is_none() && trade.gross_quote.is_some()
+                } else if live_spot && trade.gross_quote.is_some()
                     && trade.instrument.is_some() && trade.fee_asset.is_some()
                 {
                     consideration.entry(key).or_insert(trade);
@@ -5152,11 +5152,10 @@ impl EconomicCore {
             .map(|(key, (_, r, seq))| (*seq, *key, r.clone()))
             .collect();
         pending.sort_by_key(|(seq, _, _)| *seq);
-        for (_, key, mut original) in pending {
-            if let Some(trade) = consideration.get(&key) {
-                original.gross_quote = trade.gross_quote;
-                original.time = LogicalTime::new(logical.timeline_id.clone(), trade.at_ns);
-                original.provenance = "recovery-observed".into();
+        for (_, key, original) in pending {
+            if consideration.contains_key(&key) && !disputed.contains(&key)
+                && !self.account_observations.disputed_fill(key) {
+                continue;
             }
             let id = original
                 .native_trade_id
@@ -5216,7 +5215,14 @@ impl EconomicCore {
                 }
             };
             if self.pending_fills.contains_key(&composite) {
-                continue;
+                if disputed.contains(&composite) || self.account_observations.disputed_fill(composite)
+                    || consideration.get(&composite).copied() != Some(trade) {
+                    continue;
+                }
+                // Retry only the first complete row. apply_report merges the
+                // payment into the original report. The tape occurrence below
+                // is separate from both FULL and authenticated myTrades times.
+                consideration.remove(&composite);
             }
             if let Some(owner) = self.fill_index.get(&composite) {
                 let matches = self.orders.get(owner).is_some_and(|order| {
@@ -8476,6 +8482,89 @@ mod tests {
                 assert!(posted.reserved_cash.is_zero());
             }
             events.extend(f.core.drain_events());
+            let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+            replay.replay_events(&events).unwrap();
+            assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        }
+    }
+
+    #[test]
+    fn live_spot_pending_payment_keeps_cross_order_fifo_and_distinct_times() {
+        for conflict in [false, true] {
+            let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+            let opening = f.core.to_state_json();
+            f.core.drain_events();
+            let mut page = ObservedVenueState { trades: vec![], open_client_order_ids: vec![] };
+            let mut later = None;
+            for (slot, id, price) in [(0, "99", "100"), (1, "100", "110")] {
+                let buy = make_proposal(&f, slot, Side::Buy, "110", "1");
+                let admitted = f.core.admit(&buy, &f.logical, &f.mono, None).unwrap();
+                let order = &admitted.order_refs[0];
+                f.core.install_transport_fact(&transport_start(&f, order, u64::from(slot)+1), &f.logical, &f.mono).unwrap();
+                let mut fill = fill_report(&f, order, VenueReportKind::Filled, "1", price, "0", id);
+                fill.venue = order.venue.clone();
+                fill.venue_order_id = (29 + slot).to_string();
+                fill.provenance = "binance:spot-full:order-transact-time".into();
+                page.trades.push(VenueTrade {
+                    gross_quote: Some(Cash::parse(price).unwrap()), instrument: Some(fill.instrument.clone()),
+                    fee_asset: Some(fill.fee_asset.clone()), venue_order_id: fill.venue_order_id.clone(),
+                    client_order_id: fill.client_order_id.clone(), native_trade_id: id.into(),
+                    side: Side::Buy, qty: fill.qty, price: fill.price, fee: fill.fee,
+                    at_ns: f.logical.ticks_ns - 2 + i64::from(slot),
+                });
+                if slot == 1 {
+                    let missing = f.core.apply_report(&fill, &f.logical, &f.mono);
+                    assert!(matches!(f.core.report_outcome(&fill, missing), Ok(ReportOutcome::AwaitingSpotQuote)));
+                    later = Some((order.logical_order_id, fill));
+                }
+            }
+            let (later_id, mut precise) = later.unwrap();
+            let mut events = f.core.drain_events();
+            f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+            page.trades.push(page.trades[1].clone());
+            if conflict { page.trades[2].gross_quote = Some(Cash::parse("109").unwrap()); }
+            let result = f.core.reconcile(&page, &f.logical, &f.mono).unwrap();
+            if conflict {
+                assert!(!result.can_send && result.unresolved_fills.contains(&"100".to_owned()));
+                assert!(f.core.order(&later_id).unwrap().fills.is_empty());
+            } else {
+                assert_eq!(result.installed_fills, vec!["99", "100"]);
+                let posted = &f.core.order(&later_id).unwrap().fills[0];
+                assert_eq!(posted.order_transaction_ns, Some(f.logical.ticks_ns));
+                assert_eq!(posted.trade_occurrence_ns, None);
+                assert!(f.core.reconcile(&page, &f.logical, &f.mono).unwrap().installed_fills.is_empty());
+                precise.provenance = "binance:myTrades:trade-time".into();
+                precise.time.ticks_ns = page.trades[1].at_ns;
+                precise.gross_quote = page.trades[1].gross_quote;
+                f.core.apply_report(&precise, &f.logical, &f.mono).unwrap();
+                let posted = &f.core.order(&later_id).unwrap().fills[0];
+                assert_eq!(posted.trade_occurrence_ns, Some(precise.time.ticks_ns));
+                assert_eq!(posted.order_transaction_ns, Some(f.logical.ticks_ns));
+                let sell = make_proposal(&f, 2, Side::Sell, "105", "1");
+                let admitted = f.core.admit(&sell, &f.logical, &f.mono, None).unwrap();
+                let order = &admitted.order_refs[0];
+                f.core.install_transport_fact(&transport_start(&f, order, 3), &f.logical, &f.mono).unwrap();
+                let mut sale = fill_report(&f, order, VenueReportKind::Filled, "1", "105", "0", "101");
+                sale.venue = order.venue.clone();
+                sale.gross_quote = Some(Cash::parse("105").unwrap());
+                f.core.apply_report(&sale, &f.logical, &f.mono).unwrap();
+                let book = f.core.ledger().strategy(&f.strategy).unwrap();
+                assert_eq!(book.realized_pnl, Cash::parse("5").unwrap());
+                assert_eq!(book.lot_cost(&AssetId::new("BTC").unwrap()).unwrap(), Cash::parse("110").unwrap());
+            }
+            events.extend(f.core.drain_events());
+            if !conflict {
+                assert!(events.iter().any(|event| event.order_ref == Some(later_id)
+                    && event.payload.str_field("source") == Ok("venue-account-trade-tape")
+                    && event.payload.int_field("occurrence_ns") == Ok(page.trades[1].at_ns)));
+                let cut = events.iter().position(|event|
+                    event.payload.str_field("disposition") == Ok("FILL_PENDING_QUOTE")).unwrap();
+                let mut interrupted = EconomicCore::from_state_json(&opening).unwrap();
+                interrupted.replay_events(&events[..=cut]).unwrap();
+                let retried = interrupted.reconcile(&page, &f.logical, &f.mono).unwrap();
+                assert_eq!(retried.installed_fills, vec!["100"]);
+                assert!(retried.unresolved_fills.is_empty());
+            }
             let mut replay = EconomicCore::from_state_json(&opening).unwrap();
             replay.replay_events(&events).unwrap();
             assert_eq!(replay.to_state_json(), f.core.to_state_json());
