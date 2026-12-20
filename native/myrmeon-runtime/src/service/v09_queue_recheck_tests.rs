@@ -1257,7 +1257,8 @@ fn v09_stop_cancel_and_ambiguous_reserve_semantics_are_preserved() {
 fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
     use crate::binance::CapitalWalletEvidenceError::Contradiction;
     static EXPIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    for case in ["current", "contradiction", "expiry", "renewed", "ack-expiry", "ack-contradiction"] {
+    for case in ["current", "contradiction", "expiry", "renewed", "ack-expiry", "ack-contradiction",
+        "reduce-long", "reduce-short"] {
         EXPIRED.store(false, Ordering::SeqCst);
         let mut sim = Sim::product_fixture(Product::Perpetual, true, None, true);
         let rt = &mut sim.rt;
@@ -1291,6 +1292,31 @@ fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
         let id = "usdm-scope";
         let request = Json::parse(r#"{"schema":"myrmeon-order-request/1","request_id":"usdm-scope","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"UNTIL_DEADLINE","order":{"venue":"binance","product":"PERP","instrument":"BTCUSDT","side":"BUY","order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"1","price":"100","fee_upper_bps":1000}}"#).unwrap()
             .set("deadline_ns", Json::str((logical.ticks_ns+30_000_000_000).to_string()));
+        let reducing = case.starts_with("reduce-");
+        let request = if reducing {
+            let (opening, closing, held) = if case == "reduce-long" { ("BUY", "SELL", "1") }
+                else { ("SELL", "BUY", "-1") };
+            let terms = |key: &str, side: &str, qty: &str| request.clone().set("request_id", Json::str(key))
+                .set("order", request.get("order").unwrap().clone().set("side", Json::str(side)).set("quantity", Json::str(qty)));
+            let entry = terms("entry", opening, "1");
+            let confirm = Json::object().set("request_id", Json::str("entry"))
+                .set("terms_sha256", Json::str(Digest::of_json(&entry).hex()));
+            let owner = strategy_of(&rt.config);
+            rt.core_mut().submit_personal_request(&entry, &confirm, &logical, &mono).unwrap();
+            let open = rt.core_mut().admit_personal_request("entry", &owner, 1, Price::parse("100").unwrap(),
+                &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
+            assert!(!open.perp_options.reduce_only);
+            binance_fill(&mut sim, &open, "open");
+            observe(&mut sim.rt, "10000", Cash::parse(held).unwrap());
+            await_match(&mut sim.rt);
+            let req = terms(id, closing, if case == "reduce-long" { "0.5" } else { "1" });
+            assert!(!sim.rt.core().personal_reduction_available(&owner, &req, None).unwrap());
+            req
+        } else { request };
+        let rt = &mut sim.rt;
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let mut replay = myrmeon_core::core::EconomicCore::from_state_json(&rt.core().to_state_json()).unwrap();
         let confirmation = Json::object().set("request_id", Json::str(id))
             .set("terms_sha256", Json::str(Digest::of_json(&request).hex()));
         rt.core_mut().submit_personal_request(&request, &confirmation, &logical, &mono).unwrap();
@@ -1299,13 +1325,25 @@ fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
             &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
         personal_gateway::enqueue(rt, id, order.clone(), None).unwrap();
         flush_core_events(rt);
+        assert_eq!(order.perp_options.reduce_only, reducing);
         if case == "ack-expiry" {
             EXPIRED.store(true, Ordering::SeqCst);
         } else if case == "ack-contradiction" {
             capital::usd_m_wallet_scope_checked(rt, deadline, Err(Contradiction("T26")));
             capital::usd_m_wallet_scope_checked(rt, deadline, Ok(()));
         }
-        sim.ack();
+        let events = sim.ack_events();
+        if reducing {
+            replay.replay_events(&events).unwrap();
+            assert_eq!(replay.semantic_digest(), sim.rt.core().semantic_digest());
+            let reopened = myrmeon_core::core::EconomicCore::from_state_json(&replay.to_state_json()).unwrap();
+            assert_eq!(reopened.personal_order_ref(id), Some(&order));
+            let installed = reopened.order(&order.logical_order_id).unwrap();
+            assert!(reopened.personal_reduction_available(&owner, &request, Some(installed)).unwrap());
+            let mut unbounded = installed.clone();
+            unbounded.reduce_only = false;
+            assert!(!reopened.personal_reduction_available(&owner, &request, Some(&unbounded)).unwrap());
+        }
         if case.starts_with("ack-") {
             barrier.release();
             assert_eq!(sim.rt.gateway.attempted_count(), 0);
@@ -1328,9 +1366,17 @@ fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
         if case == "renewed" { assert!(capital::personal_ready(&sim.rt)); }
         let facts = collect_facts(&rx, Duration::from_secs(3), |facts| !facts.is_empty());
         assert_eq!(facts[0].logical_order_id, order.logical_order_id);
-        if case == "current" {
+        if case == "current" || reducing {
             assert_eq!(facts[0].kind, TransportKind::WriterStarted);
             assert_eq!(probe.first_bytes(), 1);
+            if case == "reduce-short" {
+                // A completely filled order has no position left to re-prove.
+                binance_fill(&mut sim, &order, "close");
+                let core = sim.rt.core();
+                let restored = myrmeon_core::core::EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+                assert_eq!(restored.semantic_digest(), core.semantic_digest());
+                assert_eq!(restored.personal_order_ref(id), Some(&order));
+            }
         } else {
             assert_eq!(probe.first_bytes(), 0, "{case}");
             assert_eq!(facts[0].kind, TransportKind::ProvenNotSent);

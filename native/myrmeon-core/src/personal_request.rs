@@ -221,6 +221,17 @@ impl EconomicCore {
             else {
                 return Err(invalid());
             };
+            // One-way admission can tighten an ordinary opposite-side order.
+            // Replay proves it from the position before installation. A later
+            // checkpoint must use the installed order, as fills can have closed it.
+            let promoted = !reduce_only && r.perp_options.reduce_only
+                && product == Product::Perpetual && !self.perp_hedge_mode
+                && match self.order(&r.logical_order_id) {
+                    Some(order) => order.reduce_only && order.strategy == r.strategy_instance
+                        && order.product == product && order.instrument == instrument
+                        && order.side == side && order.qty == Cash::from(qty),
+                    None => self.perp_reduction_fits(&r.strategy_instance, &instrument, side, Cash::from(qty), None)?,
+                };
             if venue != r.venue
                 || instrument != r.instrument
                 || product != r.product
@@ -228,7 +239,7 @@ impl EconomicCore {
                 || price != r.price
                 || qty != r.qty
                 || Some(&native_order) != r.native_order.as_ref()
-                || reduce_only != r.perp_options.reduce_only
+                || (reduce_only != r.perp_options.reduce_only && !promoted)
                 || total_pusd != r.buy_budget.map(|b| b.total)
             {
                 return Err(invalid());
@@ -586,15 +597,22 @@ impl EconomicCore {
                 Some(o) => o.reserved_qty >= amount && balance.reserved >= o.reserved_qty,
             });
         }
-        if !reduce_only || self.perp_hedge_mode || installed.is_some_and(|o| !o.reduce_only) {
+        // A preview needs explicit intent. After admission the installed
+        // constraint is authoritative, including an automatic reduction.
+        if !installed.map_or(reduce_only, |o| o.reduce_only) || self.perp_hedge_mode {
             return Ok(false);
         }
-        let Some(position) = self.perp.position(owner, &instrument) else { return Ok(false) };
+        self.perp_reduction_fits(owner, &instrument, side, amount, installed)
+    }
+
+    fn perp_reduction_fits(&self, owner: &StrategyId, instrument: &InstrumentId, side: Side,
+        amount: Cash, installed: Option<&OrderEntry>) -> Result<bool> {
+        let Some(position) = self.perp.position(owner, instrument) else { return Ok(false) };
         if !(position.qty.is_positive() && side == Side::Sell || position.qty.is_negative() && side == Side::Buy) {
             return Ok(false);
         }
         let mut claimed = amount;
-        for order in self.orders.obligations().filter(|o| &o.strategy == owner && o.instrument == instrument
+        for order in self.orders.obligations().filter(|o| &o.strategy == owner && &o.instrument == instrument
             && o.side == side && installed.is_none_or(|current| o.id != current.id)) {
             if order.close_authority_ref.is_some() { return Ok(false); }
             claimed = claimed.checked_add(order.outstanding_qty()?)?;
