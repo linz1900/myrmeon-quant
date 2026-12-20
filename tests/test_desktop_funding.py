@@ -14,6 +14,44 @@ class Captured(Exception):
     pass
 
 
+class HistoricalContractTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        cli.write(self.folder / "old.review.json", dict(book=dict(activation_sha256="a"*64)))
+        cli.write(self.folder / "old.json", dict(kind="SINGLE_EXECUTION"))
+
+    def test_unavailable_live_receipt_never_replaces_history_with_current_strategy(self):
+        for failure in (OSError("offline"), ValueError("Original command receipts unavailable")):
+            calls = []
+            class Bridge:
+                def manage(self, request):
+                    calls.append(request)
+                    if request["operation"] == "BOOK_STATUS":
+                        raise failure
+                    if request.get("section") == "decisions":
+                        raise OSError("offline")
+                    return dict(data=[dict(state="FILLED", filled_qty="0.02", internal="hidden")], next_offset=None)
+            result = cli.read_contract_receipt(Bridge(), self.folder, "old")
+            self.assertEqual([c["operation"] for c in calls], ["BOOK_STATUS", "HISTORY", "HISTORY"])
+            self.assertTrue(all(c["id"] == "old" for c in calls))
+            self.assertEqual(result["orders"], [dict(state="FILLED", filled_qty="0.02")])
+            self.assertEqual(result["book_status"], dict(status="UNKNOWN"))
+            self.assertEqual(result["orders_state"], "UNKNOWN")
+            self.assertIsNone(result["restored"])
+            self.assertEqual(result["decision"], "UNKNOWN")
+
+    def test_unverifiable_history_is_not_a_fallback_identity(self):
+        class Bridge:
+            def manage(self, request):
+                if request["operation"] == "BOOK_STATUS":
+                    raise OSError("offline")
+                raise ValueError("History binding mismatch")
+        with self.assertRaisesRegex(ValueError, "History binding mismatch"):
+            cli.read_contract_receipt(Bridge(), self.folder, "old")
+
+
 class FundingReviewTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

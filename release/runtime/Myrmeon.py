@@ -3544,22 +3544,30 @@ def contract_status(args):
         identity = marker.name.split(".")[0]
     if not bridge.IDENTITY.fullmatch(identity):
         raise ValueError("Invalid contract ID")
+    return read_contract_receipt(op, folder, identity)
+
+
+def read_contract_receipt(op, folder, identity):
     flow = None
     review = document(folder/(identity+".review.json"))
-    if (review.get("book") or {}).get("activation_sha256"):
-        flow = op.manage(dict(id=identity,operation="BOOK_STATUS"))
-        if flow["stages"]["activate"]["status"]!="DURABLE":
-            return dict(flow,orders_state="UNKNOWN")
     try:
+        if (review.get("book") or {}).get("activation_sha256"):
+            flow = op.manage(dict(id=identity, operation="BOOK_STATUS"))
+            if flow["stages"]["activate"]["status"] != "DURABLE":
+                return dict(flow, orders_state="UNKNOWN")
         status = op.manage(dict(id=identity, operation="STATUS"))
     except (ValueError, OSError, subprocess.SubprocessError):
-        # Independent, digest-checked journal lookup. No current status inferred.
+        # The current grant may have changed or its service may be offline.
+        # HISTORY independently verifies the original receipt, account and
+        # contract before reading the Journal. A failed binding stays an error.
         try:
-            page=op.manage(dict(id=identity,operation="HISTORY",section="orders",offset="0"))
+            page = op.manage(dict(id=identity, operation="HISTORY", section="orders", offset="0"))
         except (ValueError, OSError, subprocess.SubprocessError):
             if flow:
-                return dict(flow,orders_state="UNKNOWN")
+                return dict(flow, orders_state="UNKNOWN")
             raise
+        if flow is None and (review.get("book") or {}).get("activation_sha256"):
+            flow = dict(status="UNKNOWN")
         status=dict(id=identity,orders_state="UNKNOWN",orders=page["data"],truncated=page["next_offset"] is not None,
                     continuous=document(folder/(identity+".json"))["kind"]=="CONTINUOUS",restored=None)
     if status.get("personal"):
@@ -3571,9 +3579,13 @@ def contract_status(args):
     result["orders"] = [{key:r[key] for key in ("state","status","filled_qty","reason","remaining_qty") if key in r}
                         for r in status["orders"]]
     if not status["continuous"]:
-        rows = op.manage(dict(id=identity, operation="HISTORY",section="decisions",offset="0"))["data"]
-        if len(rows)==1:
-            result["decision"] = rows[0].get("disposition")
+        try:
+            rows = op.manage(dict(id=identity, operation="HISTORY", section="decisions", offset="0"))["data"]
+        except (ValueError, OSError, subprocess.SubprocessError):
+            result["decision"] = "UNKNOWN"
+        else:
+            if len(rows) == 1:
+                result["decision"] = rows[0].get("disposition")
     return result
 
 
