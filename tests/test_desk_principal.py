@@ -31,7 +31,8 @@ class DeskPosting(unittest.TestCase):
         self.cap = dict(projection="DURABLE", grant=grant, pending=None, pending_return_principal="0",
             allocated_principal="0", remaining_principal="3000", task_remaining={"trend":"2000"},
             task_committed={}, contracts=[], allocations=[], source_balance=dict(book="desk-tickets",
-                asset="USDT", free="10000", reserved="0", settlement_due="0", funding_evidence_ready=True))
+                asset="USDT", free="10000", reserved="0", settlement_due="0", funding_evidence_ready=True,
+                financial_revision=4))
         self.status = dict(type="CAPITAL_RESULT", status="OK", capital=self.cap, workers=[])
         self.common = dict(command_id="post", grant_id="reviewed", grant_generation=3, allocation_id="book-A")
 
@@ -69,6 +70,24 @@ class DeskPosting(unittest.TestCase):
                          dict(self.common, action="RETURN_PRINCIPAL", amount="700", other_cash="0"))
         with self.assertRaises(ValueError):
             self.plan("RETURN_PRINCIPAL", "701")
+
+    def test_confirmation_is_bound_to_original_terms_and_financial_revision(self):
+        plan = self.plan(amount="800.0000")
+        digest = plan["review_sha256"]
+        self.assertEqual(plan["request"]["amount"], "800")
+        confirmed = cli.desk_principal_confirmation(plan, digest)
+        self.assertEqual(confirmed, dict(action="CONFIRM_PRINCIPAL", command=plan["request"], review_sha256=digest))
+        self.cap["source_balance"]["financial_revision"] += 1
+        self.assertNotEqual(self.plan()["review_sha256"], digest)
+        with self.assertRaises(ValueError):
+            cli.desk_principal_confirmation(self.plan(), digest)
+        plan["request"]["amount"] = "799"
+        self.assertEqual(confirmed["command"]["amount"], "800")
+        with self.assertRaises(ValueError):
+            cli.desk_principal_confirmation(plan, digest)
+        del self.cap["source_balance"]["financial_revision"]
+        with self.assertRaises(ValueError):
+            self.plan()
 
     def test_no_pending_or_wrong_binding(self):
         for target, changes in [(self.cap, dict(projection="AWAITING_JOURNAL")), (self.cap, dict(pending={})),

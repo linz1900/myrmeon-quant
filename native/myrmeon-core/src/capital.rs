@@ -976,6 +976,11 @@ impl CapitalState {
             .map_or(Cash::ZERO, |(_, amount)| *amount)
     }
 
+    /// A zero entry retains task history even after a full principal return.
+    pub fn committed_task_principal(&self, id: &str) -> Option<Cash> {
+        self.task_committed.get(id).copied()
+    }
+
     pub fn remaining_task_principal(&self, id: &str) -> Option<Cash> {
         let limit = self.grant()?.task_limits.get(id)?.max_principal;
         let used = self.task_committed.get(id).copied().unwrap_or_default();

@@ -114,6 +114,7 @@ pub(super) struct Verified {
     principal: String,
     request: CapitalCommand,
     preflight: bool,
+    principal_review: Option<Digest>,
     binding: Result<Digest>,
     capability: Option<Capability>,
 }
@@ -424,7 +425,21 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         return send_to_id(&rt.sessions, sid, &reply);
     }
     let preflight = action == Ok("PREFLIGHT");
-    let Some(raw) = (if preflight {
+    let confirm = action == Ok("CONFIRM_PRINCIPAL");
+    let review = if confirm {
+        let Ok(digest) = raw.str_field("review_sha256").and_then(Digest::parse_hex) else {
+            send_error(rt, sid, invalid("DESK_PRINCIPAL_REVIEW_REQUIRED"));
+            return true;
+        };
+        if raw.as_object().is_none_or(|fields| fields.len() != 3) {
+            send_error(rt, sid, invalid("DESK_PRINCIPAL_REVIEW_REQUIRED"));
+            return true;
+        }
+        Some(digest)
+    } else {
+        None
+    };
+    let Some(raw) = (if preflight || confirm {
         raw.get("command")
     } else {
         Some(raw)
@@ -456,6 +471,10 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
             return true;
         }
     };
+    if confirm != (desk && !request.is_operator_command()) || confirm && request.to_json() != *raw {
+        send_error(rt, sid, invalid("DESK_PRINCIPAL_REVIEW_REQUIRED"));
+        return true;
+    }
     if capability
         .as_ref()
         .is_some_and(|cap| !capability_allows(rt, cap, &request))
@@ -500,6 +519,7 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
             principal,
             request,
             preflight,
+            principal_review: review,
             binding,
             capability,
         }));
@@ -1193,22 +1213,10 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
     // Private projection only. Source cash is neither the account total nor
     // unused authority. No pending credit is part of the free balance.
     if let Some(grant) = capital.grant().filter(|g| g.desk_source.is_some()) {
-        let desk = StrategyId::new("desk-tickets").expect("fixed desk id");
-        let Some(book) = rt.core().ledger().strategy(&desk) else {
+        let Ok(balance) = desk_balance(rt, grant) else {
             return result("BLOCKED").set("reason", Json::str("DESK_CAPITAL_BOOK_UNAVAILABLE"));
         };
-        let balance = book.assets.balance(&rt.core().config().quote);
-        let ready = rt.config.accepts_desk_grant(grant)
-            && grant.contains_time(now_ms()) && desk_funding_ready(rt, &desk)
-            && rt.core().pending_capital_receipt().is_none() && !journal_admission_blocked(rt)
-            && rt.core().desk_evidence_clear();
-        projection = projection.set("source_balance", Json::object()
-            .set("book", Json::str(desk.as_str()))
-            .set("asset", Json::str(&rt.config.quote))
-            .set("free", Json::str(balance.free.to_canonical()))
-            .set("reserved", Json::str(balance.reserved.to_canonical()))
-            .set("settlement_due", Json::str(balance.settlement_due.to_canonical()))
-            .set("funding_evidence_ready", Json::Bool(ready)));
+        projection = projection.set("source_balance", balance);
     }
     result("OK").set("capital", projection).set("workers", worker_status(rt))
 }
@@ -1264,6 +1272,63 @@ fn dispatch_verified(rt: &mut Runtime, verified: Verified) {
     }
 }
 
+fn desk_balance(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> Result<Json> {
+    let desk = StrategyId::new("desk-tickets").expect("fixed desk id");
+    let Some(book) = rt.core().ledger().strategy(&desk) else {
+        return Err(invalid("DESK_CAPITAL_BOOK_UNAVAILABLE"));
+    };
+    let balance = book.assets.balance(&rt.core().config().quote);
+    let ready = rt.config.accepts_desk_grant(grant)
+        && grant.contains_time(now_ms()) && desk_funding_ready(rt, &desk)
+        && rt.core().pending_capital_receipt().is_none() && !journal_admission_blocked(rt)
+        && rt.core().desk_evidence_clear();
+    Ok(Json::object()
+        .set("financial_revision", Json::int(rt.core().financial_revision() as i64))
+        .set("book", Json::str(desk.as_str()))
+        .set("asset", Json::str(&rt.config.quote))
+        .set("free", Json::str(balance.free.to_canonical()))
+        .set("reserved", Json::str(balance.reserved.to_canonical()))
+        .set("settlement_due", Json::str(balance.settlement_due.to_canonical()))
+        .set("funding_evidence_ready", Json::Bool(ready)))
+}
+
+// Bind the confirmed amount to the reviewed source, grant and destination.
+// Rebuild only this task and book on the owner loop, after async verification.
+// The caller cannot replace the approval by submitting the current balance.
+fn principal_review(rt: &Runtime, request: &CapitalCommand) -> Result<Digest> {
+    let capital = rt.core().capital();
+    let grant = capital.confirmed_grant().ok_or_else(|| invalid("DESK_GRANT_REQUIRED"))?;
+    let credential = rt.config.live_credential_ref().ok_or_else(|| invalid("DESK_REFERENCE_REQUIRED"))?;
+    let (task, strategy, book) = match &request.action {
+        CapitalAction::Allocate { task_id, allocation, .. } => (task_id, &allocation.strategy, Json::Null),
+        CapitalAction::AddPrincipal { allocation_id, .. } | CapitalAction::ReturnPrincipal { allocation_id, .. } => {
+            let book = capital.allocation(allocation_id).ok_or_else(|| invalid("DESK_ALLOCATION_REQUIRED"))?;
+            let (bids, asks) = inventory_exit_quotes(rt);
+            let projection = rt.core().capital_book_exit_view(&book.strategy, &bids, &asks)?;
+            (&book.task_id, &book.strategy, projection)
+        }
+        _ => return Err(invalid("DESK_PRINCIPAL_ACTION_REQUIRED")),
+    };
+    let remaining = capital.remaining_task_principal(task).ok_or_else(|| invalid("DESK_TASK_REQUIRED"))?;
+    let command = request.to_json();
+    let plan = Json::object()
+        .set("operation", Json::str(command.str_field("action")?))
+        .set("principal", Json::str(&grant.principal))
+        .set("service_sha256", Json::str(grant.credential_binding.hex()))
+        .set("credential_revision", Json::int(credential.revision()))
+        .set("task_id", Json::str(task))
+        .set("strategy_id", Json::str(strategy.as_str()))
+        .set("grant", grant.to_json())
+        .set("source_balance", desk_balance(rt, grant)?)
+        .set("allocation", book)
+        .set("remaining_principal", Json::str(capital.remaining_principal().to_canonical()))
+        .set("task_remaining", Json::str(remaining.to_canonical()))
+        .set("task_committed", capital.committed_task_principal(task)
+            .map_or(Json::Null, |cash| Json::str(cash.to_canonical())))
+        .set("request", command);
+    Ok(Digest::of_json(&plan))
+}
+
 fn desk_funding_ready(rt: &Runtime, desk: &StrategyId) -> bool {
     sends_open(rt) && !rt.gateway.is_stopped()
         && rt.gateway.auth_generation() == rt.core().auth_generation()
@@ -1302,7 +1367,8 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
     }
     match &request.action {
         CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
-        | CapitalAction::AddPrincipal { .. } | CapitalAction::ReturnPrincipal { .. } => Ok(true),
+        | CapitalAction::AddPrincipal { .. } => Ok(true),
+        CapitalAction::ReturnPrincipal { other_cash, .. } if other_cash.is_zero() => Ok(true),
         CapitalAction::Allocate { allocation, .. } if allocation.pending_symbol.is_none() => Ok(true),
         _ => Err(invalid("DESK_CAPITAL_ACTION_NOT_ENABLED")),
     }
@@ -1314,6 +1380,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         principal,
         request,
         preflight,
+        principal_review: review,
         binding,
         capability,
     } = verified;
@@ -1378,6 +1445,9 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     {
         return Err(invalid("DESK_CAPITAL_ACCOUNT_EVIDENCE_REQUIRED"));
     }
+    if desk && !request.is_operator_command() && review != Some(principal_review(rt, &request)?) {
+        return Err(invalid("DESK_PRINCIPAL_REVIEW_CHANGED"));
+    }
     if let CapitalAction::Split { source_allocation_id, .. } = &request.action {
         let source = rt.core().capital().allocation(source_allocation_id)
             .ok_or_else(|| invalid("CAPITAL_SPLIT_SOURCE_REQUIRED"))?;
@@ -1413,6 +1483,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             principal,
             request,
             preflight,
+            principal_review: None,
             binding: Ok(binding),
             capability: None,
         });
@@ -1558,7 +1629,7 @@ pub(super) fn simulate_revoke_during_activation(rt: &mut Runtime, strategy: Stra
     let grant = rt.core().capital().grant().unwrap();
     let verified = Verified {
         session: 42, principal: grant.principal.clone(), request, preflight: false,
-        binding: Ok(grant.credential_binding), capability: None,
+        principal_review: None, binding: Ok(grant.credential_binding), capability: None,
     };
     assert!(apply(rt, verified).unwrap().is_none());
     assert!(rt.capital_owner.as_ref().unwrap().deferred_revoke.is_some());
@@ -3021,7 +3092,7 @@ pub(super) fn simulate_worker_row(rt: &mut Runtime, id: StrategyId) {
 pub(super) fn simulate_redelivery(rt: &mut Runtime, row: &Json) -> Result<Option<Json>> {
     apply(rt, Verified {
         session: 0, principal: "private-operator".into(),
-        request: CapitalCommand::from_json(row)?, preflight: false,
+        request: CapitalCommand::from_json(row)?, preflight: false, principal_review: None,
         binding: Ok(Digest::of(b"test credential revision")), capability: None,
     })
 }

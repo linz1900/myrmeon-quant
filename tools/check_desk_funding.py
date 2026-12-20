@@ -88,18 +88,29 @@ def exercise(out, peer, proc, control, bins):
         assert reviewed["service_sha256"] == first["service_sha256"]
         assert reviewed["grant"] == empty["grant"]
         assert reviewed == cli["desk_principal_plan"](svc, snapshot, **details)
-        return reviewed["request"]
+        return cli["desk_principal_confirmation"](reviewed, reviewed["review_sha256"])
 
     draw = plan(action="ALLOCATE", command_id="draw-a", allocation_id="a", strategy_id="A",
                 amount="800", allow_additional_principal=True, task_id="trend")
+    spare = dict(action="ALLOCATE", command_id="stale-b", allocation_id="b", strategy_id="B",
+                 amount="100", allow_additional_principal=True, task_id="trend")
+    stale = plan(**spare)
+    assert call(draw["command"])["status"] == "BLOCKED"
+    assert call(dict(draw, review_sha256="0"*64))["status"] == "BLOCKED"
+    assert check(0) == empty
     posted = call(draw)
     assert posted["status"] == "DURABLE", posted
     assert call(draw) == posted
     check(800)
-    for bad in (dict(draw, amount="801"), dict(draw, command_id="oversize", amount="1300", allocation_id="b", strategy_id="B"),
-                dict(draw, command_id="unknown", allocation_id="c", strategy_id="C"),
-                dict(draw, command_id="owner", allocation_id="manual", strategy_id="desk-tickets")):
-        refusal = call(bad)
+    newer = plan(**spare)
+    assert newer["command"] == stale["command"] and newer["review_sha256"] != stale["review_sha256"]
+    refusal = call(stale)
+    assert refusal["status"] == "BLOCKED" and "DESK_PRINCIPAL_REVIEW_CHANGED" in refusal["reason"], refusal
+    original = draw["command"]
+    for bad in (dict(original, amount="801"), dict(original, command_id="oversize", amount="1300", allocation_id="b", strategy_id="B"),
+                dict(original, command_id="unknown", allocation_id="c", strategy_id="C"),
+                dict(original, command_id="owner", allocation_id="manual", strategy_id="desk-tickets")):
+        refusal = call(dict(draw, command=bad))
         assert refusal["status"] == "BLOCKED" and "EVIDENCE_REQUIRED" not in refusal["reason"], refusal
         check(800)
     assert call(dict(action="STATUS"), "other")["status"] == "BLOCKED"
@@ -108,7 +119,7 @@ def exercise(out, peer, proc, control, bins):
     assert call(top)["status"] == "DURABLE"
     check(1200)
     returned = plan(action="RETURN_PRINCIPAL", command_id="return-a", allocation_id="a", amount="1200")
-    assert returned["other_cash"] == "0"
+    assert returned["command"]["other_cash"] == "0"
     reply = call(returned)
     assert reply["status"] == "DURABLE", reply
     assert call(returned) == reply
@@ -122,14 +133,14 @@ def exercise(out, peer, proc, control, bins):
     renewed_receipt = approve(renewal)
     renewed = check(2000)
     assert renewed["grant"] == dict(empty["grant"], grant_generation=2, expires_at_ms=now + 900_000)
-    assert call(dict(top, command_id="old-generation"))["status"] == "BLOCKED"
+    assert call(newer)["status"] == "BLOCKED"
     assert check(2000) == renewed
     print("PASS top-up, durable full return, redeployment and renewal without activation", flush=True)
 
     lookup = dict(action="STATUS", grant_generation=2, grant_id=grant_id,
                   desktop_commands=[renewal["request"]])
 
-    history = dict(lookup, grant_generation=1, desktop_commands=[first["request"], draw, returned])
+    history = dict(lookup, grant_generation=1, desktop_commands=[first["request"], original, returned["command"]])
 
     def verify_history():
         result = call(history)
@@ -139,7 +150,7 @@ def exercise(out, peer, proc, control, bins):
         assert allocation == posted and full_return == reply
 
     for invalid in (dict(history, grant_id="unrelated"), dict(history, grant_generation=3),
-                    dict(history, desktop_commands=[dict(draw, amount="801")]),
+                    dict(history, desktop_commands=[dict(original, amount="801")]),
                     dict(action="STATUS", grant_generation=1, grant_id=grant_id)):
         assert call(invalid)["status"] == "BLOCKED"
     assert call(history, "other")["status"] == "BLOCKED"
@@ -150,6 +161,10 @@ def exercise(out, peer, proc, control, bins):
         return [dict(book, financial_revision=book["financial_revision"] + events)
                 for book in renewed["allocations"]]
 
+    def balance_after(events):
+        prior = renewed["source_balance"]
+        return dict(prior, financial_revision=prior["financial_revision"] + events)
+
     def verify_renewal(restarts):
         result = call(lookup)
         assert result["status"] == "OK" and not result["current_contracts"] and not result["workers"]
@@ -158,7 +173,7 @@ def exercise(out, peer, proc, control, bins):
         assert call(dict(lookup, grant_generation=1))["status"] == "BLOCKED"
         verify_history()
         recovered = check(2000)
-        assert recovered == dict(renewed, allocations=books_after(restarts)), (
+        assert recovered == dict(renewed, allocations=books_after(restarts), source_balance=balance_after(restarts)), (
             restarts, [b["financial_revision"] for b in recovered["allocations"]])
 
     def restart(current, count):
@@ -173,9 +188,9 @@ def exercise(out, peer, proc, control, bins):
             assert control("capital", "revoke", data=dict(member, request=revoke)) == result
             revoked = state()
             assert revoked["grant"] == dict(renewed["grant"], revoked=True)
-            assert revoked["source_balance"] == dict(renewed["source_balance"], funding_evidence_ready=False)
+            assert revoked["source_balance"] == dict(balance_after(3), funding_evidence_ready=False)
             assert revoked["allocations"] == books_after(3)
-            assert call(dict(top, command_id="revoked", grant_generation=2))["status"] == "BLOCKED"
+            assert call(dict(top, command=dict(top["command"], command_id="revoked", grant_generation=2)))["status"] == "BLOCKED"
             verify_history()
             assert state() == revoked and not peer.submitted
             print("PASS two cold recoveries, durable renewal receipt and exact revoke, no new order", flush=True)

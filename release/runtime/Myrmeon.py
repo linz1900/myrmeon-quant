@@ -2124,10 +2124,12 @@ def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amoun
         balance = capital["source_balance"]
         if (capital["pending"] is not None or decimal_cash(capital["pending_return_principal"]) != 0
                 or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
-                or balance["funding_evidence_ready"] is not True):
+                or balance["funding_evidence_ready"] is not True
+                or type(balance["financial_revision"]) is not int or not 0 <= balance["financial_revision"] < 2**63):
             raise ValueError("Pending posting or unverified desk funding evidence")
         request = dict(action=action, command_id=_desk_label(command_id), allocation_id=_desk_label(allocation_id),
-                       grant_id=grant["grant_id"], grant_generation=grant["grant_generation"], amount=amount)
+                       grant_id=grant["grant_id"], grant_generation=grant["grant_generation"],
+                       amount=amount.rstrip("0").rstrip(".") if "." in amount else amount)
         books = capital["allocations"]
         if not isinstance(books, list) or not isinstance(capital["task_committed"], dict):
             raise ValueError("Missing durable allocation history")
@@ -2186,6 +2188,16 @@ def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amoun
         return dict(plan, review_sha256=_desk_digest(plan))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("Incomplete desk principal terms or native status") from error
+
+
+def desk_principal_confirmation(plan, review_sha256):
+    """Confirm the original preview. The service reconstructs the same digest before posting."""
+    from copy import deepcopy
+    original = {key: value for key, value in plan.items() if key != "review_sha256"}
+    if (original.get("operation") not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL")
+            or plan.get("review_sha256") != review_sha256 or _desk_digest(original) != review_sha256):
+        raise ValueError("Desk posting differs from the reviewed terms")
+    return dict(action="CONFIRM_PRINCIPAL", command=deepcopy(original["request"]), review_sha256=review_sha256)
 
 
 def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):

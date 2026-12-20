@@ -1169,6 +1169,10 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
+    pub(crate) fn revision(&self) -> i64 {
+        self.revision
+    }
+
     pub(crate) fn parse(venue: &Json) -> Result<Option<Self>> {
         match (
             venue.get("credential_ref"),
