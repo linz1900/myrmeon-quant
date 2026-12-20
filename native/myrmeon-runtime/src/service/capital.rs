@@ -1674,12 +1674,19 @@ pub(super) fn restore_workers(rt: &mut Runtime) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WORKER_LAUNCH_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn launch_and_log(
     rt: &mut Runtime,
     contract: &CapitalContract,
     restart_release: bool,
     resume_allowed: bool,
 ) {
+    #[cfg(test)]
+    WORKER_LAUNCH_ATTEMPTS.with(|count| count.set(count.get() + 1));
     if let Err(error) = launch(rt, contract, restart_release, resume_allowed) {
         rt.diagnostics.append(
             rt.config.status_file.with_extension("install-errors.log"),

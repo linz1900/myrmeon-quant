@@ -2640,11 +2640,13 @@ fn full_split_zero_source_does_not_stall_valuation_after_replay() {
     propose(&mut sim.rt, activation.clone());
     log.extend(sim.ack_events());
     let before = sim.rt.core().semantic_digest();
+    let launches = capital::WORKER_LAUNCH_ATTEMPTS.get();
     for _ in 0..2 {
         let result = capital::simulate_redelivery(&mut sim.rt, &activation).unwrap().unwrap();
         assert_eq!(result.str_field("status"), Ok("DURABLE"));
         assert_eq!(sim.rt.core().semantic_digest(), before);
         assert!(capital::worker_pid(&sim.rt, &StrategyId::new("B").unwrap()).is_none());
+        assert_eq!(capital::WORKER_LAUNCH_ATTEMPTS.get(), launches);
         assert!(sim.wire.try_recv().is_err());
     }
     let mut buy = binance_limit(&sim.rt, 0, Side::Buy, "0.1", false);
