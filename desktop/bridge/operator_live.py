@@ -190,6 +190,9 @@ class Operator:
         except ValueError as exc:
             if not receipt.exists():
                 raise ValueError("PREFLIGHT_NOT_SUBMITTED · " + str(exc)) from exc
+            partial = getattr(exc, "book_result", None)
+            if partial and partial["contract"] == (recorded.get("book") or {}).get("contract"):
+                cli.write(folder / (identity + ".result.json"), partial)
             raise
         # Append the outcome separately so the attempt marker is immutable.
         cli.write(folder / (identity + ".result.json"), result)
@@ -262,7 +265,7 @@ class Operator:
                     or not isinstance(offset,str) or not re.fullmatch(r"[0-9]{1,9}",offset)):
                 raise ValueError("Invalid history request")
             params = {"id":identity, "operation":action}
-        fields = {"WITHDRAW":{"revision"},"RESUME_OWNER":set(), "STOP_STRATEGY":{"revision"}, "STATUS": set(), "REDUCE_ONLY": {"revision"}, "CLOSE_AND_STOP": {"revision"},
+        fields = {"WITHDRAW":{"revision"},"RESUME_OWNER":set(), "STOP_STRATEGY":{"revision"}, "STATUS": set(), "BOOK_STATUS": set(), "REDUCE_ONLY": {"revision"}, "CLOSE_AND_STOP": {"revision"},
                   "HISTORY": set(), "TICKET_TEMPLATE": set(),
                   "CANCEL": {"revision", "order", "order_revision"}, "EMERGENCY_STOP": set()}
         if action not in fields:
@@ -391,6 +394,10 @@ class Operator:
                 raise ValueError("Book changed")
         elif grant["authorization_ref"] != contract or grant["strategy_id"] != recorded["strategy"]:
             raise ValueError("Operator grant changed")
+        if action == "BOOK_STATUS":
+            if not book or "activation_sha256" not in book:
+                raise ValueError("No staged book review")
+            return dict(id=identity, **cli.book_status(lane,service,book,pinned))
         if action == "TICKET_TEMPLATE":
             return self.ticket_template(cli,folder,identity,intent,service)
         if action == "RESUME_OWNER":

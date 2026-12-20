@@ -2719,3 +2719,31 @@ fn protected_personal_sale_requires_available_inventory_and_durable_reduction() 
     assert!(personal_gateway::enqueue(&mut sim.rt, id, order, None).is_err());
     assert_eq!(sim.rt.gateway.attempted_count(), 1);
 }
+
+
+#[test]
+fn desktop_receipts_are_read_only_and_bound_to_the_current_owner() {
+    let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
+    let mut log = sim_grant(&mut sim, false);
+    let allocation = cmd("ALLOCATE")
+        .set("strategy_id", Json::str("A")).set("allocation_id", Json::str("a"))
+        .set("task_id", Json::str("desktop")).set("amount", Json::str("10"))
+        .set("allow_additional_principal", Json::Bool(false));
+    let query = cmd("STATUS").set("desktop_commands", Json::array(vec![allocation.clone()]));
+    let read = |rt: &Runtime| capital::query(rt, "private-operator", &query, None);
+    propose(&mut sim.rt, allocation.clone());
+    assert_eq!(read(&sim.rt).get("receipts").unwrap().as_array().unwrap()[0].str_field("status"), Ok("AWAITING_JOURNAL"));
+    log.extend(sim.ack_events());
+    let mut restart = Sim::product_fixture(Product::Spot, false, None, false);
+    let mismatch = cmd("STATUS").set("desktop_commands", Json::array(vec![allocation.set("amount", Json::str("11"))]));
+    assert_eq!(capital::query(&sim.rt, "private-operator", &mismatch, None).str_field("status"), Ok("BLOCKED"));
+    restart.rt.capital_owner = sim.rt.capital_owner.take();
+    restart.rt.core_mut().replay_events(&log).unwrap();
+    let reply = read(&restart.rt);
+    assert_eq!(reply.get("receipts").unwrap().as_array().unwrap()[0].str_field("status"), Ok("DURABLE"));
+    assert_eq!(read(&restart.rt), reply);
+    assert_eq!(capital::query(&restart.rt, "other", &query, None).str_field("status"), Ok("BLOCKED"));
+    let stale = query.clone().set("grant_generation", Json::int(2));
+    assert_eq!(capital::query(&restart.rt, "private-operator", &stale, None).str_field("status"), Ok("BLOCKED"));
+    assert!(restart.wire.try_recv().is_err());
+}

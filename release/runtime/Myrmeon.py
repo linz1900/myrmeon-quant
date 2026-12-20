@@ -2002,6 +2002,82 @@ def desktop_funding_summary(plan, zh):
             f"\nReinvestment ceiling {rate} bps · Further task draws {'allowed' if additional else 'disabled'} · No top-up")
 
 
+class BookSubmissionError(ValueError):
+    def __init__(self, stage, ref, detail):
+        status, message = {
+            "grant": ("GRANT_UNCONFIRMED", "Grant unconfirmed"),
+            "allocate": ("AUTHORIZED_ALLOCATION_UNCONFIRMED", "Authorized, allocation unconfirmed"),
+            "preflight": ("ALLOCATED_NOT_ACTIVATED", "Allocated, activation not submitted"),
+            "activate": ("ALLOCATED_ACTIVATION_UNCONFIRMED", "Allocated, activation unconfirmed"),
+        }[stage]
+        self.book_result = dict(status=status, contract=ref, stage=stage)
+        super().__init__(f"{message} · {ref} · {detail}")
+
+
+def book_record(folder, name, row):
+    # Each stage is immutable. A torn or missing reply never permits replay.
+    with (folder/(name+".json")).open("x", encoding="utf8") as stream:
+        json.dump(row, stream, sort_keys=True, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def book_status(lane, svc, book, digest):
+    """Called after the bridge verifies the review and current lane binding."""
+    ref = book["contract"]
+    if not re.fullmatch("desk-[0-9a-f]{32}", ref):
+        raise ValueError("Invalid contract reference")
+    folder = lane / ("flow-"+ref)
+    if folder.resolve()!=folder or document(folder/"review.json") != dict(review=digest, book=book):
+        raise ValueError("Book review differs")
+    commands = {}
+    stages = {}
+    for name in ("grant", "allocate", "preflight", "activate"):
+        path = folder/(name+".json")
+        if not path.exists():
+            stages[name] = dict(status="NOT_SUBMITTED")
+            continue
+        command = document(path)
+        prefix = {"grant":"grant-", "allocate":"alloc-"}.get(name,"")
+        if command.get("command_id")!=prefix+ref or command.get("grant_generation")!=book["grant"]:
+            raise ValueError("Command binding differs")
+        if name in ("preflight","activate"):
+            args = {k:v for k,v in command.items() if k!="action"}
+            if sha256(json.dumps(args,sort_keys=True).encode()).hexdigest()!=book["activation_sha256"]:
+                raise ValueError("Activation differs from the original review")
+        if name != "preflight":
+            commands[name] = command
+        reply = folder/(name+"-reply.json")
+        stages[name] = dict(status="UNKNOWN",command_id=command["command_id"])
+        if reply.exists():
+            try:
+                stages[name].update(document(reply))
+            except ValueError:
+                pass
+    query = dict(action="STATUS",desktop_commands=list(commands.values()),grant_generation=book["grant"],
+                 grant_id="desk-"+sha256(svc["timeline"].encode()).hexdigest()[:24])
+    with TemporaryDirectory(dir=lane) as tmp:
+        path = Path(tmp)/"query.json"
+        write(path,query)
+        response = native("myrmeon-control","--config",str(lane/"control.json"),"--action","capital",
+                          "--principal","private-operator","--request",str(path))
+    if (response.get("status")=="UNBOUND" and book["renew"] and set(commands)=={"grant"}
+            and stages["grant"]["status"]!="DURABLE"):
+        return dict(contract=ref,stages=stages,worker=None,projection="UNBOUND")
+    if response.get("status")!="OK" or "receipts" not in response:
+        raise ValueError("Original command receipts unavailable")
+    for name, command in commands.items():
+        found = next((r for r in response["receipts"] if r["receipt"]["command_id"]==command["command_id"]),None)
+        if found:
+            stages[name].update(found)
+        elif stages[name].get("status")=="DURABLE":
+            raise ValueError("Recorded receipt missing from the original service")
+    worker = None
+    if stages["activate"]["status"]=="DURABLE" and ref in response["current_contracts"]:
+        worker = next((w for w in response["workers"] if w["strategy_id"]==book["strategy"]),None)
+    return dict(contract=ref, stages=stages, worker=worker, funding=book["funding"])
+
+
 def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
     """Use only the owner's authenticated control path, never a second ledger."""
     mode = svc['mode']
@@ -2119,9 +2195,10 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
     floor=ticket_floor_repair(svc,intent)
     if floor is not None:
         payload["personal_ticket_floor_v1"]=floor
-    capital_contract(payload,mode)
+    exact = capital_contract(payload,mode)
     preview = dict(contract=ref, strategy=strategy, generation=generation, grant=grant_number,
                    allocate=not book, renew=renew, funding=funding, previous=previous and previous['contract_id'])
+    preview["activation_sha256"] = sha256(json.dumps(exact,sort_keys=True).encode()).hexdigest()
     if expiry_ms!=expires//1_000_000:
         preview["effective_expiry_ms"]=expiry_ms
     if new_symbol:
@@ -2134,6 +2211,36 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         return preview
     if submit != preview or expiry_ms <= time.time_ns()//1_000_000:
         raise ValueError('Account changed since review. Refresh the contract')
+    folder = lane / ("flow-"+ref)
+    try:
+        folder.mkdir()
+    except FileExistsError as exc:
+        raise ValueError("Already attempted. Check original receipt "+ref) from exc
+    digest = sha256(json.dumps([review,preview],sort_keys=True).encode()).hexdigest()
+    book_record(folder,"review",dict(review=digest,book=preview))
+    def checked(action,doc,expected="DURABLE"):
+        stage = "activate" if action=="submit-single-contract" else action
+        if stage=="grant":
+            command = dict(doc["lanes"][0]["request"],action="AUTHORIZE",grant_id=pool)
+            command["expires_at_ms"] = authorization_expiry_ns(command.pop("expires_at"))//1_000_000
+        elif stage in ("preflight","activate"):
+            command = dict(exact,action="ACTIVATE_CONTRACT")
+        else:
+            command = dict(doc,action="ALLOCATE")
+        book_record(folder,stage,command)
+        try:
+            result = call(action,doc)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise BookSubmissionError(stage,ref,"Check original receipt") from exc
+        if stage=="grant" and result.get("status")=="OK":
+            result = result["members"][0]["reply"]
+        evidence = {k:result[k] for k in ("status","reason","code","receipt","command_id","command_digest","expires_at_ms") if k in result}
+        book_record(folder,stage+"-reply",evidence)
+        if (result.get("status")!=expected or
+                (expected=="DURABLE" and (result.get("receipt") or {}).get("command_id")!=command["command_id"])):
+            detail = result.get("reason") or result.get("code") or "Check original receipt"
+            raise BookSubmissionError(stage,ref,detail)
+        return result
     if renew:
         asset=svc['quote']
         member=dict(lane=str(lane),account_id=svc['domain']['account'],credential_revision=svc['venue']['credential_revision'],
@@ -2143,19 +2250,14 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
                     task_limits={funding["task_id"]:funding["task"]}))
         if scope['product']=='PERP':
             member['request']['account_liability']='FULL_USD_M_WALLET'
-        receipt=call('grant',dict(batch_id=pool,asset_limits={asset:funding["principal_limit"]},lanes=[member]))
-        if receipt.get('status')!='OK' or receipt['members'][0]['reply']['status']!='DURABLE':
-            raise ValueError('Account grant not durably confirmed. Check original receipt')
-    def checked(action,doc,expected='DURABLE'):
-        result=call(action,doc)
-        if result.get('status')!=expected:
-            raise ValueError(result.get('reason') or result.get('code') or 'Unconfirmed command. Check original receipt')
-        return result
+        checked('grant',dict(batch_id=pool,asset_limits={asset:funding["principal_limit"]},lanes=[member]))
     if not book:
         checked('allocate',dict(**context,command_id='alloc-'+ref,allocation_id=key,strategy_id=strategy,
                     amount=funding['allocation'],allow_additional_principal=funding['allocation_top_up'],task_id=funding['task_id'],
                     **({'pending_symbol':scope['instrument']} if new_symbol and scope['product']=='PERP' else {})))
     pre=checked('preflight',payload,'PREFLIGHTED')
+    if pre.get("command_id")!=ref or pre["activation_arguments"]!=exact or pre["expires_at_ms"]<=time.time_ns()//1_000_000:
+        raise BookSubmissionError("preflight",ref,"Preflight expired or changed")
     activated=checked('submit-single-contract' if single else 'activate',pre['activation_arguments'])
     return dict(status='CONTRACT_COMMITTED',strategy=strategy,contract=ref,receipt=activated['receipt'],
                 execution_id=intent.get('execution_id'))
@@ -3356,17 +3458,30 @@ def contract_status(args):
         identity = marker.name.split(".")[0]
     if not bridge.IDENTITY.fullmatch(identity):
         raise ValueError("Invalid contract ID")
+    flow = None
+    review = document(folder/(identity+".review.json"))
+    if (review.get("book") or {}).get("activation_sha256"):
+        flow = op.manage(dict(id=identity,operation="BOOK_STATUS"))
+        if flow["stages"]["activate"]["status"]!="DURABLE":
+            return dict(flow,orders_state="UNKNOWN")
     try:
         status = op.manage(dict(id=identity, operation="STATUS"))
     except (ValueError, OSError, subprocess.SubprocessError):
         # Independent, digest-checked journal lookup. No current status inferred.
-        page=op.manage(dict(id=identity,operation="HISTORY",section="orders",offset="0"))
+        try:
+            page=op.manage(dict(id=identity,operation="HISTORY",section="orders",offset="0"))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            if flow:
+                return dict(flow,orders_state="UNKNOWN")
+            raise
         status=dict(id=identity,orders_state="UNKNOWN",orders=page["data"],truncated=page["next_offset"] is not None,
                     continuous=document(folder/(identity+".json"))["kind"]=="CONTINUOUS",restored=None)
     if status.get("personal"):
         return status
     result = {key:status.get(key) for key in ("id","observed_at_ns","restored","stopped","orders_state",
         "unknown_count","position_count","unsettled","truncated","continuous")}
+    if flow:
+        result["book_status"] = flow
     result["orders"] = [{key:r[key] for key in ("state","status","filled_qty","reason","remaining_qty") if key in r}
                         for r in status["orders"]]
     if not status["continuous"]:

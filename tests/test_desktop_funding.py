@@ -128,5 +128,88 @@ class FundingReviewTests(unittest.TestCase):
         self.assertFalse(self.writes)
 
 
+    def test_first_grant_and_activation_keep_distinct_command_receipts(self):
+        preview = self.book()
+        def dispatch(name, *args, request=None, **kwargs):
+            if request:
+                self.assertEqual(args, ("capital","grant"))
+                command = request["lanes"][0]["request"]
+                return dict(status="OK",members=[dict(reply=dict(status="DURABLE",
+                            receipt=dict(command_id=command["command_id"])))])
+            row = cli.document(Path(args[-1]))
+            if row["action"]=="STATUS":
+                return dict(status="UNBOUND")
+            if row["action"]=="PREFLIGHT":
+                self.writes.append(row["command"])
+                return dict(status="PREFLIGHTED",command_id=row["command"]["command_id"],
+                            expires_at_ms=self.expires//1_000_000)
+            self.writes.append(row)
+            return dict(status="DURABLE",receipt=dict(command_id=row["command_id"]))
+        with patch.object(cli,"native",dispatch):
+            result = self.book(preview)
+        ref = preview["contract"]
+        self.assertEqual(result["status"],"CONTRACT_COMMITTED")
+        self.assertEqual(self.writes[-2],self.writes[-1])
+        folder = self.lane/("flow-"+ref)
+        for stage,prefix in (("grant","grant-"),("allocate","alloc-"),("activate","")):
+            reply = cli.document(folder/(stage+"-reply.json"))
+            self.assertEqual(reply["receipt"]["command_id"],prefix+ref)
+
+    def staged(self, fail):
+        self.existing()
+        preview = self.book()
+        durable = []
+        def dispatch(name, *args, **kwargs):
+            row = cli.document(Path(args[-1]))
+            action = row["action"]
+            if action == "STATUS":
+                if "desktop_commands" not in row:
+                    return dict(status="OK", capital=self.state)
+                self.assertEqual([r["command_id"] for r in row["desktop_commands"]],
+                                 [r["receipt"]["command_id"] for r in durable])
+                return dict(status="OK", receipts=durable, current_contracts=[preview["contract"]],
+                            workers=[dict(strategy_id="A",worker_ready=False,error="FAILED")])
+            self.writes.append(action)
+            if action == "PREFLIGHT":
+                if fail == action:
+                    return dict(status="BLOCKED",reason="REFUSED")
+                return dict(status="PREFLIGHTED",command_id=row["command"]["command_id"],
+                            expires_at_ms=self.expires//1_000_000)
+            durable.append(dict(status="DURABLE",receipt=dict(command_id=row["command_id"])))
+            if fail == action:
+                raise cli.subprocess.TimeoutExpired("synthetic",1)
+            return durable[-1]
+        self.enterContext(patch.object(cli,"native",dispatch))
+        with self.assertRaisesRegex(ValueError,"Allocated|unconfirmed"):
+            self.book(preview)
+        with self.assertRaisesRegex(ValueError,"Already attempted"):
+            self.book(preview)
+        folder = self.lane/("flow-"+preview["contract"])
+        digest = cli.document(folder/"review.json")["review"]
+        with self.assertRaises(ValueError):
+            cli.book_status(self.lane,self.svc,preview,"0"*64)
+        result = cli.book_status(self.lane,self.svc,preview,digest)
+        self.assertEqual(result, cli.book_status(self.lane,self.svc,preview,digest))
+        self.assertEqual(result["stages"]["allocate"]["status"],"DURABLE")
+        return result
+
+    def test_declined_preflight_retains_allocation(self):
+        result = self.staged("PREFLIGHT")
+        self.assertEqual(result["stages"]["preflight"]["status"],"BLOCKED")
+        self.assertEqual(result["stages"]["activate"]["status"],"NOT_SUBMITTED")
+        self.assertEqual(self.writes,["ALLOCATE","PREFLIGHT"])
+
+    def test_lost_activation_reply_never_restarts_worker(self):
+        result = self.staged("ACTIVATE_CONTRACT")
+        self.assertEqual(result["stages"]["activate"]["status"],"DURABLE")
+        self.assertFalse(result["worker"]["worker_ready"])
+        self.assertEqual(self.writes,["ALLOCATE","PREFLIGHT","ACTIVATE_CONTRACT"])
+
+    def test_lost_allocation_reply_never_repeats_draw(self):
+        result = self.staged("ALLOCATE")
+        self.assertEqual(result["stages"]["preflight"]["status"],"NOT_SUBMITTED")
+        self.assertEqual(self.writes,["ALLOCATE"])
+
+
 if __name__ == "__main__":
     unittest.main()

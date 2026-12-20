@@ -937,7 +937,7 @@ pub(super) fn ticket_wait(rt: &Runtime, owner: &StrategyId, id: &str) -> Option<
     Some(rt.protection.wait_reason(rt))
 }
 
-fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capability>) -> Json {
+pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capability>) -> Json {
     let capital = rt.core().capital();
     match rt.core().capital().grant() {
         Some(grant)
@@ -952,6 +952,39 @@ fn query(rt: &Runtime, principal: &str, request: &Json, capability: Option<&Capa
                 }) => {}
         Some(_) => return result("BLOCKED").set("reason", Json::str("CAPITAL_PRINCIPAL_MISMATCH")),
         None => return result("UNBOUND"),
+    }
+    // A status read must never enter dispatch_verified (even a duplicate
+    // activation there can relaunch a failed worker). Only the authenticated
+    // owner may inspect command metadata, never a delegated capability.
+    if let Some(rows) = request.get("desktop_commands") {
+        let grant = capital.grant().expect("checked grant");
+        let Some(commands) = rows.as_array().filter(|v| v.len() <= 3) else {
+            return result("BLOCKED");
+        };
+        if capability.is_some() || principal != "private-operator"
+            || rt.capital_owner.as_ref().and_then(|o| o.credential_binding) != Some(grant.credential_binding)
+            || request.get("grant_id").is_none() || request.get("grant_generation").is_none()
+        {
+            return result("BLOCKED");
+        }
+        let mut receipts = Vec::new();
+        for row in commands {
+            let mut raw = row.clone();
+            if raw.str_field("action") == Ok("AUTHORIZE") {
+                raw = raw.set("credential_binding", Json::str(grant.credential_binding.hex()))
+                    .set("principal", Json::str(principal));
+            }
+            let Ok(command) = CapitalCommand::from_json(&raw) else { return result("BLOCKED"); };
+            if command.grant_ref() != &grant.grant { return result("BLOCKED"); }
+            match rt.core().capital_command_receipt(&command) {
+                Ok(Some(submission)) => receipts.push(submission_json(&submission)),
+                Ok(None) => {}
+                Err(_) => return result("BLOCKED").set("reason", Json::str("COMMAND_MISMATCH")),
+            }
+        }
+        let active = capital.contracts().map(|c| Json::str(&c.contract_id)).collect();
+        return result("OK").set("receipts", Json::array(receipts))
+            .set("current_contracts", Json::array(active)).set("workers", worker_status(rt));
     }
     if let Some(execution) = request.get("execution_id").and_then(Json::as_str) {
         if let Some(contract) = rt
