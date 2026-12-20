@@ -100,6 +100,11 @@ impl EconomicCore {
     }
 
     fn personal_deadline(&self, r: &Json) -> Result<i64> {
+        let d = &self.config.descriptor;
+        Self::personal_deadline_for(r, d.account.as_str(), d.venue.as_str(), d.product.as_str())
+    }
+
+    fn personal_deadline_for(r: &Json, account: &str, venue: &str, product: &str) -> Result<i64> {
         r.config_fields(
             "request",
             &[
@@ -116,7 +121,6 @@ impl EconomicCore {
             ],
         )?;
         let id = r.str_field("request_id")?;
-        let d = &self.config.descriptor;
         let deadline = r
             .str_field("deadline_ns")?
             .parse::<i64>()
@@ -132,7 +136,7 @@ impl EconomicCore {
                 && !Self::personal_wait_allowed(r)
             || r.str_field("origin")? != "PERSONAL"
             || r.str_field("book")? != "personal"
-            || r.str_field("account_scope")? != d.account.as_str()
+            || r.str_field("account_scope")? != account
             || r.int_field("authorization_generation")? <= 0
             || r.int_field("policy_version")? <= 0
             || deadline <= 0
@@ -159,8 +163,8 @@ impl EconomicCore {
                 "market_spec",
             ],
         )?;
-        if o.str_field("venue")? != d.venue.as_str()
-            || o.str_field("product")? != d.product.as_str()
+        if o.str_field("venue")? != venue
+            || o.str_field("product")? != product
             || !(0..=10000).contains(&o.int_field("fee_upper_bps")?)
         {
             return Err(invalid());
@@ -170,9 +174,9 @@ impl EconomicCore {
         Ok(deadline)
     }
 
-    fn decode_personal(&self, row: &Json) -> Result<Record> {
+    fn decode_personal_record(row: &Json, account: &str, venue: &str, product: &str) -> Result<Record> {
         let request = row.get("terms").ok_or_else(invalid)?;
-        let deadline = self.personal_deadline(request)?;
+        let deadline = Self::personal_deadline_for(request, account, venue, product)?;
         let at = row.int_field("at_ns")?;
         let state = match row.str_field("request")? {
             "ADMITTED" if at < deadline => "ADMITTED",
@@ -204,7 +208,28 @@ impl EconomicCore {
             rej.str_field("code")?;
             rej.str_field("detail")?;
         }
+        if at < 0 || rec.seq == 0 || rec.row() != *row {
+            return Err(invalid());
+        }
+        Ok(rec)
+    }
+
+    /// Verify a historical request that never obtained an order reference.
+    /// The caller verifies the event envelope and sequence of transitions.
+    /// This check neither applies current admission policy nor authorizes a new order.
+    pub fn validate_unadmitted_personal_record(row: &Json, account: &str, venue: &str, product: &str) -> Result<()> {
+        let rec = Self::decode_personal_record(row, account, venue, product)?;
+        if rec.approved.is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn decode_personal(&self, row: &Json) -> Result<Record> {
+        let d = &self.config.descriptor;
+        let rec = Self::decode_personal_record(row, d.account.as_str(), d.venue.as_str(), d.product.as_str())?;
         if let Some(r) = &rec.approved {
+            let request = &rec.request;
             let action =
                 Self::personal_action(request.get("order").ok_or_else(invalid)?, Some(r.price))?;
             let Action::PlaceNative {
@@ -256,9 +281,6 @@ impl EconomicCore {
             {
                 return Err(invalid());
             }
-        }
-        if at < 0 || rec.seq == 0 || rec.row() != *row {
-            return Err(invalid());
         }
         Ok(rec)
     }

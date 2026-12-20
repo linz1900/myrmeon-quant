@@ -900,6 +900,27 @@ fn personal_retirement_requires_the_original_closed_request_pairs() {
         altered[1] = e.to_json();
         assert!(check(&altered).is_err());
     }
+    // Both events carry the same malformed terms. Recompute every envelope
+    // so only the historical decoder, not a stale hash, can reject the pair.
+    for (key, value) in [
+        ("policy_version", Json::int(0)),
+        ("order", Json::object().set("venue",Json::str("polymarket")).set("product",Json::str("PREDICTION_CLAIM"))),
+        ("unrecognized", Json::Bool(true)),
+        ("wait_policy", Json::str("NO_WAIT")),
+        ("deadline_ns", Json::str("02000")),
+        ("request_id", Json::str("invalid id")),
+    ] {
+        let mut altered = rows.clone();
+        for row in &mut altered[..2] {
+            let mut event = DomainEvent::from_json(row).unwrap();
+            let terms = event.payload.get("terms").unwrap().clone().set(key, value.clone());
+            event.payload = event.payload.set("terms_sha256", Json::str(Digest::of_json(&terms).hex())).set("terms",terms);
+            event.payload_digest = Digest::of_json(&event.payload);
+            event.event_id = event.compute_event_id();
+            *row = event.to_json();
+        }
+        assert!(check(&altered).is_err(), "retired malformed personal terms: {key}");
+    }
     let mut pending = rows.clone();
     let mut stop = DomainEvent::from_json(&rows[4]).unwrap();
     stop.sequence = 4;

@@ -153,25 +153,17 @@ pub(super) fn rejected_personal(service: &Json, rows: &[Json]) -> Result<()> {
             break;
         }
         let p = &event.payload;
-        p.config_fields("personal refusal", &["terms","terms_sha256","at_ns","sequence","request","rejection"])?;
+        myrmeon_core::core::EconomicCore::validate_unadmitted_personal_record(
+            p, domain.str_field("account")?, domain.str_field("venue")?, domain.str_field("product")?,
+        )?;
         let terms = jsonutil::object(p, "terms")?;
         let id = terms.str_field("request_id")?;
         let digest = Digest::of_json(terms);
         let at = p.int_field("at_ns")?;
         let state = p.str_field("request")?;
-        let order = jsonutil::object(terms, "order")?;
-        let expires = terms.str_field("deadline_ns")?.parse::<i64>().map_err(|_| fail())?;
-        if event.event_type != DomainEventType::PersonalRequestChanged || id.is_empty()
-            || p.uint_field::<u64>("sequence")? != event.sequence || at < 0 || event.logical_time.ticks_ns != at
-            || p.str_field("terms_sha256")? != digest.hex()
-            || !matches!(terms.str_field("schema")?, "myrmeon-order-request/1" | "myrmeon-order-request/2")
-            || terms.str_field("account_scope")? != domain.str_field("account")?
-            || terms.str_field("origin")? != "PERSONAL" || terms.str_field("book")? != "personal"
+        if event.event_type != DomainEventType::PersonalRequestChanged
+            || p.uint_field::<u64>("sequence")? != event.sequence || event.logical_time.ticks_ns != at
             || terms.uint_field::<u64>("authorization_generation")? != event.auth_generation
-            || order.str_field("venue")? != domain.str_field("venue")?
-            || order.str_field("product")? != domain.str_field("product")?
-            || expires <= 0 || (at >= expires) != (state == "EXPIRED")
-            || p.get("rejection").is_some() != (state == "REJECTED")
         {
             return Err(fail());
         }
@@ -179,7 +171,6 @@ pub(super) fn rejected_personal(service: &Json, rows: &[Json]) -> Result<()> {
             let rejection = jsonutil::object(p, "rejection")?;
             fields(rejection, &["code", "detail"])?;
             if rejection.str_field("code")?.is_empty() { return Err(fail()); }
-            rejection.str_field("detail")?;
         }
         let prior = requests.insert(id.to_owned(), (digest, at, state == "WAITING"));
         match prior {
