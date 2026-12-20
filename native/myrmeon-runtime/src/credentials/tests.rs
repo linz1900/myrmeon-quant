@@ -652,6 +652,31 @@ mod account_compatibility {
     }
 
     #[test]
+    fn only_known_single_sided_allocations_can_belong_to_a_rejected_stream() {
+        let event = Json::parse(r#"{
+            "schema":"myrmeon-capital-management/3","account":"example","venue":"binance","product":"SPOT",
+            "settlement_asset":"USDT","authority_time_ms":1,
+            "command":{"grant_id":"one","grant_generation":1,"command_id":"allocate","action":"ALLOCATE",
+                "task_id":"desktop","allocation_id":"ticket","strategy_id":"desk-tickets","amount":"5",
+                "allow_additional_principal":false},
+            "effect":{"remaining_principal":"0","affected_allocations":[{"allocation_id":"ticket","task_id":"desktop",
+                "strategy_id":"desk-tickets","principal":"5","allow_additional_principal":false,
+                "reinvested_profit":"0","retained_profit":"0","profit_high_water":"0","settlement_sequence":0}]}
+        }"#).unwrap();
+        let domain = personal().get("domain").unwrap().clone();
+        let check = |event: &Json| unused::legacy_refusal_event(event, &domain);
+        check(&event).unwrap();
+        assert!(check(&event.clone().set("schema",Json::str("myrmeon-capital-management/4"))).is_err());
+        assert!(check(&event.clone().set("command",Json::object().set("action",Json::str("ALLOCATE")))).is_err());
+        let effect = event.get("effect").unwrap().clone().set("source_debit",Json::str("5"));
+        assert!(check(&event.clone().set("effect",effect)).is_err());
+        let effect = event.get("effect").unwrap().clone();
+        let row = effect.get("affected_allocations").unwrap().as_array().unwrap()[0].clone();
+        assert!(check(&event.set("effect",effect.set("affected_allocations",Json::array(vec![
+            row.set("retained_profit",Json::str("1"))])))).is_err());
+    }
+
+    #[test]
     fn controlled_pool_needs_an_isolated_loopback_fixture() {
         let (store, _) = fixture();
         let controlled = pool().set("mode",Json::str("LIVE_CONTROLLED"))
