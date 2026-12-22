@@ -31,18 +31,18 @@ impl Policy {
     fn enabled(&self) -> bool {
         self.daily.is_some() || self.drawdown.is_some()
     }
-    fn set(&mut self, metric: &str, value: &str, agent: bool) -> Result<()> {
+    fn set(&mut self, metric: &str, value: &str, tighten_only: bool) -> Result<()> {
         match metric {
             "daily_loss" => {
                 let v = Cash::parse(value)?;
-                if !v.is_positive() || agent && self.daily.is_some_and(|d| v > d) {
+                if !v.is_positive() || tighten_only && self.daily.is_some_and(|d| v > d) {
                     return Err(invalid());
                 }
                 self.daily = Some(v);
             }
             "drawdown_bps" => {
                 let v = value.parse::<i64>().map_err(|_| invalid())?;
-                if !(1..=10000).contains(&v) || agent && self.drawdown.is_some_and(|d| v > d) {
+                if !(1..=10000).contains(&v) || tighten_only && self.drawdown.is_some_and(|d| v > d) {
                     return Err(invalid());
                 }
                 self.drawdown = Some(v);
@@ -396,6 +396,10 @@ const PREFIX: &str = "loss/";
 const GLOBAL: &str = "account";
 #[derive(Default)]
 struct Inventory {
+    // Derived only. Cold restore builds the opposite side of the internal
+    // flows once. Journal delivery and the subsequent ACK are idempotent.
+    flows: BTreeMap<StrategyId, Cash>,
+    manual_flow: Cash,
     owners: BTreeMap<StrategyId, BTreeMap<AssetId, Cash>>,
     account: BTreeMap<AssetId, Cash>,
     symbols: BTreeMap<AssetId, InstrumentId>,
@@ -408,6 +412,11 @@ impl Inventory {
         self.account.clear();
         self.owners.clear();
         self.symbols.clear();
+        self.flows.clear();
+        self.manual_flow = Cash::ZERO;
+        for allocation in core.capital().allocations().filter(|a| a.revolving.is_some()) {
+            self.flow(&allocation.strategy, allocation.net_inflow()?)?;
+        }
         for (owner, book) in core.ledger().strategies() {
             let balances = book.assets.total_map()?;
             self.owners.insert(owner.clone(), balances);
@@ -429,6 +438,33 @@ impl Inventory {
             {
                 return Err(invalid());
             }
+        }
+        Ok(())
+    }
+    fn flow(&mut self, strategy: &StrategyId, net: Cash) -> Result<()> {
+        let previous = self.flows.insert(strategy.clone(), net).unwrap_or_default();
+        self.manual_flow = self.manual_flow.checked_sub(net.checked_sub(previous)?)?;
+        Ok(())
+    }
+
+    fn transfer(&mut self, rt: &Runtime, effect: &Json, changed: &mut BTreeSet<StrategyId>) -> Result<()> {
+        let core = rt.core();
+        let flows = effect.get("net_inflow_by_strategy").and_then(Json::as_object).ok_or_else(invalid)?;
+        let quote = &core.config().quote;
+        for key in flows.keys() {
+            let owner = StrategyId::new(key)?;
+            let allocation = core.capital().allocation_for_strategy(&owner).ok_or_else(invalid)?;
+            self.flow(&owner, allocation.net_inflow()?)?;
+            changed.insert(owner);
+        }
+        if effect.get("desk_free_after_ack").is_some() {
+            changed.insert(StrategyId::new("desk-tickets")?);
+        }
+        // Only quote cash can move. The account total already includes both
+        // sides and reserved credits, so do not apply the delta there again.
+        for owner in changed.iter() {
+            let book = core.ledger().strategy(owner).ok_or_else(invalid)?;
+            self.owners.entry(owner.clone()).or_default().insert(quote.clone(), book.assets.total(quote)?);
         }
         Ok(())
     }
@@ -507,10 +543,19 @@ impl Exposure {
         };
         self.cash = all.get(quote).copied().unwrap_or_default();
         if let Some(s) = owner {
-            if let Some(a) = core.capital().allocation_for_strategy(s) {
-                self.cash = self.cash.checked_add(a.retained_profit)?;
-                // Retained profit is still part of the owner's equity. Only
-                // actual withdrawals change flow, never realized loss.
+            if s.as_str() == "desk-tickets" {
+                self.flow = p.manual_flow;
+                if self.cash.is_zero() || verify_reentry {
+                    self.verified_exit_cash = !p.flows.is_empty() && core.pending_capital_receipt().is_none()
+                        && !core.capital_domain_uncertain() && !core.has_unresolved_settlement()
+                        && !core.settlement_blocked(s) && cfg.descriptor.product != Product::Perpetual
+                        && core.ledger().strategy(s).is_some_and(|book| book.lots.is_empty()
+                            && book.assets.balance(quote).reserved.is_zero())
+                        && all.iter().all(|(a, qty)| a == quote || qty.is_zero());
+                }
+            } else if let Some(a) = core.capital().allocation_for_strategy(s) {
+                // Fills already changed the owner's equity. Only actual
+                // transfers change flow, including surplus returned on exit.
                 self.flow = a.net_inflow()?;
                 if self.cash.is_zero() || verify_reentry {
                     self.verified_exit_cash = if a.revolving.is_some() {
@@ -623,6 +668,9 @@ struct Book {
     valid: bool,
     persist_on_observe: bool,
     latest: Option<Reading>,
+    // Display-only UTC benchmark. It never changes the UTC+8 loss policy,
+    // issues risk events or substitutes for a missing valuation.
+    utc_open: Option<(i64, Cash)>,
     armed_at: u64,
     last_seen: i64,
 }
@@ -691,9 +739,36 @@ impl Book {
         if changed {
             self.state = next
         }
+        if self.owner.is_none() {
+            let today = at.wall.div_euclid(DAY);
+            if let Some(previous) = prior.filter(|r| r.at.div_euclid(DAY) + 1 == today) {
+                self.utc_open = previous.nav.is_positive().then_some((today, previous.nav));
+            }
+        }
         self.latest = Some(reading);
         self.last_seen = at.wall;
         Ok(changed)
+    }
+    fn day_return_bps(&self, reading: Reading, now: i64) -> Option<i64> {
+        let (date, nav) = self.utc_open?;
+        if self.owner.is_some() || date != reading.at.div_euclid(DAY) || !nav.is_positive()
+            || !self.valid || self.exposure.value(now).is_err() {
+            return None;
+        }
+        // NAV normalizes verified deposits and withdrawals at pre-flow NAV.
+        // An unverified transfer already invalidates Exposure::book/movements.
+        let ratio = scale_ratio(reading.nav, 10_000, nav.raw(), false).ok()?;
+        i64::try_from(ratio.raw().checked_sub(10_000)?).ok()
+    }
+    fn recorded(&self) -> Json {
+        let mut state = self.state.json();
+        if let Some(reading) = self.latest {
+            state = state.set("reading", reading.json());
+        }
+        if let Some((date, nav)) = self.utc_open {
+            state = state.set("utc_day", Json::int(date)).set("utc_open_nav", amount(nav));
+        }
+        state
     }
     fn valuation_fresh(&self, now: i64) -> Json {
         if !self.state.policy.enabled() {
@@ -708,7 +783,8 @@ impl Book {
             .set("valuation_fresh", self.valuation_fresh(now))
             .set(
                 "valuation",
-                self.latest.map(Reading::json).unwrap_or(Json::Null),
+                self.latest.map(|reading| reading.json().set("day_return_bps",
+                    self.day_return_bps(reading, now).map_or(Json::Null, Json::int))).unwrap_or(Json::Null),
             )
             .set("restricted", Json::Bool(self.gate(durable, now).0))
             .set("revision", Json::int(self.sequence as i64))
@@ -790,7 +866,7 @@ impl Limits {
         &mut self,
         rt: &Runtime,
         watch: Option<&Watch>,
-        changed: Option<&StrategyId>,
+        changed: Option<&BTreeSet<StrategyId>>,
         at: Cut,
     ) -> Result<()> {
         if changed.is_none() {
@@ -798,7 +874,7 @@ impl Limits {
             self.on_symbol.clear();
         }
         for (key, b) in &mut self.books {
-            if changed.is_some() && b.owner.is_some() && changed != b.owner.as_ref() {
+            if changed.is_some_and(|set| b.owner.as_ref().is_some_and(|id| !set.contains(id))) {
                 continue;
             }
             if changed.is_some() {
@@ -838,6 +914,7 @@ impl Limits {
         rt: &mut Runtime,
         at: Cut,
         affected: Option<&InstrumentId>,
+        changed: Option<&BTreeSet<StrategyId>>,
     ) -> Result<()> {
         let mut sample = |k: &str, b: &mut Book| -> Result<()> {
             let previous = b.state.latched.is_some();
@@ -847,10 +924,7 @@ impl Limits {
                 } else {
                     "valuation boundary"
                 };
-                let mut state = b.state.json();
-                if let Some(r) = b.latest {
-                    state = state.set("reading", r.json());
-                }
+                let state = b.recorded();
                 b.sequence = post(
                     rt,
                     &format!("{PREFIX}{k}"),
@@ -873,6 +947,9 @@ impl Limits {
             }
         } else {
             for (k, b) in &mut self.books {
+                if changed.is_some_and(|set| b.owner.as_ref().is_some_and(|id| !set.contains(id))) {
+                    continue;
+                }
                 sample(k, b)?;
             }
         }
@@ -950,11 +1027,14 @@ pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
         * 1_000_000;
     for (key, row) in rt.core().risk_states() {
         if let Some(scope) = key.strip_prefix(PREFIX) {
-            let state = State::from(row.get("value").ok_or_else(invalid)?)?;
+            let value = row.get("value").ok_or_else(invalid)?;
+            let state = State::from(value)?;
+            let utc_open = value.int_field("utc_day").ok().zip(cash(value, "utc_open_nav").ok());
             limits.books.insert(
                 scope.to_owned(),
                 Book {
                     owner: owner(scope)?,
+                    utc_open,
                     sequence: row.uint_field("sequence")?,
                     persist_on_observe: row.get("value").and_then(|v| v.get("reading")).is_none(),
                     state,
@@ -1084,7 +1164,7 @@ pub(super) fn init(rt: &mut Runtime, p: &mut Protection) -> Result<()> {
     }
     let at = Cut::here(rt);
     limits.rebuild(rt, p.watch.as_ref(), None, at)?;
-    limits.observe(rt, at, None)?;
+    limits.observe(rt, at, None, None)?;
     limits.complete_cut(rt)?;
     limits.apply(&mut p.fence, rt);
     Ok(())
@@ -1099,10 +1179,11 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
     let l = &mut p.limits;
     let at = Cut::here(rt);
     let mut affected = None;
+    let mut touched = BTreeSet::new();
+    let mut changed = None;
     match change {
         Refresh::Events(rows) => {
             use myrmeon_core::event::DomainEventType::*;
-            let mut changed = None;
             let mut full = false;
             for e in rows.iter().filter(|e| e.changes_valuation()) {
                 match e.event_type {
@@ -1112,15 +1193,21 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
                             .as_ref()
                             .and_then(|id| rt.core().order(id))
                             .ok_or_else(invalid)?;
-                        if changed.is_some_and(|s| s != &o.strategy) {
-                            full = true;
-                            break;
-                        }
                         l.cache.fill(rt, &o.strategy, &o.instrument)?;
-                        changed = Some(&o.strategy);
+                        touched.insert(o.strategy.clone());
                     }
-                    CapitalManagementInstalled
-                    | RecoveryObserved
+                    CapitalManagementInstalled => {
+                        if let Some(effect) = e.payload.get("effect") {
+                            if effect.get("net_inflow_by_strategy").is_some() {
+                                l.cache.transfer(rt, effect, &mut touched)?;
+                            } else {
+                                // Static and margin allocations use different economics.
+                                full = true;
+                                break;
+                            }
+                        }
+                    }
+                    RecoveryObserved
                     | ReconciliationInstalled
                     | ConflictObserved => {
                         full = true;
@@ -1129,10 +1216,8 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
                     _ => {}
                 }
             }
-            if !full && changed.is_none() {
-                return Ok(());
-            }
-            l.rebuild(rt, p.watch.as_ref(), if full { None } else { changed }, at)?;
+            changed = (!full).then_some(&touched);
+            l.rebuild(rt, p.watch.as_ref(), changed, at)?;
         }
         Refresh::Book(id) => {
             let Some(keys) = l.on_symbol.get(id) else {
@@ -1153,7 +1238,7 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
             l.next = at.start.saturating_add(250_000_000);
         }
     }
-    l.observe(rt, at, affected)?;
+    l.observe(rt, at, affected, changed)?;
     l.complete_cut(rt)?;
     if let Some(id) = affected {
         let durable = rt.journal.durable_prefix();
@@ -1278,9 +1363,8 @@ fn reviewed_status(
     stored: Option<&Json>,
     durable: u64,
 ) -> Result<Json> {
-    if original.str_field("action")? != "RISK_SET"
+    if !matches!(original.str_field("action")?, "RISK_SET" | "RISK_DISABLE" | "RISK_RESUME")
         || original.str_field("scope")? != scope
-        || owner(scope)?.is_none()
         || original.canonical_bytes().len() > 8192
     {
         return Err(invalid());
@@ -1374,6 +1458,7 @@ fn evaluated_book(
     }
     if let Some(prior) = p.limits.books.get(scope) {
         b.latest = prior.latest;
+        b.utc_open = prior.utc_open;
         b.last_seen = prior.last_seen;
     }
     if action == "RISK_VERIFY_BASIS"
@@ -1410,11 +1495,11 @@ fn control(
     let grant_key = format!("risk-select/{scope}");
     let at_ms = u64::try_from(now.wall / 1_000_000).map_err(|_| invalid())?;
     let denied = || EconError::Unsupported("RISK_AUTHORITY_OR_SCOPE");
-    // A Live desk draw creates a cash ledger only. It must not introduce a
-    // strategy policy target. Existing personal and account controls continue.
-    if action != "RISK_STATUS" && rt.config.mode == Mode::Live
-        && rt.core().capital().grant().is_some_and(|g| g.desk_source.is_some())
-        && target.as_ref().is_some_and(|id| id.as_str() != "desk-tickets")
+    let live_strategy = rt.config.mode == Mode::Live && rt.config.has_manual_book()
+        && target.as_ref().is_some_and(|id| id.as_str() != "desk-tickets");
+    if live_strategy && action != "RISK_STATUS"
+        && (!matches!(action, "RISK_SET" | "RISK_DISABLE" | "RISK_RESUME" | "RISK_VERIFY_BASIS")
+            || cap.is_some() || principal != "private-operator")
     {
         return Err(denied());
     }
@@ -1447,7 +1532,7 @@ fn control(
             let stored = rt.core().risk_receipt(original.str_field("command_id")?);
             return reviewed_status(scope, original, stored, durable);
         }
-        let sync = if p.watch.is_some() || p.blocked || rt.config.personal_order_owner() {
+        let sync = if p.watch.is_some() || p.blocked || rt.config.has_manual_book() {
             p.account_sync_reason(rt)
         } else { None };
         let mut out = p.limits.risk_status(&p.fence, target.as_ref(), durable, now, sync)
@@ -1527,6 +1612,22 @@ fn control(
     let expected = req.uint_field::<u64>("expected_revision")?;
     if expected > durable || journal_admission_blocked(rt) || p.blocked {
         return Err(EconError::Unsupported("RISK_AWAITING_DURABILITY"));
+    }
+    if live_strategy {
+        let strategy = target.as_ref().ok_or_else(denied)?;
+        let grant = rt.core().capital().grant().ok_or_else(denied)?;
+        if capital::live_desk_binding(rt) != Some(grant.credential_binding)
+            || !rt.economic_restore_complete || !p.restart_matched(rt)
+            || rt.core().pending_capital_receipt().is_some() || now.sequence > durable
+            || action == "RISK_RESUME" && (!capital::personal_ready(rt)
+                || p.fence.scope_restriction(None, false, now.start, now.generation).is_some())
+            || rt.core().capital().allocation_for_strategy(strategy).is_none_or(|a| a.revolving.is_none())
+            || req.str_field("grant_id")? != grant.grant.grant_id
+            || req.uint_field::<u64>("grant_generation")? != grant.grant.generation
+            || req.uint_field::<u64>("financial_revision")? != rt.core().financial_revision()
+        {
+            return Err(denied());
+        }
     }
     let cmd = Some((id, digest));
     match action {
@@ -1698,11 +1799,13 @@ fn control(
                     _ => return Err(invalid()),
                 },
                 "RISK_RESUME" => {}
-                _ => state.policy.set(
-                    req.str_field("metric")?,
-                    req.str_field("value")?,
-                    cap.is_some(),
-                )?,
+                _ => {
+                    let prior = state.policy.clone();
+                    state.policy.set(req.str_field("metric")?, req.str_field("value")?, cap.is_some())?;
+                    if live_strategy && state.policy == prior {
+                        return Err(invalid());
+                    }
+                }
             }
             let mut b = evaluated_book(rt, p, scope, target, state, now, req)?;
             if action == "RISK_RESUME" {
@@ -1720,10 +1823,8 @@ fn control(
                 }
                 b.state.latched = None;
             }
-            let mut state = b
-                .state
-                .json()
-                .set("reading", b.latest.ok_or_else(invalid)?.json());
+            b.latest.ok_or_else(invalid)?;
+            let mut state = b.recorded();
             if action == "RISK_VERIFY_BASIS" {
                 state = state.set("verified_basis", req.clone());
             }
@@ -1793,6 +1894,51 @@ mod tests {
     fn n(a: i64) -> Cash {
         Cash::from_raw(a as i128 * ONE)
     }
+    #[test]
+    fn utc_account_return_uses_nav_and_never_counts_investor_cash_as_profit() {
+        let mut b = Book { valid: true, ..Default::default() };
+        let at = |wall| Cut { registered: 0, epoch: 1, generation: 1, sequence: 1, start: 1, wall };
+        let rate = |b: &Book| b.day_return_bps(b.latest.unwrap(), 1);
+        b.exposure.cash = n(10_000);
+        b.observe(at(DAY - 1)).unwrap();
+        assert_eq!(rate(&b), None);
+        b.exposure.cash = n(10_060);
+        b.observe(at(DAY)).unwrap();
+        assert_eq!(rate(&b), Some(60));
+        b.exposure.cash = n(20_120);
+        b.exposure.flow = n(10_060);
+        b.observe(at(DAY + 1)).unwrap();
+        assert_eq!(rate(&b), Some(60));
+        b.exposure.cash = n(19_920);
+        b.observe(at(DAY + 2)).unwrap();
+        assert_eq!(rate(&b), Some(-40));
+        b.valid = false;
+        assert_eq!(rate(&b), None);
+        b.valid = true;
+        b.observe(at(3 * DAY)).unwrap();
+        assert_eq!(rate(&b), None);
+    }
+
+    #[test]
+    fn manual_flow_counts_each_net_transfer_once_even_on_ack_and_rebuild() {
+        let a = StrategyId::new("A").unwrap();
+        let b = StrategyId::new("B").unwrap();
+        let mut cache = Inventory::default();
+        cache.flow(&a, n(300)).unwrap();
+        cache.flow(&a, n(300)).unwrap();
+        assert_eq!(cache.manual_flow, n(-300));
+        cache.flow(&a, n(250)).unwrap();
+        cache.flow(&b, n(50)).unwrap();
+        assert_eq!(cache.manual_flow, n(-300));
+        cache.flow(&a, n(-100)).unwrap();
+        cache.flow(&b, n(0)).unwrap();
+        assert_eq!(cache.manual_flow, n(100));
+        let mut restored = Inventory::default();
+        restored.flow(&a, n(-100)).unwrap();
+        restored.flow(&b, n(0)).unwrap();
+        assert_eq!(restored.manual_flow, cache.manual_flow);
+    }
+
     #[test]
     fn total_loss_is_a_real_breach_and_verified_deposits_cannot_reset_it() {
         let mut book = Book { valid: true, owner: Some(StrategyId::new("A").unwrap()), ..Default::default() };

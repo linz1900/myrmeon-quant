@@ -14,7 +14,7 @@ fn delegation() -> Json {
         .set("use_contracts", Json::Bool(false))
         .set(
             "allocation_ids",
-            Json::array(vec![Json::str("desk-tickets")]),
+            Json::array(vec![Json::str("second-symbol")]),
         )
         .set("instruments", Json::array(vec![Json::str("BTCUSDT")]))
         .set(
@@ -84,7 +84,7 @@ fn allocate_for_risk(sim: &mut Sim) {
         &mut sim.rt,
         cmd("ALLOCATE")
             .set("strategy_id", Json::str("A"))
-            .set("allocation_id", Json::str("desk-tickets"))
+            .set("allocation_id", Json::str("second-symbol"))
             .set("task_id", Json::str("desktop"))
             .set("amount", Json::str("100"))
             .set("allow_additional_principal", Json::Bool(false)),
@@ -121,6 +121,7 @@ fn historical_receipts_require_the_original_private_service() {
     assert_eq!(lookup(&sim.rt, original.clone()).str_field("status"), Ok("BLOCKED"));
     sim.rt.config.recovery = Some(Json::object());
     sim.rt.config.capital_fixture = Some((Digest::of(b"test credential revision"), sim._scratch.0.clone()));
+    sim.rt.config.opening_book = sim.rt.config.desktop_opening();
     assert!(sim.rt.config.personal_books());
     assert_eq!(lookup(&sim.rt, original.clone()), before);
     for (field, value) in [("principal", "other"), ("credential_binding", "changed")] {
@@ -130,6 +131,7 @@ fn historical_receipts_require_the_original_private_service() {
     assert!(sim.wire.try_recv().is_err());
 }
 
+#[cfg(feature = "capital-controlled-fixtures")]
 #[test]
 fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     use myrmeon_core::capital::{CapitalAction, CapitalCommand};
@@ -141,7 +143,9 @@ fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     sim_grant(&mut sim, false);
     sim.rt.config.opening_book = Some(OpeningBook::DeskTickets);
     assert!(!accepts(&sim.rt, &old));
-    sim.rt.config.opening_book = Some(OpeningBook::Unallocated);
+    sim.rt.config.mode = Mode::LiveControlled;
+    sim.rt.config.capital_fixture = Some((Digest::of(b"test credential revision"), sim._scratch.0.clone()));
+    sim.rt.config.opening_book = Some(OpeningBook::ControlledFixture);
     assert!(accepts(&sim.rt, &old));
     assert!(!accepts(&sim.rt, &next));
     assert!(!accepts_capital_session(&sim.rt, PeerRole::Reader, &old));
@@ -188,8 +192,9 @@ fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     assert!(sim.wire.try_recv().is_err());
 }
 
+#[cfg(feature = "capital-controlled-fixtures")]
 #[test]
-fn t25_risk_delegation_requires_pool_but_revocation_survives_loss_of_authority() {
+fn t25_risk_delegation_requires_fixture_but_revocation_survives_loss_of_authority() {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim_grant(&mut sim, false);
     allocate_for_risk(&mut sim);
@@ -212,7 +217,9 @@ fn t25_risk_delegation_requires_pool_but_revocation_survives_loss_of_authority()
     sim.rt.config.opening_book = Some(OpeningBook::DeskTickets);
     assert!(operator(&mut sim.rt, &delegate).is_err());
     assert!(sim.wire.try_recv().is_err());
-    sim.rt.config.opening_book = Some(OpeningBook::Unallocated);
+    sim.rt.config.mode = Mode::LiveControlled;
+    sim.rt.config.capital_fixture = Some((Digest::of(b"test credential revision"), sim._scratch.0.clone()));
+    sim.rt.config.opening_book = Some(OpeningBook::ControlledFixture);
     let receipt = operator(&mut sim.rt, &delegate).unwrap();
     sim.ack_events();
     let revision = receipt
@@ -287,7 +294,7 @@ fn t25_worker_visibility_matches_bound_instrument() {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     let now = jsonutil::now_ns() / 1_000_000;
     sim_grant(&mut sim, false);
-    let book = "desk-tickets";
+    let book = "second-symbol";
     propose(
         &mut sim.rt,
         cmd("ALLOCATE")
@@ -323,8 +330,7 @@ fn t25_worker_visibility_matches_bound_instrument() {
                     Json::str(Digest::of_json(&definition).hex()),
                 )
                 .set("definition", definition)
-                .set("kind", Json::str("SINGLE_EXECUTION"))
-                .set("execution_id", Json::str("once"))
+                .set("kind", Json::str("CONTINUOUS"))
                 .set("expires_at_ms", Json::int(now + 30000)),
         ),
     );
@@ -388,12 +394,15 @@ fn t25_worker_visibility_matches_bound_instrument() {
 
 // The real control dispatcher and framed session writer run against a synthetic
 // owner. Keep the same peer open through grant replacement and revocation.
+#[cfg(feature = "capital-controlled-fixtures")]
 #[test]
 fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
     use myrmeon_core::capital::{CapitalAction, CapitalCommand};
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim_grant(&mut sim, true);
-    sim.rt.config.opening_book = Some(OpeningBook::Unallocated);
+    sim.rt.config.mode = Mode::LiveControlled;
+    sim.rt.config.capital_fixture = Some((Digest::of(b"test credential revision"), sim._scratch.0.clone()));
+    sim.rt.config.opening_book = Some(OpeningBook::ControlledFixture);
     allocate_for_risk(&mut sim);
     sim.ack_events();
     let row = delegation().set("risk_select", Json::Bool(true));
@@ -494,7 +503,7 @@ fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
             .set("allow_additional_principal", Json::Bool(false)),
         book("ADD_PRINCIPAL").set("amount", Json::str("1")),
         cmd("SPLIT")
-            .set("source_allocation_id", Json::str("desk-tickets"))
+            .set("source_allocation_id", Json::str("second-symbol"))
             .set(
                 "allocations",
                 Json::array(vec![allocation("left"), allocation("right")]),
@@ -502,7 +511,6 @@ fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
         book("RETURN_PRINCIPAL")
             .set("amount", Json::str("1"))
             .set("other_cash", Json::str("0")),
-        book("SETTLE_PROFIT"),
         cmd("REVOKE"),
     ];
     for request in commands {
@@ -517,7 +525,7 @@ fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
         "contract",
         Json::object()
             .set("strategy_id", Json::str("A"))
-            .set("allocation_id", Json::str("desk-tickets"))
+            .set("allocation_id", Json::str("second-symbol"))
             .set("contract_id", Json::str("t25"))
             .set("generation", Json::int(1))
             .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
@@ -536,6 +544,14 @@ fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
     );
     CapitalCommand::from_json(&activate).unwrap();
     for request in [cmd("PREFLIGHT").set("command", activate.clone()), activate] {
+        // A fully authenticated operator cannot send a live order via a Worker.
+        // Only the simulated dispatcher's mode changes. No adapter is opened.
+        let before = sim.rt.core().semantic_digest();
+        sim.rt.config.mode = Mode::Live;
+        let reply = call(&mut sim.rt, 3, request.clone(), true, "BLOCKED");
+        assert!(reply.str_field("reason").unwrap().contains("REINITIALIZE_REQUIRED"), "{reply:?}");
+        assert_eq!(sim.rt.core().semantic_digest(), before);
+        sim.rt.config.mode = Mode::LiveControlled;
         for id in [1, 2, 3] {
             let reply = call(&mut sim.rt, id, request.clone(), false, "BLOCKED");
             let reason = match id {

@@ -20,9 +20,9 @@ if len(sys.argv) != 2:
     print("SKIP: pass the isolated myrmeon-control bin directory")
     raise SystemExit(0)
 bins = Path(sys.argv[1]).resolve()
-control = bins / "myrmeon-control.exe"
+control = bins / ("myrmeon-control.exe" if os.name=="nt" else "myrmeon-control")
 if not control.is_file():
-    raise SystemExit("isolated myrmeon-control.exe is required")
+    raise SystemExit("isolated myrmeon-control is required")
 
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp).resolve()
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (program / "scripts").mkdir(parents=True)
     (program / "bin").mkdir()
     shutil.copyfile(source / "release/runtime/Myrmeon.py", program / "scripts/Myrmeon.py")
-    shutil.copyfile(control, program / "bin/myrmeon-control.exe")
+    shutil.copy2(control, program / "bin" / control.name)
 
     env = dict(os.environ, LOCALAPPDATA=str(profile), XDG_DATA_HOME=str(profile))
     env.pop("MYRMEON_OPERATOR_ROOT", None)
@@ -66,7 +66,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(accounts) == 1 and accounts[0]["account_id"] == account_id
     row = accounts[0]
     assert row["service_status"] == "not_enabled" and row["allowed_actions"] == []
-    assert row["recovery_receipt"] is None and "ticket_defaults" not in row
+    assert "recovery_receipt" not in row and "ticket_defaults" not in row
+    assert row["trading_authorized"] is False
+    for value in (True, False, True):
+        params = dict(operation="ACCOUNT_TRADING", id=account_id, revision=str(row["credential_revision"]),
+                      enabled=str(value).lower())
+        saved = bridge.handle(json.dumps({"id": 3, "method": "manual_live.manage", "params": params}))
+        assert saved["ok"] and saved["result"]["trading_authorized"] is value, saved
+        snapshot = bridge.handle(json.dumps({"id": 4, "method": "personal.accounts", "params": {}}))
+        current = snapshot["result"]["accounts"][0]
+        assert current["trading_authorized"] is value and current["credential_revision"] == row["credential_revision"]
+        assert not list((config/"personal"/"live").glob("owner-*"))
     encoded = json.dumps(response)
     assert signer not in encoded and keys["api_secret"] not in encoded and keys["passphrase"] not in encoded
 
@@ -74,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert activity["ok"] is True, activity
     reply = activity["result"]
     assert reply["complete"] is False and reply["orders"] == [] and reply["requests"] == []
-    assert reply["reason"] == "ACCOUNT_BINDING_UNVERIFIED"
+    assert reply["reason"] == "NO_CURRENT_ACCOUNT_SERVICE"
     assert keys["api_secret"] not in json.dumps(activity)
     log = getattr(sys.stderr, "_stream", None)
     if log is not None:

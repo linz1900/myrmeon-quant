@@ -286,7 +286,8 @@ fn polymarket_wizard(store: &Store, terminal: &mut Terminal, account_hint: Optio
     use crate::polymarket::wallet::Wallet;
 
     let action = terminal.select("Polymarket 账户", &["新增账户", "使用已保存的凭据并核验",
-        "轮换凭据（保留原资金钱包）", "更正无实盘责任的旧资金钱包绑定"])?;
+        "轮换凭据（保留原资金钱包）", "更正无实盘责任的旧资金钱包绑定",
+        "归档从未交易的旧版服务（保留钱包，撤销旧授权）"])?;
     let catalogue = store.read()?;
     let (account, expected, previous, saved) = if action == 0 {
         let name = match account_hint {
@@ -315,6 +316,15 @@ fn polymarket_wizard(store: &Store, terminal: &mut Terminal, account_hint: Optio
     };
     drop(catalogue);
 
+    if action == 4 {
+        let phrase = format!("ARCHIVE {account} {expected}");
+        let prompt = format!(
+            "仅用于旧版 Polymarket 空账户。确认已停用旧服务并离线备份，从未下单，且无待结算、赎回、费用或其他责任。\n\
+             保留同一钱包和凭据，旧授权失效，需重新确认开户。不会发送交易。\n输入 {phrase} 确认，其他输入取消"
+        );
+        if terminal.line(&prompt)? != phrase { return Err(error("CREDENTIAL_SETUP_CANCELLED")); }
+        return archive_empty_owner(store, &account, expected, live_account_snapshot);
+    }
     if action == 1 {
         return verify_live(store, &Json::object().set("account_id", Json::str(account))
             .set("expected_revision", Json::int(expected)),
@@ -385,6 +395,79 @@ fn polymarket_wizard(store: &Store, terminal: &mut Terminal, account_hint: Optio
         return Err(error("CREDENTIAL_SETUP_CANCELLED"));
     }
     save_polymarket_wallet(store, &account, expected, &material.0, observed, action == 3)
+}
+
+#[cfg(feature = "polymarket-native")]
+pub(super) fn archive_empty_owner(
+    store: &Store, account: &str, expected: i64,
+    observe: impl FnOnce(&Json, &Json) -> Result<Json>,
+) -> Result<Json> {
+    let blocked = || error("旧账或交易所状态不明，保留原登记。请核对旧服务与未决责任。");
+    let _account = store.account_lock(account)?;
+    let current = store.read()?;
+    let old = current.rows()?.get(account).ok_or_else(blocked)?;
+    let binding = old.get("binding").ok_or_else(blocked)?;
+    if revision(old, "revision")? != expected || old.str_field("state") != Ok(CONFIGURED)
+        || binding.str_field("venue") != Ok("polymarket") || binding.str_field("environment") != Ok("LIVE")
+        || binding.str_field("product") != Ok("PREDICTION_CLAIM") {
+        return Err(blocked());
+    }
+    let _funds = store.funds_lock(binding)?;
+    let slot = slot_list(old)?.iter().find(|s| s.int_field("revision") == Ok(expected)).ok_or_else(blocked)?;
+    let original = SecretJson(jsonutil::load(std::path::Path::new(string(slot, "service_config")?))?);
+    let svc = &original.0;
+    let reference = Reference::parse(svc.get("venue").ok_or_else(blocked)?)?.ok_or_else(blocked)?;
+    if reference.id != account || reference.revision != expected
+        || svc.str_field("mode") != Ok("LIVE") || svc.get("account_schema").is_some()
+        || svc.get("capital_management").is_none()
+        || slot.str_field("approved_lane_sha256") != Ok(Digest::of_json(svc).hex().as_str()) {
+        return Err(blocked());
+    }
+    let status = jsonutil::load(std::path::Path::new(string(svc, "status_file")?))?;
+    if status.str_field("risk_domain")? != slot.str_field("registered_risk_domain")?
+        || !status.bool_field("economic_restore_complete")? || !status.bool_field("reconciled_in_memory")?
+        || status.bool_field("unresolved_settlement")? || status.bool_field("historical_order_read_pending")?
+        || status.int_field("journal_received")? != status.int_field("journal_durable")?
+        || ["open_orders","archived_orders","fills","pending_events","gateway_claimed"].iter()
+            .any(|key| status.int_field(key) != Ok(0)) {
+        return Err(blocked());
+    }
+    let snapshot = read_account_in(store, account, observe)?;
+    let readings = snapshot.get("readings").ok_or_else(blocked)?;
+    let collateral = |name| readings.get(name).and_then(|v| v.get("data"))
+        .and_then(|v| v.str_field("collateral_base_units").ok());
+    if snapshot.str_field("binding_comparison") != Ok("MATCH")
+        || collateral("balances").is_none() || collateral("balances") != collateral("polygon_collateral")
+        || ["wallet_authority","private_authentication","balances","polygon_collateral"].iter()
+            .any(|key| readings.get(key).is_none_or(|v| v.str_field("status") != Ok("OBSERVED"))) {
+        return Err(blocked());
+    }
+    for (key, coverage) in [("positions","COMPLETE_OPEN_POSITIONS"), ("open_orders","COMPLETE_OPEN_ORDERS")] {
+        let v = readings.get(key).ok_or_else(blocked)?;
+        if v.str_field("status") != Ok("OBSERVED") || v.str_field("coverage") != Ok(coverage)
+            || v.get("data").and_then(Json::as_array).is_none_or(|rows| !rows.is_empty()) {
+            return Err(blocked());
+        }
+    }
+    let next = expected.checked_add(1).ok_or_else(blocked)?;
+    let now = jsonutil::now_ns();
+    let _edit = store.edit_lock()?;
+    let mut catalogue = store.read()?;
+    if catalogue.rows()?.get(account) != Some(old) { return Err(blocked()); }
+    let archive = object(&mut catalogue.0.0)?.entry("retired".into()).or_insert_with(Json::object);
+    if object(archive)?.insert(format!("{account}:{expected}"), old.clone()).is_some() {
+        return Err(blocked());
+    }
+    let fresh = Json::object().set("binding",binding.clone()).set("state",Json::str(CONFIGURED))
+        .set("revision",Json::int(next)).set("updated_at_ns",Json::int(now))
+        .set("owner",Json::Null).set("live_origin",Json::Null)
+        .set("slots",Json::array(vec![Json::object().set("revision",Json::int(next))
+            .set("used",Json::Bool(false)).set("last_verified_at_ns",Json::int(now))
+            .set("material",slot.get("material").ok_or_else(blocked)?.clone())]));
+    let receipt = view(account,&fresh)?;
+    catalogue.rows_mut()?.insert(account.to_owned(),fresh);
+    store.save(&catalogue)?;
+    Ok(receipt)
 }
 
 #[cfg(feature = "polymarket-native")]

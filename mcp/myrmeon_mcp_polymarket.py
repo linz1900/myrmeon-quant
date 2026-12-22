@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 import time
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -43,6 +43,17 @@ def read_public(host, path, params):
         if attempt < 2:
             time.sleep(0.25 * (attempt + 1))
     raise BridgeError("POLYMARKET_PUBLIC_DATA_UNAVAILABLE", f"{url}: {attempts}")
+
+
+def market_fee_bps(row):
+    if row.get("feesEnabled") is False:
+        return 0
+    schedule = row.get("feeSchedule") or {}
+    if row.get("feesEnabled") is True and type(schedule.get("exponent")) is int and schedule["exponent"] >= 1 and "rate" in schedule:
+        rate = Decimal(str(schedule["rate"]))
+        if rate.is_finite() and 0 < rate <= 1:
+            return int((rate * 10000).to_integral_value(rounding=ROUND_CEILING))
+    return None
 
 
 def market_claim_fields(row):
@@ -129,6 +140,10 @@ def call(name, args, bridge):
         trades = json.loads(json.dumps(doc["data"], default=str))
         return {"trades": trades, "next_cursor": doc["pagination"]["next_cursor"], "source": origin,
                 "time_basis": "Historical venue facts observed at this public read; no original local receive timestamp"}
+    return resolved_book(args, bridge)[0]
+
+
+def resolved_book(args, bridge):
     mid = args["market_id"]
     if not mid.isascii() or not mid.isdigit():
         raise BridgeError("INVALID_MARKET", "Expected a Gamma numeric market ID")
@@ -145,4 +160,4 @@ def call(name, args, bridge):
             or ("version" in book and book["version"] != market["version"])):
         raise BridgeError("POLYMARKET_BOOK_IDENTITY", claim["instrument"])
     return {"market": market, "claim": claim, "book": json.loads(json.dumps(book, default=str)),
-            "market_source": origin, "book_source": book_origin}
+            "market_source": origin, "book_source": book_origin}, row

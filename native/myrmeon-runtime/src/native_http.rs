@@ -135,8 +135,8 @@ impl ProductionVenue {
         if *method != Method::GET || !body.is_empty() { return false; }
         let path = target.split('?').next().unwrap_or("");
         match self {
-            Self::BinanceSpot => path == "/api/v3/account",
-            Self::BinanceUsdM => matches!(path, "/fapi/v3/balance" | "/fapi/v3/positionRisk" | "/fapi/v1/positionSide/dual" | "/fapi/v1/multiAssetsMargin"),
+            Self::BinanceSpot => matches!(path, "/api/v3/account" | "/api/v3/account/commission"),
+            Self::BinanceUsdM => matches!(path, "/fapi/v3/balance" | "/fapi/v3/positionRisk" | "/fapi/v1/positionSide/dual" | "/fapi/v1/multiAssetsMargin" | "/fapi/v1/commissionRate"),
             // Account reads are allowlisted deliberately. `/data/wallet-open-orders` is
             // read-only and used only to report collateral locked by resting orders.
             Self::Polymarket => matches!(path,
@@ -701,6 +701,21 @@ mod official_scope_tests {
             assert!(!BinanceSpot.permits_order(&method, "/fapi/v1/algoOrder"));
             assert!(!BinanceUsdM.permits_account_read(&method, "/fapi/v1/algoOrder", b""));
             assert!(!Polymarket.permits_order(&method, "/fapi/v1/algoOrder"));
+        }
+    }
+
+    #[test]
+    fn commission_reads_are_get_only_and_product_specific() {
+        use ProductionVenue::*;
+        for (venue, other, path) in [
+            (BinanceSpot, BinanceUsdM, "/api/v3/account/commission?symbol=BTCUSDT"),
+            (BinanceUsdM, BinanceSpot, "/fapi/v1/commissionRate?symbol=BTCUSDT"),
+        ] {
+            assert!(venue.permits_account_read(&Method::GET, path, b""));
+            assert!(!other.permits_account_read(&Method::GET, path, b""));
+            assert!(!venue.permits_account_read(&Method::POST, path, b""));
+            assert!(!venue.permits_account_read(&Method::DELETE, path, b""));
+            assert!(!venue.permits_account_read(&Method::GET, path, b"{}"));
         }
     }
 

@@ -1,0 +1,143 @@
+.strategy-workspace {
+  min-width: 0;
+}
+
+.strategy-tab[hidden] {
+  display: none !important;
+}
+
+.strategy-proposal-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+.strategy-proposal-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 16px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+
+.strategy-proposal-context code {
+  color: var(--text);
+}
+
+.strategy-contract-file,
+.strategy-file-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.strategy-contract-file {
+  padding-bottom: 2px;
+}
+
+.strategy-file {
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+.strategy-file-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-height: 28px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.strategy-file-status.verified {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.strategy-file-status.strategy-file-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  color: var(--bad);
+}
+
+.strategy-file-status.strategy-file-error span,
+.strategy-file-status.strategy-file-error small {
+  color: var(--secondary);
+  font-weight: 400;
+}
+
+.strategy-file-status.strategy-file-error small {
+  overflow-wrap: anywhere;
+}
+
+.strategy-file-check {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--ok);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.strategy-file-name {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.strategy-details {
+  margin-top: 14px;
+  color: var(--secondary);
+}
+
+.strategy-details details {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.strategy-details summary {
+  cursor: pointer;
+  color: var(--secondary);
+  font-weight: 550;
+}
+
+.strategy-details summary:hover {
+  color: var(--accent);
+}
+
+.strategy-details label {
+  margin-top: 10px;
+}
+
+.strategy-receipt {
+  max-width: 720px;
+  margin-top: 0;
+}
+
+.strategy-receipt .deal-primary {
+  min-height: 44px;
+  margin: 4px 8px 4px 0;
+  padding-inline: 16px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 650;
+}

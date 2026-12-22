@@ -46,28 +46,65 @@ window.rebind=patch=>{
   client.setQueryData(["personal-accounts"],{accounts:structuredClone(accounts)});
 };
 window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
+  if(name==="manual_strategy_import") return {imported:true,digest:args.digest};
+  if(name==="manual_live_contract" && args.request==null) return [];
+  if(name==="manual_live_contract" && args.request?.operation==="PUBLIC_TICKET_MARKET"){
+    const {market_id,asset_id}=args.request;
+    const market={id:market_id,outcomes:["Yes","No"],positionIds:["512","513"]};
+    return asset_id?{market,asset_id,fee_bps:"21",tick_size:"0.001",bids:"0.38",asks:"0.41"}:{market};
+  }
+  if(name==="manual_live_contract" && args.request?.operation==="HISTORY"){
+    window.historyRequest=args.request;
+    return {id:args.request.id,data:[],next_offset:null};
+  }
   if(name==="manual_live_contract" && args.request?.operation==="STATUS"){
-    return {id:"contract",account:"ETH",strategy:"fixture",revision:"v1",restored:true,
+    if(args.request.id==="import-review"){
+      window.receiptReads=(window.receiptReads??0)+1;
+      return {id:"import-review",account:"ETH",personal:{request_id:"imported-on-eth",state:"REJECTED",
+        reason:"GATEWAY_DISCONNECTED",write:"PROVEN_NOT_SENT"}};
+    }
+    return {id:"contract",account:"ETH",strategy:"fixture",revision:"v1",restored:true,continuous:true,
       orders:[structuredClone(contractOrder)],observed_at_ns:"1790000000000000001"};
   }
   if(name==="settings_snapshot")return {proxy:{value:"direct",source:"desktop"}};
   if(name==="settings_preferences")return {preferences:{theme:"dark"}};
   if(name==="accounts_status")return {accounts:[{account_id:"ETH",venue:"binance",product:"PERP",revision:1}]};
   if(name==="accounts_observations")return {accounts:{ETH:window.reading}};
-  if(name==="personal_activity") window.activityReads=(window.activityReads??0)+1;
+  if(name==="manual_live_contract" && args.request?.operation==="WITHDRAW"){
+    window.withdrawn=args.request;return {status:"OK"};
+  }
+  if(name==="personal_activity"){
+    window.activityReads=(window.activityReads??0)+1;
+    if(args.limit!==25)throw Error("Wrong activity page size");
+    if(args.cursor==="next-page")return {
+      account:"ETH", revision:"9007199254740993",scope:{account:"ETH",writer_instance_id:window.writer??"fixture"},
+      complete:true,unverified:[],requests:[
+        {request_id:"waiting",state:"WAITING",available_actions:["WITHDRAW"]},
+        {request_id:"cancelable",state:"ACKED",available_actions:["CANCEL"]}],
+      orders:[{id:"o2",_request_id:"cancelable",instrument:"BTCUSDT",qty:"1",filled_qty:"0",
+        state:"ACKED",venue_order_id:"2",cancelable:true,revision:"active",
+        native_order:{order_type:"LIMIT",time_in_force:"GTC"}}]
+    };
+  }
   if(name==="personal_activity") return {
     account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
-    complete:true,unverified:[],requests:[
+    complete:false,reason:"MORE_REQUESTS",next_cursor:"next-page",unverified:[],requests:[
+      {request_id:"submitted-on-eth",state:"REJECTED",write:"PROVEN_NOT_SENT",reason:"SERVICE_UNAVAILABLE"},
       {request_id:"r3",state:"AWAITING_JOURNAL",available_actions:[]},
       {request_id:"r1",state:"PARTIALLY_FILLED",write:"CONFIRMED",liability:"PARTIAL_AND_RESERVED"},
       {request_id:"r4",state:"FILLED",write:"CONFIRMED",liability:"BOOK_SETTLEMENT_DUE"},
       {request_id:"r2",state:"CANCELED",write:"CONFIRMED",liability:"SETTLEMENT_PENDING"}],
-    orders:[{id:"o1",_request_id:"r1",instrument:"ETHUSDT",qty:"1",filled_qty:"0.2",
+    orders:[{id:"s1",_strategy_id:"trend",_activity_rank:1,instrument:"prediction",venue:"polymarket",
+      state:"FILLED",qty:"5",filled_qty:"5",created_ns:"1797868531956459000",
+      fills:[{at_ns:1797868533000000000,qty:"5",price:"0.01",fee:"0.002475",fee_asset:"pUSD"}]},
+      {id:"o1",_request_id:"r1",instrument:"ETHUSDT",qty:"1",filled_qty:"0.2",
       state:"PARTIALLY_FILLED",venue_order_id:"1",cancel_state:"CANCEL_POSSIBLY_SENT",
       cancelable:true,revision:"old",reserved_cash:"80.08",reserved_qty:"0",released:"0",
       native_order:{order_type:"LIMIT",time_in_force:"GTC"}}]
   };
   if(name==="personal_accounts") return {accounts:structuredClone(accounts)};
+  if(name==="lanes_list")return {lanes:[],root:null,read_only:true};
+  if(name==="contract_inbox" && args.operation==="list")return [];
   if(name==="manual_live_confirm"){
     if(args.id.startsWith("market-")){
       window.marketConfirms=(window.marketConfirms??0)+1;
@@ -78,17 +115,18 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
       });
     }
     window.orderConfirms=(window.orderConfirms??0)+1;
-    return new Promise(resolve=>window.completeSubmit=()=>resolve({status:"ACCEPTED",execution_id:"submitted-on-eth"}));
+    return new Promise(resolve=>window.completeSubmit=()=>resolve({status:"ACCEPTED",execution_id:args.id==="import-review"?"imported-on-eth":"submitted-on-eth"}));
   }
   if(name==="manual_live_review"){
+    if(window.staleBook)throw Error("Order not submitted · EXECUTION_BOOK_STALE");
     window.requests.push(args);
     if(window.marketPreview)return {market_only:true,id:"market-"+args.intent.single_execution.id,
       summary:"SOL market",review_sha256:"synthetic-market",status:"REVIEW_REQUIRED"};
-    if(args.intent.execution.instrument==="SOLUSDT" && args.account==="ETH" &&
+    if(!window.marketReady && args.intent.execution.instrument==="SOLUSDT" && args.account==="ETH" &&
        args.intent.single_execution.order.order_type==="LIMIT" && !args.intent.single_execution.wait_policy)
       throw Error("EXECUTION_BOOK_SOURCE_PENDING");
     return new Promise(resolve=>window.completeReview=()=>resolve({
-      id:"old-review",review_sha256:"synthetic",summary:"Old account review"}));
+      id:window.importDraft?"import-review":"old-review",review_sha256:"synthetic",summary:"Old account review"}));
   }
   window.unexpected=name;
   throw Error(name);
@@ -147,7 +185,7 @@ def check_projected_assets(page, detail):
     expect(detail).not_to_contain_text("600 USDT")
     del wallet["availableBalance"]
     show(perp)
-    expect(detail).to_contain_text("Balance missing or stale")
+    expect(detail).to_contain_text("Balances are missing or out of date")
     expect(metrics).to_have_count(0)
     wallet.update(balance="0", availableBalance="0", crossWalletBalance="0", crossUnPnl="0")
     perp["segments"]["positions"] = observed([])
@@ -162,7 +200,7 @@ def check_projected_assets(page, detail):
     expect(locked).to_have_text("2 USDT")
     expect(detail.locator("tbody tr").last.locator("td")).to_have_text(["DUST", "0.000000000123", "0"])
     show(dict(spot, identity_comparison="MISMATCH"))
-    expect(detail).to_contain_text("Asset readings hidden")
+    expect(detail).to_contain_text("Balances and positions are hidden")
     expect(detail).not_to_contain_text("0.000000000123")
     expect(metrics).to_have_count(0)
     print("PASS projected USD-M signed position, absent vs zero, no inferred freeze, spot precision and identity")
@@ -175,7 +213,7 @@ def check_projected_assets(page, detail):
     show(record)
     expect(detail).to_contain_text("Last complete read —")
     expect(detail).to_contain_text("Known row")
-    expect(detail).to_contain_text("MISSING_PAGE")
+    expect(detail).to_contain_text("Positions incomplete or stale")
     expect(metrics).to_have_text(["12.0 pUSD"])
     expect(detail).not_to_contain_text("there are no positions")
     show(prediction())
@@ -191,7 +229,7 @@ def check_projected_assets(page, detail):
     expect(metrics).to_have_text(["12.0 pUSD", "12.0 pUSD"])
     expect(detail).to_contain_text("Read successfully; there are no positions.")
     expect(detail).not_to_contain_text("Known row")
-    expect(detail).not_to_contain_text("MISSING_PAGE")
+    expect(detail).not_to_contain_text("Positions incomplete or stale")
     print("PASS projected Polymarket first page loss, recovery, later loss, last complete time and verified empty")
 
 
@@ -227,26 +265,26 @@ def check(page, verify_refresh=False):
     label("Quantity").fill("1")
     label("Limit price").fill("2000")
     label("Assigned cost basis").fill("1700")
+    page.get_by_role("checkbox", name="Allow delayed submission").check()
     label("Expiry (local time)").fill("2030-03-01T15:45")
-    page.get_by_role("checkbox", name="Allow automatic submission").check()
     base.fill("USDT")
     expect(label("Quantity")).to_have_value("")
     expect(label("Limit price")).to_have_value("")
     expect(side).to_have_value("BUY")
-    expect(page.get_by_role("checkbox", name="Allow automatic submission")).not_to_be_checked()
+    expect(page.get_by_role("checkbox", name="Allow delayed submission")).not_to_be_checked()
     label("Quantity").fill("1")
     label("Limit price").fill("10")
     button("Review order").click()
     expect(page.get_by_role("alert")).to_contain_text("distinct base")
     assert not page.evaluate("requests.length")
     base.fill("sol")
-    expect(label("Expiry (local time)")).not_to_have_value("2030-03-01T15:45")
+    expect(label("Expiry (local time)")).to_have_count(0)
     side.select_option("SELL")
     expect(label("Assigned cost basis")).to_have_value("")
     side.select_option("BUY")
     label("Quantity").fill("2")
     label("Limit price").fill("11")
-    preview = page.locator(".deal-grid aside dl")
+    preview = page.locator(".dealing > .deal-grid aside dl")
     expect(preview).to_contain_text("SOL / USDT")
     expect(preview).to_contain_text("500 USDT · Set explicitly")
     expect(preview).not_to_contain_text("999999999999999999.99999999")
@@ -268,7 +306,7 @@ def check(page, verify_refresh=False):
     page.evaluate("window.marketPreview=true")
     previous = None
     for status, message in [("MARKET_CHECKING","Market checks in progress"),
-                            ("MARKET_JOURNAL","awaits journal confirmation"),
+                            ("MARKET_JOURNAL","Saving market details"),
                             ("MARKET_PENDING","Market preparation pending"),
                             ("TIMEOUT","Market preparation unconfirmed"),
                             ("MARKET_SUBSCRIBED","Subscribed.")]:
@@ -278,9 +316,20 @@ def check(page, verify_refresh=False):
         execution = page.evaluate("requests.pop().intent.single_execution")
         assert execution["id"] != previous
         previous = execution["id"]
-        page.evaluate("s=>finishMarket(s)",status)
-        expect(page.get_by_role("alert")).to_contain_text(message)
-        expect(page.get_by_role("alert")).to_contain_text("No order queued or submitted")
+        if status == "MARKET_SUBSCRIBED":
+            page.evaluate("window.marketPreview=false;window.marketReady=true;finishMarket('MARKET_SUBSCRIBED')")
+            page.wait_for_function("requests.length===1")
+            retry = page.evaluate("requests.pop().intent.single_execution")
+            assert retry["id"] != previous and retry["order"] == execution["order"]
+            page.evaluate("completeReview();window.marketReady=false")
+            expect(button("Confirm and submit")).to_be_enabled()
+            expect(page.get_by_role("status").filter(has_text="Review your order.")).to_be_visible()
+            assert not page.evaluate("window.orderConfirms")
+            button("Edit").click()
+        else:
+            page.evaluate("s=>finishMarket(s)",status)
+            notice = page.get_by_role("alert" if status == "TIMEOUT" else "status").filter(has_text=message)
+            expect(notice).to_contain_text("No order queued or submitted")
         expect(button("Prepare market data")).to_have_count(0)
         expect(button("Review order")).to_be_enabled()
         expect(label("Quantity")).to_have_value("2")
@@ -292,7 +341,7 @@ def check(page, verify_refresh=False):
     page.evaluate("rebind({service_status:'available',ticket_defaults:{...accountsForTest(),spot_pair_review:true}})")
     expect(base).to_have_value("sol")
     page.evaluate("window.marketPreview=false")
-    page.get_by_role("checkbox", name="Allow automatic submission").check()
+    page.get_by_role("checkbox", name="Allow delayed submission").check()
     button("Review order").click()
     page.wait_for_function("requests.length===1")
     assert page.evaluate("requests.pop().intent.single_execution.id") != previous
@@ -356,7 +405,7 @@ def check(page, verify_refresh=False):
     label("Quantity").fill("2")
     label("Limit price").fill("11")
     print("PASS separate candidate price, payment cap, refreshed policy and missing position limit")
-    page.get_by_role("checkbox", name="Allow automatic submission").check()
+    page.get_by_role("checkbox", name="Allow delayed submission").check()
     button("Review order").click()
     page.wait_for_function("requests.length===1")
     assert page.evaluate("requests.pop().intent.single_execution.wait_policy") == "UNTIL_DEADLINE"
@@ -381,10 +430,17 @@ def check(page, verify_refresh=False):
     page.evaluate("rebind({service_status:'available',allowed_actions:[]})")
     expect(page.get_by_text("ETH / USDT", exact=True).first).to_be_visible()
     order_type = page.locator("label").filter(has_text="Order type").locator("select")
-    consent = page.get_by_role("checkbox", name="Allow automatic submission", exact=False)
+    consent = page.get_by_role("checkbox", name="Allow delayed submission", exact=False)
     expect(consent).not_to_be_checked()
+    deadline = page.locator('input[type="datetime-local"]')
+    expect(deadline).to_have_count(0)
+    assert consent.bounding_box()["width"] == 16
     consent.check()
+    expect(deadline).to_be_visible()
+    deadline.fill("2030-01-01T12:00")
+    expect(consent).to_be_checked()
     order_type.select_option("MARKET")
+    expect(deadline).to_have_count(0)
     expect(consent).to_have_count(0)
     order_type.select_option("GTC")
     expect(consent).not_to_be_checked()
@@ -462,11 +518,71 @@ def check(page, verify_refresh=False):
         assert page.evaluate("!window.activityReads")
         page.evaluate("completeSubmit()")
         page.wait_for_function("window.activityReads===1")
+        expect(page.get_by_text("rejected · Local trading service unavailable · proven not sent")).to_be_visible()
         button("Check original request").click()
-        expect(page.get_by_text("Manual orders on this account")).to_be_visible()
+        expect(page.get_by_text("Account orders")).to_be_visible()
         expect(page.get_by_text("awaiting journal")).to_be_visible()
         assert page.evaluate("activityReads===1 && orderConfirms===1") and not errors, errors
-        print("PASS one order submission and one shared Activity read")
+        page.evaluate("rebind({market_data_disconnected:true})")
+        expect(page.get_by_text("Account synced · Market data disconnected")).to_be_visible()
+        button("Agent proposals").click()
+        expect(page.get_by_text("No pending proposals")).to_be_visible()
+        button("Import Strategy").click()
+        page.locator("summary").filter(has_text="Paste contract JSON").click()
+        expect(page.get_by_text("No contract loaded", exact=True)).to_be_visible()
+        editor = page.get_by_label("Contract JSON")
+        import json
+        action = dict(kind="CUSTOM_STRATEGY", language="PYTHON", name="five_shares", source_sha256="a"*64)
+        contract = json.dumps(dict(schema="myrmeon-manual-contract/1", strategy=dict(program=dict(rules=[dict(action=action)]))))
+        editor.fill(contract)
+        button("Select Python file").click()
+        expect(page.get_by_text("Verified", exact=True)).to_be_visible()
+        expect(editor).to_have_value(contract)
+        for name, contents in [("five_shares.py", b"pass"), ("broken.json", b"{")]:
+            page.locator('input[accept=".json"]').set_input_files(dict(name=name, mimeType="text/plain", buffer=contents))
+            expect(page.get_by_role("alert").first).to_be_visible()
+            expect(editor).to_have_value(contract)
+        editor.fill("")
+        button("Order").click()
+        expect(button("Review order")).to_be_visible()
+        expect(page.get_by_text("Submission receipt")).to_have_count(0)
+        assert page.evaluate("orderConfirms===1 && !window.unexpected")
+        button("Import Strategy").click()
+        if not page.locator("textarea").first.is_visible():
+            page.locator("summary").filter(has_text="Paste contract JSON").click()
+        page.locator("textarea").first.fill(page.evaluate("JSON.stringify(requests[4].intent)"))
+        page.evaluate("window.staleBook=true;window.importDraft=true")
+        button("Review strategy").click()
+        expect(page.get_by_text("Order not submitted · Order book is out of date")).to_be_visible()
+        page.evaluate("window.staleBook=false")
+        button("Review strategy").click()
+        page.wait_for_function("requests.length===6")
+        page.evaluate("completeReview()")
+        button("Confirm and submit").click()
+        page.wait_for_function("orderConfirms===2")
+        page.evaluate("completeSubmit()")
+        expect(page.get_by_text("rejected · Trading gateway disconnected · proven not sent",exact=False)).to_be_visible()
+        assert page.evaluate("activityReads===1 && receiptReads===1 && orderConfirms===2") and not errors, errors
+        print("PASS independent tabs, disconnected feed, stale quote and original receipt after import")
+        page.evaluate("""rebind({venue:"polymarket",product:"PREDICTION_CLAIM",market_data_disconnected:false,
+            ticket_defaults:{...accountsForTest(),venue:"polymarket",product:"PREDICTION_CLAIM",instrument:"pm.fixture",
+            claims:[{market:{id:"101",outcomes:["Yes","No"],positionIds:["512","513"]},asset_id:"512",
+                     tick_size:"0.01",fee_upper_bps:10}]}})""")
+        button("Order").click()
+        expect(page.get_by_text("Polymarket · pm.fixture", exact=True)).to_have_count(0)
+        button("Load public market").click()
+        outcome = page.get_by_role("combobox", name="Outcome")
+        expect(outcome).to_have_value("")
+        outcome.select_option("512")
+        expect(page.get_by_text("Tick size 0.001 · Published fee rate 21 bps",exact=False)).to_be_visible()
+        label("Limit price").fill("0.391")
+        label("Quantity").fill("5")
+        button("Review order").click()
+        page.wait_for_function("requests.length===7")
+        draft = page.evaluate("requests[6].intent")
+        assert draft["execution"]["tick_size"] == "0.001" and draft["limits"]["fee_upper_bps"] == 21
+        assert page.evaluate("orderConfirms===2 && !window.unexpected") and not errors, errors
+        print("PASS refreshed Polymarket tick size and fee replace earlier claim values")
         return
     page.evaluate("choose('BTC')")
     expect(account).to_have_value("BTC")
@@ -477,11 +593,22 @@ def check(page, verify_refresh=False):
     expect(page.get_by_text("old-review", exact=True)).to_be_visible()
     expect(label("Quantity")).to_have_value("")
     page.evaluate("activity()")
-    expect(page.get_by_text("Manual orders on this account")).to_be_visible()
-    expect(page.get_by_text("Strategy orders and other exchange orders are excluded",exact=False)).to_be_visible()
+    expect(page.get_by_text("Account orders")).to_be_visible()
     expect(page.get_by_text("awaiting journal")).to_be_visible()
     expect(button("Withdraw request")).to_have_count(0)
-    order = page.locator("button.order-line")
+    rows = page.locator("button.order-line")
+    expect(rows).to_have_count(6)
+    expect(page.locator(".order-line:not(.order-activity .order-line)")).to_have_count(0)
+    expect(button("Load more")).to_have_count(0)
+    expect(button("Previous")).to_be_disabled()
+    expect(page.get_by_text("r1", exact=True)).to_have_count(0)
+    expect(rows.first).to_contain_text("Local trading service unavailable")
+    expect(rows.nth(1)).to_contain_text("Strategy · trend")
+    expect(rows.nth(1)).to_contain_text("Order created 2026-12-21 15:55:31.956 UTC")
+    rows.nth(1).click()
+    expect(page.locator(".order-detail")).to_contain_text("Block time 2026-12-21 15:55:33.000 UTC")
+    expect(page.locator(".order-detail")).to_contain_text("5 @ 0.01 · Fee 0.002475 pUSD")
+    order = rows.filter(has_text="ETHUSDT")
     expect(order).to_contain_text("0.2 / 1")
     expect(order).to_contain_text("Cancellation possibly sent")
     expect(order).to_contain_text("Partial fill, funds still reserved")
@@ -492,6 +619,32 @@ def check(page, verify_refresh=False):
     expect(page.locator(".order-detail")).to_contain_text("Do not resubmit")
     expect(button("Review cancellation")).to_have_count(0)
     print("PASS partial fill, unconfirmed cancellation, remaining hold and pending settlement")
+    expect(page.locator(".order-detail")).to_contain_text("Original request · r1")
+    button("Next").click()
+    expect(rows).to_have_count(2)
+    expect(page.get_by_text("Page 2")).to_be_visible()
+    expect(button("Next")).to_be_disabled()
+    expect(order).to_have_count(0)
+    rows.filter(has_text="BTCUSDT").click()
+    expect(button("Review cancellation")).to_be_visible()
+    button("Pending").click()
+    expect(rows).to_have_count(1)
+    expect(button("Withdraw request")).to_be_visible()
+    button("All").click()
+    button("Previous").click()
+    expect(rows).to_have_count(6)
+    button("Next").click()
+    button("Withdraw request").click()
+    expect(rows).to_have_count(6)
+    assert page.evaluate("withdrawn.request_id==='waiting' && withdrawn.account==='ETH'")
+    page.evaluate("window.writer='restarted'")
+    button("Next").click()
+    expect(page.get_by_text("Orders changed. Refresh",exact=False)).to_be_visible()
+    expect(rows).to_have_count(0)
+    expect(button("Withdraw request")).to_have_count(0)
+    button("Refresh").click()
+    expect(rows).to_have_count(6)
+    print("PASS mixed order history and fill details, request fallback, cursor navigation, withdrawal and writer restart")
     page.evaluate("contract()")
     button("查看刚提交的合同").click()
     row = page.locator("div").filter(has=page.get_by_text("contract-order", exact=True)).last
@@ -510,7 +663,11 @@ def check(page, verify_refresh=False):
     expect(row).to_contain_text("待结算，仍需核对")
     expect(row).to_contain_text("撤单记录")
     expect(button("撤销此单")).to_have_count(0)
-    print("PASS contract order, native cancellation permission, terminal settlement liability")
+    assert not page.evaluate("window.historyRequest")
+    page.get_by_text("订单历史",exact=True).click()
+    page.wait_for_function("!!window.historyRequest")
+    assert page.evaluate("window.historyRequest")==dict(operation="HISTORY",id="contract",section="orders",offset="0")
+    print("PASS contract order, native cancellation permission, terminal settlement liability, on-demand history")
     page.evaluate("settings()")
     button("Accounts").click()
     detail = page.locator(".account-detail")
@@ -525,10 +682,10 @@ def check(page, verify_refresh=False):
         expect(detail).to_contain_text(amount)
     expect(detail).not_to_contain_text("600 USDT")
     page.evaluate("changeObservation({identity_comparison:'MISMATCH'})")
-    expect(detail).to_contain_text("Asset readings hidden")
+    expect(detail).to_contain_text("Balances and positions are hidden")
     expect(detail).not_to_contain_text("3000")
     page.evaluate("changeObservation({identity_comparison:'MATCH',credential_revision:2})")
-    expect(detail).to_contain_text("Asset readings hidden")
+    expect(detail).to_contain_text("Balances and positions are hidden")
     page.evaluate("changeAccountProduct('PREDICTION_CLAIM','polymarket')")
     page.evaluate("""changeObservation({credential_revision:1,collateral:{current:true},
       summary:{asset:'pUSD',portfolio:null,cash:'10'},positions:{complete:false,open:1,status:'PARTIAL',last_complete_at_ns:'1700000000000000000',
@@ -545,7 +702,7 @@ def check(page, verify_refresh=False):
     expect(detail).to_contain_text("Portfolio total unavailable")
     expect(detail.locator(".metrics")).not_to_contain_text("1000")
     page.evaluate("changeObservation({collateral:{current:false}})")
-    expect(detail).to_contain_text("Balance missing or stale")
+    expect(detail).to_contain_text("Balances are missing or out of date")
     expect(detail.locator(".metrics")).to_have_count(0)
     print("PASS wallet vs available balance, hidden identity mismatch, partial position warning")
     check_projected_assets(page, detail)

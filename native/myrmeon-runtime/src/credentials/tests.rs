@@ -257,7 +257,7 @@ fn live_permission_binds_exact_configuration_and_never_reopens_a_used_account_as
 
 
 #[test]
-fn unused_approval_replacement_is_atomic_and_never_overwrites_ownership() {
+fn even_an_unused_approval_cannot_be_rebound() {
     let store = test_store("unused-grant");
     let name = "example";
     apply(&store,&put(name,"create",0,"44","LIVE")).unwrap();
@@ -266,24 +266,16 @@ fn unused_approval_replacement_is_atomic_and_never_overwrites_ownership() {
     let old = Digest::of(b"unused");
     let new = Digest::of(b"replacement");
     approve_lane(&store,name,1,"binance",Product::Spot,old,true).unwrap();
-    let replace = |prior: Digest| commit_approval(&store,name,1,"binance",Product::Spot,new,true,Some((&prior.hex(),None)),None);
+    let replace = || approve_lane(&store,name,1,"binance",Product::Spot,new,true);
     let key = Reference { id:name.into(),revision:1 };
-    let lease=key.load_in(&store,"binance",Product::Spot,"original".into(),Some(old)).unwrap();
-    assert!(replace(old).is_err());
+    assert!(replace().is_err());
+    let lease = key.load_in(&store,"binance",Product::Spot,"original".into(),Some(old)).unwrap();
+    assert!(replace().is_err());
+    lease.confirm("44").unwrap();
     drop(lease);
-    assert!(replace(Digest::ZERO).is_err());
-    let snapshot=store.read().unwrap();
-    let row=&snapshot.rows().unwrap()[name];
-    assert!(unused::unused(&row.clone().set("live_origin",Json::str(old.hex())),1,&old.hex()).is_err());
-    assert!(unused::unused(&row.clone().set("owner",Json::str("busy")),1,&old.hex()).is_err());
-    assert!(unused::unused(row,2,&old.hex()).is_err());
-    replace(old).unwrap();
-    assert!(replace(old).is_err());
-    assert!(key.load_in(&store,"binance",Product::Spot,"original".into(),Some(old)).is_err());
-    let replacement=key.load_in(&store,"binance",Product::Spot,"new".into(),Some(new)).unwrap();
-    replacement.confirm("44").unwrap();
-    drop(replacement);
-    assert!(replace(new).is_err());
+    assert!(replace().is_err());
+    assert!(key.load_in(&store,"binance",Product::Spot,"new".into(),Some(new)).is_err());
+    assert!(key.load_in(&store,"binance",Product::Spot,"original".into(),Some(old)).is_ok());
 }
 
 // Invoked only by tools/check_unused_owner.py. Create an isolated test store
@@ -311,13 +303,14 @@ fn seed_unused_owner_fixture() {
         let mut catalogue=store.read().unwrap();
         let row=catalogue.rows_mut().unwrap().get_mut("mock").unwrap();
         let data=object(row).unwrap();
-        if std::env::var("MYRMEON_TEST_APPROVED_ORIGINAL").as_deref() == Ok("1") {
+        if std::env::var("MYRMEON_TEST_APPROVED_ORIGINAL").as_deref() == Ok("1")
+            && crate::service::ServiceConfig::require_current_opening(&old).is_ok() {
             let lane = crate::service::ServiceConfig::load(&root.join("expired.json")).unwrap();
             assert_eq!(lane.account, "mock");
             assert_eq!(lane.product, Product::PredictionClaim);
             assert_eq!(lane.venue_name, "polymarket");
             assert_eq!(lane.live_credential_ref().unwrap().revision, 1);
-            let origin = Json::array(["logical_run","timeline","domain","base","quote","balances",
+            let origin = Json::array(["account_schema","logical_run","timeline","domain","base","quote","balances",
                 "allocations","inventory","client_namespace"].iter()
                 .map(|key| old.get(key).cloned().unwrap_or(Json::Null)).collect());
             data.insert("owner".into(),Json::str(Reference::live_owner(&lane).hex()));
@@ -328,19 +321,6 @@ fn seed_unused_owner_fixture() {
         }
         let Some(Json::Array(slots))=data.get_mut("slots") else {panic!()};
         object(&mut slots[0]).unwrap().insert("used".into(),Json::Bool(true));
-        if std::env::var("MYRMEON_TEST_APPROVED_ORIGINAL").as_deref() != Ok("1") {
-            let binding = unused::ticket_binding(row, 1, &Digest::of_json(&old).hex(), "mock").unwrap();
-            let events = if old.get("execution_authorizations").and_then(Json::as_array).is_some_and(|items| !items.is_empty()) {
-                let rows = refused_events(binding);
-                unused::rejected_ticket(&old, binding, &rows, jsonutil::now_ns()).unwrap();
-                rows
-            } else {
-                let rows = personal_refusals();
-                unused::rejected_personal(&old, &rows).unwrap();
-                rows
-            };
-            jsonutil::save(&root.join("rejected.json"), &Json::array(events)).unwrap();
-        }
         store.save(&catalogue).unwrap();
     }
 }
@@ -412,6 +392,29 @@ fn named_read_keeps_balances_when_lease_approval_or_recovery_blocks_identity_upd
     check_read("ACCOUNT_BINDING_HAS_LIVE_RESPONSIBILITY");
     let retired = key.load_in(&store, "binance", Product::Spot, "owner".into(), Some(cfg)).unwrap();
     assert!(!retired.can_write && retired.require_scope("12345").is_ok());
+}
+
+#[test]
+fn fees_are_read_only_revision_bound_and_redacted() {
+    let store = test_store("fees");
+    apply(&store, &put("rin", "create", 0, "12345", "LIVE")).unwrap();
+    let before = status(&store).unwrap();
+    let receipt = fees_in(&store, "rin", 1, "BTCUSDT", |product, key, secret, scope, symbol| {
+        assert_eq!(product, Product::Spot);
+        assert_eq!((scope, symbol), ("12345", "BTCUSDT"));
+        assert_eq!((key, secret), ("fixture-x-canary", "fixture-test-secret-create"));
+        Ok(7)
+    }).unwrap();
+    assert_eq!(receipt, Json::parse(r#"{"ok":true,"account_id":"rin","credential_revision":1,"venue":"binance","product":"SPOT","symbol":"BTCUSDT","fee_upper_bps":7}"#).unwrap());
+    assert!(fees_in(&store, "rin", 2, "BTCUSDT", |_, _, _, _, _| unreachable!()).is_err());
+    assert!(fees_in(&store, "rin", 1, "BTCUSDT&qty=1", |_, _, _, _, _| unreachable!()).is_err());
+    let failed = fees_in(&store, "rin", 1, "BTCUSDT", |_, _, _, _, _| Err(error("sensitive")));
+    assert!(!failed.unwrap_err().to_string().contains("sensitive"));
+    assert_eq!(status(&store).unwrap(), before);
+    assert!(fees_in(&store, "rin", 1, "BTCUSDT", |_, _, _, _, _| {
+        apply(&store, &put("rin", "rotate", 1, "12345", "LIVE"))?;
+        Ok(7)
+    }).is_err());
 }
 
 #[test]
@@ -501,6 +504,10 @@ pub(super) mod account_compatibility {
     use crate::service::ServiceConfig;
 
     pub(in crate::credentials) fn personal() -> Json {
+        reviewed(legacy_personal())
+    }
+
+    fn legacy_personal() -> Json {
         Json::parse(r#"{
             "mode":"LIVE","bind":"127.0.0.1:1111","token":"fixture","control_token":"separate",
             "boot_file":"boot","logical_run":"run","timeline":"timeline","order_deadline_ns":500000,
@@ -516,6 +523,103 @@ pub(super) mod account_compatibility {
             "execution_authorizations":[],"allocations":[{"strategy":"desk-tickets","asset":"USDT","amount":"50"}],
             "execution_risk":{"manual_operator":"personal-order-v1","account_watch":true}
         }"#).unwrap()
+    }
+
+    fn reviewed(doc: Json) -> Json {
+        let mut sources = Json::object().set("capital.cap", Json::str("EXPLICIT"));
+        for key in doc.get("limits").unwrap().as_object().unwrap().keys() {
+            sources = sources.set(key, Json::str("EXPLICIT"));
+        }
+        doc.set("account_schema", Json::str("myrmeon-account/2"))
+            .set("execution_risk", Json::object().set("manual_operator", Json::str("private-operator"))
+            .set("account_watch", Json::Bool(true)))
+            .set("account_policy", Json::object().set("schema", Json::str("personal-policy/1")).set("sources", sources))
+    }
+
+    #[test]
+    fn reviewed_manual_opening_rejects_a_retired_operator_and_needs_its_own_approval() {
+        let (store, request) = fixture();
+        assert!(load(&store, &legacy_personal()).is_err());
+        let doc = personal();
+        let replaced = doc.clone().set("execution_risk", legacy_personal().get("execution_risk").unwrap().clone());
+        assert!(load(&store, &replaced).is_err());
+        let new = load(&store, &doc).unwrap();
+        assert!(new.has_manual_book() && new.live_desk_owner());
+        assert_eq!(new.manual_operator(), Some("private-operator"));
+        assert_eq!(new.required_components(), ["journal","service","reader"]);
+        let old_owner = Digest::of_json(&Json::array(vec![Json::str("personal-recovery/1"),
+            Json::str("binance"), Json::str("SPOT"), Json::str("d"), Json::str("risk"), Json::str("run")]));
+        assert_ne!(Reference::live_owner(&new), old_owner);
+        assert_eq!(new.limits.max_open_orders, 1);
+        let lease = |lane: &ServiceConfig| lane.live_credential_ref().unwrap().load_in(
+            &store, "binance", Product::Spot, Reference::live_owner(lane).hex(), lane.live_config_digest);
+        assert!(lease(&new).is_err());
+        authorize_live(&store, &request, &new).unwrap();
+        assert!(lease(&new).is_ok());
+        assert_ne!(new.live_config_digest, Some(Digest::of_json(&replaced)));
+        let changed = doc.get("account_policy").unwrap().clone().set("sources",
+            doc.get("account_policy").unwrap().get("sources").unwrap().clone()
+                .set("max_open_orders",Json::str("DEFAULT")));
+        let changed = load(&store, &doc.set("account_policy", changed)).unwrap();
+        assert_eq!(changed.limits.max_open_orders, 1);
+        assert!(lease(&changed).is_err());
+    }
+
+    #[test]
+    fn private_operator_alone_cannot_authorize_an_account_or_strategy() {
+        use myrmeon_core::{ids::StrategyId, strategy::ExecutionAuthorization};
+        let (store, _) = fixture();
+        let doc = personal();
+        let risk = doc.get("execution_risk").unwrap().clone();
+        let grant = ExecutionAuthorization::new("private-operator",StrategyId::new("A").unwrap(),
+            "1", Digest::of(b"manifest"),500000,1).unwrap().to_json()
+            .set("program_digest",Json::str(Digest::of(b"program").hex()));
+        for invalid in [
+            legacy_personal().set("execution_risk", risk.clone()),
+            doc.clone().set("execution_risk", risk.clone().set("account_watch", Json::Bool(false))),
+            doc.clone().set("execution_risk", risk.clone().set("manual_operator", Json::str("operator-x"))),
+            doc.clone().set("execution_risk", risk.set("manual_exit", Json::Bool(true))),
+            doc.clone().set("execution_authorizations", Json::array(vec![grant])),
+            doc.clone().set("account_policy", Json::parse(r#"{"schema":"personal-policy/1","sources":{"capital.cap":"EXPLICIT"}}"#).unwrap()),
+            doc.clone().set("account_policy", doc.get("account_policy").unwrap().clone().set("schema", Json::str("unknown"))),
+            doc.clone().set("allocations", Json::parse(r#"[{"strategy":"desk-tickets","asset":"BTC","amount":"0"}]"#).unwrap()),
+            doc.clone().set("allocations", Json::parse(r#"[{"strategy":"A","asset":"USDT","amount":"50"}]"#).unwrap()),
+            doc.clone().set("balances", Json::parse(r#"{"USDT":"49"}"#).unwrap()),
+            doc.clone().set("capital_management", Json::Bool(false)),
+        ] {
+            assert!(load(&store, &invalid).is_err(), "invalid manual approval accepted: {invalid:?}");
+        }
+        let perp = legacy_personal().set("domain", doc.get("domain").unwrap().clone().set("product", Json::str("PERP")))
+            .set("perp", Json::parse(r#"{"initial_margin_bps":1000,"maintenance_margin_bps":500}"#).unwrap());
+        assert!(load(&store, &perp).err().unwrap().to_string().contains("REINITIALIZE_REQUIRED"));
+        let perp = reviewed(perp);
+        assert!(load(&store, &perp).is_err());
+        let fixed = perp.get("domain").unwrap().clone().set("margin_policy", Json::str("FIXED_USDM_BOOKS_V1"));
+        let current = load(&store, &perp.clone().set("domain", fixed.clone())).unwrap();
+        assert!(current.has_manual_book() && !current.live_desk_owner());
+        assert_eq!(current.manual_operator(), Some("private-operator"));
+        assert_eq!(current.required_components(), ["journal", "service", "reader"]);
+        assert_ne!(Reference::live_owner(&current), Reference::live_owner(&load(&store, &doc).unwrap()));
+        assert!(load(&store, &perp.set("domain", fixed.set("position_mode", Json::str("HEDGE")))).is_err());
+    }
+
+    #[cfg(feature="polymarket-native")]
+    #[test]
+    fn prediction_uses_the_same_reviewed_manual_opening() {
+        let (store, _) = fixture();
+        let doc = legacy_personal().set("domain", personal().get("domain").unwrap().clone()
+            .set("product",Json::str("PREDICTION_CLAIM")).set("venue",Json::str("polymarket"))
+            .set("instrument",Json::str("claim")))
+            .set("base", Json::str("claim")).set("quote", Json::str("pUSD"))
+            .set("balances", Json::parse(r#"{"pUSD":"50"}"#).unwrap())
+            .set("allocations", Json::parse(r#"[{"strategy":"desk-tickets","asset":"pUSD","amount":"50"}]"#).unwrap())
+            .set("venue", personal().get("venue").unwrap().clone().set("adapter", Json::str("POLYMARKET_NATIVE_LIVE")));
+        assert!(load(&store, &doc).is_err());
+        let new = load(&store, &reviewed(doc)).unwrap();
+        assert!(new.live_desk_owner());
+        let spot = load(&store, &personal()).unwrap();
+        assert_ne!(Reference::live_owner(&new), Reference::live_owner(&spot));
+        assert_eq!(new.live_grant_details(), Json::array(vec![]));
     }
 
     fn pool() -> Json {
@@ -540,24 +644,14 @@ pub(super) mod account_compatibility {
     }
 
     #[test]
-    fn owner_and_original_document_are_independent() {
-        let (store, request) = fixture();
-        let current = load(&store, &personal()).unwrap();
-        let prior = personal().set("capital_management", Json::Bool(false));
-        let legacy = load(&store, &prior).unwrap();
-        let dedicated = load(&store, &pool()).unwrap();
-        assert!(current.personal_order_owner() && legacy.personal_order_owner());
-        assert!(!dedicated.personal_books());
-        assert_eq!(Reference::live_owner(&legacy), Reference::live_owner(&current));
-        assert_ne!(Reference::live_owner(&legacy), Reference::live_owner(&dedicated));
-        assert_eq!(legacy.live_config_digest, Some(Digest::of_json(&prior)));
-        assert_ne!(legacy.live_config_digest, current.live_config_digest);
-        for doc in [prior, pool()] {
-            let config = load(&store, &doc).unwrap();
-            assert!(authorize_live(&store, &request, &config).is_err(), "legacy draft approved");
+    fn retired_live_openings_require_reinitialization_even_when_approved() {
+        for doc in [pool(), personal().set("capital_management", Json::Bool(false)),
+            personal().set("capital_management", Json::Null), legacy_personal()] {
+            let (store, _) = fixture();
+            approve_lane(&store,"example",1,"binance",Product::Spot,Digest::of_json(&doc),true).unwrap();
+            let reason = load(&store, &doc).err().unwrap().to_string();
+            assert!(reason.contains("REINITIALIZE_REQUIRED"), "{reason}");
         }
-        let config = load(&store, &personal()).unwrap();
-        authorize_live(&store, &request, &config).unwrap();
     }
 
     #[test]
@@ -577,30 +671,22 @@ pub(super) mod account_compatibility {
     }
 
     #[test]
-    fn pool_inspection_requires_its_own_original_approval() {
+    fn inspection_does_not_transfer_a_retired_approval() {
         let (store, request) = fixture();
-        let doc = pool();
-        let lane = load(&store, &doc).unwrap();
-        assert!(inspect_live(&store, &lane, &doc).is_err());
-        approve_lane(&store,"example",1,"binance",Product::Spot,Digest::of_json(&doc),true).unwrap();
-        let view = inspect_live(&store, &lane, &doc).unwrap();
-        assert_eq!(view.str_field("funding_source"), Ok("UNALLOCATED"));
-        assert_eq!(view.get("manual_operator"), Some(&Json::Null));
-        assert_eq!(view.get("capital_management"), None);
-        assert_eq!(lane.required_components(), ["journal","service","reader"]);
-        let private = load(&store, &personal()).unwrap();
-        let view = inspect_live(&store, &private, &personal()).unwrap();
-        assert_eq!(view.str_field("manual_operator"), Ok("personal-order-v1"));
+        approve_lane(&store,"example",1,"binance",Product::Spot,Digest::of_json(&pool()),true).unwrap();
+        let doc = personal();
+        let private = load(&store, &doc).unwrap();
+        let view = inspect_live(&private, &doc).unwrap();
+        assert_eq!(view.str_field("manual_operator"), Ok("private-operator"));
         assert_eq!(view.str_field("funding_source"), Ok("desk-tickets"));
-        assert_eq!(private.required_components(), lane.required_components());
+        assert_eq!(view.get("capital_management"), None);
         assert!(authorize_live(&store, &request, &private).is_err());
         assert!(capital_access::issue(&private, &Json::object(), || panic!("opened store"))
             .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
         assert!(capital_access::authenticate(&private, &"0".repeat(64))
             .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
-        let rewritten = doc.clone().set("order_deadline_ns", Json::int(500001));
-        let other = load(&store, &rewritten).unwrap();
-        assert!(inspect_live(&store, &other, &rewritten).is_err());
+        let rewritten = doc.set("order_deadline_ns", Json::int(500001));
+        assert!(inspect_live(&private, &rewritten).is_err());
     }
 
     fn plan(store: &Store, lane: &ServiceConfig) -> crate::supervisor::SupervisorConfig {
@@ -630,7 +716,7 @@ pub(super) mod account_compatibility {
     }
 
     #[test]
-    fn static_operator_keeps_the_artifact_even_without_a_worker() {
+    fn static_strategy_keeps_its_reviewed_artifact_but_cannot_arm_a_live_ticket() {
         use myrmeon_core::{ids::StrategyId, strategy::ExecutionAuthorization};
         let (store, _) = fixture();
         let grant = ExecutionAuthorization::new("operator-a",StrategyId::new("single-order").unwrap(),
@@ -643,7 +729,7 @@ pub(super) mod account_compatibility {
                 .set("manual_operator",Json::str("operator-a")))
             .set("execution_authorizations", Json::array(vec![grant.clone()]));
         let strategy = load(&store, &original).unwrap();
-        assert!(strategy.personal_books() && !strategy.personal_order_owner());
+        assert!(strategy.personal_books() && !strategy.has_manual_book());
         assert_eq!(strategy.required_components(), ["journal","service","reader","worker"]);
         use crate::supervisor::check_live_components;
         let mut cfg = plan(&store, &strategy);
@@ -657,40 +743,13 @@ pub(super) mod account_compatibility {
         }
         cfg.components.remove("worker");
         check_live_components(&cfg, &strategy, &store.path, true).unwrap();
+        let forged = original.clone().set("execution_authorizations", Json::array(vec![
+            grant.clone().set("strategy_id", Json::str("desk-tickets"))]));
+        assert!(load(&store, &forged).err().unwrap().to_string().contains("REINITIALIZE_REQUIRED"));
         let ticket = original.set("execution_authorizations", Json::array(vec![
             grant.set("single_execution", Json::object().set("id",Json::str("order"))
                 .set("principal",Json::str("private-operator")))]));
-        let lane = load(&store, &ticket).unwrap();
-        assert_eq!(lane.required_components(), ["journal","service","reader"]);
-        check_live_components(&cfg, &lane, &store.path, false).unwrap();
-        assert_eq!(lane.live_grant_details().as_array().unwrap()[0].str_field("single_execution_id"),Ok("order"));
-        assert_eq!(Reference::live_owner(&lane),Reference::live_owner(&strategy));
-        assert!(load(&store, &ticket.set("capital_management",Json::Bool(true))).is_err());
-    }
-
-    #[test]
-    fn only_known_single_sided_allocations_can_belong_to_a_rejected_stream() {
-        let event = Json::parse(r#"{
-            "schema":"myrmeon-capital-management/3","account":"example","venue":"binance","product":"SPOT",
-            "settlement_asset":"USDT","authority_time_ms":1,
-            "command":{"grant_id":"one","grant_generation":1,"command_id":"allocate","action":"ALLOCATE",
-                "task_id":"desktop","allocation_id":"ticket","strategy_id":"desk-tickets","amount":"5",
-                "allow_additional_principal":false},
-            "effect":{"remaining_principal":"0","affected_allocations":[{"allocation_id":"ticket","task_id":"desktop",
-                "strategy_id":"desk-tickets","principal":"5","allow_additional_principal":false,
-                "reinvested_profit":"0","retained_profit":"0","profit_high_water":"0","settlement_sequence":0}]}
-        }"#).unwrap();
-        let domain = personal().get("domain").unwrap().clone();
-        let check = |event: &Json| unused::legacy_refusal_event(event, &domain);
-        check(&event).unwrap();
-        assert!(check(&event.clone().set("schema",Json::str("myrmeon-capital-management/4"))).is_err());
-        assert!(check(&event.clone().set("command",Json::object().set("action",Json::str("ALLOCATE")))).is_err());
-        let effect = event.get("effect").unwrap().clone().set("source_debit",Json::str("5"));
-        assert!(check(&event.clone().set("effect",effect)).is_err());
-        let effect = event.get("effect").unwrap().clone();
-        let row = effect.get("affected_allocations").unwrap().as_array().unwrap()[0].clone();
-        assert!(check(&event.set("effect",effect.set("affected_allocations",Json::array(vec![
-            row.set("retained_profit",Json::str("1"))])))).is_err());
+        assert!(load(&store, &ticket).err().unwrap().to_string().contains("REINITIALIZE_REQUIRED"));
     }
 
     fn delegation() -> Json {
@@ -701,42 +760,20 @@ pub(super) mod account_compatibility {
     }
 
     #[test]
-    fn t25_only_the_bound_original_pool_can_delegate() {
+    fn t25_live_manual_cannot_delegate() {
         let (store, request) = fixture();
-        let open = || Ok(Store { path: store.path.clone() });
-        let pool = pool().set("boot_file", Json::str(store.path.join("boot").to_str().unwrap()));
-        let lane = load(&store, &pool).unwrap();
-        let digest = Digest::of_json(&pool);
-        assert!(capital_access::issue(&lane, &delegation(), open).is_err());
-        approve_lane(&store,"example",1,"binance",Product::Spot,digest,true).unwrap();
-        let owner = Reference::live_owner(&lane).hex();
-        let lease = lane.live_credential_ref().unwrap()
-            .load_in(&store,"binance",Product::Spot,owner,Some(digest)).unwrap();
-        lease.confirm("44").unwrap();
-        lease.bind_live_origin(true, Digest::of(b"pool-opening")).unwrap();
-        drop(lease);
-        let issued = capital_access::issue(&lane, &delegation(), open).unwrap();
-        let token = issued.str_field("token").unwrap();
-        assert!(capital_access::authenticate_in(&lane, token, open).is_ok());
-        let changed = load(&store, &pool.set("order_deadline_ns", Json::int(500001))).unwrap();
-        assert!(capital_access::issue(&changed, &delegation(), open).is_err());
-        assert!(capital_access::authenticate_in(&changed, token, open).is_err());
-        for doc in [personal(), personal().set("capital_management", Json::Bool(false))] {
-            let private = load(&store, &doc).unwrap();
-            let input = Json::object().set("capability", delegation())
-                .set("service_config", request.get("service_config").unwrap().clone()).canonical_bytes();
-            assert!(capital_operator_command("delegate", input.as_slice())
-                .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
-            assert!(capital_access::authenticate(&private, token)
-                .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
-        }
-        apply(&store,&lifecycle("example","revoke",1)).unwrap();
-        assert!(capital_access::issue(&lane, &delegation(), open).is_err());
-        assert!(capital_access::authenticate_in(&lane, token, open).is_err());
+        let private = load(&store, &personal()).unwrap();
+        let input = Json::object().set("capability", delegation())
+            .set("service_config", request.get("service_config").unwrap().clone()).canonical_bytes();
+        assert!(capital_operator_command("delegate", input.as_slice())
+            .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
+        assert!(capital_access::authenticate(&private, &"0".repeat(64))
+            .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
     }
 
-    fn controlled_pool() -> Json {
-        pool().set("mode",Json::str("LIVE_CONTROLLED"))
+    fn controlled_fixture() -> Json {
+        personal().set("mode", Json::str("LIVE_CONTROLLED"))
+            .set("allocations", Json::array(vec![])).set("execution_risk", Json::object())
             .set("venue",Json::object().set("adapter",Json::str("BINANCE_NATIVE_LOOPBACK"))
                 .set("addr",Json::str("127.0.0.1:3333")).set("ca_der",Json::str("test"))
                 .set("fixture_credentials",Json::str("not-opened")))
@@ -744,11 +781,11 @@ pub(super) mod account_compatibility {
 
     #[cfg(feature="capital-controlled-fixtures")]
     #[test]
-    fn t25_controlled_pool_bearer_cannot_cover_desk_authority() {
+    fn t25_controlled_fixture_bearer_cannot_cover_desk_authority() {
         use myrmeon_core::capital::{CapitalAction, CapitalCommand};
         let (store, _) = fixture();
         let open = || Ok(Store { path: store.path.clone() });
-        let original = controlled_pool()
+        let original = controlled_fixture()
             .set("boot_file",Json::str(store.path.join("boot").to_str().unwrap()))
             .set("capital_fixture_authority_dir",Json::str(store.path.to_str().unwrap()));
         let lane = load(&store, &original).unwrap();
@@ -759,7 +796,7 @@ pub(super) mod account_compatibility {
         assert!(capital_access::authenticate_in(&different, token, open).is_err());
         let command = Json::parse(r#"{"command_id":"authorize","action":"AUTHORIZE",
             "grant_id":"owner","grant_generation":1,"principal":"private-operator",
-            "principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+            "principal_limit":"50","instruments":["BTCUSDT"],
             "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}}}"#).unwrap()
             .set("credential_binding",Json::str(Digest::of_json(&original).hex()))
             .set("expires_at_ms",issued.get("expires_at_ms").unwrap().clone());
@@ -776,19 +813,21 @@ pub(super) mod account_compatibility {
     }
 
     #[test]
-    fn controlled_pool_needs_an_isolated_loopback_fixture() {
+    fn delegated_access_requires_an_isolated_loopback_fixture() {
         let (store, _) = fixture();
-        let controlled = controlled_pool();
-        assert!(load(&store, &controlled).is_err());
+        let controlled = controlled_fixture();
+        let eligible = |doc: &Json| load(&store, doc).and_then(|lane| capital_access::require_delegable_source(&lane));
+        assert!(eligible(&controlled).is_err());
         let bound = controlled.set("capital_fixture_authority_dir",Json::str(store.path.to_str().unwrap()));
-        assert_eq!(load(&store, &bound).is_ok(), cfg!(feature="capital-controlled-fixtures"));
-        assert!(load(&store, &bound.set("bind",Json::str("0.0.0.0:1111"))).is_err());
+        assert_eq!(eligible(&bound).is_ok(), cfg!(feature="capital-controlled-fixtures"));
+        assert!(eligible(&bound.clone().set("capital_management", Json::Bool(true))).is_err());
+        assert!(eligible(&bound.set("bind",Json::str("0.0.0.0:1111"))).is_err());
     }
 
     #[test]
-    fn used_slot_does_not_accept_a_copy_with_false_removed() {
+    fn used_slot_does_not_accept_a_different_approval() {
         let (store, _) = fixture();
-        let original = personal().set("capital_management", Json::Bool(false));
+        let original = personal().set("order_deadline_ns", Json::int(500001));
         let lane = load(&store, &original).unwrap();
         let owner = Reference::live_owner(&lane).hex();
         let key = lane.live_credential_ref().unwrap();
@@ -805,209 +844,84 @@ pub(super) mod account_compatibility {
     }
 }
 
-fn refused_events(binding: Digest) -> Vec<Json> {
-    use myrmeon_core::{
-        core::{cut_ref,proposal_for},
-        event::{Action,DecisionReceipt,Disposition,DomainEvent,DomainEventType::*},
-        ids::{ChannelId,DecisionKey,DecisionSlot,InstrumentId,LogicalRunId,Mode,RiskDomainId,ScopeId,StrategyId,TriggerKey,VenueId},
-        strategy::StrategyManifest,
-        time::{LogicalTime,MonoTime,TimelineId},
-        Cash,Price,
-    };
-    use serde_json::json;
-    let encode = |v: serde_json::Value| Json::parse(&v.to_string()).unwrap();
-    let timeline = TimelineId::new("unused").unwrap();
-    let run = LogicalRunId::new("demo").unwrap();
-    let desk = StrategyId::new("desk-tickets").unwrap();
-    let mut manifest = StrategyManifest::with_defaults("desk-tickets").unwrap();
-    manifest.strategy_version = format!("v{}", &Digest::of(b"single").hex()[..24]);
-    manifest.mode_compat = vec!["LIVE".into()];
-    manifest.product_compat = vec![Product::PredictionClaim];
-    let program = Json::object().set("fixture",Json::Bool(true));
-    let definition = Json::object().set("instrument",Json::str("claim"))
-        .set("manifest",manifest.to_json()).set("program",program.clone());
-    let row = json!({"allocation_id":"original","strategy_id":"desk-tickets","task_id":"desktop","principal":"0.05",
-        "allow_additional_principal":false,"reinvested_profit":"0","retained_profit":"0","profit_high_water":"0","settlement_sequence":0});
-    let effect = json!({"remaining_principal":"0","affected_allocations":[row]});
-    let posting = |command: Json, effect: Json| {
-        encode(json!({"schema":"myrmeon-capital-management/1","account":"mock","venue":"polymarket",
-            "product":"PREDICTION_CLAIM","settlement_asset":"pUSD","authority_time_ms":1}))
-            .set("command", command.set("grant_id",Json::str("old")).set("grant_generation",Json::int(1)))
-            .set("effect",effect)
-    };
-    let auth = posting(encode(json!({"command_id":"authorize","action":"AUTHORIZE","principal":"private-operator",
-        "credential_binding":binding.hex(),"principal_limit":"0.05","expires_at_ms":2,"max_reinvest_bps":0,
-        "instruments":["claim"],"task_limits":{"desktop":{"max_principal":"0.05","allow_additional_principal":false}}})),
-        encode(json!({"remaining_principal":"0.05","affected_allocations":[]})));
-    let alloc = posting(encode(json!({"command_id":"allocate","action":"ALLOCATE","task_id":"desktop",
-        "allocation_id":"original","strategy_id":"desk-tickets","amount":"0.05","allow_additional_principal":false})),
-        encode(effect.clone()));
-    let contract = encode(json!({"allocation_id":"original","strategy_id":"desk-tickets","contract_id":"one","generation":1,
-        "kind":"SINGLE_EXECUTION","execution_id":"single","expires_at_ms":2,"manifest_digest":manifest.digest().hex(),
-        "program_digest":Digest::of_json(&program).hex(),"config_digest":Digest::of_json(&definition).hex()})).set("definition",definition);
-    let activation = posting(encode(json!({"command_id":"activate","action":"ACTIVATE_CONTRACT"})).set("contract",contract),
-        encode(effect).set("contract_id",Json::str("one")).set("contract_generation",Json::int(1)).set("execution_id",Json::str("single")));
-    let trigger = TriggerKey {mode:Mode::Live,logical_run:run.clone(),scope:ScopeId::new("polymarket-claim").unwrap(),
-        schedule_digest:Digest::of(b"schedule"),channel:ChannelId::new("book").unwrap(),canonical_occurrence_key:"cut".into()};
-    let key = DecisionKey {strategy_id:desk.clone(),strategy_version:manifest.strategy_version,
-        trigger_digest:trigger.digest(),predecessor_revision:0,decision_slot:DecisionSlot(0)};
-    let receipt = DecisionReceipt {decision_key:key.as_string(),disposition:Disposition::Rejected {code:"LIMIT".into()},
-        accepted_cursor:3,economic_revision:3,order_refs:vec![]};
-    let proposal = proposal_for(key,trigger,cut_ref("polymarket-claim",1,&timeline).unwrap(),desk.clone(),run.clone(),1,0,
-        vec![Action::BuyFakBudget {venue:VenueId::new("polymarket").unwrap(),instrument:InstrumentId::new("claim").unwrap(),
-            product:Product::PredictionClaim,price:Price::parse("0.5").unwrap(),total:Cash::parse("0.05").unwrap()}]);
-    let rejection = Json::object().set("code",Json::str("LIMIT")).set("decision_key",Json::str(&receipt.decision_key))
-        .set("payload_digest",Json::str(proposal.payload_digest().hex())).set("receipt",receipt.to_json())
-        .set("original_proposal",proposal.to_json());
-    let stop = Json::object().set("reason",Json::str("closed")).set("auth_generation",Json::int(1));
-    [auth,alloc,activation,rejection,stop].into_iter().enumerate().map(|(i,payload)| {
-        let kind = match i { 3=>DecisionRejected,4=>StopEffective,_=>CapitalManagementInstalled };
-        DomainEvent::issue(RiskDomainId::new("unused").unwrap(),1,i as u64+1,kind,payload,None,None,None,
-            (i==3).then(||desk.clone()),run.clone(),1,(i as u64+1).min(3),vec![],
-            LogicalTime::new(timeline.clone(),i as i64),MonoTime::new("fixture",i as i64),"economic-core").to_json()
-    }).collect()
-}
-
+#[cfg(feature = "polymarket-native")]
 #[test]
-fn a_different_rejection_cannot_retire_an_unactivated_book() {
-    use myrmeon_core::event::DomainEvent;
-    let grant = Json::parse(r#"{"schema":"myrmeon-strategy-execution-authorization/1","strategy_id":"single-order",
-        "strategy_version":"v1","authorization_ref":"operator-test","auth_generation":1,"max_order_deadline_ns":100,
-        "single_execution":{"principal":"private-operator","id":"single"},"expires_at_ns":2000000}"#).unwrap()
-        .set("manifest_digest",Json::str(Digest::of(b"static").hex())).set("program_digest",Json::str(Digest::of(b"code").hex()));
-    let service = Json::parse(r#"{"domain":{"account":"mock","risk_domain":"unused","venue":"polymarket",
-        "product":"PREDICTION_CLAIM","instrument":"claim"},"quote":"pUSD","timeline":"unused","logical_run":"demo",
-        "allocations":[],"execution_risk":{"account_watch":true,"manual_operator":"operator-test"}}"#).unwrap()
-        .set("execution_authorizations",Json::array(vec![grant.clone()]));
-    let binding = Digest::of(b"binding");
-    let rows = refused_events(binding);
-    let check = |events: &[Json]| unused::rejected_ticket(&service,binding,events,3_000_000);
-    check(&rows).unwrap();
-    assert!(unused::rejected_ticket(&service,Digest::ZERO,&rows,3_000_000).is_err());
-    assert!(unused::rejected_ticket(&service,binding,&rows,1_999_999).is_err());
-    for i in 0..5 {
-        let mut incomplete = rows.clone();
-        incomplete.remove(i);
-        assert!(check(&incomplete).is_err());
-    }
-    let mut extra = rows.clone();
-    extra.insert(2,rows[1].clone());
-    assert!(check(&extra).is_err());
-    let change = |i:usize, f:fn(&mut DomainEvent)| {
-        let mut altered = rows.clone();
-        let mut event = DomainEvent::from_json(&altered[i]).unwrap();
-        f(&mut event);
-        event.payload_digest = Digest::of_json(&event.payload);
-        event.event_id = event.compute_event_id();
-        altered[i] = event.to_json();
-        assert!(check(&altered).is_err());
-    };
-    change(0,|e| {object(object(&mut e.payload).unwrap().get_mut("command").unwrap()).unwrap()
-        .insert("expires_at_ms".into(),Json::int(4));});
-    change(1,|e| {
-        let p=object(&mut e.payload).unwrap();
-        object(p.get_mut("command").unwrap()).unwrap().insert("allocation_id".into(),Json::str("A"));
-        let Json::Array(books)=object(p.get_mut("effect").unwrap()).unwrap().get_mut("affected_allocations").unwrap() else {panic!()};
-        object(&mut books[0]).unwrap().insert("allocation_id".into(),Json::str("A"));
-    });
-    change(2,|e| {
-        let command=object(object(&mut e.payload).unwrap().get_mut("command").unwrap()).unwrap();
-        object(command.get_mut("contract").unwrap()).unwrap().insert("expires_at_ms".into(),Json::int(4));
-    });
-    change(3,|e| e.strategy_instance=Some(myrmeon_core::ids::StrategyId::new("other").unwrap()));
-    change(3,|e| e.payload=Json::object());
-    change(4,|e| e.payload=Json::object());
-    let active = service.clone().set("execution_authorizations",Json::array(vec![grant.set("expires_at_ns",Json::int(4_000_000))]));
-    assert!(unused::rejected_ticket(&active,binding,&rows,3_000_000).is_err());
-}
+fn empty_legacy_wallet_handoff_preserves_other_accounts_and_invalidates_old_approval() {
+    use crate::polymarket::{clob::tests::controlled_wallet_snapshot, signing::eoa_address, wallet::Wallet};
+    let store = test_store("poly-handoff");
+    let key = k256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let signer = eoa_address(&key);
+    let fixture = Json::parse(include_str!("../../tests/fixtures/polymarket-wallet-sdk.json")).unwrap();
+    let expected = fixture.get("examples").unwrap().as_array().unwrap().iter()
+        .find(|row| row.str_field("wallet") == Ok("BEACON_DEPOSIT")).unwrap();
+    let wallet = Wallet::bind(signer, expected.str_field("funder").unwrap().parse().unwrap()).unwrap();
+    assert_ne!(wallet.signer, wallet.funder);
+    let material = SecretJson(Json::object()
+        .set("private_key", Json::str(format!("0x{}", "11".repeat(32))))
+        .set("api_key", Json::str("00000000-0000-0000-0000-000000000000"))
+        .set("api_secret", Json::str("cHVibGljLWZpeHR1cmUtb25seQ=="))
+        .set("passphrase", Json::str("public-fixture-only")));
 
-fn personal_refusals() -> Vec<Json> {
-    use myrmeon_core::{
-        core::{descriptor_for, EconomicCore, EconomicCoreConfig},
-        ids::{AssetId, LogicalRunId, Mode, StrategyId},
-        risk::CapitalAuthorization, time::{LogicalTime, MonoTime, TimelineId}, Cash, fixed::Bps,
-    };
-    let timeline = TimelineId::new("unused").unwrap();
-    let quote = AssetId::new("pUSD").unwrap();
-    let amount = Cash::parse("20").unwrap();
-    let config = EconomicCoreConfig {
-        descriptor: descriptor_for("personal-lane", "unused", Mode::Live, "polymarket", "mock", "claim",
-            Product::PredictionClaim, &["claim", "pUSD"]).unwrap(),
-        base: AssetId::new("claim").unwrap(), quote: quote.clone(), fee_bps: Bps(1000),
-        limits: Default::default(), capital: CapitalAuthorization::fixed(amount),
-        client_namespace: "demo".into(), logical_run: LogicalRunId::new("demo").unwrap(),
-        next_client_ordinal: 1, order_deadline_ns: 1000, risk_contract_version: "risk/1".into(),
-    };
-    let mut core = EconomicCore::new(config, timeline.clone()).unwrap();
-    core.install_balance(&quote, amount).unwrap();
-    core.allocate(&StrategyId::new("desk-tickets").unwrap(), &quote, amount).unwrap();
-    let mut replay = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
-    let request = Json::parse(r#"{
-        "schema":"myrmeon-order-request/1","account_scope":"mock","book":"personal","origin":"PERSONAL",
-        "authorization_generation":1,"policy_version":1,"deadline_ns":"2000","wait_policy":"UNTIL_DEADLINE",
-        "order":{"venue":"polymarket","product":"PREDICTION_CLAIM","instrument":"claim","side":"BUY",
-            "order_type":"GTC","price":"0.5","quantity_kind":"SHARES","quantity":"2","fee_upper_bps":1000}
-    }"#).unwrap();
-    for (n, id) in [(1, "first"), (3, "second")] {
-        let terms = request.clone().set("request_id", Json::str(id));
-        let ack = Json::object().set("request_id", Json::str(id))
-            .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
-        core.submit_personal_request(&terms, &ack, &LogicalTime::new(timeline.clone(), n),
-            &MonoTime::new("test", n)).unwrap();
-        core.reject_personal_request(id, "STALE", &LogicalTime::new(timeline.clone(), n+1),
-            &MonoTime::new("test", n+1)).unwrap();
-    }
-    core.stop("closed", &LogicalTime::new(timeline, 5), &MonoTime::new("test", 5)).unwrap();
-    let events = core.drain_events();
-    replay.replay_events(&events).unwrap();
-    assert_eq!(core.semantic_digest(), replay.semantic_digest());
-    events.iter().map(|e| e.to_json()).collect()
-}
+    let registered = setup::save_polymarket_wallet(&store, "poly-fixture", 0, &material.0, wallet, false).unwrap();
 
-#[test]
-fn personal_retirement_requires_the_original_closed_request_pairs() {
-    use myrmeon_core::event::DomainEvent;
-    let service = Json::parse(r#"{"timeline":"unused","logical_run":"demo","domain":{"domain_id":"personal-lane",
-        "risk_domain":"unused","account":"mock","venue":"polymarket","product":"PREDICTION_CLAIM"}}"#).unwrap();
-    let rows = personal_refusals();
-    let check = |events: &[Json]| unused::rejected_personal(&service, events);
-    check(&rows).unwrap();
-    assert!(check(&rows[..4]).is_err());
-    for key in ["account_scope", "request_id", "book"] {
-        let mut altered = rows.clone();
-        let mut e = DomainEvent::from_json(&rows[1]).unwrap();
-        let terms = e.payload.get("terms").unwrap().clone().set(key, Json::str("different"));
-        e.payload = e.payload.set("terms_sha256", Json::str(Digest::of_json(&terms).hex())).set("terms", terms);
-        e.payload_digest = Digest::of_json(&e.payload);
-        e.event_id = e.compute_event_id();
-        altered[1] = e.to_json();
-        assert!(check(&altered).is_err());
+    assert_eq!(registered.int_field("revision"), Ok(1));
+    apply(&store, &put("other", "other-account", 0, "42", CONTROLLED)).unwrap();
+    let name = "poly-fixture";
+    let service = store.path.join("service.json");
+    let path = store.path.join("status.json");
+    let doc = Json::object().set("mode",Json::str("LIVE")).set("capital_management",Json::object())
+        .set("venue",Json::object().set("credential_ref",Json::str(name)).set("credential_revision",Json::int(1)))
+        .set("status_file",Json::str(path.to_str().unwrap()));
+    jsonutil::save_durable(&service,&doc).unwrap();
+    let hash = Digest::of_json(&doc);
+    commit_approval(&store,name,1,"polymarket",Product::PredictionClaim,hash,true,
+        Some((service.to_str().unwrap(),"risk"))).unwrap();
+    let reference = Reference { id: name.into(), revision: 1 };
+    let lease = reference.load_in(&store,"polymarket",Product::PredictionClaim,"owner".into(),Some(hash)).unwrap();
+    lease.confirm(&format!("{:#x}",wallet.funder)).unwrap();
+    lease.bind_live_origin(true,hash).unwrap();
+    let before = store.read().unwrap();
+    let mut state = Json::object().set("risk_domain",Json::str("risk"))
+        .set("economic_restore_complete",Json::Bool(true)).set("reconciled_in_memory",Json::Bool(true))
+        .set("unresolved_settlement",Json::Bool(false)).set("historical_order_read_pending",Json::Bool(false));
+    for k in ["open_orders","archived_orders","fills","pending_events","gateway_claimed","journal_received","journal_durable"] {
+        state=state.set(k,Json::int(0));
     }
-    // Both events carry the same malformed terms. Recompute every envelope
-    // so only the historical decoder, not a stale hash, can reject the pair.
-    for (key, value) in [
-        ("policy_version", Json::int(0)),
-        ("order", Json::object().set("venue",Json::str("polymarket")).set("product",Json::str("PREDICTION_CLAIM"))),
-        ("unrecognized", Json::Bool(true)),
-        ("wait_policy", Json::str("NO_WAIT")),
-        ("deadline_ns", Json::str("02000")),
-        ("request_id", Json::str("invalid id")),
-    ] {
-        let mut altered = rows.clone();
-        for row in &mut altered[..2] {
-            let mut event = DomainEvent::from_json(row).unwrap();
-            let terms = event.payload.get("terms").unwrap().clone().set(key, value.clone());
-            event.payload = event.payload.set("terms_sha256", Json::str(Digest::of_json(&terms).hex())).set("terms",terms);
-            event.payload_digest = Digest::of_json(&event.payload);
-            event.event_id = event.compute_event_id();
-            *row = event.to_json();
-        }
-        assert!(check(&altered).is_err(), "retired malformed personal terms: {key}");
+    let empty = |scope| read_observed(Json::array(vec![])).set("coverage",Json::str(scope));
+    let snapshot = controlled_wallet_snapshot(wallet,&key,true,true)
+        .set("open_orders",empty("COMPLETE_OPEN_ORDERS")).set("positions",empty("COMPLETE_OPEN_POSITIONS"));
+    let attempt = |v: &Json| setup::archive_empty_owner(&store,name,1,|_,_|Ok(v.clone()));
+    jsonutil::save_durable(&path,&state).unwrap();
+    assert!(attempt(&snapshot).is_err());
+    drop(lease);
+    for k in ["fills","pending_events","open_orders","archived_orders","gateway_claimed"] {
+        jsonutil::save_durable(&path,&state.clone().set(k,Json::int(1))).unwrap();
+        assert!(attempt(&snapshot).is_err());
     }
-    let mut pending = rows.clone();
-    let mut stop = DomainEvent::from_json(&rows[4]).unwrap();
-    stop.sequence = 4;
-    stop.event_id = stop.compute_event_id();
-    pending[3] = stop.to_json();
-    assert!(check(&pending[..4]).is_err());
+    jsonutil::save_durable(&path,&state).unwrap();
+    for k in ["open_orders","positions","wallet_authority","private_authentication","balances","polygon_collateral"] {
+        assert!(attempt(&snapshot.clone().set(k,read_unavailable("unavailable"))).is_err());
+    }
+    for k in ["open_orders","positions"] {
+        assert!(attempt(&snapshot.clone().set(k,snapshot.get(k).unwrap().clone()
+            .set("data",Json::array(vec![Json::object()])))).is_err());
+    }
+    assert!(store.read().unwrap().0.0 == before.0.0);
+    let receipt = attempt(&snapshot).unwrap();
+    assert_eq!(receipt.int_field("revision"), Ok(2));
+    assert_eq!(receipt.bool_field("live_enabled"), Ok(false));
+    assert!(attempt(&snapshot).is_err());
+    assert!(reference.load_in(&store,"polymarket",Product::PredictionClaim,"owner".into(),Some(hash)).is_err());
+    let after = store.read().unwrap();
+    assert!(after.rows().unwrap()["other"] == before.rows().unwrap()["other"]);
+    assert!(after.0.0.get("retired").unwrap().get("poly-fixture:1")==Some(&before.rows().unwrap()[name]));
+    assert!(after.rows().unwrap()[name].get("binding")==before.rows().unwrap()[name].get("binding"));
+    let next = Reference { id:name.into(), revision:2 };
+    let fresh = Digest::of(b"new approved opening");
+    assert!(next.load_in(&store,"polymarket",Product::PredictionClaim,"fresh".into(),Some(fresh)).is_err());
+    authorize_revision(&store,name,2,"polymarket",Product::PredictionClaim,fresh).unwrap();
+    let new = next.load_in(&store,"polymarket",Product::PredictionClaim,"fresh".into(),Some(fresh)).unwrap();
+    assert_eq!(new.wallet,Some(wallet));
+    new.confirm(&format!("{:#x}",wallet.funder)).unwrap();
+    new.bind_live_origin(true,fresh).unwrap();
 }

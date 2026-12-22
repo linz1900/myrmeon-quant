@@ -686,10 +686,12 @@ impl SymbolRules {
     /// Validate wire levels against the real exchange filters. A level that violates the
     /// declared tick/step is rejected explicitly instead of silently rounded/fabricated.
     pub fn validate_levels(&self, bids: &[Level], asks: &[Level]) -> Result<()> {
-        let tick = self.price_tick.as_deref().map(Price::parse).transpose()?;
-        let step = self.qty_step.as_deref().map(Qty::parse).transpose()?;
-        let min_qty = self.min_qty.as_deref().map(Qty::parse).transpose()?;
-        let max_qty = self.max_qty.as_deref().map(Qty::parse).transpose()?;
+        use crate::instrument_precision::{check, quantity};
+        let tick = self.price_tick.as_deref().map(|s| check("tickSize", s).map(Price::from_raw)).transpose()?;
+        let qty = |name, value: &Option<String>| value.as_deref().map(|s| quantity(name, s).map(Qty::from_raw)).transpose();
+        let step = qty("stepSize", &self.qty_step)?;
+        let min_qty = qty("minQty", &self.min_qty)?;
+        let max_qty = qty("maxQty", &self.max_qty)?;
         for level in bids.iter().chain(asks.iter()) {
             if let Some(tick) = tick {
                 if tick.raw() > 0 && level.price.raw() % tick.raw() != 0 {
@@ -719,7 +721,7 @@ impl SymbolRules {
                 }
             }
             if let Some(max) = max_qty {
-                if level.qty > max {
+                if max.raw() > 0 && level.qty > max {
                     return Err(EconError::InvalidInput(format!(
                         "public snapshot quantity {} exceeds the exchange maximum {}",
                         level.qty.to_canonical(),
@@ -1174,7 +1176,7 @@ const WS_RECONNECT_SLEEP_SLICE: Duration = Duration::from_millis(100);
 /// Bounded exponential delay with *reproducible* jitter for public-WS reconnects.
 /// `attempt` starts at 1; the deterministic mix of the attempt number is stable across
 /// runs (no wall-clock/entropy input), so tests and evidence can reproduce it exactly.
-fn ws_reconnect_delay(attempt: u32, base_ms: u64) -> Duration {
+pub(crate) fn ws_reconnect_delay(attempt: u32, base_ms: u64) -> Duration {
     let shift = attempt.saturating_sub(1).min(16);
     let exponential = base_ms.max(1).saturating_mul(1u64 << shift).min(WS_RECONNECT_MAX_MS);
     let jitter_span = (exponential / 4).max(1);
@@ -2360,6 +2362,7 @@ pub struct BinanceWireAdapter {
     bridge: BridgeState,
     sequence: u64,
     generation: u64,
+    generation_offset: u64,
     receive_delay_ns: i64,
     received: Option<i64>,
     raw_sink: Option<RawInput>,
@@ -2585,6 +2588,7 @@ impl BinanceWireAdapter {
             bridge: BridgeState::default(),
             sequence: 0,
             generation: source_generation.max(1),
+            generation_offset: source_generation.saturating_sub(1),
             receive_delay_ns,
             received:None,
             raw_sink:None,
@@ -2603,6 +2607,11 @@ impl BinanceWireAdapter {
     pub fn is_public_ws_source(&self)->bool {self.source.is_public_ws()}
 
     pub fn set_timeline(&mut self,timeline:myrmeon_core::time::TimelineId) {self.timeline=timeline;}
+
+    pub(crate) fn set_source_generation(&mut self, initial: u64) {
+        self.generation = initial.max(1);
+        self.generation_offset = self.generation - 1;
+    }
 
     pub fn bridge(&self) -> &BridgeState {
         &self.bridge
@@ -2949,7 +2958,8 @@ impl BinanceWireAdapter {
     /// paths so the typed boundary and sequencing rules are identical.
     fn decode_frame(&mut self, frame: &str) -> Result<Vec<Sequenced>> {
         // A reconnect restarts source sequencing under a new generation.
-        let reconnects = self.source.reconnects() as u64;
+        let reconnects = self.generation_offset.checked_add(u64::from(self.source.reconnects()))
+            .ok_or(EconError::Overflow("Reader source generation"))?;
         if reconnects > self.generation {
             self.generation = reconnects;
             self.bridge.last_update_id = None;
@@ -4531,7 +4541,7 @@ mod tests {
     }
 
     fn temp_fixture(name: &str, frames: &[String]) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("mc-adapter-test");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("mc-adapter-test").join(std::process::id().to_string());
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(name);
         std::fs::write(&path, frames.join("\n")).expect("fixture write");
@@ -4642,6 +4652,11 @@ mod tests {
 
     #[test]
     fn loopback_feed_reconnects_and_bumps_generation() {
+        check_loopback_generation(1);
+        check_loopback_generation((1u64 << 32) + 1);
+    }
+
+    fn check_loopback_generation(initial: u64) {
         let frames = lines(&[levels_json(), &delta_json(101, 105, None)]);
         let (addr, handle) = spawn_loopback_feed(frames, Some(1)).unwrap();
         let mut adapter = BinanceWireAdapter::loopback(
@@ -4654,13 +4669,14 @@ mod tests {
             0,
         )
         .unwrap();
+        adapter.set_source_generation(initial);
         let first = adapter.next_event().unwrap().unwrap();
-        assert_eq!(first.source_generation, 1);
+        assert_eq!(first.source_generation, initial);
         assert_eq!(first.kind, ChannelKind::BookSnapshot);
         // The controlled feed closed after the first frame; the second connection replays
         // the remaining delta under a new source generation and must be re-snapshotted.
         let second = adapter.next_event().unwrap().unwrap();
-        assert_eq!(second.source_generation, 2);
+        assert_eq!(second.source_generation, initial + 1);
         assert_eq!(second.continuity.status, QualityStatus::Gap);
         assert_eq!(adapter.reconnects(), 2);
         let _ = handle.join();

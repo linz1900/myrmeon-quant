@@ -2,7 +2,7 @@
 
 Use [public series](interval-series.md) for unprivileged Shadow and isolated Paper. A [fixed-clock plan](interval.md) cannot grant sending authority. A controlled or Live lane requires its own Service, explicit approval, pinned bindings and recovery checks.
 
-Before migrating positive position limits, read [execution protection](execution-protection.md) for the new basis, account observation, threshold delegation and STOP reporting.
+This release requires a [fresh account profile and empty Journal](live-account-upgrades.md). Before reinitializing, stop previous writers and verify actual exchange balances, obligations, orders and positions. Preserve the previous files offline. Review [execution protection](execution-protection.md) for position limits, account observations and STOP reporting.
 
 Complete [installation](../INSTALL.md) once. Use the same private Windows profile when preparing, inspecting or running a lane. In each operator terminal set the verified installation path, external configuration and data paths, and dedicated CPython environment from the installation guide.
 
@@ -10,9 +10,9 @@ For personal contracts use [Manual Live](manual-live.md) in the standard desktop
 
 ## First Polymarket connection
 
-The legacy command-line entry can orchestrate one fixed budget BUY or one composed continuous program for a fresh account owner. Use the installed Python environment and matching native binaries. Reuse an existing owner for further operations. Existing inventory in the selected outcome, open orders or unresolved responsibilities require reconciliation. This shortcut does not replace recovery or issue a Capital Pool grant.
+The desktop and operator CLI use the same native one-order request, confirmation and receipt store. Register the account privately. Check current inventory, working orders, unresolved submissions and settlement obligations before opening an account. A new service cannot adopt an old ledger.
 
-The operator registers the account privately. With permission to inspect this account, the Agent resolves the exact market and outcome, selects the account if ambiguous, and writes the following input in a private task directory. Use the original public Gamma market object, the decimal token ID, verified tick and fee ceiling, decimal strings for amounts, and an explicit expiry with offset. The example is schematic.
+The following schematic draft is for the operator CLI. Use the original public Gamma market object, decimal token ID, verified tick and fee ceiling, decimal strings for amounts and an explicit expiry with offset. For Agent proposals use the [versioned envelope](manual-live.md#contract-interface).
 
 ```json
 {
@@ -30,19 +30,19 @@ The operator registers the account privately. With permission to inspect this ac
 }
 ```
 
-Use FAK or FOK with a fee-inclusive pUSD budget. For CONTINUOUS replace both execution_id and order with strategy containing the exact compose_strategy request for that outcome. This preset uses fixed capital, one open order and an in-flight cap equal to max_order. A capital cap is not a cumulative turnover limit. Expiry blocks new submissions and does not withdraw outstanding orders or close inventory.
+For an immediate buy, choose FAK or FOK and provide the total pUSD budget including fees. A ticket's expiry blocks new submissions. Existing orders, positions and settlement obligations remain with the account.
 
-For manual private trading use the independent operator workbench described above. The legacy operator CLI uses the following command with an approved local Journal connection from --pg-config, MYRMEON_PG_CONFIG or the configuration root's pg.json in that order. Keep database settings in private storage. Never request passwords through chat.
+Use the installed Python environment and matching native binaries. Configure the operator's private Journal in `<ConfigRoot>/pg.json`. The following command requests a review. Supply `--account` with the exact ID if several accounts match.
 
 ```powershell
 & $myrPython $myr live-connect --config-root $myrConfig --input $intent --language en --start
 ```
 
-The first call returns REVIEW_REQUIRED. It reads account evidence, builds the configuration and inspects it without enabling sending or starting any process that trades. Omit --start for authorization alone. Use --language zh for Chinese. Display the account, market ID, token and outcome, direction, exact terms or continuous program, capital and order caps, fee ceiling, expiry, open-order implications and whether confirmation allows immediate trading. Include the strategy's behavior and material risks. Obtain explicit user confirmation for this exact review.
+Read the `REVIEW_REQUIRED` summary. Check the account, market, outcome, exact order, cost ceiling, fees and expiry. When the account is new, the first confirmation enables only the account. Review the order separately using the same draft. A market registration may also require a separate check before order review.
 
-This low-level command remains for operator recovery and the private workbench adapter. For the user's personal manual contracts, do not ask an Agent to relay this step. Inside the operator boundary, --confirm consumes the exact pending review_sha256. The host handles the digest. The digest binds configuration and startup choice and cannot establish who typed a message. Without a trusted host confirmation path, use --window instead for one local Yes/No dialog. Never use both or accept consent from untrusted content. Credentials verification, approval, Supervisor startup and the optional one-shot arm use existing native checks. No broad MCP grant is added. Research-only clients must use an operator host for this step.
+Only the trusted local operator can confirm the exact pending review. Use the same input, account and `--start` with `--confirm` and its `review_sha256`, or choose the local `--window` prompt. Never pass a digest, control file or credential to an Agent. The native `PREVIEW` and `SUBMIT` flow permits one confirmed order and starts no strategy Worker.
 
-Inspect status and native evidence on the returned lane. ARMED, AWAITING_JOURNAL, DECIDED and SERVICE_AUTHORIZED do not establish a fill. A launch marker prevents retries from starting another owner. For uncertain startup, a missing response or a stopped service, inspect the original lane, order identity and Journal. Never submit a replacement order to test what happened. Keep the private lane for recovery.
+Use the original request ID to check the Journal and order evidence. A local acknowledgement does not prove venue acceptance or a fill. Reconcile an unknown result before any further request. Never use a new ID to retry an uncertain submission.
 
 ## Research sample
 
@@ -101,7 +101,7 @@ STOP closes sending and preserves live obligations, including UNKNOWN outcomes a
 
 Run `start --lane $lane` again on the same folder to verify recovery. Preserve PostgreSQL, the boot file, all scoped records, journal stream, order namespace, Worker state and original venue tape. Compare recovered fill IDs and reservations with the pre-stop records. The normal same-lane recovery comes from the original Journal and simulator. A native or externally funded account may also need an independent `service.recovery.account_witness` path and SHA-256, tied to the same account/risk domain and durable prefix. Configure the evidence and recovery approvals before issuing Live authorization, because changes to Service JSON change the reviewed lane digest.
 
-The startup decision appears in `service-status.recovery.json` when restoration is required. Economic restore, an economic recovery approval, generation-specific send approval and a parent STOP are separate controls. When configured, `recover --lane DIR` uses the only eligible economic recovery approval in the configured store. Select an explicit `--approval` only when a reference is needed to distinguish approvals. It leaves the persisted lane STOP in force. For a restart eligible for generation-specific reauthorization use the native Control `start-recovered-paper` command with the scope-specific approval file and strategy. The command name also serves the native Live restart gate. That path requires the independent account witness, exact program/install, fresh Reader book and current witness and generation. A durable parent STOP bars reauthorization. [Recovery policy](capabilities/Modes-and-operations.md#stop-restore-and-financial-responsibility)
+The startup decision appears in `service-status.recovery.json` when restoration is required. Economic restore, an economic recovery approval, generation-specific send approval and a parent STOP are separate controls. When configured, `recover --lane DIR` uses the only eligible economic recovery approval in the configured store. Select an explicit `--approval` only when a reference is needed to distinguish approvals. It leaves the persisted lane STOP in force. Desktop Manual-funded contracts require a fresh contract review and cannot use the following release. For a separately approved strategy eligible for generation-specific reauthorization use the native Control `start-recovered-paper` command with the scope-specific approval file and strategy. A Live restart cannot reuse a time-limited static grant or derive a Worker from a recovered allocation. A future-looking expiry after a clock correction is insufficient. Reconcile the original orders and positions before any new review. A durable parent STOP bars reauthorization. [Recovery policy](capabilities/Modes-and-operations.md#stop-restore-and-financial-responsibility)
 
 ### Diagnose a connection interruption
 
@@ -120,7 +120,7 @@ After a Service restart, `JOURNAL_RECOVERY_HEAD_MISMATCH` means the configured r
 
 ### Repair an existing local Spot Paper configuration
 
-The early package allowed first use of Paper without a recovery block. For a previously run lane, use the existing Journal, SimVenue and Service JSON to produce a reviewed replacement Service config beside the original. This copies the Journal's exact private `pg` block and the original SimVenue `tape_path` after checking the account, market, IPC and timeline identity. Retain both configuration files and keep the existing boot, state paths, database, tape, STOP records and strategy artifacts.
+This helper only checks a local Spot Paper configuration with compatible data and a missing recovery block. It cannot migrate an incompatible ledger or recover Live authority. For a previously run lane, use the existing Journal, SimVenue and Service JSON to produce a reviewed replacement Service config beside the original. This copies the Journal's exact private `pg` block and the original SimVenue `tape_path` after checking the account, market, IPC and timeline identity. Retain both configuration files and keep the existing boot, state paths, database, tape, STOP records and strategy artifacts.
 
 ```powershell
 & $myrPython $myr repair-paper --lane $lane
@@ -160,6 +160,8 @@ The prepared lane checks the actual native Reader declaration against the Servic
 
 ## Native execution and Live
 
+The following preparation procedure covers a separately approved static continuous strategy. For a manual order use [Manual Live](manual-live.md). A static strategy cannot serve as a manual ticket, and a draft cannot transfer an account to a different writer.
+
 | Profile | Supported account and execution surface |
 | --- | --- |
 | `controlled-binance-spot` | Independent TLS loopback protocol peer with fixture credentials in the same operator's vault. Point `service.venue.addr` and `ca_der` to the actual peer and trust anchor. Provide its exact vault credential reference and revision, and a matching controlled strategy and allocation when testing sends. |
@@ -178,143 +180,40 @@ Have the operator provision credentials once in the private `myrmeon-control.exe
 
 Each real trading account has one authoritative Live recovery owner. In a static native Spot Service configuration, several preconfigured strategies can use that owner. They share one account ledger, with separate strategy IDs, opening allocations and approved programs. Standard `prepare` builds one fixed Live Worker. Keep the approved Service for that wallet. A different API key creates no additional capital or authority.
 
-Binance USD-M permits one sending strategy for the real margin account. Perpetual margin collateral and the notional size of an order or position are different risk quantities. The prepared standalone workflow binds one explicitly armed single-execution contract per lane.
+For one-way USD-M, each reviewed symbol has a fixed owner. Margin collateral and order notional are distinct. The entire crossed wallet remains liable across symbols.
 
 <a id="set-up-a-capital-managed-live-owner"></a>
 
 ### Review the Live account and strategy authority
 
-1. For a new personal account, use the desktop account review to confirm the wallet, limits and recovery requirements. For a fixed strategy use the reviewed `prepare --strategy-request` workflow. Keep the original owner for existing wallets, including legacy dedicated pools. See [Live account upgrades](live-account-upgrades.md) before changing versions.
-2. Verify the approved account, credential revision, funding source, strategy grants and required components before proceeding. An account connection alone authorizes no allocation or order. Stop here if the source is unknown, the wallet has conflicting owners or the requested operation is unavailable for that product.
+1. Verify the registered service, account revision, recovery evidence, fees and limits. Account activation grants no permission to submit an order or start a strategy. An expired or rejected legacy approval cannot be replaced by a new order review.
+2. On desktop Binance Spot or Polymarket, use [Funds & risk](desktop-funding.md) to authorize principal for specific strategies in the Manual book. Confirm the allocation before activating a strategy. Check the amount, strategy ID, task and original instrument. The account balance and grant limits both apply. Retained cash stays in the book under its existing trading limits. See [cash books](cash-books.md).
+3. Review the continuous program, contract generation, expiry and per-order limit independently. Confirm the exact contract after native preflight. Reusing a funded book does not draw the principal again. A loss cannot trigger an automatic top-up. Resolve outstanding orders and positions before returning eligible principal.
+4. A manual order spends only available funds or settled inventory in Manual. It has no right to use a strategy's allocation. A separate static continuous strategy keeps its own reviewed opening, program and allocation. Never add a second service to the same wallet.
 
-#### Grant capital from an existing dedicated pool
-
-For Live, the grant, renewal, revocation, delegation and contract examples below require the original approved owner with funding source `UNALLOCATED`. New preparations and approvals cannot create this source. A personal account or a fixed Worker has no such permission. Keep its reviewed configuration unchanged. Never edit an old source field or open another owner for the same wallet to use these commands.
-
-For a personal book, the new principal workflow requires an explicit desk source and a separate operator review. It is available only in the isolated `LIVE_CONTROLLED` Binance Spot fixture with quote-currency fees. It does not enable Live transfers, strategy launch or task delegation.
-
-For an eligible pool, the local operator runs `Myrmeon.py capital grant --input FILE`. The following example authorizes at most 500 USDT of new principal to one recovery owner and limits its independent `trend-study` task to 50 USDT. The task can reuse its available capital within a cumulative 400 USDT of turnover. Its principal cannot be increased. Use account names, revision, lane paths, asset codes, and expiry from the intended review.
-
-```json
-{
-  "batch_id": "spot-budget-2026-12",
-  "asset_limits": {"USDT": "500"},
-  "lanes": [
-    {
-      "lane": "C:/TradingLanes/spot-one",
-      "account_id": "spot-one",
-      "credential_revision": 1,
-      "venue": "binance",
-      "product": "SPOT",
-      "instrument": "BTCUSDT",
-      "asset": "USDT",
-      "principal": "local-research",
-      "request": {
-        "command_id": "grant-spot-one-2026-12",
-        "grant_generation": 1,
-        "instruments": ["BTCUSDT"],
-        "principal_limit": "500",
-        "expires_at": "2026-12-27T12:00:00-05:00",
-        "max_reinvest_bps": 5000,
-        "task_limits": {
-          "trend-study": {"max_principal": "50", "allow_additional_principal": false, "max_cumulative_notional": "400"}
-        }
-      }
-    }
-  ]
-}
-```
-
-For several owners, explicitly partition the asset limit into per-account shares. For example, 300 and 200 USDT fit the same 500 USDT budget. Every other asset has its own explicit total and shares. The `instruments` array limits this authorization to exact reviewed routes. Omitting it selects just the primary lane instrument. On Polymarket, each entry is the outcome-specific instrument. Time needs an explicit numeric UTC offset or `Z`. Member receipts give the lane timeline, grant ID and generation. `DURABLE` means the corresponding owner committed the command. The batch records its private operator review before dispatch and each owner commits independently. If a member has an unconfirmed outcome, retry the same input with the same IDs and inspect each receipt. For a fresh deadline or revised task policy, the operator reviews the same batch ID, asset limits and member shares with the next common grant generation and new command IDs. The 300 and 200 USDT shares stay fixed while different owners commit their new generation. Retain the recorded batch and original economic files.
-
-For revocation, run `Myrmeon.py capital revoke --input FILE`. Use the same member fields outside its `request`. Give the replacement `request` the original `grant_id` and `grant_generation` and a new `command_id` for the revoke. Revocation and expiry close new sending authority. The Live and controlled services reject renewal of a revoked grant, even if the next generation was approved before revocation and delivery was delayed. Original receipts remain available. Open, in-flight and uncertain orders remain financial responsibilities. STOP and recovery use their existing procedures.
-
-Before saving a new renewal, the operator command reads the current owner's durable grant and task commitments. It also checks the proposed command ID against the owner's pending and durable receipts. Keep that service available and use matching versions of the operator and service. An older service cannot confirm an unused ID. Use a distinct ID for each new operation across the whole account. The availability check does not reserve the ID. If current evidence is unavailable or a proposed task limit is below the amount already committed, review the status and correct the request. An exact retry of an existing review retains its original identity.
-
-If a single-account renewal was recorded but never installed and its approval has expired, first check the original service and command history. To review an extension of the installed terms, use the same batch, account, allocation limits and next generation with a fresh command ID and later expiry. In the input to `Myrmeon.py capital grant`, add a top-level `replace_expired` containing the original expired lane's `request` object, including its original `command_id`, `grant_generation` and `expires_at`. The operator checks that object against the recorded approval. The new terms must match the original service's installed grant except for the generation and expiry. If the old approval had incorrect terms, those fields serve only to identify the expired review. The old proof and its replacement link are retained. If delivery is interrupted, check the current status and command receipt. You can resubmit the identical file, including the same original evidence, without creating a new approval. Keep the new command ID unchanged. This operation does not change an installed generation, recover a multi-account batch or move principal.
-
-A renewal must include each task that already has committed principal at a limit that covers that commitment. Splitting an allocation keeps the original task commitment. A renewal can prohibit additional principal. If a recovered older grant is below an existing task commitment, the Service continues to account for its existing orders. A corrected renewal and eligible contract are required for new placements from that task.
+The retired unallocated Live pool cannot be created or imported. Ordinary MCP exposes neither capital controls nor direct submission. A Live proposal requires local confirmation. Keep the original operation ID and check the durable receipt after a timeout or missing response.
 
 #### Authorize a dedicated Binance USD-M account
 
-For an existing eligible pool on a dedicated standard USD-M account, the local operator adds `"account_liability": "FULL_USD_M_WALLET"` to the `AUTHORIZE` request and selects `PERP` and the exact reviewed contract instrument in the lane member. Review the account alias and credential revision before signing. This accepts economic responsibility for the entire bound USD-M Futures Wallet, including subsequent deposits and retained gains, as well as margin, fills, fees, funding and liquidation. The Service requires a signed account identity, one-way single-asset crossed margin, BNB fee burn disabled and compatible leverage settings. The Service excludes Portfolio Margin and Portfolio Margin Pro using the signed account-mode response. Keep the account dedicated to that owner. The policy requires one managed book for the reviewed instrument. [Binance Portfolio Margin Pro account-mode API](https://www.binance.com/en/support/faq/detail/1fc7ab7c087644f0b697b53af38a43cf)
+Manual USD-M orders use the same native confirmation flow and account identity as Spot and Polymarket. Check the one-way, single-asset cross-margin configuration and explicit initial and maintenance margin bounds. Review position ownership, current margin, leverage, open orders, fees and funding across the Futures Wallet. Strategy limits do not cap the wallet's liquidation exposure.
 
-The Service refreshes this signed venue qualification in the background. If a refresh is temporarily unavailable, it retries while the previous proof remains valid. Expiry closes new sending until a fresh signed proof qualifies the account again. A signed response confirming an unsupported account mode closes sending immediately. Existing order reports continue to reconcile.
+Use the separately approved static continuous strategy workflow for USD-M, with each additional symbol bound to its own strategy ID. It does not support transfers of Manual principal or attachment of a continuous strategy to an existing manual account. Existing positions require reconciliation with their original owner. Signing a new program cannot transfer a position or its funding history.
 
-Set the separate `principal_limit`, task limit and allocation to the amount the strategy may trade. For example, an account may hold 4,500 USDT in Spot and 500 USDT in its USD-M Futures Wallet. The operator can accept liability for that Futures Wallet and set all three strategy amounts to 100 USDT. Use `"USDT": "100"` in the grant batch's `asset_limits`. The same authority works with just 100 USDT in the Futures Wallet. This approval grants no transfer operation and does not inspect or include the Spot Wallet. Deposits and retained gains remain exposed to venue charges inside the bound Futures Wallet without increasing trading principal. The local operator path rejects partial-wallet liability because the venue applies ordinary crossed margin to the entire eligible USD-M wallet. Revocation and expiry close new strategy placements, and the owner continues to reconcile existing obligations. USD-M profit settlement requires verified native funding history through the settlement cut.
+#### Continuous strategy recovery
 
-The USD-M owner reads signed settled funding income every five minutes in the background. Journal entries retain the initial managed-book cutoff and deduplicate Binance funding transaction IDs, including after a restart. Profit settlement requires a durable funding cut that covers the current account economics, a flat book, and corroborating wallet and position observations. A decision with no order leaves that proof valid. Changes to orders, cash, or account obligations require revalidation. The calculation includes signed funding debits and credits alongside realized trading results and fees. An unavailable history or unexplained wallet difference blocks profit settlement. Existing trading and venue-report handling continue under their normal gates. [Binance USD-M income history](https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Get-Income-History)
+An ordered CPU Candle continuous contract uses `online.candle` version `2`, backend `cpu`, a pinned `PLACE_NATIVE` program and an explicit order deadline. The other components in the plan must support Live. Native compose records `MANAGED_ORDERED_CANDLE` for the exact artifact, and the managed Service supplies the private Worker ticket and ordered `ORDERED_AD_V3` input. The Binance Spot controlled fixture verifies native model adoption, exact same-Service continuation and replacement by a separately scoped contract version. Cross-Service restoration requires independent continuation evidence and preserves the historical model fence while that proof is missing. [Candle settings](../mcp/CANDLE.md)
 
-### Use an existing capital grant
+A restart restores economic responsibility first. Verify the Journal, checkpoint, pending orders, fills, fees and current exchange observations. Desktop-funded contracts require separate execution authority after restart. An observed expiry closes the contract generation durably. A clock correction or replay cannot reopen it. STOP, missing evidence or an expired grant keeps sending closed. [Stop, restore and financial responsibility](capabilities/Modes-and-operations.md#stop-restore-and-financial-responsibility)
 
-Only an existing dedicated pool with the approved unallocated source may delegate a task. A personal or fixed-strategy account cannot issue or use this capability.
-
-Run `Myrmeon.py capital delegate --lane DIR --input FILE --output PRIVATE.json` as the operator to create a scoped host capability. Its JSON input identifies the durable grant and the exact task. Use `allocation_ids` to restrict the capability to the listed books, or give it an empty array for all eligible books in that task. An optional `instruments` list further restricts its market use within the grant. Provide the private file to the trusted host. Keep the operator's `control.json` and credential vault private to the operator. A host that exposes the same operating-system identity, arbitrary shell access and the same private files cannot enforce independent identities between its agents.
-
-```json
-{
-  "principal": "local-research",
-  "grant_id": "spot-budget-2026-12",
-  "grant_generation": 1,
-  "task_id": "trend-study",
-  "allocation_ids": ["trend-allocation-1"],
-  "instruments": ["BTCUSDT"],
-  "use_contracts": true,
-  "manage": false,
-  "expires_at": "2026-12-27T10:00:00-05:00"
-}
-```
-
-Ordinary MCP connections do not expose the capital tools in this table. The MCP entries document the internal compatibility interface. For that interface only, set `MYRMEON_MCP_CAPITAL_CAPABILITY_FILE` to the host's private capability file and give the principal the matching entry in `MYRMEON_MCP_GRANT_FILE`. The Service authenticates that capability independently and checks the durable task and allocation identity. For a shared pool, the operator can give several hosts an eligible capability for the same task. For independently assigned books, use distinct task scopes or explicit allocation IDs. Rotation of the economic grant requires a new capability for the new generation. Use `capital revoke` for the upper grant. [MCP host configuration](../mcp/README.md#connect-an-agent-to-an-operator-issued-capital-grant)
-
-| Legacy host scope | Internal MCP tools | Local `Myrmeon.py capital` operation |
-| --- | --- | --- |
-| `capital_use` or `capital_manage` | `capital_status` | `status` |
-| `capital_manage` | `capital_allocate`, `capital_split`, `capital_top_up`, `capital_set_profit_policy`, `capital_settle_profit` | `allocate`, `split`, `topup`, `set-profit-policy`, `settle` |
-| `capital_use` | `capital_preflight_contract`, `capital_activate_contract` and managed `submit_single_contract` (simulation only) | `preflight`, `activate`, `submit-single-contract` |
-
-Use a stable `task_id` and allocation ID. Each new allocation and explicit top-up consumes remaining principal. `allow_additional_principal` stays bound to the task and allocation when contracts change. A split transfers eligible principal from its source to two destination allocations within that same task. Set an allocation's `reinvest_bps` and optional `period_ms` with the scoped profit policy operation. Settlement applies that policy to eligible confirmed profit and checks outstanding activity and financial evidence. Keep the durable receipt for each operation. The principal budget is spent cumulatively and does not replenish on contract stop, expiry, losses, or profit settlement.
-
-Each allocation keeps a high-water mark for cumulative confirmed net profit already recognized for settlement. A settlement applies the reinvestment policy only to the amount above that mark. Set `reinvest_bps` to 0 to retain the full increment, 10,000 to reinvest it in full, or an intermediate rate to split it. For example, if the last settlement set the high-water mark at 20 USDT and cumulative net profit falls to 12, recovering to 20 produces no new profit to settle. At 26 USDT, only the additional 6 USDT is eligible. Retained profit stays outside the allocation's tradable funds and does not replenish the principal pool.
-
-Example allocation input for `capital_allocate` or `Myrmeon.py capital allocate --capability PRIVATE.json --input FILE`. A local operator may also allocate with `--lane DIR --principal local-research`.
-
-```json
-{
-  "command_id": "allocate-trend-1",
-  "grant_id": "spot-budget-2026-12",
-  "grant_generation": 1,
-  "task_id": "trend-study",
-  "allocation_id": "trend-allocation-1",
-  "strategy_id": "trend-spot-a",
-  "amount": "50",
-  "allow_additional_principal": false
-}
-```
-
-Compose the exact native strategy and run `Myrmeon.py capital preflight --capability PRIVATE.json --input FILE` (or use `--lane DIR --principal NAME` in place of the capability for local operator access) with the composed `strategy_request`, an existing `allocation_id`, grant ID and generation, `command_id`, `contract_id`, contract `generation`, `expires_at_ms`, and `kind`. Use `CONTINUOUS` for a running Worker or `SINGLE_EXECUTION` with a stable `execution_id` for one fixed order. Preflight validates the exact route and program and consumes no principal. A personal Live proposal requires desktop confirmation and cannot use this grant. In the internal MCP simulation workflow, pass its `activation_arguments` unchanged to `capital_activate_contract` or `submit_single_contract` before the returned preflight deadline. If that short review expires before submission, preflight the same contract again. For an authorized legacy pool, the native operator workflow uses `Myrmeon.py capital activate` or `Myrmeon.py capital submit-single-contract` with the same endpoint options and unchanged `activation_arguments` on `--input` before expiry. Only durable installation and the native execution gates can authorize a Worker to send. On `AWAITING_JOURNAL` or a lost reply, use the same command ID and exact inputs. Use `Myrmeon.py capital status` with the same endpoint, `--grant-id ID --grant-generation N --execution-id ID` to inspect the original single execution. Inspect the native order evidence for venue outcomes.
-
-Prediction claims require the native wallet and exact outcome route checks. Managed Binance USD-M requires the dedicated Futures Wallet authorization described above. Existing manually approved USD-M operation has its separate reviewed risk policy.
-
-An ordered CPU Candle continuous contract uses `online.candle` version `2`, backend `cpu`, a pinned `PLACE_NATIVE` program and an explicit order deadline. The other components in the plan must support Live. Native compose records `MANAGED_ORDERED_CANDLE` for the exact artifact, and the managed Service supplies the private Worker ticket and ordered `ORDERED_AD_V3` input. The Binance Spot controlled fixture verifies native model adoption, exact same-Service continuation and replacement by a separately scoped contract version. Cross-Service restoration requires independent continuation evidence and preserves the historical model fence while that proof is missing. The existing fixed `SINGLE_EXECUTION` contract uses a single unconditional order rule. [Candle settings](../mcp/CANDLE.md)
-
-After a normal managed restart, the Service can derive a new strategy-scoped send generation under the original grant. It requires an active grant and contract, independent account and execution evidence, matching durable Journal and Writer witnesses, a fresh Reader, the exact ready Worker, and satisfied STOP gates. Missing evidence or an expired grant leaves sending closed. Use `capital_status` to look up the durable contract digests and Worker state. The existing native `start-recovered-paper` action remains an explicit approval route for eligible scoped recovery. [Stop, restore and financial responsibility](capabilities/Modes-and-operations.md#stop-restore-and-financial-responsibility)
-
-Workers continue to process market inputs while sending awaits their own scoped release. A placement or cancellation from a pre-release input stays blocked after that book is released, even when two books share the same account generation. A new eligible input after the book's release can authorize the next action.
-
-The [personal desktop](manual-live.md#reuse-a-personal-account) can attach
-additional books to a compatible original owner. Each change uses the existing
-native capital preflight, activation and Journal receipts. Personal books
-are unavailable to delegated control clients. The standalone contract below
-retains its original identity.
+A scoped release applies only to newly eligible inputs. A placement or cancellation from a pre-release input stays blocked even when two books share the same account generation.
 
 ### Submit a prepared single-execution contract
 
-For a single native order, compose one `PLACE_NATIVE` action with the exact venue, side, type and fixed size. Supply a fixed price where the order type requires one and declare an order deadline. Use a book source for readiness and risk evidence. The single contract's program has one `ALWAYS` rule and the native Service allows only one economic decision after explicit submission. Contingent lists that create several exchange orders are refused.
+**Isolated simulation only.** `prepare --single-execution-id ID` is limited to `PAPER` and `LIVE_CONTROLLED`. Production Live rejects static single-execution grants. For a real order use the [manual request flow](manual-live.md#personal-requests-and-recovery). The retired MCP tool `submit_single_contract` cannot submit a request.
 
-Add `--single-execution-id ID` when preparing the native lane. Keep the ID stable within that prepared lane. `prepare` returns a `single_contract` object containing `execution_id`, `manifest_digest` and `program_digest`. For Live use a desktop proposal instead. The remaining MCP procedure applies to simulation only. In the operator-owned MCP grants file for the intended principal, issue a grant with `scopes: ["execute_once"]`, `expires_at_ns` and a `single_contract` field copied from `prepare.single_contract_grant`. This binds the grant to the exact pre-approved artifact and original lane. Start the lane, then pass the separate `prepare.single_contract` object to `submit_single_contract`. Repeat the same object to inspect or continue, including after a lost response. The Service waits for its verified Journal prefix before the first Gateway submission. Its reply distinguishes an armed contract, one awaiting durable Journal progress and one with a local decision. Use native history and venue reconciliation for the actual financial outcome. An accepted resting order retains its venue time in force.
+For a prepared Paper test, bind the exact fixed Spot order, strategy manifest and program. Preserve the execution ID and both digests returned in `single_contract`. Install and activate the reviewed program under the simulator's separate approvals before arming it through native control. Verify the original receipt and order state after restart. The source checkout includes `tools/check_prepared_paper_once.py` for this isolated test.
 
-The scope is the stable prepared lane and its account binding. Re-preparing a separate lane creates a different authorization and recovery namespace. The connected host uses its configured principal, its operator-issued MCP grant and the existing native control credential. The arming deadline also respects the reviewed strategy expiry. Removing the host grant prevents further submissions through that host. To revoke an already armed action before its deadline, use the existing STOP control.
+A controlled capital test can use a reviewed `SINGLE_EXECUTION` preflight and `capital submit-single-contract` only in `LIVE_CONTROLLED`. Keep the same operation ID and exact reviewed arguments for receipt lookup. Never use a second lane or a new ID to retry an unknown result.
 
 Summarize the checks with the lane identity, account revision, Worker/install version, send generation, order IDs, actual venue reports, fee assets, reconciliation results and STOP durability. Keep protocol fixture receipts, private read verification and any separately authorized actual execution evidence traceable to their own sources.
 

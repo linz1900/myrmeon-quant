@@ -12,9 +12,13 @@ pub(super) struct Record {
     rejection: Option<Json>,
     state: &'static str,
     at: i64,
+    submitted: Option<(i64, u64)>,
     deadline: i64,
     seq: u64,
 }
+
+type ActivityKey = (i64, u64, Option<LogicalOrderId>);
+pub(super) type ActivityIndex = std::collections::BTreeMap<ActivityKey, String>;
 
 fn invalid() -> EconError {
     EconError::InvalidInput("invalid personal request or transition".into())
@@ -29,8 +33,16 @@ impl Record {
             .map(Cash::parse)
             .transpose()
     }
+    fn activity_key(&self) -> ActivityKey {
+        let (time, seq) = self.submitted.unwrap_or((self.at, self.seq));
+        (time, seq, None)
+    }
+
     fn row(&self) -> Json {
         let mut row = Json::object();
+        if let Some((at, seq)) = self.submitted {
+            row = row.set("submitted_ns", Json::int(at)).set("submitted_seq", Json::int(seq as i64));
+        }
         if let Some(r) = &self.approved {
             row = row.set("approved", r.to_json())
         }
@@ -83,8 +95,7 @@ impl Record {
 }
 
 impl EconomicCore {
-    /// Only version 2 carries a deliberate choice. Older clients supplied a
-    /// constant policy even for immediate orders. Never infer consent from it.
+    /// Only an explicitly reviewed resting order may wait.
     pub fn personal_wait_allowed(terms: &Json) -> bool {
         terms.str_field("schema") == Ok("myrmeon-order-request/2")
             && terms.str_field("wait_policy") == Ok("UNTIL_DEADLINE")
@@ -99,12 +110,21 @@ impl EconomicCore {
         }
     }
 
-    fn personal_deadline(&self, r: &Json) -> Result<i64> {
-        let d = &self.config.descriptor;
-        Self::personal_deadline_for(r, d.account.as_str(), d.venue.as_str(), d.product.as_str())
+    pub fn personal_limit_independent(&self, order: &Json) -> Result<bool> {
+        let limits = &self.config.limits;
+        let needs_mark = self.config.descriptor.product == Product::Spot
+            && order.str_field("side")? == "BUY"
+            && (limits.max_position_notional.is_positive()
+                || limits.max_account_position_notional.is_positive());
+        Ok(Self::resting_personal_order(order) && order.config_str("price")?.is_some()
+            && limits.price_band_bps.is_none() && !needs_mark)
     }
 
-    fn personal_deadline_for(r: &Json, account: &str, venue: &str, product: &str) -> Result<i64> {
+    fn personal_deadline(&self, r: &Json) -> Result<i64> {
+        let d = &self.config.descriptor;
+        if r.str_field("schema")? != "myrmeon-order-request/2" {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible manual order request"));
+        }
         r.config_fields(
             "request",
             &[
@@ -130,13 +150,10 @@ impl EconomicCore {
             || !id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
-            || !matches!((r.str_field("schema")?, r.str_field("wait_policy")?),
-                ("myrmeon-order-request/1", "UNTIL_DEADLINE")
-                | ("myrmeon-order-request/2", "NO_WAIT"))
-                && !Self::personal_wait_allowed(r)
+            || (r.str_field("wait_policy")? != "NO_WAIT" && !Self::personal_wait_allowed(r))
             || r.str_field("origin")? != "PERSONAL"
             || r.str_field("book")? != "personal"
-            || r.str_field("account_scope")? != account
+            || r.str_field("account_scope")? != d.account.as_str()
             || r.int_field("authorization_generation")? <= 0
             || r.int_field("policy_version")? <= 0
             || deadline <= 0
@@ -163,8 +180,8 @@ impl EconomicCore {
                 "market_spec",
             ],
         )?;
-        if o.str_field("venue")? != venue
-            || o.str_field("product")? != product
+        if o.str_field("venue")? != d.venue.as_str()
+            || o.str_field("product")? != d.product.as_str()
             || !(0..=10000).contains(&o.int_field("fee_upper_bps")?)
         {
             return Err(invalid());
@@ -174,9 +191,9 @@ impl EconomicCore {
         Ok(deadline)
     }
 
-    fn decode_personal_record(row: &Json, account: &str, venue: &str, product: &str) -> Result<Record> {
+    fn decode_personal(&self, row: &Json) -> Result<Record> {
         let request = row.get("terms").ok_or_else(invalid)?;
-        let deadline = Self::personal_deadline_for(request, account, venue, product)?;
+        let deadline = self.personal_deadline(request)?;
         let at = row.int_field("at_ns")?;
         let state = match row.str_field("request")? {
             "ADMITTED" if at < deadline => "ADMITTED",
@@ -198,7 +215,13 @@ impl EconomicCore {
             at,
             deadline,
             seq: row.uint_field("sequence")?,
+            submitted: if row.get("submitted_ns").is_some() {
+                Some((row.int_field("submitted_ns")?, row.uint_field("submitted_seq")?))
+            } else { None },
         };
+        if rec.submitted.is_some_and(|(t,n)| t < 0 || t > at || n == 0 || n >= rec.seq || matches!(state, "WAITING" | "ADMITTED")) {
+            return Err(invalid());
+        }
         if rec.approved.is_some() != (state == "ADMITTED")
             || rec.rejection.is_some() != (state == "REJECTED")
         {
@@ -211,23 +234,6 @@ impl EconomicCore {
         if at < 0 || rec.seq == 0 || rec.row() != *row {
             return Err(invalid());
         }
-        Ok(rec)
-    }
-
-    /// Verify a historical request that never obtained an order reference.
-    /// The caller verifies the event envelope and sequence of transitions.
-    /// This check neither applies current admission policy nor authorizes a new order.
-    pub fn validate_unadmitted_personal_record(row: &Json, account: &str, venue: &str, product: &str) -> Result<()> {
-        let rec = Self::decode_personal_record(row, account, venue, product)?;
-        if rec.approved.is_some() {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    fn decode_personal(&self, row: &Json) -> Result<Record> {
-        let d = &self.config.descriptor;
-        let rec = Self::decode_personal_record(row, d.account.as_str(), d.venue.as_str(), d.product.as_str())?;
         if let Some(r) = &rec.approved {
             let request = &rec.request;
             let action =
@@ -290,7 +296,7 @@ impl EconomicCore {
     }
 
     pub(super) fn restore_personal_requests(&mut self, rows: &Json) -> Result<()> {
-        let mut sequences = std::collections::BTreeSet::new();
+        let mut sequences = std::collections::BTreeMap::new();
         for row in rows.as_array().ok_or_else(invalid)? {
             let rec = self.decode_personal(row)?;
             let id = rec.request.str_field("request_id")?.to_owned();
@@ -298,14 +304,64 @@ impl EconomicCore {
                 self.personal_book = Some(r.strategy_instance.clone());
             }
             if rec.seq > self.seq
-                || !sequences.insert(rec.seq)
+                || sequences.insert(rec.seq, id.clone()).is_some()
                 || rec.request.uint_field::<u64>("authorization_generation")? > self.auth_generation
                 || self.personal_requests.insert(id, rec).is_some()
             {
                 return Err(invalid());
             }
         }
+        for (id, record) in &self.personal_requests {
+            if let Some(order) = record.approved.as_ref().and_then(|r| self.orders.get(&r.logical_order_id)) {
+                self.personal_activity.remove(&(order.created_logical_ns, 0, Some(order.id)));
+            }
+            if self.personal_activity.insert(record.activity_key(), id.clone()).is_some() {
+                return Err(invalid());
+            }
+        }
         Ok(())
+    }
+
+    fn store_personal(&mut self, id: String, record: Record) {
+        if let Some(old) = self.personal_requests.get(&id) {
+            self.personal_activity.remove(&old.activity_key());
+        }
+        self.personal_activity.insert(record.activity_key(), id.clone());
+        self.personal_requests.insert(id, record);
+    }
+
+    pub(super) fn index_strategy_order(&mut self, order: &OrderEntry) {
+        if matches!(self.config.descriptor.mode, Mode::Live | Mode::LiveControlled) {
+            self.personal_activity.insert((order.created_logical_ns, 0, Some(order.id)), String::new());
+        }
+    }
+
+    pub fn account_activity_page(&self, cursor: Option<&str>, limit: usize)
+        -> Result<(Vec<(i64, &str, Option<LogicalOrderId>)>, Option<String>)>
+    {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let end = if let Some(cursor) = cursor {
+            let key = if let Some(hex) = cursor.strip_prefix('o') {
+                let id = LogicalOrderId(Digest::parse_hex(hex)?);
+                (self.order(&id).ok_or_else(invalid)?.created_logical_ns, 0, Some(id))
+            } else {
+                let (time, seq) = cursor.split_once(':').ok_or_else(invalid)?;
+                (time.parse().map_err(|_| invalid())?, seq.parse().map_err(|_| invalid())?, None)
+            };
+            if !self.personal_activity.contains_key(&key) { return Err(invalid()); }
+            Excluded(key)
+        } else { Unbounded };
+        let mut entries = self.personal_activity.range((Unbounded, end)).rev();
+        let mut page = Vec::new();
+        let mut last = None;
+        for (&key, request) in entries.by_ref().take(limit) {
+            page.push((key.0, request.as_str(), key.2));
+            last = Some(key);
+        }
+        let next = last.filter(|_| entries.next().is_some()).map(|(time, seq, order)| {
+            order.map_or_else(|| format!("{time}:{seq}"), |id| format!("o{}", id.hex()))
+        });
+        Ok((page, next))
     }
 
     pub(super) fn replay_personal_request(&mut self, event: &DomainEvent) -> Result<()> {
@@ -330,6 +386,7 @@ impl EconomicCore {
                 if old.state == "WAITING"
                     && rec.state != "WAITING"
                     && old.digest == rec.digest
+                    && rec.submitted.is_none_or(|v| v == (old.at,old.seq))
                     && old.at <= rec.at => {}
             _ => return Err(invalid()),
         }
@@ -349,7 +406,7 @@ impl EconomicCore {
             self.financial_revision += 1;
             self.next_client_ordinal += 1;
         }
-        self.personal_requests.insert(id, rec);
+        self.store_personal(id, rec);
         Ok(())
     }
 
@@ -375,7 +432,7 @@ impl EconomicCore {
             logical,
             mono,
         );
-        self.personal_requests.insert(id, rec);
+        self.store_personal(id, rec);
         self.emit(event);
         Ok(status)
     }
@@ -488,6 +545,7 @@ impl EconomicCore {
             rejection: None,
             deadline,
             at,
+            submitted: None,
             seq: self.seq.checked_add(1).ok_or_else(invalid)?,
             state: if at >= deadline { "EXPIRED" } else { "WAITING" },
         };
@@ -514,6 +572,7 @@ impl EconomicCore {
         if logical.ticks_ns < rec.at {
             return Err(invalid());
         }
+        rec.submitted = Some((rec.at, rec.seq));
         rec.at = logical.ticks_ns;
         if rec.at >= rec.deadline {
             rec.state = "EXPIRED"
@@ -578,6 +637,9 @@ impl EconomicCore {
 
     pub fn personal_terms(&self, id: &str) -> Option<&Json> {
         Some(&self.personal_requests.get(id)?.request)
+    }
+    pub fn personal_terms_digest(&self, id: &str) -> Option<Digest> {
+        Some(self.personal_requests.get(id)?.digest)
     }
     /// Borrow only keys and their last transition sequence. No terms, account
     /// snapshot, orders or trade history are materialized for pagination.
@@ -781,8 +843,7 @@ impl EconomicCore {
             logical,
             mono,
         );
-        self.personal_requests
-            .insert(rec.request.str_field("request_id").unwrap().to_owned(), rec);
+        self.store_personal(rec.request.str_field("request_id").unwrap().to_owned(), rec);
         self.emit(event);
     }
 
@@ -796,6 +857,7 @@ impl EconomicCore {
     ) {
         let mut rec = old.clone();
         rec.state = "REJECTED";
+        rec.submitted = Some((rec.at, rec.seq));
         rec.at = logical.ticks_ns;
         rec.seq = self.next_sequence();
         rec.rejection = Some(
@@ -813,8 +875,7 @@ impl EconomicCore {
             logical,
             mono,
         );
-        self.personal_requests
-            .insert(rec.request.str_field("request_id").unwrap().to_owned(), rec);
+        self.store_personal(rec.request.str_field("request_id").unwrap().to_owned(), rec);
         self.emit(event);
     }
 
@@ -846,7 +907,7 @@ impl EconomicCore {
     }
 
     /// Only the authenticated single writer supplies the account's funded
-    /// personal allocation and a validated, fresh market reference. A returned
+    /// personal allocation and any required market reference. A returned
     /// reference is new dispatch eligibility, conditional on a durable batch ACK.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_personal_request(
@@ -868,7 +929,9 @@ impl EconomicCore {
             return Ok(None);
         }
         let o = rec.request.get("order").ok_or_else(invalid)?;
-        let action = Self::personal_action(o, Some(reference))?;
+        let independent = self.personal_limit_independent(o)?;
+        let market_price = reference.is_positive().then_some(reference);
+        let action = Self::personal_action(o, market_price)?;
         if self.personal_spot_buy_reserve(&rec.request).is_err() {
             let code = "PERSONAL_PAYMENT_CAP_REQUIRED";
             self.reject_personal(&rec, code, code, logical, mono);
@@ -886,7 +949,7 @@ impl EconomicCore {
             Some("STALE_AUTH_GENERATION")
         } else if policy_version != rec.request.uint_field::<u64>("policy_version")? {
             Some("POLICY_VERSION_CHANGED")
-        } else if !reference.is_positive() {
+        } else if market_price.is_none() && !independent {
             Some("MARKET_REFERENCE_REQUIRED")
         } else if self
             .personal_book
@@ -918,18 +981,6 @@ impl EconomicCore {
             self.reject_personal(&rec, code, code, logical, mono);
             return Ok(None);
         }
-        // Only resting, explicitly priced personal requests can outlive their
-        // admission quote. A policy requiring a price still pins that quote.
-        let limits = &self.config.limits;
-        let resting = Self::resting_personal_order(o);
-        // Only spot buy exposure marks settled inventory at the current quote.
-        // Prediction limits use FIFO cost; priced perpetuals use their limit.
-        let needs_mark = self.config.descriptor.product == Product::Spot
-            && o.str_field("side")? == "BUY"
-            && (limits.max_position_notional.is_positive()
-                || limits.max_account_position_notional.is_positive());
-        let independent = resting && o.config_str("price")?.is_some()
-            && limits.price_band_bps.is_none() && !needs_mark;
         let expires = books.get(&instrument).filter(|_| !independent).map_or(rec.deadline, |book| {
             rec.deadline.min(book.cut_ref.original_deadline_ns)
         });
@@ -955,7 +1006,7 @@ impl EconomicCore {
             None,
             logical,
             mono,
-            |_| Some(reference),
+            |_| market_price,
             &[],
             Some(deadline),
             books,

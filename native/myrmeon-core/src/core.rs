@@ -740,6 +740,7 @@ mod order_scan_index {
         pub(super) fn estimated_orders(&self) -> impl Iterator<Item = &OrderEntry> {
             self.estimates.iter().map(move |id| &self.all[id])
         }
+        #[cfg(test)]
         pub(super) fn deduct_buy_fees(&self, owner: &StrategyId, gain: Cash) -> super::Result<Cash> {
             if self.buy_fees.fallback.contains(owner) {
                 return self.all.values().filter(|order| &order.strategy == owner && order.side == Side::Buy)
@@ -861,9 +862,11 @@ pub struct EconomicCore {
     fill_index: std::collections::BTreeMap<Digest, LogicalOrderId>,
     posted_spot: spot_pending::PostedSpot,
     personal_book: Option<StrategyId>,
+    personal_activity: personal_request::ActivityIndex,
     personal_requests: std::collections::BTreeMap<String, personal_request::Record>,
     account_observations: AccountObservations,
-    applied_redemptions: std::collections::BTreeMap<Digest, Digest>,
+    // Native redemption fees need the source fact, since no OMS fill carries them.
+    applied_redemptions: std::collections::BTreeMap<Digest, (Digest, Option<Box<Json>>)>,
     pending_redemptions: std::collections::BTreeMap<Digest, Json>,
     // Only attributed venue fills that could not yet be projected.
     pending_fills: std::collections::BTreeMap<Digest, (LogicalOrderId, VenueReport, PendingStamp)>,
@@ -1032,6 +1035,7 @@ impl EconomicCore {
             fill_index: Default::default(),
             posted_spot: Default::default(),
             personal_book: None,
+            personal_activity: Default::default(),
             personal_requests: Default::default(),
             account_observations: Default::default(),
             applied_redemptions: Default::default(),
@@ -1866,21 +1870,36 @@ impl EconomicCore {
         Ok(sequence)
     }
 
+    pub const P1_SWITCH_REASON: &'static str = "P1 candidate version switch";
+
+    pub fn maintenance_binding(payload: &Json) -> Result<Option<Digest>> {
+        let reason = payload.str_field("reason")?;
+        match payload.get("maintenance_stop_sha256") {
+            None if reason.starts_with("maintenance-upgrade-") => Ok(None),
+            Some(Json::Str(hex)) if reason == Self::P1_SWITCH_REASON
+                && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Digest::parse_hex(hex).map(Some),
+            _ => Err(EconError::Unsupported("MAINTENANCE_STOP_MISMATCH")),
+        }
+    }
+
     fn validate_maintenance_end(&self, payload: &Json) -> Result<()> {
+        Self::maintenance_binding(payload)?;
         if !self.stopped || self.paper_maintenance_breach.is_some()
             || self.stop_reason() != Some(payload.str_field("reason")?)
-            || !payload.str_field("reason")?.starts_with("maintenance-upgrade-")
             || self.stop_sequence() != Some(payload.uint_field("stop_sequence")?)
             || self.auth_generation != payload.uint_field::<u64>("auth_generation")?
         { return Err(EconError::Unsupported("MAINTENANCE_STOP_MISMATCH")); }
         Ok(())
     }
 
-    pub fn end_personal_maintenance(&mut self, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
-        let payload = Json::object()
+    pub fn end_personal_maintenance(&mut self, logical: &LogicalTime, mono: &MonoTime, binding: Option<Digest>) -> Result<()> {
+        let mut payload = Json::object()
             .set("reason",Json::str(self.stop_reason().unwrap_or("")))
             .set("stop_sequence",Json::int(self.stop_sequence().unwrap_or(0) as i64))
             .set("auth_generation",Json::int(self.auth_generation as i64));
+        if let Some(digest) = binding {
+            payload = payload.set("maintenance_stop_sha256", Json::str(digest.hex()));
+        }
         self.validate_maintenance_end(&payload)?;
         self.next_sequence();
         let event = self.issue_event(DomainEventType::PersonalMaintenanceEnded, payload,
@@ -2051,10 +2070,9 @@ impl EconomicCore {
                 Some(out)
             }
             PersonalRequestChanged => {
-                // Both request versions have the same resource semantics. An
-                // admission can reserve quote before OrderInstalled is emitted.
+                // Admission can reserve quote before OrderInstalled is emitted.
                 let terms = event.payload.get("terms")?;
-                if !matches!(terms.str_field("schema").ok()?, "myrmeon-order-request/1" | "myrmeon-order-request/2")
+                if terms.str_field("schema").ok()? != "myrmeon-order-request/2"
                     || event.order_ref.is_some()
                 {
                     return None;
@@ -2253,10 +2271,6 @@ impl EconomicCore {
             )));
         }
         self.validate_context(proposal, logical)?;
-        if self.personal_book.as_ref() == Some(&proposal.strategy_instance)
-            || self.desk_source_active() && proposal.strategy_instance.as_str() == crate::capital::DESK {
-            return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
-        }
         if let Some(repeated) = self.repeated_decision(proposal, logical, mono)? {
             return Ok(repeated);
         }
@@ -2266,6 +2280,14 @@ impl EconomicCore {
     fn validate_context(&self, proposal: &DecisionProposal, logical: &LogicalTime) -> Result<()> {
         if proposal.strategy_instance != proposal.decision_key.strategy_id {
             return Err(EconError::Conflict{what:"decision key owner differs from authenticated strategy"});
+        }
+        // Manual is reserved even before its first native request or grant.
+        let owner = &proposal.strategy_instance;
+        if self.personal_book.as_ref() == Some(owner)
+            || owner.as_str() == crate::capital::DESK
+                && (self.desk_source_active() || self.config.descriptor.mode.uses_native_venue())
+        {
+            return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
         }
         if logical.timeline_id != self.timeline {
             return Err(EconError::ClockNamespace {
@@ -2586,10 +2608,6 @@ impl EconomicCore {
             return Err(EconError::Unsupported("reduce-only intent on a spot domain"));
         }
         self.validate_context(proposal, logical)?;
-        if self.personal_book.as_ref() == Some(&proposal.strategy_instance)
-            || self.desk_source_active() && proposal.strategy_instance.as_str() == crate::capital::DESK {
-            return Err(EconError::Conflict { what: "personal book cannot run a strategy" });
-        }
         if let Some(repeated) = self.repeated_decision(proposal, logical, mono)? {
             return Ok(repeated);
         }
@@ -3020,42 +3038,19 @@ impl EconomicCore {
                 }
             }
             let bounded_principal = buy_budget.map(|budget| budget.max_principal).or(quote_cap).or(list_principal);
-            // The definition is part of the durable, generation-bound capital
-            // contract. Replaying an older decision still uses its own floor.
-            let ticket_limits;
-            let base = &self.config.limits;
-            let limits = if base.min_order_notional <= base.max_order_notional.min(base.max_in_flight_notional) {
-                base
-            } else { match self.capital.confirmed_contract(book_key)
-                .filter(|c| c.kind == CapitalContractKind::SingleExecution && c.execution_id.is_some())
-                .and_then(|c| c.definition.get("personal_ticket_floor_v1")) {
-                Some(value) => {
-                    ticket_limits = self.config.limits.with_ticket_floor(Cash::parse(
-                        value.as_str().ok_or(EconError::Unsupported("INVALID_TICKET_FLOOR"))?
-                    )?)?;
-                    &ticket_limits
-                }
-                None => base,
-            }};
-            let mut capped;
-            let limits = match self.capital.confirmed_contract(book_key)
-                .filter(|c| c.kind == CapitalContractKind::SingleExecution && c.execution_id.is_some())
-                .and_then(|c| c.definition.get("personal_ticket_cap_v1")) {
-                Some(value) => {
-                    let cap=Cash::parse(value.as_str().ok_or(EconError::Unsupported("INVALID_TICKET_CAP"))?)?;
-                    if !cap.is_positive() { return Err(EconError::Unsupported("INVALID_TICKET_CAP")); }
-                    capped=limits.clone();
-                    capped.max_order_notional=limits.max_order_notional.min(cap);
-                    &capped
-                }
-                None => limits,
-            };
-            if let Some(request) = personal {
-                if let Some(cap) = request.max_order()? {
-                    let actual = buy_budget.map(|b| b.max_principal).unwrap_or(price.mul_qty_ceil(*qty)?);
-                    if actual > cap {
-                        return Ok(reject(self, "RISK_LIMIT", &format!("max_order limit={} observed={}",cap.to_canonical(),actual.to_canonical()), logical, mono));
-                    }
+            // Neither a strategy nor a native ticket can relax the account limits.
+            let mut limits = self.config.limits.clone();
+            if let Some(bounds) = self.capital.confirmed_contract(book_key)
+                .and_then(|contract| contract.definition.get("desk_limits_v2"))
+            {
+                limits.max_order_notional = limits.max_order_notional.min(Cash::parse(bounds.str_field("max_order")?)?);
+            }
+            if let Some(cap) = personal.map(|request| request.max_order()).transpose()?.flatten() {
+                limits.max_order_notional = limits.max_order_notional.min(cap);
+                // A fixed BASE market buy reserves the full quote cap. Check that
+                // the requested quantity also fits at the trusted reference price.
+                if quote_cap.is_some() && price.mul_qty_ceil(*qty)? > cap {
+                    return Ok(reject(self, "RISK_LIMIT", "market valuation exceeds max_order", logical, mono));
                 }
             }
             let risk=match bounded_principal {
@@ -3473,6 +3468,7 @@ impl EconomicCore {
             order_refs: order_refs.clone(),
         });
         for entry in installed_orders {
+            if personal.is_none() { self.index_strategy_order(&entry); }
             self.orders.insert(entry.id, entry);
         }
         self.financial_revision = decision_revision;
@@ -3729,41 +3725,21 @@ impl EconomicCore {
         let mut occupied = Cash::ZERO;
         let mut turnover = Cash::ZERO;
         let mut task_turnover = Cash::ZERO;
-        let mut owner_gain = Cash::ZERO;
         let mut owner_deployed = Cash::ZERO;
         for (id, book) in self.ledger.strategies() {
             if new_capital.is_positive() {
                 let mut deployed = book.assets.balance(&self.config.quote).reserved;
-                let mut gain = Cash::ZERO;
                 if self.is_perp() {
                     if let Some((_, positions)) = self.perp.strategies().find(|(owner, _)| *owner == id) {
                         for p in positions.values().filter(|p| self.instrument_base(&p.instrument).is_some()) {
                             deployed = deployed.checked_add(p.margin)?;
-                            gain = gain.checked_add(p.realized_pnl.checked_sub(p.fees_paid)?)?;
                         }
                     }
                 } else {
                     deployed = book.deployed_cost(deployed, !self.untracked_lot_edits)?;
-                    if auth.policy == crate::risk::CapitalPolicy::ReinvestRealized
-                        && auth.reinvest_realized_approved
-                        && !book.has_unvalued_fees(&self.config.base)
-                    {
-                        gain = book.realized_pnl;
-                        if gain.is_positive() {
-                            // Sell-side quote fees are already included in realized PnL.
-                            gain = self.orders.deduct_buy_fees(id, gain)?;
-                        }
-                    }
                 }
                 if id == owner {
-                    owner_gain = gain;
                     owner_deployed = deployed;
-                } else if auth.policy == crate::risk::CapitalPolicy::ReinvestRealized
-                    && auth.reinvest_realized_approved
-                {
-                    // Profit belongs to its owner. Only profit already deployed by
-                    // that owner can reduce its use of the shared fixed principal.
-                    deployed = deployed.checked_sub(gain.max(Cash::ZERO).min(deployed))?;
                 }
                 occupied = occupied.checked_add(deployed)?;
             }
@@ -3782,9 +3758,9 @@ impl EconomicCore {
                 .strategy(owner)
                 .map(|b| b.assets.balance(&self.config.quote).free)
                 .unwrap_or(Cash::ZERO);
-            let mut remaining = auth.remaining_budget(actual_free, owner_gain, occupied)?;
+            let mut remaining = auth.remaining_budget(actual_free, occupied)?;
             if let Some(allocation) = managed {
-                remaining = remaining.min(allocation.trading_limit()?.checked_sub(owner_deployed)?.max(Cash::ZERO));
+                remaining = remaining.min(self.capital.trading_limit(allocation)?.checked_sub(owner_deployed)?.max(Cash::ZERO));
             }
             if new_capital > remaining {
                 return Err(EconError::LimitExceeded {
@@ -4669,7 +4645,6 @@ impl EconomicCore {
         // Old posted events are immutable. A new out-of-order buy names
         // the following lot, and replay must independently prove that anchor.
         let insertion = if self.live_spot_payments() && report.gross_quote.is_some()
-            && expected.is_none_or(|recorded| recorded.get("spot_fifo_before_v1").is_some())
         {
             self.spot_fifo_insertion(order, report, &base)?
         } else { None };
@@ -4728,14 +4703,11 @@ impl EconomicCore {
         } else {
             PerpLedger::new()
         };
-        if let Some(position) = perp.position_mut(&order.strategy, &order.instrument, order.perp_position_side()?) {
-            if position.remaining_entry_fees().is_none() {
-                position.open_entry_fees = self.open_perp_fees(&order.strategy, position, Some(order));
-            }
+        if expected.is_some_and(|row| row.get("economic_fill_id").is_none()) {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: missing economic fill identity"));
         }
         let settlement = if staged.product == Product::Perpetual {
-            self.settle_new_perp_fill(&mut ledger, &mut perp, &mut staged, report,
-                expected.is_some_and(|old| old.get("economic_fill_id").is_none()))?
+            self.settle_new_perp_fill(&mut ledger, &mut perp, &mut staged, report)?
         } else {
             self.settle_new_fill(&mut ledger, &mut staged, report, key)?
         };
@@ -4775,9 +4747,7 @@ impl EconomicCore {
         if let Some(epoch) = position_epoch {
             payload = payload.set("perp_estimate_epoch", Json::int(epoch as i64));
         }
-        if expected.is_none_or(|old| old.get("economic_fill_id").is_some()) {
-            payload = payload.set("economic_fill_id", self.scoped_fill_id(&staged.instrument, report.native_trade_id.as_deref().unwrap()));
-        }
+        payload = payload.set("economic_fill_id", self.scoped_fill_id(&staged.instrument, report.native_trade_id.as_deref().unwrap()));
         let suspense = if let Some(original) = self.account_observations.unclaimed.get(&key) {
             if !account_observations::compatible(original, &self.report_observation(report, Some(order.side))) {
                 return Err(EconError::Conflict { what: "claim differs from original external fill" });
@@ -4997,7 +4967,6 @@ impl EconomicCore {
         perp: &mut PerpLedger,
         order: &mut OrderEntry,
         report: &VenueReport,
-        legacy: bool,
     ) -> Result<AppliedFillSettlement> {
         if report.fee.is_positive() && report.fee_asset != self.config.quote {
             return Err(EconError::Unsupported(
@@ -5008,7 +4977,7 @@ impl EconomicCore {
         let instrument = order.instrument.clone();
         let signed = perp.signed_qty(&strategy, &instrument);
         let increases = signed.is_zero() || (signed.is_positive() == (order.side == Side::Buy));
-        let fee_only_legacy = if increases
+        let fee_only_reservation = if increases
             && !order.reduce_only
             && order.reserved_cash
                 <= order
@@ -5030,7 +4999,7 @@ impl EconomicCore {
             false
         };
         let position_side = order.perp_position_side()?;
-        if order.reduce_only || fee_only_legacy {
+        if order.reduce_only || fee_only_reservation {
             perp.check_order_on(
                 &strategy,
                 &instrument,
@@ -5041,9 +5010,7 @@ impl EconomicCore {
                 false,
             )?;
         }
-        let previous = legacy.then(||perp.position(&strategy,&instrument).cloned()
-            .unwrap_or_else(||crate::perp::PerpPosition::new(instrument.clone())));
-        let mut perp_settlement = perp.settle_fill_on(
+        let perp_settlement = perp.settle_fill_on(
             &strategy,
             &instrument,
             position_side,
@@ -5054,9 +5021,6 @@ impl EconomicCore {
             report.fee,
             report.time.ticks_ns,
         )?;
-        if let Some(prior) = previous {
-            perp_settlement = perp.historical_settlement(&strategy,&instrument,&prior,order.side,Cash::from(report.qty),report.price,perp_settlement)?;
-        }
         let consumed = perp_settlement
             .margin_added
             .checked_add(perp_settlement.fee)?;
@@ -5192,8 +5156,6 @@ impl EconomicCore {
         logical: &LogicalTime,
         mono: &MonoTime,
     ) -> Result<ReconcileReport> {
-        self.correct_legacy_reservations(logical,mono)?;
-        self.reconcile_perp_basis(logical,mono)?;
         self.check_open_spot_fifo(logical, mono);
         let mut report = ReconcileReport {
             can_send: false,
@@ -5723,9 +5685,7 @@ impl EconomicCore {
         let mut body = Json::object();
         if !self.pending_installs.is_empty(){body=body.set("pending_order_installations",Json::array(self.pending_installs.iter().map(|id|Json::str(id.hex())).collect()));}
         if let Some(risk)=&self.risk_records { body=body.set("risk_protection",risk.snapshot()); }
-        if self.capital.grant().is_some() {
-            body = body.set("capital_management", self.capital.to_state_json());
-        }
+        body = body.set("book_authority_v2", self.capital.to_state_json());
         if let Some(input) = &self.archived.held { body = body.set("held_historical_input", input.clone()); }
         if self.archived.count > 0 {
             body = body.set("archived_local_unsent_orders", Json::int(self.archived.count as i64));
@@ -5738,8 +5698,10 @@ impl EconomicCore {
         }
         if !self.applied_redemptions.is_empty() {
             body = body.set("applied_redemptions", Json::array(self.applied_redemptions.iter()
-                .map(|(id, digest)| Json::object().set("id", Json::str(id.hex()))
-                    .set("digest", Json::str(digest.hex()))).collect()));
+                .map(|(id, (digest, source))| {
+                    Json::object().set("id", Json::str(id.hex())).set("digest", Json::str(digest.hex()))
+                        .set("settlement_fact", source.as_deref().cloned().unwrap_or(Json::Null))
+                }).collect()));
         }
         if !self.personal_markets.is_empty() {
             body = body.set("personal_markets_v1", Json::Object(self.personal_markets.iter()
@@ -5850,7 +5812,7 @@ impl EconomicCore {
 
     /// Versioned, sealed recovery image for an independently verified durable prefix.
     /// The caller must bind this image to the Journal anchor before publication/use.
-    /// The legacy /1 state, event identities and digest fixtures remain unchanged.
+    /// Recovery images seal the current ledger and admission identities together.
     pub fn recovery_image(&self) -> Result<Json> {
         if self.interval_registry.is_some() {
             return Err(EconError::Unsupported("controlled interval registration requires full Journal replay"));
@@ -5865,7 +5827,7 @@ impl EconomicCore {
                 .set("writer_sequence", Json::int(*sequence as i64))
                 .set("fact_digest", Json::str(digest.hex())));
         }
-        let body = Json::object().set("schema", Json::str("myrmeon-economic-recovery-image/1"))
+        let body = Json::object().set("schema", Json::str("myrmeon-economic-recovery-image/3"))
             .set("state", self.to_state_json())
             .set("decision_identity", self.decision_identity_state_json())
             .set("transport_identity", Json::array(transport));
@@ -5875,9 +5837,9 @@ impl EconomicCore {
 
     pub fn from_recovery_image(mut image: Json) -> Result<Self> {
         let compact = match image.str_field("schema")? {
-            "myrmeon-economic-recovery-image/1" => false,
+            "myrmeon-economic-recovery-image/3" => false,
             compact_recovery_image::SCHEMA => true,
-            _ => return Err(EconError::Unsupported("economic recovery image schema")),
+            _ => return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible economic recovery image schema")),
         };
         let declared = Digest::parse_hex(image.str_field("image_digest")?)?;
         let Json::Object(ref mut fields) = image else { return Err(EconError::InvalidJson("economic recovery image object".into())); };
@@ -5924,7 +5886,7 @@ impl EconomicCore {
     ) -> Result<Self> {
         let compact = transport.is_some();
         if state.str_field("schema")? != CORE_STATE_SCHEMA {
-            return Err(EconError::Unsupported("core state schema"));
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible core state schema"));
         }
         let config = EconomicCoreConfig::from_json(
             state
@@ -6036,6 +5998,7 @@ impl EconomicCore {
                     core.posted_spot.observe(&entry, fill);
                 }
             }
+            core.index_strategy_order(&entry);
             if core.orders.insert(entry.id, entry).is_some() {
                 return Err(EconError::InvalidJson("duplicate order in snapshot".into()));
             }
@@ -6221,7 +6184,10 @@ impl EconomicCore {
         if let Some(row)=state.get("risk_protection"){core.risk_records=Some(Box::new(risk_records::Records::restore(row,&core)?));}
         core.financial_revision = state.int_field("financial_revision")? as u64;
         core.stream_epoch = state.int_field("stream_epoch")? as u64;
-        if let Some(capital) = state.get("capital_management") {
+        {
+            let capital = state.get("book_authority_v2")
+                .filter(|_| state.get("capital_management").is_none())
+                .ok_or(EconError::Unsupported("REINITIALIZE_REQUIRED: missing book authority"))?;
             core.capital = CapitalState::from_state_json(capital)?;
             for allocation in core.capital.allocations() {
                 core.ledger.restore_managed_lot_basis(&allocation.strategy)?;
@@ -6293,13 +6259,18 @@ impl EconomicCore {
             }
         }
         if let Some(value) = state.get("account_observations") {
-            core.account_observations = AccountObservations::from_json(value, core.financial_revision)?;
+            core.account_observations = AccountObservations::from_json(value)?;
         }
         if let Some(value) = state.get("applied_redemptions") {
             for row in value.as_array().ok_or_else(|| EconError::InvalidJson("invalid redemption index".into()))? {
                 let id = Digest::parse_hex(row.str_field("id")?)?;
                 let digest = Digest::parse_hex(row.str_field("digest")?)?;
-                if core.applied_redemptions.insert(id, digest).is_some() {
+                let source = match row.get("settlement_fact") {
+                    Some(Json::Null) => None,
+                    Some(fact) => Some(Box::new(fact.clone())),
+                    None => return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incomplete redemption evidence")),
+                };
+                if core.applied_redemptions.insert(id, (digest, source)).is_some() {
                     return Err(EconError::DuplicateConflict { key: id.hex() });
                 }
             }
@@ -6379,7 +6350,11 @@ impl EconomicCore {
         }
         // Old snapshots with base/third fees charged to quote must be reconciled,
         // even if their Canonical JSON digest matches the old program.
+        let redemption_fees = self.native_redemption_fees()?;
         let mut fees_by_strategy = std::collections::BTreeMap::new();
+        for ((owner, asset), fee) in &redemption_fees {
+            fees_by_strategy.insert((owner, asset), *fee);
+        }
         for order in self.orders.values() {
             let mut quote_fees = Cash::ZERO;
             for fill in &order.fills {
@@ -7238,6 +7213,7 @@ impl EconomicCore {
             self.client_index
                 .insert(order.client_order_id.as_str().to_string(), order.id);
             self.pending_installs.remove(&order.id);
+            if event.payload.get("request_id").is_none() { self.index_strategy_order(&order); }
             self.orders.insert(order.id, order);
         }
         Ok(())
@@ -7431,19 +7407,7 @@ impl EconomicCore {
                 }
             } else {
                 if !order.terminal_fills_complete() {
-                    // v1 could return the entire reservation on a regressing EXPIRED or
-                    // CANCELED. Replay the recorded release, retaining proof of the
-                    // correction to publish under the target epoch.
-                    if !matches!(report.kind, VenueReportKind::Canceled | VenueReportKind::Expired)
-                        || Cash::from(report.qty)>=order.terminal_cumulative_qty.unwrap_or_default()
-                        || self.account_observations.legacy_releases.contains_key(&order.id) {
-                        return Err(EconError::Conflict { what: "terminal release with outstanding execution" });
-                    }
-                    let correction=Json::object().set("disposition",Json::str("TERMINAL_RESERVE_CORRECTION"))
-                        .set("order",Json::str(order.id.hex())).set("source_event",Json::str(event.event_id.hex()))
-                        .set("cash",Json::str(order.reserved_cash.to_canonical())).set("qty",Json::str(order.reserved_qty.to_canonical()))
-                        .set("fee",Json::str(order.reserved_fee.to_canonical()));
-                    self.account_observations.legacy_releases.insert(order.id,correction);
+                    return Err(EconError::Conflict { what: "terminal release with outstanding execution" });
                 }
                 let released = self.release_order_reservation(&mut order)?;
                 if released != recorded_released {
@@ -7904,10 +7868,9 @@ mod tests {
         assert_eq!(replay.to_state_json(), state);
         let stable = Json::array(vec![receipt.to_json(), state,
             Json::array(events.iter().map(DomainEvent::to_json).collect())]);
-        // 51da909 with only the atl- to myrmeon- schema rename reproduces this
-        // fixed-clock digest byte for byte (pre-rename digest 83521607...).
+        // Fixed-clock state, receipt and ordered events in the new ledger format.
         assert_eq!(Digest::of_json(&stable).hex(),
-            "a6c85a522cf1801b08db7783edee603674158ebce0e141017285b0ffee30478f");
+            "fe1a11f38982081c1df1cc252a5be127293476fdd30706eb9dbcbc3e5610e0fe");
     }
 
     #[test]

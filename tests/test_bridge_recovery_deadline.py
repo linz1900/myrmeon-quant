@@ -23,18 +23,28 @@ class RecoveryDeadline(unittest.TestCase):
         self.launch = self.enterContext(patch.object(cli.subprocess, "Popen", side_effect=AssertionError))
         self.lane = self.op.root/"live"/"owner-demo"/("a"*24)
         self.lane.mkdir(parents=True)
-        self.service = dict(domain=dict(account="demo",venue="binance",instrument="ETHUSDT",risk_domain="demo"),
-                            venue=dict(credential_revision=1),execution_risk=dict(manual_operator="personal-order-v1"))
+        self.service = dict(mode="LIVE",account_schema="myrmeon-account/2",execution_authorizations=[],domain=dict(account="demo",venue="binance",product="SPOT",instrument="ETHUSDT",risk_domain="demo"),
+                            venue=dict(credential_revision=1),account_policy=dict(schema="personal-policy/1"),execution_risk=dict(manual_operator="private-operator"))
         cli.write(self.lane/"service.json",self.service)
         for name in ("reader","control","supervisor","journal","launch"):
             cli.write(self.lane/(name+".json"),{})
         self.names = ["journal","service","reader"]
         cli.write(self.lane/"supervisor-report.json",dict(pid=42,launch_id="current",state="READY",
                   components={k:dict(status="READY",writer_instance_id="fixture") for k in self.names}))
-        self.account = dict(account_id="demo",revision=1)
+        digest = cli._desk_digest(self.service)
+        self.account = dict(account_id="demo",revision=1,live_enabled=True,venue="binance",product="SPOT",
+                            registered_revision=1,registered_risk_domain="demo",service_config=str(self.lane/"service.json"),
+                            approved_lane_sha256=digest,registered_lane_sha256=digest)
         self.resumes = []
         self.status_calls = []
         self.lookups = []
+        # Model a slow supervisor reconnect without scanning historical directories.
+        resume = cli._resume_owner_locked
+        def reconnect(*args, **kwargs):
+            result = resume(*args, **kwargs)
+            self.clock.return_value += 88
+            return result
+        self.enterContext(patch.object(cli,"_resume_owner_locked",side_effect=reconnect))
 
     def native(self,name,*args,timeout,request=None):
         self.assertLessEqual(self.clock.return_value+timeout,112.0001)
@@ -44,10 +54,9 @@ class RecoveryDeadline(unittest.TestCase):
             return dict(accounts=[self.account])
         if args == ("credentials","inspect-binding"):
             self.lookups.append(timeout)
-            self.clock.return_value += min(44,timeout)
-            return dict(state="BOUND" if request["service_config"]==str(self.lane/"service.json") else "OTHER")
+            self.fail("must not inspect legacy bindings")
         if args == ("credentials","inspect-live"):
-            return dict(manual_operator="personal-order-v1",strategy_grants=[],funding_source="desk-tickets",
+            return dict(manual_operator="private-operator",strategy_grants=[],funding_source="desk-tickets",
                         required_components=self.names)
         if args[-1]=="status":
             self.status_calls.append(timeout)
@@ -60,42 +69,37 @@ class RecoveryDeadline(unittest.TestCase):
         self.resumes.append(timeout)
         return dict(status="OK",request_id=row["request_id"],state="READY")
 
-    def test_each_old_binding_consumes_the_same_budget(self):
+    def test_old_bindings_never_override_missing_registration(self):
         for i in range(3):
             folder = self.lane.parent/(str(i)*24)
             folder.mkdir()
             cli.write(folder/"service.json",{})
-        with self.assertRaisesRegex(ValueError,"timed out"):
+        with patch.dict(self.account, service_config=None), self.assertRaises(ValueError):
             self.op.manage(dict(id="demo",operation="RESUME_ACCOUNT"))
-        self.assertEqual(len(self.lookups),3)
-        self.assertAlmostEqual(self.lookups[-1],14.1)
-        self.assertEqual(self.clock.return_value,112)
+        self.assertFalse(self.lookups)
         self.assertFalse(self.resumes)
         self.launch.assert_not_called()
 
-    def test_slow_catalogue_or_binding_returns_safe_read_only_timeout(self):
-        for lookup in ("status", "inspect-binding"):
-            def slow(name, *args, **kwargs):
-                if args == ("credentials", lookup):
-                    self.clock.return_value += kwargs["timeout"]
-                    raise subprocess.TimeoutExpired(["private-path", lookup], kwargs["timeout"])
-                return self.native(name, *args, **kwargs)
+    def test_slow_catalogue_returns_safe_read_only_timeout(self):
+        def slow(name, *args, **kwargs):
+            self.assertEqual(args, ("credentials","status"))
+            self.clock.return_value += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(["private-path", "status"], kwargs["timeout"])
 
-            with self.subTest(lookup=lookup), patch.object(cli, "native", side_effect=slow), self.assertRaises(cli.RecoveryFault) as raised:
-                self.op.manage(dict(id="demo", operation="RESUME_OWNER"))
-            self.assertEqual(raised.exception.code, "CONTROL_QUERY_TIMEOUT")
-            self.assertNotIn("private-path", raised.exception.detail)
-            self.assertFalse(raised.exception.context["submitted"])
-            self.assertTrue(raised.exception.context["retryable"])
-            self.assertFalse(self.resumes)
-            self.launch.assert_not_called()
-            self.clock.return_value = 0
+        with patch.object(cli, "native", side_effect=slow), self.assertRaises(cli.RecoveryFault) as raised:
+            self.op.manage(dict(id="demo", operation="RESUME_ACCOUNT"))
+        self.assertEqual(raised.exception.code, "CONTROL_QUERY_TIMEOUT")
+        self.assertNotIn("private-path", raised.exception.detail)
+        self.assertFalse(raised.exception.context["submitted"])
+        self.assertTrue(raised.exception.context["retryable"])
+        self.assertFalse(self.resumes)
+        self.launch.assert_not_called()
 
     def test_account_recovery_reserves_time_for_final_status(self):
         folder = self.lane.parent/("1"*24)
         folder.mkdir()
         cli.write(folder/"service.json",{})
-        result = self.op.manage(dict(id="demo",operation="RESUME_OWNER"))
+        result = self.op.manage(dict(id="demo",operation="RESUME_ACCOUNT"))
         self.assertEqual(result["status"],"OK")
         self.assertEqual(len(self.resumes),1)
         self.assertAlmostEqual(self.resumes[0],11.1)
@@ -118,7 +122,7 @@ class RecoveryDeadline(unittest.TestCase):
         self.assertEqual(self.status_calls,[3,3,3])
         self.launch.assert_not_called()
 
-    def test_activation_receipt_reuses_verified_final_status(self):
+    def test_activation_receipt_cannot_reactivate_account(self):
         folder = self.op.root/"manual-contracts"
         folder.mkdir()
         identity = "f"*32
@@ -129,10 +133,12 @@ class RecoveryDeadline(unittest.TestCase):
         cli.write(folder/(identity+".review.json"),dict(strategy="personal-account",review=digest,
                   lane=self.lane.relative_to(self.op.root).as_posix()))
         cli.write(folder/(identity+".submitted.json"),dict(review_sha256=digest))
-        result = self.op.manage(dict(id=identity,operation="RESUME_OWNER"))
-        self.assertEqual(result["account_activation"],"AUTHORIZED")
-        self.assertEqual(self.status_calls,[3,3,3])
-        self.assertEqual(len(self.resumes),1)
+        # Even an exact account-id collision must not turn a receipt into an account command.
+        with patch.dict(self.account, account_id=identity), self.assertRaisesRegex(ValueError,"registered account"):
+            self.op.manage(dict(id=identity,operation="RESUME_OWNER"))
+        self.assertEqual(self.clock.return_value, 0)
+        self.assertFalse(self.resumes)
+        self.launch.assert_not_called()
 
 
 if __name__=="__main__":

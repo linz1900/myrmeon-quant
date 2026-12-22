@@ -25,7 +25,7 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "mcp"))
 sys.path.insert(0, str(ROOT / "release/runtime"))
-from check_supervised_execution import (EXE, MODE, cli, database, setup, read, save,
+from check_supervised_execution import (EXE, MODE, cli, database, setup, read, save, bind_manual_operator,
                                         TLS, stop_test_supervisor)
 from check_supervised_retirement import wait_for
 from eth_account import Account
@@ -158,8 +158,8 @@ def bridge_control_timeout(fixture, bins):
     The control query goes to a local black-hole socket for three seconds (the
     real `operator_live.accounts()` timeout path; no real network).  The account
     catalogue is an isolated synthetic LIVE record so the bridge projects it;
-    `_binding_for` is supplied for this fixture because no desktop approval was
-    recorded.  The lane copy differs only in `control_addr`.
+    the fixture supplies only the read-only registration fields for its copy
+    of the service. The control endpoint is local and never accepts an order.
     """
     sys.path.insert(0, str(ROOT / "desktop/bridge"))
     import operator_live
@@ -171,10 +171,12 @@ def bridge_control_timeout(fixture, bins):
     (program / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "release/runtime/Myrmeon.py", program / "scripts/Myrmeon.py")
     control_exe = Path(bins) / ("myrmeon-control" + EXE)
-    shutil.copyfile(control_exe, program / "bin" / ("myrmeon-control" + EXE))
-    lane = out / "timeout-lane"
-    lane.mkdir(exist_ok=True)
-    shutil.copyfile(out / "service.json", lane / "service.json")
+    shutil.copy2(control_exe, program / "bin" / ("myrmeon-control" + EXE))
+    config = out / "bridge-config"
+    lane = config / "personal" / "live" / ("owner-" + fixture.account) / ("1"*24)
+    lane.mkdir(parents=True, exist_ok=True)
+    service = dict(read(out / "service.json"), mode="LIVE")
+    save(lane / "service.json", service)
     control = read(out / "control.json")
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
@@ -205,10 +207,22 @@ def bridge_control_timeout(fixture, bins):
     applied = subprocess.run([str(program / "bin" / ("myrmeon-control" + EXE)), "credentials", "apply"],
                              input=json.dumps(payload).encode(), env=env, capture_output=True, timeout=20)
     assert applied.returncode == 0, applied.stderr.decode(errors="replace")
-    config = out / "bridge-config"
-    (config / "personal").mkdir(parents=True, exist_ok=True)
     operator = operator_live.PersonalOperator(config, program)
-    operator._binding_for = lambda cli, account: (lane, None)
+    runtime = operator.cli()
+    native = runtime.native
+    def with_registration(name, *cmd, **kwargs):
+        result = native(name, *cmd, **kwargs)
+        if cmd == ("credentials", "status"):
+            account, = result["accounts"]
+            assert account["account_id"] == fixture.account
+            digest = runtime._desk_digest(service)
+            account.update(live_enabled=True, service_config=str(lane / "service.json"),
+                           approved_lane_sha256=digest, registered_lane_sha256=digest,
+                           registered_revision=account["revision"],
+                           registered_risk_domain=service["domain"]["risk_domain"])
+        return result
+    runtime.native = with_registration
+    operator.cli = lambda: runtime
     before = dict(supervisors=windows_process_count("myrmeon-supervisor.exe", out / "supervisor.json"),
                   services=windows_process_count("myrmeon-trading-service.exe", out / "service.json"))
     saved = {key: os.environ.get(key) for key in ("LOCALAPPDATA", "XDG_DATA_HOME", "MYRMEON_OPERATOR_ROOT")}
@@ -387,8 +401,8 @@ class Fixture:
                                     fee_upper_bps=int(self.scenario.get("fee_upper_bps", 1000))))
         svc["base"] = self.instrument
         svc["domain"].update(scope, account=self.account, spot_instruments=[])
-        svc["execution_risk"] = dict(account_watch=True, refresh_ms=5000, valid_ms=20000,
-                                     manual_operator="personal-order-v1")
+        svc["execution_risk"] = dict(account_watch=True, refresh_ms=5000, valid_ms=20000)
+        bind_manual_operator(svc)
         assert svc["recovery"].keys() == {"pg"}
         assert not (out / "peer-state").exists() and not (out / "peer-tape").exists()
         save(out / "service.json", svc)
@@ -499,7 +513,7 @@ class Fixture:
         return wait_for(lambda: self.op("STATUS", key), lambda v: v.get("state") in states, seconds=seconds)
 
     def review(self, key, qty="10", price="0.5", duration=30, fee_bps=1000, max_order="18"):
-        terms = dict(schema="myrmeon-order-request/1", request_id=key, account_scope=self.account,
+        terms = dict(schema="myrmeon-order-request/2", request_id=key, account_scope=self.account,
                      book="personal", origin="PERSONAL", policy_version=1, authorization_generation=1,
                      deadline_ns=str(time.time_ns() + int(duration * 10**9)), wait_policy="UNTIL_DEADLINE",
                      order=dict(venue="polymarket", product=PRODUCT, instrument=self.instrument, side="BUY",
@@ -1258,7 +1272,7 @@ def c4(root, bins, pg_bin, evidence):
                                        "bridge projection with a real 3-second control-query timeout against a local "
                                        "black-hole socket; no desktop click is claimed.",
                                        "The bridge account catalogue is a synthetic isolated LIVE record; "
-                                       "_binding_for was supplied because this fixture has no desktop approval record."])
+                                       "Synthetic read-only LIVE registration fields were supplied for the isolated service copy."])
             return {"C4": observed}
         finally:
             fixture.close()

@@ -1,5 +1,5 @@
 //! Desk-sourced postings share the existing owner, staged balances, Journal and ACK.
-//! Live desk authority is limited to internal principal transfers.
+//! Trading additionally requires a separate, exact continuous contract.
 use super::*;
 use crate::capital::{RevolvingBook, DESK};
 
@@ -10,35 +10,23 @@ impl EconomicCore {
             .is_some_and(|g| g.desk_source.is_some())
     }
 
-    pub(super) fn capital_schema(&self, command: &CapitalCommand) -> &'static str {
-        if self.desk_source_active()
-            || matches!(&command.action, CapitalAction::Authorize(g) if g.desk_source.is_some())
-        {
-            DESK_SCHEMA
-        } else {
-            SCHEMA
-        }
+    pub fn desk_instrument_allowed(&self, grant: &CapitalGrant, id: &InstrumentId) -> bool {
+        let domain = &self.config.descriptor;
+        grant.instruments.contains(id)
+            && (id == &domain.instrument
+                || domain.product == Product::PredictionClaim && self.personal_markets.contains_key(id))
     }
 
     fn check_desk_origin(&self, grant: &CapitalGrant) -> Result<()> {
         let d = &self.config.descriptor;
         let desk = StrategyId::new(DESK)?;
         if !matches!(d.mode, Mode::Paper | Mode::LiveControlled | Mode::Live)
-            || d.mode == Mode::Live && (grant.max_reinvest_bps != 0
-                || !self.capital.contracts.is_empty()
-                || !self.capital.contract_books.is_empty()
-                || !self.capital.executions.is_empty()
-                || !self.capital.order_owners.is_empty()
-                || !self.capital.settlement_due.is_empty())
-            || d.product != Product::Spot
-            || d.venue.as_str() != "binance"
+            || d.mode == Mode::Live && !self.capital.executions.is_empty()
             || d.spot_fees != SpotFeePolicy::Quote
             || grant.principal != "private-operator"
             || grant.account_liability != CapitalAccountLiability::AllocatedCapital
             || grant.desk_source.as_ref().is_none_or(|source| {
-                source.account != d.account
-                    || source.mode != d.mode
-                    || source.quote != self.config.quote
+                !source.matches_account(d.mode, d.venue.as_str(), d.product, d.account.as_str(), self.config.quote.as_str())
             })
             || grant.principal_limit.raw() >= ACCOUNT_LIMIT_PLACEHOLDER_RAW
             || grant.principal_limit > self.config.capital.cap
@@ -58,7 +46,7 @@ impl EconomicCore {
             || !self.desk_source_active() && !self.decisions.is_empty()
         {
             return Err(EconError::Conflict {
-                what: "verified isolated spot desk origin required",
+                what: "verified isolated settlement desk origin required",
             });
         }
         Ok(())
@@ -116,6 +104,7 @@ impl EconomicCore {
             && self.pending_installs.is_empty()
             && self.ledger.suspense(&self.config.quote) == Cash::ZERO
             && !self.capital_domain_uncertain()
+            && !self.has_pending_prediction_redemptions()
             && !self.has_unresolved_settlement()
     }
 
@@ -125,8 +114,23 @@ impl EconomicCore {
             _ => self.capital_grant(command.grant_ref())?,
         };
         self.check_desk_origin(grant)?;
-        if self.config.descriptor.mode == Mode::Live && !command.is_desk_principal_action() {
-            return Err(EconError::Unsupported("Live desk authority covers principal only"));
+        let live = self.config.descriptor.mode == Mode::Live;
+        if let CapitalAction::ActivateContract { contract, .. } = &command.action {
+            if live || contract.definition.get("desk_limits_v2").is_some() {
+                let cap = contract.desk_order_cap()?;
+                let allocation = self.capital_allocation(&contract.allocation_id)?;
+                let id = InstrumentId::new(contract.definition.str_field("instrument")?)?;
+                if !self.desk_instrument_allowed(grant, &id)
+                    || allocation.strategy != contract.strategy
+                    || allocation.revolving.as_ref().is_none_or(|r| !r.deficit.is_zero())
+                    || cap > self.config.limits.max_order_notional || cap < self.config.limits.min_order_notional
+                    || cap > self.config.limits.max_in_flight_notional
+                {
+                    return Err(EconError::Unsupported("desk contract outside stable book or risk limits"));
+                }
+            }
+        } else if live && !command.is_desk_principal_action() {
+            return Err(EconError::Unsupported("Live desk action unavailable"));
         }
         if !self.desk_source_active() {
             self.check_desk_history()?;
@@ -136,26 +140,10 @@ impl EconomicCore {
                 what: "desk funding requires explicit risk and cost clearance",
             });
         }
-        if let CapitalAction::Authorize(next) = &command.action {
-            if self.capital.grant().is_some_and(|current| {
-                current.task_limits.iter().any(|(id, old)| {
-                    !old.allow_additional_principal
-                        && next
-                            .task_limits
-                            .get(id)
-                            .is_some_and(|t| t.allow_additional_principal)
-                })
-            }) {
-                return Err(EconError::Conflict {
-                    what: "renewal cannot enable task re-funding",
-                });
-            }
-        }
         if let CapitalAction::AddPrincipal { allocation_id, .. } = &command.action {
             let target = self.capital_allocation(allocation_id)?;
             self.require_capital_book_clear(&target.strategy, true)?;
-            // A deficit can coexist with protected cash and no venue debt.
-            // New principal cannot settle this separate accounting shortfall.
+            // A funding command cannot settle an existing liability.
             if target.revolving.as_ref().is_none_or(|r| !r.deficit.is_zero()) {
                 return Err(EconError::Conflict {
                     what: "desk deficit requires reconciliation before funding",
@@ -171,52 +159,54 @@ impl EconomicCore {
         settlement: AppliedFillSettlement,
         flat_after_sale: bool,
     ) -> Result<Option<(String, RevolvingBook)>> {
+        // Prediction and spot use the same FIFO cash settlement.
         let Some(a) = self.capital.allocation_for_strategy(&order.strategy) else {
             return Ok(None);
         };
         let AppliedFillSettlement::Spot(fill) = settlement else {
-            return Err(EconError::Unsupported("revolving book requires spot fill"));
+            return Err(EconError::Unsupported("revolving book requires a cash-settled fill"));
         };
-        // Sell P&L already includes the sell fee. Only a buy fee is separate.
-        let delta = if order.side == Side::Buy {
-            Cash::ZERO.checked_sub(fill.fee)?
-        } else {
-            fill.realized_pnl
-        };
+        // Purchases debit cash now. Recognize their fee against principal
+        // only when the matching FIFO quantity is sold or redeemed.
+        if order.side == Side::Buy {
+            return Ok(None);
+        }
+        let delta = fill.realized_pnl.checked_sub(fill.realized_entry_fee)?;
+        self.stage_revolving_realization(a, delta, flat_after_sale).map(Some)
+    }
+
+    pub(in crate::core) fn stage_revolving_realization(
+        &self, a: &CapitalAllocation, delta: Cash, flat: bool,
+    ) -> Result<(String, RevolvingBook)> {
         let Some(mut r) = a.after_realization(delta)? else {
             return Err(EconError::Conflict { what: "missing revolving fill counters" });
         };
         // A final sale can exhaust the budget without any capital command.
         // Keep the original order history, but never revive this generation
         // when an operator later makes a new deposit.
-        if flat_after_sale && r.loss == a.principal
-            && r.used_reinvestment.checked_add(r.returned_reinvestment)? == a.reinvested_profit
-        {
-            r.closed_contract_generation = self.capital.contract(&order.strategy)
+        if flat && !a.net_inflow()?.checked_add(r.net)?.is_positive() {
+            r.closed_contract_generation = self.capital.contract(&a.strategy)
                 .map_or(0, |c| c.generation);
         }
-        Ok(Some((a.allocation_id.clone(), r)))
+        Ok((a.allocation_id.clone(), r))
     }
 
     pub(super) fn verified_desk_principal(
         &self,
         a: &CapitalAllocation,
         free: Cash,
-    ) -> Result<Cash> {
+    ) -> Result<()> {
         let r = a
             .revolving
             .as_ref()
             .ok_or(EconError::Unsupported("desk book required"))?;
-        let net = self.verified_capital_flat_net(a, free)?;
-        if net > a.profit_high_water
-            || !r.deficit.is_zero()
-            || free != a.trading_limit()?.checked_add(r.protected_recovery)?
-        {
+        self.verified_capital_flat_net(a, free)?;
+        if !r.deficit.is_zero() || free != self.capital.trading_limit(a)? {
             return Err(EconError::Conflict {
-                what: "desk book needs settlement or liability review",
+                what: "desk book cash or liability mismatch",
             });
         }
-        a.managed_principal()
+        Ok(())
     }
 
     pub(super) fn stage_desk_return(
@@ -242,27 +232,16 @@ impl EconomicCore {
         }
         self.require_capital_book_clear(owner, true)?;
         let free = self.capital_book_cash(owner);
-        let movable = self.verified_desk_principal(&a, free)?;
-        // Non-principal cash is eligible only on complete exit, explicitly itemized.
-        if amount > movable
-            || other.is_positive() && (amount != movable || other != free.checked_sub(movable)?)
-        {
+        self.verified_desk_principal(&a, free)?;
+        let total = amount.checked_add(other)?;
+        if a.return_parts(total)? != (amount, other) {
             return Err(EconError::Conflict {
-                what: "return exceeds proven principal or exit cash",
+                what: "desk return must exhaust non-principal cash first",
             });
         }
-        let total = amount.checked_add(other)?;
-        let available_reinvestment = a.available_reinvestment()?;
         let r = a.revolving.as_mut().expect("verified desk principal");
-        if other.is_positive() {
-            r.protected_recovery = Cash::ZERO;
-            r.returned_reinvestment = r
-                .returned_reinvestment
-                .checked_add(available_reinvestment)?;
-            r.other_returned = r.other_returned.checked_add(other)?;
-        }
+        r.other_returned = r.other_returned.checked_add(other)?;
         r.returned = r.returned.checked_add(amount)?;
-        r.closed_contract_generation = self.capital.contract(owner).map_or(0, |c| c.generation);
         a.principal = a.principal.checked_sub(amount)?;
         posting.charge = Some((
             a.task_id.clone(),
@@ -294,23 +273,30 @@ impl EconomicCore {
         let scope = grant.desk_source.as_ref().expect("verified desk scope");
         for a in posting.allocations.values_mut() {
             let new_strategy = self.capital.allocation_for_strategy(&a.strategy).is_none();
+            // A zero-principal destination opened by an explicit position
+            // transfer adds no principal budget, so it does not recycle a
+            // closed task's funding through the rotation rule.
+            let transferred_destination = posting
+                .position
+                .as_ref()
+                .is_some_and(|p| p.record.destination_strategy == a.strategy);
             if !scope.allows(&a.task_id, &a.strategy)
-                || new_strategy
+                || new_strategy && !transferred_destination
                     && self.capital.task_committed.contains_key(&a.task_id)
+                    && posting.position.is_none()
                     && !scope.rotation_tasks.contains(&a.task_id)
             {
                 return Err(EconError::Conflict {
                     what: "strategy outside approved task scope",
                 });
             }
-            let close = a.revolving.is_some() && (a.trading_limit()?.is_zero()
-                || self.capital_allocation(&a.allocation_id)?.trading_limit()?.is_zero());
+            // Funding cannot extend a prior contract, even for a profit-only
+            // transfer that leaves the principal amount unchanged.
             let r = a.revolving.get_or_insert_with(Default::default);
-            if close {
-                r.closed_contract_generation = self
-                    .capital
-                    .contract(&a.strategy)
-                    .map_or(0, |c| c.generation);
+            if !new_strategy && posting.cash.strategy_cash.contains_key(&a.strategy) {
+                if let Some(c) = self.capital.contract(&a.strategy) {
+                    r.closed_contract_generation = r.closed_contract_generation.max(c.generation);
+                }
             }
         }
         let mut credits = Vec::new();
@@ -358,11 +344,146 @@ impl EconomicCore {
         Ok(())
     }
 
+    /// Restore only. A mutable lot must still refer to its own original buy
+    /// and use that fill's delivered quantity and fee for future partial sales.
+    fn checked_open_entry_fees(
+        &self, owner: &StrategyId, book: &crate::ledger::StrategyBook,
+    ) -> Result<Cash> {
+        let mismatch = || EconError::Conflict { what: "desk FIFO lot or entry fee lacks buy evidence" };
+        let mut parts = BTreeMap::new();
+        let mut total = Cash::ZERO;
+        for lot in &book.lots {
+            let key = lot.fill_ref.ok_or_else(mismatch)?;
+            let order = self.fill_index.get(&key).and_then(|id| self.order(id)).ok_or_else(mismatch)?;
+            let fill = self.lot_fill(order, key, &mut parts).ok_or_else(mismatch)?;
+            let base_fee = if fill.fee_asset == lot.asset { fill.fee } else { Cash::ZERO };
+            let quote_fee = if fill.fee_asset == self.config.quote { fill.fee } else { Cash::ZERO };
+            let delivered = fill.qty.checked_sub(base_fee)?;
+            if order.side != Side::Buy
+                || self.instrument_base(&order.instrument) != Some(&lot.asset)
+                || lot.qty > lot.delivered || lot.delivered > delivered || lot.entry_fee > quote_fee
+            {
+                return Err(mismatch());
+            }
+            // An untouched original-buy lot keeps the exact delivery and fee
+            // evidence. A transferred fragment must be reachable from the
+            // original buyer through replayable transfer records.
+            if &order.strategy == owner && lot.delivered == delivered {
+                if quote_fee != lot.entry_fee {
+                    return Err(mismatch());
+                }
+            } else if !self.position_transfer_holds(owner, key) {
+                return Err(mismatch());
+            }
+            total = total.checked_add(lot.open_entry_fee()?)?;
+        }
+        Ok(total)
+    }
+
+    pub(in crate::core) fn position_transfer_holds(&self, owner: &StrategyId, key: Digest) -> bool {
+        self.capital.transferred_fills.get(owner).is_some_and(|fills| fills.contains(&key))
+    }
+
+    /// Revalidate the durable transfer evidence against original buy fills.
+    /// Combined live quantities and unamortized fees of one fill can never
+    /// exceed what that fill delivered, across every book of the account.
+    fn check_position_transfer_evidence(&self) -> Result<()> {
+        if self.capital.position_transfers.is_empty() {
+            return Ok(());
+        }
+        let conflict = || EconError::Conflict {
+            what: "position transfer evidence disagrees with original buy fills",
+        };
+        let mut holders: BTreeMap<Digest, BTreeSet<StrategyId>> = BTreeMap::new();
+        for record in &self.capital.position_transfers {
+            let destination = self
+                .capital
+                .allocation(&record.destination_allocation_id)
+                .ok_or_else(conflict)?;
+            if destination.strategy != record.destination_strategy
+                || destination.task_id != record.task_id
+                || destination.revolving.is_none()
+            {
+                return Err(conflict());
+            }
+            for source in &record.sources {
+                if source.legs.is_empty() {
+                    return Err(conflict());
+                }
+                for leg in &source.legs {
+                    let order = self
+                        .fill_index
+                        .get(&leg.fill_ref)
+                        .and_then(|id| self.order(id))
+                        .ok_or_else(conflict)?;
+                    if order.side != Side::Buy
+                        || order.instrument != record.instrument
+                        || self.instrument_base(&order.instrument) != Some(&record.asset)
+                    {
+                        return Err(conflict());
+                    }
+                    let reachable = holders
+                        .entry(leg.fill_ref)
+                        .or_insert_with(|| BTreeSet::from([order.strategy.clone()]));
+                    if !reachable.contains(&source.source_strategy) {
+                        return Err(conflict());
+                    }
+                    reachable.insert(record.destination_strategy.clone());
+                }
+            }
+        }
+        let mut quantities = BTreeMap::<Digest, Cash>::new();
+        let mut open_fees = BTreeMap::<Digest, Cash>::new();
+        for (owner, book) in self.ledger.strategies() {
+            for lot in &book.lots {
+                let Some(key) = lot.fill_ref else { continue };
+                let order = self
+                    .fill_index
+                    .get(&key)
+                    .and_then(|id| self.order(id))
+                    .ok_or_else(conflict)?;
+                let allowed = holders
+                    .get(&key)
+                    .map_or(&order.strategy == owner, |set| set.contains(owner));
+                if !allowed
+                    || order.side != Side::Buy
+                    || self.instrument_base(&order.instrument) != Some(&lot.asset)
+                {
+                    return Err(conflict());
+                }
+                let qty = quantities.entry(key).or_default();
+                *qty = qty.checked_add(lot.qty)?;
+                let fee = open_fees.entry(key).or_default();
+                *fee = fee.checked_add(lot.open_entry_fee()?)?;
+            }
+        }
+        let mut parts = BTreeMap::new();
+        for (key, qty) in quantities {
+            let order = self
+                .fill_index
+                .get(&key)
+                .and_then(|id| self.order(id))
+                .ok_or_else(conflict)?;
+            let fill = self.lot_fill(order, key, &mut parts).ok_or_else(conflict)?;
+            let asset = self
+                .instrument_base(&order.instrument)
+                .ok_or_else(conflict)?;
+            let base_fee = if fill.fee_asset == *asset { fill.fee } else { Cash::ZERO };
+            let quote_fee = if fill.fee_asset == self.config.quote { fill.fee } else { Cash::ZERO };
+            let delivered = fill.qty.checked_sub(base_fee)?;
+            if qty > delivered || open_fees[&key] > quote_fee {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_desk_state(&self) -> Result<()> {
         let grant = self.capital.grant().expect("grant checked");
         if let Some(scope) = &grant.desk_source {
             self.check_desk_origin(grant)?;
             self.check_desk_history()?;
+            self.check_position_transfer_evidence()?;
             if self
                 .decisions
                 .values()
@@ -372,55 +493,73 @@ impl EconomicCore {
                     what: "strategy cannot own the desk",
                 });
             }
-            let mut split_in = Cash::ZERO;
-            let mut split_out = Cash::ZERO;
+            // Each task must conserve principal and non-principal transfers
+            // independently. Offsetting mistakes in different tasks cannot net.
+            let mut splits: BTreeMap<&str, (Cash, Cash)> = BTreeMap::new();
             for a in self.capital.allocations() {
-                if self.config.descriptor.mode == Mode::Live && (a.profit_policy.is_some()
-                    || a.bound_instrument.is_some() || a.settlement_sequence != 0)
-                {
-                    return Err(EconError::Conflict { what: "unexpected Live desk strategy state" });
+                if self.config.descriptor.mode == Mode::Live {
+                    let route = self.capital.contract(&a.strategy).map(|contract| {
+                        contract.desk_order_cap()?;
+                        contract.definition.str_field("instrument")
+                    }).transpose()?;
+                    let route = route.or_else(|| self.capital.position_transfers.iter().rev()
+                        .find(|record| record.destination_allocation_id == a.allocation_id)
+                        .map(|record| record.instrument.as_str()));
+                    if a.bound_instrument.as_ref().map(InstrumentId::as_str) != route
+                        || a.bound_instrument.as_ref().is_some_and(|id| !self.desk_instrument_allowed(grant, id))
+                    {
+                        return Err(EconError::Conflict { what: "unexpected Live desk strategy state" });
+                    }
                 }
                 let r = a
                     .revolving
                     .as_ref()
                     .ok_or(EconError::Unsupported("missing revolving counters"))?;
-                let s = a
-                    .principal_sources
-                    .as_ref()
-                    .ok_or(EconError::Unsupported("missing principal provenance"))?;
+                let s = &a.principal_sources;
                 let book = self
                     .ledger
                     .strategy(&a.strategy)
                     .ok_or(EconError::Unsupported("missing desk allocation"))?;
-                split_in = split_in.checked_add(s.split_in)?;
-                split_out = split_out.checked_add(s.split_out)?;
+                let (principal, other) = splits.entry(&a.task_id).or_default();
+                *principal = principal.checked_add(s.split_in.checked_sub(s.split_out)?)?;
+                *other = other.checked_add(r.other_in.checked_sub(r.other_out)?)?;
                 let buy_fees = self
                     .orders
                     .indexed_buy_fees(&a.strategy)
                     .ok_or(EconError::Unsupported("missing buy fee basis"))?;
+                let open_fees = self.checked_open_entry_fees(&a.strategy, book)?;
+                let flows = self.capital.position_transfer_flows(&a.strategy)?;
                 // Include held order/ACK credits and FIFO cost so an open book can
                 // be verified without confusing a reservation with a loss.
                 let (free, deployed) = self.capital_book_amounts(&a.strategy)?;
                 let cash_net = free
                     .checked_add(deployed)?
                     .checked_sub(book.assets.balance(&self.config.quote).settlement_due)?
-                    .checked_add(a.retained_profit)?
                     .checked_sub(a.net_inflow()?)?;
-                let protected_net = r
-                    .protected_recovery
-                    .checked_add(r.other_returned)?
-                    .checked_sub(r.returned_reinvestment)?
-                    .checked_sub(r.loss)?
-                    .checked_sub(r.used_reinvestment)?
-                    .checked_sub(r.deficit)?;
+                // Transferred-in lots carry their original cost and fee basis
+                // without cash. These adjustments conserve both books and
+                // never create profit, fee, cash or spending capacity.
+                let fee_budget = buy_fees
+                    .checked_add(flows.fee_in)?
+                    .checked_sub(flows.fee_out)?;
+                let witnessed_net = cash_net
+                    .checked_add(open_fees)?
+                    .checked_sub(flows.cost_in)?
+                    .checked_add(flows.cost_out)?
+                    .checked_sub(flows.fee_in)?
+                    .checked_add(flows.fee_out)?;
+                let witnessed_cash = book
+                    .realized_pnl
+                    .checked_sub(buy_fees)?
+                    .checked_add(flows.cost_in)?
+                    .checked_sub(flows.cost_out)?;
                 if !scope.allows(&a.task_id, &a.strategy)
                     || !self.capital.task_commitment_covered(&a.task_id)
                     || a.managed_principal()?.is_negative()
-                    || a.available_reinvestment()?.is_negative()
-                    || r.net != cash_net
-                    || r.net != book.realized_pnl.checked_sub(buy_fees)?
-                    || r.net.min(a.profit_high_water)
-                        != a.profit_high_water.checked_add(protected_net)?
+                    || open_fees > fee_budget
+                    || r.net != witnessed_net
+                    || cash_net != witnessed_cash
+                    || (r.loss, r.deficit) != r.loss_and_deficit(a.principal)?
                     || r.closed_contract_generation
                         > self
                             .capital
@@ -432,7 +571,7 @@ impl EconomicCore {
                     });
                 }
             }
-            if split_in != split_out {
+            if splits.values().any(|(p, other)| !p.is_zero() || !other.is_zero()) {
                 return Err(EconError::Conflict {
                     what: "unmatched revolving split",
                 });
@@ -458,14 +597,13 @@ impl EconomicCore {
         let Some(r) = &a.revolving else {
             return Ok(false);
         };
-        let Some(s) = &a.principal_sources else {
-            return Ok(false);
-        };
+        let s = &a.principal_sources;
         if self.capital.pending.is_some()
             || self.capital_domain_uncertain()
             || self.has_unresolved_settlement()
-            || !a.retained_profit.is_zero()
-            || !(r.returned.is_positive() || s.split_out.is_positive() || r.loss.is_positive())
+            || !(r.returned.is_positive() || r.other_returned.is_positive()
+                || r.other_out.is_positive() || s.split_out.is_positive()
+                || r.loss.is_positive() || r.other_in.is_positive())
         {
             return Ok(false);
         }

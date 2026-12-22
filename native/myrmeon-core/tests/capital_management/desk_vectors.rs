@@ -19,14 +19,14 @@ fn opening() -> Fixture {
 }
 
 #[test]
-fn t11_late_fee_disclosure_does_not_charge_a_settled_fill_again() {
+fn t11_late_fee_disclosure_does_not_charge_a_fill_again() {
     let mut f = opening();
     let start = f.core.to_state_json();
-    trading(&mut f, "100");
-    committed(&mut f, policy("rate", "A", 6000));
+    committed(&mut f, desk_grant("100", "100", true));
+    committed(&mut f, allocate("draw", "A", "100", "main-task"));
+    committed(&mut f, desk_activation("start", "A", limits("100")));
     spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
     spot_trade(&mut f, "A", 2, Side::Sell, "61", "1");
-    committed(&mut f, settle("first", "A"));
     let fee = Json::object()
         .set("id", Json::str("late-confirmation"))
         .set("kind", Json::str("TRADE_FEE"))
@@ -64,20 +64,29 @@ fn t11_late_fee_disclosure_does_not_charge_a_settled_fill_again() {
             ]),
         )
         .set("positions", Json::array(vec![]))
-        .set("settlements", Json::array(vec![fee]));
+        .set("settlements", Json::array(vec![fee.clone()]));
+    for (key, value) in [("strategy", "B"), ("venue_order_id", "wrong")] {
+        let bad = witness.clone().set("settlements", Json::array(vec![
+            fee.clone().set(key, Json::str(value)),
+        ]));
+        let conflicts = f.core.reconcile_account_witness(&bad, &f.logical, &f.mono).unwrap();
+        assert!(!conflicts.is_empty(), "{key}");
+        assert!(!f.core.desk_evidence_clear());
+        assert_eq!(free(&f, "A"), cash("110"));
+        deny_at(&mut f, give_back("held", "A", "0").set("other_cash", Json::str("10")), 600);
+    }
     for _ in 0..2 {
         let conflicts = f
             .core
             .reconcile_account_witness(&witness, &f.logical, &f.mono)
             .unwrap();
         assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(f.core.desk_evidence_clear());
     }
-    let next = committed(&mut f, settle("again", "A"));
-    assert_eq!(next.effect.str_field("increment"), Ok("0"));
     let a = f.core.capital().allocation("A").unwrap();
-    assert_eq!(a.profit_high_water, cash("10"));
-    assert_eq!(a.available_reinvestment().unwrap(), cash("6"));
-    assert_eq!(a.retained_profit, cash("4"));
+    assert_eq!(a.surplus().unwrap(), cash("10"));
+    assert_eq!(f.core.capital().trading_limit(a).unwrap(), cash("110"));
+    assert_eq!(free(&f, "A"), cash("110"));
     assert_eq!(
         f.core.ledger().strategy(&strategy("A")).unwrap().fees_paid,
         cash("1")
@@ -100,6 +109,8 @@ fn snapshot(f: &mut Fixture, last: &str, values: [&str; 4]) {
             .core
             .capital_book_view(&a.strategy, &Default::default())
             .unwrap();
+        assert!(view.get("reinvest_bps").is_none());
+        assert!(view.get("reinvestable_profit").is_none());
         projected = projected
             .checked_add(cash(view.str_field("managed_principal").unwrap()))
             .unwrap();
@@ -109,11 +120,11 @@ fn snapshot(f: &mut Fixture, last: &str, values: [&str; 4]) {
         );
         assert_eq!(
             cash(view.str_field("trading_limit").unwrap()),
-            a.trading_limit().unwrap()
+            f.core.capital().trading_limit(a).unwrap()
         );
         assert_eq!(
             cash(view.str_field("cash_within_book_limit").unwrap()),
-            a.trading_limit().unwrap()
+            f.core.capital().trading_limit(a).unwrap()
         );
     }
     assert_eq!(projected, cash(managed));
@@ -140,7 +151,7 @@ fn t06_six_postings_with_durable_receipts_and_exact_limits() {
             committed(&mut f, allocate("rotate", "B", "3000", "main-task"));
             snapshot(&mut f, "rotate", ["7000", "3000", "0", "0"]);
             let drawn = f.core.capital().allocations().fold(Cash::ZERO, |sum, a| {
-                sum.checked_add(a.principal_sources.as_ref().unwrap().initial)
+                sum.checked_add(a.principal_sources.initial)
                     .unwrap()
             });
             assert_eq!(drawn, cash("6000"));
@@ -155,154 +166,93 @@ fn t06_six_postings_with_durable_receipts_and_exact_limits() {
         snapshot(&mut f, "rest", ["9500", "0", "500", "2500"]);
         assert!(submit(&mut f, allocate("over", "B", "2500.00000001", "main-task")).is_err());
         committed(&mut f, allocate("rotate", "B", "2500", "main-task"));
-        committed(&mut f, activate("start-b", "B", 1, None));
+        committed(&mut f, desk_activation("start-b", "B", limits("2000")));
         spot_trade(&mut f, "B", 3, Side::Buy, "1000", "0");
         spot_trade(&mut f, "B", 4, Side::Sell, "1500", "0");
-        committed(&mut f, policy("rate", "B", 3000));
-        committed(&mut f, settle("settled", "B"));
-        snapshot(&mut f, "settled", ["7000", "2500", "500", "0"]);
+        snapshot(&mut f, "start-b", ["7000", "2500", "500", "0"]);
         let b = f.core.capital().allocation("B").unwrap();
-        assert_eq!(
-            (b.reinvested_profit, b.retained_profit),
-            (cash("150"), cash("350"))
-        );
-        assert_eq!(
-            f.core.ledger().total(&asset("USDT")).unwrap(),
-            cash("10000")
-        );
-        assert_ne!(
-            admit_spot(&mut f, "B", 5, Side::Buy, "2650.01").disposition,
-            Disposition::Accepted
-        );
-        assert_eq!(
-            admit_spot(&mut f, "B", 6, Side::Buy, "2650").disposition,
-            Disposition::Accepted
-        );
+        assert_eq!(b.surplus().unwrap(), cash("500"));
+        assert_eq!(f.core.capital().trading_limit(b).unwrap(), cash("3000"));
+        assert_eq!(f.core.ledger().total(&asset("USDT")).unwrap(), cash("10000"));
+        assert_eq!(admit_spot(&mut f, "B", 5, Side::Buy, "2000.01").disposition.code(), Some("RISK_LIMIT"));
     }
 }
 
 #[test]
-fn t11_high_water_recovery_and_both_settlement_interleavings() {
-    for timer_first in [true, false] {
-        let mut f = opening();
-        let start = f.core.to_state_json();
-        trading(&mut f, "100");
-        committed(
-            &mut f,
-            policy("period", "A", 3000).set("period_ms", Json::int(100)),
-        );
-        spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
-        spot_trade(&mut f, "A", 2, Side::Sell, "110", "0");
-        committed(&mut f, settle("base", "A"));
-        assert_eq!(
-            f.core.capital().allocation("A").unwrap().profit_high_water,
-            cash("60")
-        );
-        spot_trade(&mut f, "A", 3, Side::Buy, "50", "0");
-        spot_trade(&mut f, "A", 4, Side::Sell, "70", "0");
-        let due = f.core.due_capital_settlement(200).unwrap();
-        let manual = CapitalCommand::from_json(&settle("now", "A")).unwrap();
-        let (first, second) = if timer_first {
-            (&due, &manual)
-        } else {
-            (&manual, &due)
-        };
-        let CapitalSubmission::Pending(receipt) = f
-            .core
-            .propose_capital_command(first, 200, &f.logical, &f.mono)
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert!(f
-            .core
-            .propose_capital_command(second, 200, &f.logical, &f.mono)
-            .is_err());
-        ack(&mut f, &receipt);
-        for (key, value) in [
-            ("net_realized", "80"),
-            ("increment", "20"),
-            ("reinvested", "6"),
-            ("retained", "14"),
-        ] {
-            assert_eq!(receipt.effect.str_field(key), Ok(value));
-        }
-        if !timer_first {
-            assert!(f
-                .core
-                .propose_capital_command(&due, 201, &f.logical, &f.mono)
-                .is_err());
-        }
-        assert_eq!(
-            f.core
-                .capital()
-                .allocation("A")
-                .unwrap()
-                .profit_policy
-                .unwrap()
-                .next_due_ms,
-            Some(300)
-        );
-        for (slot, sell, net, recovered) in [(5, "40", "70", "0"), (7, "60", "80", "10")] {
-            spot_trade(&mut f, "A", slot, Side::Buy, "50", "0");
-            spot_trade(&mut f, "A", slot + 1, Side::Sell, sell, "0");
-            let cmd = CapitalCommand::from_json(&settle(net, "A")).unwrap();
-            let CapitalSubmission::Pending(row) = f
-                .core
-                .propose_capital_command(&cmd, 210 + u64::from(slot), &f.logical, &f.mono)
-                .unwrap()
-            else {
-                panic!()
-            };
-            ack(&mut f, &row);
-            assert_eq!(row.effect.str_field("net_realized"), Ok(net));
-            for key in ["increment", "reinvested", "retained"] {
-                assert_eq!(row.effect.str_field(key), Ok("0"));
-            }
-            let a = f.core.capital().allocation("A").unwrap();
-            assert_eq!(a.profit_high_water, cash("80"));
-            assert_eq!(a.reinvested_profit, cash("24"));
-            assert_eq!(a.available_reinvestment().unwrap(), cash("14"));
-            assert_eq!(a.retained_profit, cash("56"));
-            assert_eq!(
-                a.revolving.as_ref().unwrap().protected_recovery,
-                cash(recovered)
-            );
-            assert_eq!(a.trading_limit().unwrap(), cash("114"));
-        }
-        replay(&mut f, &start);
-    }
-}
-
-#[test]
-fn t22_loss_eight_consumes_six_then_two_before_and_after_replay() {
+fn t11_limit_tracks_actual_surplus_after_every_gain_and_loss() {
     let mut f = opening();
     let start = f.core.to_state_json();
-    trading(&mut f, "100");
-    committed(&mut f, policy("rate", "A", 6000));
-    spot_trade(&mut f, "A", 1, Side::Buy, "50", "0");
-    spot_trade(&mut f, "A", 2, Side::Sell, "60", "0");
-    committed(&mut f, settle("first", "A"));
-    let a = f.core.capital().allocation("A").unwrap();
-    assert_eq!(a.available_reinvestment().unwrap(), cash("6"));
-    assert_eq!(a.retained_profit, cash("4"));
-    spot_trade(&mut f, "A", 3, Side::Buy, "50", "0");
-    spot_trade(&mut f, "A", 4, Side::Sell, "42", "0");
+    committed(&mut f, desk_grant("100", "100", true));
+    committed(&mut f, allocate("draw", "A", "100", "main-task"));
+    committed(&mut f, desk_activation("run", "A", limits("100")));
+    for (slot, sell, net, limit) in [
+        (1, "90", "40", "140"),
+        (3, "90", "80", "180"),
+        (5, "40", "70", "170"),
+        (7, "60", "80", "180"),
+        (9, "50.00000003", "80.00000003", "180.00000003"),
+        (11, "50.00000001", "80.00000004", "180.00000004"),
+    ] {
+        spot_trade(&mut f, "A", slot, Side::Buy, "50", "0");
+        spot_trade(&mut f, "A", slot + 1, Side::Sell, sell, "0");
+        let a = f.core.capital().allocation("A").unwrap();
+        assert_eq!(a.surplus().unwrap(), cash(net));
+        assert_eq!(f.core.capital().trading_limit(a).unwrap(), cash(limit));
+        assert_eq!(free(&f, "A"), cash("100").checked_add(cash(net)).unwrap());
+        assert_eq!(flat_profit(&f, "A"), net);
+    }
     replay(&mut f, &start);
-    snapshot(&mut f, "first", ["9900", "98", "2", "0"]);
+}
+
+#[test]
+fn t22_loss_consumes_surplus_before_principal_across_replay() {
+    let mut f = opening();
+    let start = f.core.to_state_json();
+    committed(&mut f, desk_grant("100", "100", true));
+    committed(&mut f, allocate("draw", "A", "100", "main-task"));
+    committed(&mut f, desk_activation("run", "A", limits("100")));
+    for (slot, sell, free_cash, limit) in [(1, "60", "110", "110"), (3, "42", "102", "102")] {
+        spot_trade(&mut f, "A", slot, Side::Buy, "50", "0");
+        spot_trade(&mut f, "A", slot + 1, Side::Sell, sell, "0");
+        let a = f.core.capital().allocation("A").unwrap();
+        assert_eq!(f.core.capital().trading_limit(a).unwrap(), cash(limit));
+        assert_eq!(free(&f, "A"), cash(free_cash));
+    }
+    replay(&mut f, &start);
+    snapshot(&mut f, "run", ["9900", "100", "0", "0"]);
     let a = f.core.capital().allocation("A").unwrap();
-    assert_eq!(a.available_reinvestment().unwrap(), Cash::ZERO);
-    assert_eq!(a.reinvested_profit, cash("6"));
-    assert_eq!(a.retained_profit, cash("4"));
-    assert_eq!(a.profit_high_water, cash("10"));
+    assert_eq!(a.surplus().unwrap(), cash("2"));
     assert_eq!(a.revolving.as_ref().unwrap().net, cash("2"));
-    assert_eq!(free(&f, "A"), cash("98"));
-    assert_ne!(
-        admit_spot(&mut f, "A", 5, Side::Buy, "98.01").disposition,
-        Disposition::Accepted
-    );
-    assert_eq!(
-        admit_spot(&mut f, "A", 6, Side::Buy, "98").disposition,
-        Disposition::Accepted
-    );
+    assert_eq!(admit_spot(&mut f, "A", 5, Side::Buy, "100").disposition, Disposition::Accepted);
+    assert_eq!(admit_spot(&mut f, "A", 6, Side::Buy, "2.01").disposition.code(),
+        Some("INSUFFICIENT_FUNDS"));
+    assert_eq!(admit_spot(&mut f, "A", 7, Side::Buy, "2").disposition, Disposition::Accepted);
+}
+
+#[test]
+fn earned_cash_never_expands_the_account_cap_or_releases_another_books_reserve() {
+    let mut cfg = config(Product::Spot, "BTCUSDT");
+    cfg.fee_bps = myrmeon_core::fixed::Bps(0);
+    cfg.capital = myrmeon_core::risk::CapitalAuthorization::fixed(cash("3000"));
+    let mut f = desk_with_config(Mode::Paper, cfg);
+    let opening = f.core.to_state_json();
+    committed(&mut f, desk_grant("3000", "3000", true));
+    committed(&mut f, allocate("first", "A", "2400", "main-task"));
+    committed(&mut f, allocate("other", "B", "600", "main-task"));
+    committed(&mut f, desk_activation("run-a", "A", limits("3000")));
+    committed(&mut f, desk_activation("run-b", "B", limits("600")));
+    spot_trade(&mut f, "A", 1, Side::Buy, "1000", "0");
+    spot_trade(&mut f, "A", 2, Side::Sell, "2000", "0");
+    assert_eq!(free(&f, "A"), cash("3400"));
+    assert_eq!(admit_spot(&mut f, "B", 3, Side::Buy, "600").disposition, Disposition::Accepted);
+    let mut log = f.core.drain_events();
+    f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+    assert_eq!(admit_spot(&mut f, "A", 4, Side::Buy, "2400.00000001").disposition.code(),
+        Some("CAPITAL_AUTHORIZATION"));
+    assert_eq!(admit_spot(&mut f, "A", 5, Side::Buy, "2400").disposition, Disposition::Accepted);
+    assert_eq!(free(&f, "A"), cash("1000"));
+    assert_eq!(free(&f, "B"), Cash::ZERO);
+    check_desk(&f, "7000", "3000", "0", "0");
+    log.extend(f.core.drain_events());
+    replay_history(&f, &opening, &log);
 }

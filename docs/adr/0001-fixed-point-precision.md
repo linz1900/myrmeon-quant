@@ -2,7 +2,7 @@
 
 **English** · [简体中文](0001-fixed-point-precision_CN.md)
 
-**Status** — Retrospective. The core uses eight decimal places. Per-instrument validation remains open under [PREC-01](../../defect.md).
+**Status** — Retrospective. The core uses eight decimal places. Per-instrument validation remains open under PREC-01.
 
 ## Context and decision
 

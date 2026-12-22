@@ -1,3 +1,4 @@
+import { percent } from "./fundingReturns";
 import { Orders, Decision } from "./OrderActivity";
 import { useMemo, type ReactNode } from "react";
 import { t, type Language } from "../../i18n";
@@ -183,6 +184,9 @@ export function LaneReport({
           <Metric label={t(language, "laneOrders")} value={amount(metrics.orders)} />
           <Metric label={t(language, "laneFees")} value={text(object.fees_paid)} />
           <Metric label={t(language, "laneNetPnl")} value={text(object.net_realized_pnl)} />
+          {object.closed_entry_cost != null && <Metric
+            label={language === "zh" ? "已平仓持仓回报率 · FIFO 费前" : "Closed return · FIFO before fees"}
+            value={percent(object.gross_realized_pnl, object.closed_entry_cost)} />}
           <Metric label={t(language, "laneBought")} value={text(object.lifetime_bought)} />
           <Metric label={t(language, "laneSold")} value={text(object.lifetime_sold)} />
         </div>

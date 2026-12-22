@@ -6,7 +6,13 @@ opt into `wind_down.handoff_protection` when the user chooses Close and
 stop. The workbench warns that a local interruption after cancellation
 can leave the position unprotected. Existing contracts default to off.
 
-## One desktop in 2.3.0
+## Live accounts and order authority
+
+**Breaking change.** Before initializing a new profile and empty Journal, stop all previous writers and reconcile actual exchange balances, holds, positions, open orders, fills, fees and pending settlement. Keep the old data offline. See [Trading account reset](live-account-upgrades.md). The application refuses incompatible records and never replaces an expired approval during order confirmation.
+
+A manual ticket uses one `SINGLE_EXECUTION` request. The desktop, imported orders and operator CLI use the same native `PREVIEW` and `SUBMIT` operations. The preview binds the exact order to the account and its current authorization generation. Confirmation permits that order once. The Service records its request ID and sends it through the account's normal risk and order checks. It creates no strategy Worker for the ticket.
+
+A `CONTINUOUS` strategy has its own program, authority, budget and Worker. Both kinds of request use the same account ledger, reservations, order management, Journal and reconciliation.
 
 Open the installed desktop yourself. It uses the saved configuration and data roots.
 No Agent or additional Windows login is required. Configure the account in Accounts
@@ -25,16 +31,13 @@ initial receipt is in its details. Opening a new draft does not cancel an order.
 
 ### Personal requests and recovery
 
-Manage an account from **Settings → Accounts**; the Live account strip shows the
-same status and action. When the original service is offline or waiting after a
-normal maintenance stop, the card offers **Connect / restore account** using the
-one current activation receipt verified against the original binding. Historical
-activation receipts remain available as records but are not selectable for
-recovery. Opening or refreshing the page only reads status; it never reconnects
-or resumes sending. The explicit action reconnects the existing owner or starts
-its registered supervisor. It checks the Journal and the exchange account before
-enabling new personal requests and never resubmits a ticket. Verify prior orders
-in Activity before submitting again.
+Manage the account from **Settings → Accounts** or the Live account strip.
+Use **Connect / restore account** to reconnect the registered Service or start
+its supervisor. The desktop verifies the current native service registration,
+credential revision and approved configuration digest. Historical receipts
+and launch markers cannot establish account ownership. Refreshing the page
+only reads status. Recovery checks the Journal and exchange evidence before
+accepting new risk. Check prior orders in Activity before submitting again.
 
 If offline venue exports are absent, this recovery path requires a verified
 Journal, a fresh matching account check, no outstanding responsibilities
@@ -67,16 +70,15 @@ archived before a crash (or was archived just before the crash), explicit
 recovery validates that exact unstopped/sequence state before continuing.
 
 中文入口为「设置 → 交易账户」或实盘页顶部账户行。只有当前账户的「连接 / 恢复账户」可用，
-旧启用记录只读。查询不会自动恢复或恢复发送；恢复动作不会重发历史订单。已紧急停止时
-不显示普通解锁动作。普通下单沿用账户已保存的限额和真实费率，不再要求逐单重填资金限额；
-价格带留空就是未启用，不会猜测默认值。
+历史回执只供核对。查询不会自动恢复发送，恢复动作不会重发历史订单。已紧急停止时
+不显示普通解锁动作。普通下单沿用账户已保存的限额和真实费率。价格带留空表示未启用。
+升级前先核对交易所实际账户状态。旧授权和旧账本不能导入，详见[重新初始化说明](live-account-upgrades_CN.md)。
 
-
-For a new personal account, review the account policy and allocation first.
-Account activation sends no order. After it succeeds, the kept draft is reviewed
-again automatically against the enabled account; confirm that one economic order
-with its instrument, units, price protection and expiry. The service records a
-request ID before admission. During account or book synchronization use
+For a new account, review the opening balances and account policy first.
+Account activation sends no order. Review the retained ticket against the
+enabled account and confirm its instrument, units, price protection and expiry.
+The service records a request ID before admission. Only resting GTC limit
+orders can opt to wait until the deadline. During synchronization use
 **Withdraw request** while it is not yet admitted. After admission, use Cancel on
 the exact working order in Activity. Check the final status and remaining quantity.
 For an already bound account, saved policy values come from the account service
@@ -84,13 +86,16 @@ and are shown read-only with their source. Explicit limits are preserved; a
 missing policy value is not replaced with zero, infinity, a previous ticket or a
 guessed fee.
 
+A submitted request is a local receipt. Check Activity for delivery, fills or a refusal. The receipt refreshes while the request is waiting for dispatch. A disconnected feed and a disconnected account are shown separately.
+
+For a registered market, a fixed GTC limit needs no local quote unless the account uses a price band or a spot buy needs a valuation for a position cap. Market orders and quote-based controls still need current market data. A continuous contract runs on its declared inputs after activation. Closing a tab does not stop the Worker. If the feed disconnects, wait for a fresh snapshot before relying on new signals.
+
 If the desktop loses its connection, look up the original request before
 taking further action. An unconfirmed write may still have reached the venue.
 A restart restores the original ledger and checks venue evidence. A waiting
 request from a previous process needs a fresh review. Missing evidence
-keeps sending blocked. Previously approved strategy-based owners continue
-using their existing binding and limits. Changing programs does not move a
-live account to a new Journal or grant new authority.
+keeps sending blocked. Recovery restores financial responsibilities. It
+cannot renew a closed contract or authorize a new strategy.
 
 ### Reuse a personal account
 
@@ -100,23 +105,20 @@ cleared and each ticket gets its own ID. For a new strategy use Import
 contract and give it a distinct strategy ID. Confirm every new contract.
 A recorded contract is a local commitment. Use Activity for venue status.
 
-The desktop identifies the approved service by its exact native configuration
-digest in the personal workspace and the previous configuration's live
-directory. A launch marker alone cannot establish account ownership.
+For desktop Binance Spot and Polymarket, Manual (`desk-tickets`) owns the
+cash and inventory used by successive orders. To run a strategy on the
+account's original market, review the program, transfer from Manual, order cap
+and expiry together. A draft may suggest an `initial_allocation`. Enter the
+amount on the same page if the strategy has no book and the draft omits it.
+One confirmation authorizes the first transfer and activation. See
+[Funds & risk](desktop-funding.md) for shared budgets or later transfers. Reusing the same book cannot debit
+the principal twice or automatically replenish a loss. An active contract
+blocks principal changes. A recorded expiry closes that generation even
+after a clock rollback, replay or restart.
 
-An expired, unused single grant can be replaced during the ordinary new
-contract confirmation. This also covers a legacy approval interrupted
-before the supervisor started. The preview names the replacement. It does
-not revoke anything. The engine checks the credential revision, absence of
-an economic owner, an empty local journal and the current opening account
-evidence. Under the account lock it replaces only the reviewed digest.
-Earlier files and receipts remain intact. Old orders are never retried.
-Active grants, used accounts, ambiguous matches and unavailable evidence
-cannot be reset this way. Restore the original service if it has history.
-Do not delete launch records or change the old service configuration.
 Keep the credential revision, product, settlement currency, fees, margin terms
-and risk limits unchanged. For personal Binance Spot and one-way USD-M, choose a new symbol on the order
-form or import a contract directly. No advance list or service restart is required.
+and risk limits unchanged. For manual Binance Spot and one-way USD-M orders,
+choose the symbol on the order form.
 Use the same quote currency and account settings. The service validates the
 symbol, binds the approved contract and journals the registration before
 enabling orders. Each USD-M symbol stays with one strategy. A pending allocation
@@ -129,19 +131,20 @@ the order form. Confirm that ticket to bind the outcome to the same cash book.
 Delegated contracts retain their original instrument scope. External callbacks
 require their original staged profile. Delegated lanes retain their controls.
 
-Use Import contract with the full `myrmeon-manual-contract/1` envelope.
-For optional static subscriptions, put `additional_markets` beside `execution` on the
-first contract. Each row creates a separate Reader. The following are
-alternative row formats for different products.
+Use Import Strategy with the full `myrmeon-manual-contract/1` envelope.
+For optional static subscriptions, put `additional_markets` beside `execution`
+during the initial review of a manual account or a static strategy. A Spot
+or Polymarket desktop account opened from a continuous strategy requires
+a single market. Each extra market creates a separate Reader.
 
 - Binance Spot (up to 63 more symbols) accepts
   `{"base":"ETH","quote":"USDT","instrument":"ETHUSDT"}`.
-- Binance USD-M accepts the same fields plus `"strategy_id":"secondary"`.
-  Each symbol has one fixed strategy and each strategy one symbol. Use
-  `"strategy_id":"@tickets"` to dedicate a supplemental market to manual
-  tickets. All symbols must use compatible one-way, cross-margin terms.
-  The whole USD-M wallet is liable. A book allocation cannot isolate
-  exchange liquidation risk. Review the exact assignments before confirming.
+- A static Binance USD-M strategy can specify the same fields plus a
+  distinct `"strategy_id":"secondary"`. Each symbol has one fixed owner.
+  Use compatible one-way cross-margin terms. The entire USD-M wallet is
+  liable for losses. Review all assignments before confirming. USD-M manual
+  accounts use the same order entry as Spot, but cannot transfer Manual
+  principal to strategies or attach a continuous strategy after manual setup.
 - Polymarket accepts up to 31 extra result tokens. Copy the exact
   `market`, `asset_id`, `outcome` and `tick_size` fields from each target's
   execution binding. Opposite outcomes and distinct periods have separate
@@ -155,18 +158,11 @@ and unconfirmed orders separately. A verified scoped stop leaves the
 other strategies running. A recovery restores responsibility first and
 does not automatically re-arm a previously submitted order.
 
-On a new personal desktop account, ordinary orders share a ticket book
-from the first order. The service keeps the reviewed identity and runs
-without a separate static order worker. Each new ticket requires a fresh
-decision ID. Keep the initial principal and owner limits. Sales use the
-settled inventory of that book. Imported Spot inventory, older initial
-contracts and separate strategies retain their original allocations.
-A new book can use only unassigned funds.
-
-Wait for the previous decision receipt. An accepted resting order may remain
-open if the approved number of orders and in-flight limit permit it. Use
-Activity on the original ticket to cancel that exact order, including after
-its entry window expires. The service checks ownership, revision, grant
+Manual sales use the settled inventory of the same book. Cash, positions,
+fees and open orders survive consumption of the one-use authority. Reservations
+and account limits determine whether another order may be submitted while a
+previous order remains open. Expiry does not cancel a resting order. Use
+Activity to cancel the exact order. The service checks ownership, revision, grant
 generation, STOP and journal health. Cancellation still needs venue evidence.
 Refresh unknown results before taking action. New contracts must fit the
 approved window.
@@ -179,8 +175,7 @@ described above. Keep the original directory and Journal.
 For new desktop owners the review reserves paths for independent venue
 evidence (`venue-trades.jsonl` and `venue-account.json` beside service.json).
 The launcher does not generate these files or assume an empty account.
-Older owners keep their approved evidence paths. Missing or conflicting
-evidence keeps recovery blocked. The supervisor waits for the Journal
+Missing or conflicting evidence keeps recovery blocked. The supervisor waits for the Journal
 to acknowledge corrections. A recovered balance alone cannot authorize
 sending. One-shot orders are never armed again. For shared accounts this
 action restores the account service for reconciliation with sending stopped.
@@ -196,16 +191,15 @@ For a task requiring trade evidence, use the installed Python with
 `scripts/Myrmeon.py contract-status <receipt-id>` or `latest` when relevant.
 An Agent may inspect relevant records on demand without a separate request
 per receipt. Personal trade changes require a desktop proposal and the
-user's own confirmation. The command reads
-the desktop status and for a single ticket its unique decision when available.
-It never resumes a service. ARMED confirms local activation only. An unavailable
-status is not evidence of rejection. Do not resubmit an unknown order.
+user's own confirmation. The command reads the desktop status and available
+order evidence. It never resumes a service. A missing reply cannot prove
+rejection. Do not resubmit an unknown order.
 
 ### Optional Agent proposals
 
 Before pushing any order, Agents must read the [order format and synthetic examples](../examples/manual-live/README.md) for the active installation and verify the requested order type and units.
 
-1. Connect a client to the same DataRoot. With research access it can write a
+1. Connect a client to the same DataRoot. With `live_proposal` access it can write a
    versioned order or strategy using `propose_contract`. Delivery stores a draft
    in `<DataRoot>/contract-inbox` without reading an account or starting execution.
 2. In **Agent proposals**, refresh and open a draft. Inspect the source label
@@ -218,8 +212,8 @@ Before pushing any order, Agents must read the [order format and synthetic examp
    in the desktop. Stale contract or order revisions require a fresh proposal.
    You can still issue a direct emergency stop without waiting for a draft.
 4. You can enter and manage orders yourself without an Agent. An approved
-   strategy runs independently within its approved terms. Even with an older
-   grant, new Agent requests for Live orders or changes require desktop confirmation.
+   strategy runs independently within its approved terms. Every new Agent
+   proposal for Live orders or changes requires desktop confirmation.
 
 These checks apply to Myrmeon interfaces. Arbitrary local programs running as
 your Windows user may access that user's files and processes. Use the sealed
@@ -248,9 +242,8 @@ Optional `limits.ticket_settings` on the first confirmation sets
 `min_order_notional`, `max_in_flight_notional` (decimal strings),
 `max_open_orders` and `price_band_bps` (integers). The optional price band defaults to off (JSON null). An explicit numeric
 zero allows no deviation. Personal accounts use the available balance and
-reservations independently of the ticket budget. There is no extra default personal order-count cap. An explicit
-order-count limit still applies. The service interprets the previous generated
-count as unset only when the bound policy records its source as DEFAULT.
+reservations independently of the ticket budget. An explicit order-count
+limit remains in force across orders and restarts.
 
 In a managed Polymarket personal account with no user capital cap, two
 independent, verified wallet cuts can update free quote cash. A transfer
@@ -260,31 +253,16 @@ trading. Strategy allocations and accounts with explicit or unknown limits
 retain their own policies. An initial wallet reading is not a perpetual budget.
 
 A proposal delivered by MCP and a pasted contract both need your review in
-Live trading. Without MCP, copy the complete JSON, choose Import contract,
+Live trading. Without MCP, copy the complete JSON, choose Import Strategy,
 paste it, review the terms and confirm. Check Trading records before retrying
 a request whose outcome is unknown.
 
-A reviewed account records each policy field as EXPLICIT,
-DEFAULT, or UNKNOWN. On upgrade, the desktop checks the original review and
-durable journal. Only a stopped, economically unused account is eligible for
-automatic preparation of a replacement. Confirm the account migration separately
-before submitting a ticket. Unknown and explicit settings are retained.
-Existing economic history stays with the original owner.
-These are local limits. Venue filters still apply. Subsequent orders inherit
-the reviewed limits. A stale approval cannot silently change them.
-
-New manual orders and Agent drafts have no default local minimum. Explicit
-limits remain in force. If a legacy minimum of 1 exceeds the order or in-flight
-ceiling, review proposes the smallest representable amount for this ticket.
-For other conflicting values enter a positive local minimum. The personal
-desktop displays the old and new floor before confirmation. The signed-off
-value is included in the digest of this single ticket and its durable
-activation. All other contracts retain their previous terms. There is no
-change to the original account, no increase in spending authority and no transfer of
-inventory. Venue minimums still apply. If the venue itself requires more
-than your existing ceiling, the ticket cannot execute under that authority.
-A preflight rejection before submission leaves the draft editable.
-A submitted or unknown attempt needs receipt verification before any retry.
+Each reviewed account policy field records its source as EXPLICIT, DEFAULT
+or UNKNOWN. A new ticket has no default local minimum. Explicit account
+limits and venue minimums remain in force. If a minimum exceeds the allowed
+ceiling, the order cannot execute. No ticket can repair an old template
+or silently lower a reviewed minimum. A rejected preview leaves the draft
+editable. Verify the original receipt after a submitted or uncertain attempt.
 
 For an external project import the contract JSON, then use the private desktop
 picker to select the matching .py source or compiled Windows .exe if the artifact
@@ -292,8 +270,6 @@ has not already been staged. Import verifies the contract digest and saves
 the exact file without executing it. The workbench does not build arbitrary
 projects or install dependencies. Changing a file requires a matching new
 contract. The research MCP has no access to this picker or confirmation.
-The existing 2.2.2 installed workbench does not include this entry. Do not use an
-older ZIP to initialize an isolated operator profile.
 
 Paste either a SINGLE_EXECUTION or CONTINUOUS connection intent, or a composed
 strategy request. The workbench recognizes the contract fields locally. Fill only
@@ -303,7 +279,7 @@ Review resolves the account and runs the existing native validators. Confirm
 performs the existing single authorization and dispatch sequence directly from
 the desktop. A digest or a pasted approval record never counts as confirmation.
 
-This candidate supports first-owner Polymarket, Binance Spot and single-asset
+The desktop supports Polymarket, Binance Spot and single-asset,
 one-way Binance USD-M contracts. Use Accounts
 in the desktop to configure credentials once. Specify the account ID in
 the contract or choose it during review. A unique match can be selected automatically.
@@ -313,9 +289,9 @@ every possible secret embedded in free text.
 
 The workbench manages only its own submitted contracts. It can inspect status,
 stop opening risk, request a scoped cancellation, start a previously approved
-exit or stop sending. See [operator actions](wind-down-design.md). An older
-owner keeps its original recovery process. The form cannot edit, replace or
-re-arm an existing contract. A submitted attempt is retained before dispatch.
+exit or stop sending. See [operator actions](wind-down-design.md). The form
+cannot edit, replace or re-arm an existing contract. The desktop records
+the attempt before dispatch.
 Select 2–16 receipts to [check exit evidence or review a group exit](wind-down-design.md#check-several-contracts).
 **Check selected exits** and **Review group exit and stop** only read status.
 **Confirm group exit and stop** starts a one-time sequence in the private
@@ -342,14 +318,18 @@ Set execution.venue to binance and product to SPOT or PERP. The instrument
 must equal base followed by quote. The manual form recognizes this execution
 scope in a compose request. Specify both assets explicitly. A reader venue
 such as binance-usdm identifies a feed and cannot replace the execution venue.
-Supply capital, max_order and positive max_position_notional in quote units,
-fee_upper_bps and expires_at. A single execution takes a fixed quantity,
+Supply max_order and positive max_position_notional in quote units and expires_at.
+Tickets and continuous strategies may omit fee_upper_bps. Binance reads
+account commissions for the symbol at first setup. Polymarket uses the market
+schedule. Review checks any explicit strategy ceiling against the reserve basis.
+Refreshing a draft does not reprice existing orders or change registered reserves. A single execution takes a fixed quantity,
 side and either MARKET without price or time in force, or LIMIT with
 price and GTC, IOC or FOK. USD-M also accepts a boolean reduce_only. A continuous contract carries the
 exact native request with matching reader bindings and supported depth.
 
-For existing Spot inventory provide the full contract including execution.inventory
-with qty and total cost. Both require evidence. The first-owner USD-M path
+Supply limits.capital only for a single execution or PERP. Continuous Spot and
+Polymarket strategies use the approved book. Omit limits.capital and execution.inventory.
+See [Cash books](cash-books.md). Single-ticket opening inventory requires quantity and cost evidence. The first-owner USD-M path
 requires a flat account and explicit initial_margin_bps and maintenance_margin_bps.
 The latter must be positive and no greater than the former. Existing owners
 must use their own recovery path. See [exit samples](../examples/manual-live/README.md).
@@ -365,13 +345,16 @@ recompiled and validated as a new strategy version.
 ## Optional sealed operator profile
 
 This section applies only to separate-login deployments. Import files manually
-there. The sealed desktop does not consume the shared Agent inbox.
+there. The sealed desktop does not consume the shared Agent inbox. Its manual
+orders use the same native request flow. Use a separate static continuous
+strategy setup when needed. The sealed profile cannot attach a strategy
+to a manual account.
 
 Use a separate Windows operator identity, with research running under a local
 standard Windows account. Keep account credentials and private Journal and
-contract files in the operator identity. Accounts already stored in the research
-identity remain there until the user arranges an explicit migration. This change
-does not move or revoke an existing account or interrupt an existing owner.
+contract files in the operator identity. Use a fresh operator profile. Stop
+prior writers and follow the [reset procedure](live-account-upgrades.md)
+before using the same exchange account with a new profile.
 
 Under the operator Windows login, initialize a fresh profile using the candidate
 package and its verified SHA-256. Initialize-OperatorWorkspace.ps1 takes
@@ -405,11 +388,11 @@ expiry, STOP and financial uncertainty retain their existing semantics. This
 does not configure Windows startup or guarantee operation while the computer is
 off. Reuse the existing supervisor recovery flow after an OS restart.
 
-The launcher requires a READY report from this Supervisor process with
-Journal, Service, Reader and Worker ready, alongside restored economic
-state and authorized sending. A blocked report stops the launch check.
-Check the lane before any retry. Readiness does not confirm any order,
-fill or future callback. See [Python isolation](python-worker-isolation.md).
+Check this Supervisor's READY report against the approved components.
+A manual account requires the Journal, Service and Reader. A static strategy
+also requires its Worker. Check economic restoration and send authority
+separately. A blocked report stops the launch check. Readiness alone says
+nothing about fills. See [Python isolation](python-worker-isolation.md).
 
 For local acceptance run `tools/check_supervised_execution.py` with
 `--bin-dir` pointing to the native build and `--pg-bin` pointing to
@@ -426,36 +409,29 @@ checks. It does not prove a two-user Windows deployment. A real two-login ACL,
 credential and service lifecycle acceptance is required before advertising full
 installed isolation. Existing installed accounts and contracts are unchanged.
 
-### Personal ticket scope (2.3.0)
+### Personal ticket scope
 
-A new pooled account uses the confirmed allocation and the optional in-flight
-ceiling as the outer limit for fixed-price and market tickets. Each order retains its
+Manual orders are limited by free funds, settled inventory, existing
+reservations and the applicable account limits. Each order retains its
 own quantity, limit or spend. The native engine checks each ticket cap and the account guard together, including quantity-only market orders. Market estimates cannot guarantee a fill price. Existing account ceilings never increase on reuse.
 A smaller ticket does not withdraw or reallocate the original principal.
 
 For registered Polymarket outcomes an additional_markets row can include
 fee_upper_bps. Each registered market is checked against its own fee ceiling.
-The service reserves conservatively at the largest confirmed ceiling.
-A pooled personal Polymarket ticket can also select a new outcome without
+Static multi-market configurations reserve conservatively at their largest confirmed ceiling.
+A newly registered ticket market uses its own verified fee basis even if the first
+market had a lower rate. A fee parameter is not the final charge.
+A manual Polymarket ticket can also select a new outcome without
 preloading it. The reviewed ticket binds the token, price grid and fee ceiling.
 The engine checks opening inventory and orders, journals the binding, then
-waits for a matching account observation before arming the ticket. The new
+waits for a matching account observation before admitting the ticket. The new
 outcome uses its own reserve rate. The account budget and existing limits still
 apply. A ticket cannot extend a current grant or transfer another book's assets.
 
 Recovery reconstructs the outcome map before resuming order observations.
 It requires the original Journal and account evidence covering every outcome.
 Reconnecting never resubmits an old ticket. Keep the service and Journal files.
-The local exchange fixture accepts `--dynamic --mixed` for a three-outcome
-run with one initial subscription, a shared allocation and restart checks.
-
-An expired legacy Polymarket single-order owner with contradictory factory
-limits can be replaced on the next personal confirmation only after a
-durable rejected decision followed by STOP, no other events, no active
-lease and fresh account checks. The former service digest and origin are
-retained for audit. Other used owners require normal recovery. An upgrade
-does not authorize a replacement trade or restart a stopped strategy.
 
 ## First account check
 
-A pending check means the request has no venue order yet. Refresh the original receipt. A request that expired before dispatch needs a new confirmation. After a possible write, reconcile the original order before considering another request. Older rejection records may only contain RISK_RESTRICTED.
+Refresh the original receipt while an account check is pending. A request that expires before dispatch needs a new confirmation. After any possible write, reconcile the original order before considering another request.

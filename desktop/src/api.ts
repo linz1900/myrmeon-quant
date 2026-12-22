@@ -429,6 +429,7 @@ export async function accountSetupStart(venue: string, product: string, account?
 }
 
 export type PersonalAccountStatus = {
+  trading_authorized?: boolean;
   account_id: string;
   alias: string;
   venue: string;
@@ -436,11 +437,12 @@ export type PersonalAccountStatus = {
   environment: string;
   credential_revision: number | null;
   credential_state: string;
+  market_data_disconnected?: boolean;
   service_status: "available" | "not_enabled" | "needs_repair" | "offline" | "needs_review"
     | "maintenance_stopped" | "emergency_stopped" | "stopped" | "control_unavailable" | "sync_unverified";
   allowed_actions: string[];
-  recovery_receipt: { id: string; operation: "RESUME_OWNER" } | null;
   detail: string | null;
+  database_issue?: string | null;
   missing_evidence?: string[];
   last_sync_at_ns: string | number | null;
   service_control: {
@@ -480,7 +482,7 @@ export type PersonalActivity = {
   requests: {
     receipt_id?: string; request_id: string; state: string; reason?: string | null;
     write?: string; liability?: string; _snapshot_revision?: string; available_actions?: string[];
-    phase?: string | null; order_id?: string | null;
+    phase?: string | null; order_id?: string | null; _activity_ns?: string;
   }[];
   complete: boolean;
   unverified: string[];
@@ -702,7 +704,9 @@ export function paperActivate(laneId: string, taskId: string, approvalRef: strin
   });
 }
 
-export type ManualLiveReview = { market_only?: boolean; account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
+type DeskReview = { desk_activation?: boolean };
+export type InitialFundingRequest = { funding_required: true; asset: string; available: string | null; summary: string; status: 'FUNDING_REQUIRED' };
+export type ManualLiveReview = DeskReview & { funding_required?: false; initial_funding?: boolean; funding_pending?: boolean; market_only?: boolean; account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
 export type OperatorOrder = {
   id: string; revision: string; instrument: string; side: string; order_type: string;
   state: string; price: string; filled: string; quantity: string | null;
@@ -728,7 +732,11 @@ export type OperatorStatus = {
   unknown_count: number; durable_prefix: string; journal_blocked: boolean;
   balances: {asset: string; free: string; reserved: string; settlement_due?: string}[] | null;
 };
-export type OperatorReceipt = {id: string; strategy: string; receipt: string; submitted: number};
+export type OperatorReceipt = DeskReview & {
+  id: string; strategy: string; receipt: string; submitted: number;
+  account?: string; contract_id?: string; allocation_id?: string; kind?: string;
+  venue?: string; product?: string; instrument?: string; market?: string; outcome?: string; expires_at?: string;
+};
 export function submittedContracts() {
   return invoke<OperatorReceipt[]>("manual_live_contract", { request: null }).catch(e => { throw normalise(e); });
 }
@@ -736,13 +744,15 @@ export function ticketMarket(market_id:string,asset_id="") {
   return invoke<{market:Record<string,unknown>;asset_id?:string;fee_bps?:string;tick_size?:string;asks?:string;bids?:string}>(
     "manual_live_contract",{request:{operation:"PUBLIC_TICKET_MARKET",market_id,asset_id}}).catch(e=>{throw normalise(e);});
 }
-export function orderTemplate(id:string) {
-  return invoke<{id:string;account:string;fields:Record<string,string>;expires_at:string}>("manual_live_contract",
-    {request:{id,operation:"TICKET_TEMPLATE"}}).catch(e=>{throw normalise(e);});
-}
 export function operatorHistory(id:string, section:string, offset:number) {
   return invoke<{id:string; data:Record<string,unknown>[]; next_offset:number|null}>("manual_live_contract",
     {request:{id,operation:"HISTORY",section,offset:String(offset)}}).catch(e=>{throw normalise(e);});
+}
+export function contractStages(id: string) {
+  return invoke<{id: string; contract: string; stages: Record<string, { status: string }>;
+    worker: {worker_ready: boolean; error?: string | null} | null}>(
+    "manual_live_contract", { request: { id, operation: "BOOK_STATUS" } }
+  ).catch(e => { throw normalise(e); });
 }
 export function operatorContract(request: Record<string,string>) {
   return invoke<OperatorStatus>("manual_live_contract", { request }).catch(e => { throw normalise(e); });
@@ -757,10 +767,10 @@ export function archiveProposal(proposalId:string) {
   return invoke("contract_inbox", {operation:"archive",proposalId}).catch(e=>{throw normalise(e);});
 }
 export function importStrategyFile(language: string, digest: string) {
-  return invoke<{imported:boolean; digest?:string}>("manual_strategy_import", { language, digest }).catch(error => { throw normalise(error); });
+  return invoke<{imported:boolean; digest?:string; filename?:string}>("manual_strategy_import", { language, digest }).catch(error => { throw normalise(error); });
 }
 export function manualLiveReview(intent: Record<string, unknown>, account: string | null, language: "zh" | "en") {
-  return invoke<ManualLiveReview>("manual_live_review", { intent, account, language }).catch(error => { throw normalise(error); });
+  return invoke<ManualLiveReview | InitialFundingRequest>("manual_live_review", { intent, account, language }).catch(error => { throw normalise(error); });
 }
 export function manualLiveConfirm(id: string, reviewSha256: string) {
   return invoke<{status: string; execution_id?: string; market_only?: boolean; request_id?: string}>("manual_live_confirm", { id, reviewSha256 }).catch(error => { throw normalise(error); });

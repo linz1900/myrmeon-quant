@@ -55,7 +55,7 @@ pub use state::{ReplayDisposition, ReplayOutcome, ReplaySummary, CORE_STATE_SCHE
 pub const PROFILE: &str = "myrmeon-c-prod/2";
 pub const CONTRACT_REVISION: &str = "2.1";
 pub const IDENTITY_SCHEMA: &str = "myrmeon-identity/1";
-pub const EVENT_SCHEMA: &str = "myrmeon-domain-event/1";
+pub const EVENT_SCHEMA: &str = "myrmeon-domain-event/2";
 pub const REPLAY_ORDER_SCHEMA: &str = "myrmeon-replay-order/1";
 pub const JOURNAL_SCHEMA: &str = "myrmeon-journal/1";
 pub const STRATEGY_SCHEMA: &str = "myrmeon-strategy-manifest/1";

@@ -16,11 +16,11 @@ class DeskPosting(unittest.TestCase):
             venue=dict(credential_ref="acct-sim", credential_revision=1,
                        adapter="BINANCE_NATIVE_LOOPBACK", addr="127.0.0.1:18443"),
             capital_fixture_authority_dir=str(Path(__file__).resolve().parent), recovery={"pg":{}},
-            execution_risk=dict(manual_operator="personal-order-v1", account_watch=True),
+            account_policy=dict(schema="personal-policy/1"), execution_risk=dict(manual_operator="private-operator", account_watch=True),
             allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")],
             execution_authorizations=[], capital=dict(cap="10000"))
         terms = dict(grant_id="reviewed", principal_limit="3000", instruments=["BTCUSDT"],
-            max_reinvest_bps=3000, tasks={"trend": dict(max_principal="2000", allow_rotation=True,
+            tasks={"trend": dict(max_principal="2000", allow_rotation=True,
                                                       allow_additional_principal=True, strategies=["A","B"])})
         plan = cli.desk_authorization_plan(self.svc, dict(status="UNBOUND"), terms=terms, now_ms=1,
                                            command_id="review", expires_at_ms=2_000_000_000_000)
@@ -28,7 +28,7 @@ class DeskPosting(unittest.TestCase):
         del grant["action"], grant["command_id"]
         grant.update(grant_generation=3, principal="private-operator", credential_binding=plan["service_sha256"],
                      revoked=False)
-        self.cap = dict(projection="DURABLE", grant=grant, pending=None, pending_return_principal="0",
+        self.cap = dict(projection="DURABLE", grant=grant, grant_expired=False, pending=None, pending_return_principal="0",
             allocated_principal="0", remaining_principal="3000", task_remaining={"trend":"2000"},
             task_committed={}, contracts=[], allocations=[], source_balance=dict(book="desk-tickets",
                 asset="USDT", free="10000", reserved="0", settlement_due="0", funding_evidence_ready=True,
@@ -50,14 +50,15 @@ class DeskPosting(unittest.TestCase):
         row = dict(task_id="trend", strategy_id="A", allocation_id="book-A", allow_additional_principal=True,
                    principal="800", free_cash="700", managed_principal="700", trading_limit="700",
                    cash_within_book_limit="700", deployed_capital="0", net_realized_profit="-100",
-                   available_reinvestment="0", unsettled_profit="0", financial_revision=4,
-                   revolving=dict(principal_loss="100", deficit="0", protected_recovery="0", closed_contract_generation=0))
+                   net_inflow="800", surplus="0", financial_revision=4,
+                   revolving=dict(net="-100", other_in="0", principal_loss="100", deficit="0", other_returned="0", closed_contract_generation=0))
         self.cap["allocations"] = [row]
         return row
 
     def inactive(self, revoked=False):
         book = self.book()
         self.cap["source_balance"].update(funding_evidence_ready=False, exit_evidence_ready=True)
+        self.cap["grant_expired"] = not revoked
         self.cap["grant"].update(revoked=revoked, expires_at_ms=90000 if revoked else 10000)
         return book
 
@@ -73,7 +74,7 @@ class DeskPosting(unittest.TestCase):
             original = deepcopy(self.status)
             plan = self.exit_review()
             self.assertEqual(plan["request"], dict(self.common, action="EXIT_PRINCIPAL", amount="700",
-                                                  command_id="exit", financial_revision=4, expires_at_ms=70000))
+                                                  command_id="exit", financial_revision=4, expires_at_ms=70000, other_cash="0"))
             self.assertEqual((plan["operation"], plan["task_id"], plan["strategy_id"]),
                              ("EXIT_PRINCIPAL", "trend", "A"))
             self.assertEqual(original, self.status)
@@ -89,7 +90,11 @@ class DeskPosting(unittest.TestCase):
     def test_exit_interval_and_amount(self):
         self.inactive()
         self.exit_review(expires_at_ms=10001, amount="0.00000001")
-        for changes in (dict(now_ms=9999, expires_at_ms=10000), dict(now_ms=True), dict(now_ms=-1),
+        # Confirmed expiry persists even when the wall clock rolls back.
+        self.exit_review(now_ms=9999, expires_at_ms=10000)
+        with patch.dict(self.cap, grant_expired=False), self.assertRaises(ValueError):
+            self.exit_review(now_ms=9999, expires_at_ms=10000)
+        for changes in (dict(now_ms=True), dict(now_ms=-1),
                         dict(expires_at_ms=70001), dict(expires_at_ms=10000), dict(expires_at_ms=True),
                         dict(expires_at_ms=2**63), dict(amount="700.00000001"), dict(amount="0"),
                         dict(amount="0.000000001"), dict(amount=1), dict(amount=cli.PERSONAL_UNBOUNDED)):
@@ -102,7 +107,7 @@ class DeskPosting(unittest.TestCase):
         for target, changes in ((balance, dict(exit_evidence_ready=False)), (balance, dict(exit_evidence_ready=1)),
                 (balance, dict(funding_evidence_ready=True)), (balance, dict(financial_revision=5)),
                 (book, dict(financial_revision=4.0)), (book, dict(net_realized_profit=None)),
-                (book, dict(deployed_capital="1")), (book, dict(unsettled_profit="1")),
+                (book, dict(deployed_capital="1")), (book, dict(surplus="1")),
                 (book, dict(task_id="other")), (book, dict(strategy_id="other")),
                 (self.cap, dict(allocations=[book, book])), (self.cap, dict(pending={})),
                 (self.cap, dict(pending_return_principal="1")), (self.cap, dict(projection="AWAITING_JOURNAL")),
@@ -116,15 +121,18 @@ class DeskPosting(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.exit_review()
 
-    def test_exit_excludes_other_cash_and_inconsistent_amounts(self):
+    def test_exit_itemizes_surplus_exactly_and_rejects_inconsistent_amounts(self):
         book = self.inactive()
-        book.update(free_cash="735", available_reinvestment="20", trading_limit="720", cash_within_book_limit="720")
-        book["revolving"]["protected_recovery"] = "15"
-        self.exit_review()
+        book.update(free_cash="850", surplus="50", net_realized_profit="50", managed_principal="800",
+                    trading_limit="850", cash_within_book_limit="850")
+        book["revolving"]["principal_loss"] = "0"
+        for amount, principal in [("850", "800"), ("799.99999999", "749.99999999")]:
+            request = self.exit_review(amount=amount)["request"]
+            self.assertEqual((request["amount"],request["other_cash"]), (principal,"50"))
         with self.assertRaises(ValueError):
-            self.exit_review(amount="701")
-        for target, changes in ((book, dict(managed_principal="800")), (book, dict(free_cash="700")),
-                (book["revolving"], dict(principal_loss="0")), (book["revolving"], dict(deficit="1")),
+            self.exit_review(amount="850.00000001")
+        for target, changes in ((book, dict(managed_principal="799")), (book, dict(free_cash="700")),
+                (book["revolving"], dict(principal_loss="1")), (book["revolving"], dict(deficit="1")),
                 (self.cap, dict(task_committed={"trend":"0"})), (self.cap, dict(allocated_principal="700")),
                 (self.cap, dict(remaining_principal="2500")), (self.cap, dict(task_remaining={"trend":"2000"}))):
             with patch.dict(target, changes), self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -245,19 +253,36 @@ class DeskPosting(unittest.TestCase):
                         task_committed={"trend":"2100"}, task_remaining={"trend":"0"})
         self.plan("RETURN_PRINCIPAL", "100")
 
-    def test_return_never_sweeps_profit_or_unverified_cash(self):
+    def test_return_moves_surplus_before_principal(self):
         row = self.book()
-        for changes in (dict(net_realized_profit=None), dict(deployed_capital="1"), dict(unsettled_profit="1"),
+        for changes in (dict(net_realized_profit=None), dict(deployed_capital="1"), dict(surplus="1"),
                         dict(free_cash="600"), dict(revolving=dict(deficit="1"))):
             with patch.dict(row, changes), self.assertRaises(ValueError):
                 self.plan("RETURN_PRINCIPAL", "700")
-        row.update(free_cash="720", available_reinvestment="20", cash_within_book_limit="720", trading_limit="720")
+        row.update(free_cash="820", managed_principal="800", net_realized_profit="20", surplus="20",
+                   cash_within_book_limit="820", trading_limit="820")
+        row["revolving"]["principal_loss"] = "0"
         with self.assertRaises(ValueError):
-            self.plan("RETURN_PRINCIPAL", "720")
-        self.assertEqual(self.plan("RETURN_PRINCIPAL", "700")["request"]["other_cash"], "0")
+            self.plan("RETURN_PRINCIPAL", "820.00000001")
+        for amount,principal,other in [("820","800","20"), ("1","0","1"), ("800","780","20")]:
+            plan = self.plan("RETURN_PRINCIPAL", amount)
+            self.assertEqual((plan["request"]["amount"], plan["request"]["other_cash"]), (principal,other))
+        plan["request"]["other_cash"] = "0"
+        with self.assertRaises(ValueError):
+            cli.desk_principal_confirmation(plan, plan["review_sha256"])
         for kwargs in (dict(strategy_id="B"), dict(task_id="other"), dict(allow_additional_principal=True)):
             with self.assertRaises(ValueError):
                 self.plan("RETURN_PRINCIPAL", "100", **kwargs)
+
+    def test_all_principal_split_leaves_surplus_returnable(self):
+        for inactive in (False, True):
+            row = self.inactive() if inactive else self.book()
+            row.update(principal="0", managed_principal="0", net_realized_profit="0.00000001",
+                       free_cash="0.00000001", surplus="0.00000001", cash_within_book_limit="0.00000001", trading_limit="0.00000001")
+            row["revolving"]["principal_loss"] = "0"
+            plan = self.exit_review(amount="0.00000001") if inactive else self.plan("RETURN_PRINCIPAL", "0.00000001")
+            self.assertEqual(plan["request"]["amount"], "0")
+            self.assertEqual(plan["request"]["other_cash"], "0.00000001")
 
 
 if __name__ == "__main__":

@@ -269,6 +269,7 @@ class RustBridge:
         command_id: str | None = None,
         principal: str | None = None,
         capability_path: Path | None = None,
+        historical_performance: bool = False,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Dispatch one bounded management control command through ``myrmeon-control``.
@@ -297,6 +298,8 @@ class RustBridge:
                 if lane.get("mode") == "LIVE" and action not in ("strategy-status", "strategy-view"):
                     raise BridgeError("LIVE_PROPOSAL_REQUIRED", "Use propose_contract for desktop confirmation")
             args = ["--config", str(config_path), "--action", action]
+            if historical_performance and action == "status":
+                args.extend(["--performance", "historical"])
         if approval_ref is not None:
             args.extend(["--approval", approval_ref])
         if strategy is not None:

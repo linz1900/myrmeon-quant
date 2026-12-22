@@ -8,8 +8,24 @@
   "if": {"properties":{"execution":{"properties":{"venue":{"const":"binance"}}}}},
   "then": {"properties":{"limits":{"required":["max_position_notional"]}}},
   "else": {"properties":{"limits":{"not":{"required":["max_position_notional"]}}}},
+  "allOf": [{
+    "if": {"anyOf": [
+      {"required": ["single_execution"]},
+      {"properties": {"execution": {"properties": {"product": {"const": "PERP"}}}}}
+    ]},
+    "then": {"not":{"required":["initial_allocation"]}, "properties": {"limits": {"required": ["capital"]}}},
+    "else": {"properties": {
+      "limits": {"not": {"required": ["capital"]}},
+      "execution": {"not": {"required": ["inventory"]}}
+    }}
+  }],
   "oneOf": [{"required": ["strategy"], "not": {"required": ["single_execution"]}}, {"required": ["single_execution"], "not": {"required": ["strategy"]}}],
   "properties": {
+    "initial_allocation": {
+      "type": "string",
+      "pattern": "^(?:[1-9][0-9]{0,17}(?:[.][0-9]{1,8})?|0[.](?=[0-9]*[1-9])[0-9]{1,8})$",
+      "description": "Optional first cash allocation for desktop review. Existing strategy books ignore this suggestion."
+    },
     "wind_down": {
       "type": "object", "additionalProperties": false,
       "description": "Continuous strategy only. Requires an EXIT_REQUESTED reduction rule. PERP requires reduce_only for either direction.",
@@ -57,9 +73,9 @@
       "else":{"not":{"anyOf":[{"required":["initial_margin_bps"]},{"required":["maintenance_margin_bps"]}]}}
     }]},
     "limits": {
-      "type": "object", "additionalProperties": false, "required": ["capital", "max_order", "fee_upper_bps"],
+      "type": "object", "additionalProperties": false, "required": ["max_order"],
       "properties": {
-        "capital": {"type": "string", "description": "Fixed capital in collateral units. Use pUSD for predictions and the quote asset for Binance."},
+        "capital": {"type": "string", "description": "Ticket budget or fixed USD-M collateral. Continuous Spot and pUSD strategies omit capital."},
         "max_position_notional": {"type":"string","pattern":"^(?:[1-9][0-9]*(?:[.][0-9]{1,8})?|0[.](?=[0-9]*[1-9])[0-9]{1,8})$"},
         "max_order": {"type": "string", "description": "Decimal per-order and in-flight ceiling in collateral units."},
         "fee_upper_bps": {"type": "integer", "minimum": 0, "maximum": 10000}

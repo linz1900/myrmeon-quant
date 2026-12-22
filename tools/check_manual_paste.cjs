@@ -28,7 +28,21 @@ for (const product of ["spot","perp"]) {
   const bare = api.extract(JSON.stringify({request:example.strategy, wind_down:example.wind_down}));
   assert.throws(() => api.complete(bare, {}), /base/);
   const fields = {...example.execution,...example.limits,...example.validity};
-  const intent = api.complete(bare, Object.fromEntries(Object.entries(fields).map(([k,v]) => [k,String(v)])));
+  const inputs = Object.fromEntries(Object.entries(fields).map(([k,v]) => [k,String(v)]));
+  const intent = api.complete(bare, inputs);
+  const {fee_upper_bps, ...automatic} = inputs;
+  assert(!Object.hasOwn(api.complete(bare, automatic), 'fee_upper_bps'));
+  assert.equal(intent.fee_upper_bps, Number(fee_upper_bps));
+  if (product === 'spot') {
+    assert.equal(intent.reinvest_bps, undefined);
+    assert.equal(intent.capital, undefined);
+    for (const old of [{reinvest_bps:0}, {capital:'100'}]) {
+      const drafted = {...example, limits:{...example.limits, ...old}};
+      assert.throws(()=>api.complete(api.extract(JSON.stringify(drafted)), {}));
+    }
+  } else {
+    assert.equal(intent.capital, example.limits.capital);
+  }
   const {inventory, ...binding} = example.execution;
   assert.deepEqual(intent.execution, binding);
   assert.deepEqual(intent.wind_down, example.wind_down);
@@ -40,7 +54,14 @@ const spot={...common,product:'SPOT',base:'aaa',quote:'bbb',quantity:'3',max_pos
 assert.equal(api.orderDraft(spot,'fixture').execution.instrument,'AAABBB');
 assert.equal(api.orderDraft({...spot,side:'SELL',cost:'2'},'fixture').execution.inventory.cost,'2');
 assert.equal(api.orderDraft({...spot,side:'SELL'},'fixture').execution.inventory,undefined);
-assert.throws(()=>api.orderDraft({...spot,fee_upper_bps:''},'fixture'));
+for (const fee_upper_bps of ["", "   ", undefined]) {
+  assert(!Object.hasOwn(api.orderDraft({...spot,fee_upper_bps},'fixture').limits,'fee_upper_bps'));
+  assert.throws(()=>api.orderDraft({...spot,fee_upper_bps},'fixture',false,true));
+}
+assert.equal(api.orderDraft({...spot,fee_upper_bps:'0'},'fixture').limits.fee_upper_bps,0);
+assert.throws(()=>api.orderDraft({...spot,fee_upper_bps:'1.5'},'fixture'));
+assert(!Object.hasOwn(api.orderDraft({...spot,product:'PERP',initial_margin_bps:'2000',
+  maintenance_margin_bps:'500',fee_upper_bps:''},'fixture').limits,'fee_upper_bps'));
 assert.equal(api.orderDraft({...spot,product:'PERP',initial_margin_bps:'2000',maintenance_margin_bps:'500'},'fixture').execution.initial_margin_bps,2000);
 const sentinel='999999999999999999.99999999';
 const marketBuy={...spot,base:'ETH',quote:'USDT',tif:'MARKET',quantity:'0.02',capital:sentinel,max_order:sentinel};
@@ -54,6 +75,7 @@ assert.equal(capped.limits.capital,sentinel);
 assert.equal(api.orderDraft({...marketBuy,side:'SELL'},'fixture').limits.max_order,sentinel);
 const prediction=JSON.parse(fs.readFileSync(path.join(root,'examples/manual-live/polymarket-single.synthetic.json')));
 const pm={...common,product:'PREDICTION_CLAIM',market:JSON.stringify(prediction.execution.market),asset_id:'512',tick_size:'0.01',price:'0.50',tif:'FAK',total_pusd:prediction.single_execution.order.total_pusd};
+assert.throws(()=>api.orderDraft({...pm,fee_upper_bps:''},'fixture'));
 const order=api.orderDraft(pm,'fixture');
 assert.deepEqual(order.execution,prediction.execution);
 assert.deepEqual(order.single_execution.order,prediction.single_execution.order);
@@ -65,7 +87,7 @@ console.log('Spot / USD-M / prediction tickets and missing input rejection passe
 async function ticketFlow() {
   const slots=[], calls=[];
   let index=0;
-  const hooks={useLayoutEffect(){},useEffect(){},useQueryClient(){return {invalidateQueries(){}}},
+  const hooks={useLayoutEffect(){},useEffect(){},useQueryClient(){return {invalidateQueries(){},prefetchInfiniteQuery(){}}},
     useState(initial) {
       const i=index++;
       if(i>=slots.length) slots.push(typeof initial==='function'?initial():initial);
@@ -79,7 +101,7 @@ async function ticketFlow() {
     async importStrategyFile(language,digest){calls.push('stage');assert.equal(language,'RUST_PROCESS');return {imported:true,digest}}
   };
   const ui={}, jsx=(type,props)=>({type,props});
-  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{accountStatusLabel:()=>"ready",accountStatusTone:()=>"ok",usePersonalAccounts:()=>({data:{accounts:[{account_id:"synthetic",environment:"LIVE",allowed_actions:[]}]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
+  new Function('require','exports','crypto',output)(name=>(name==='react'||name==='@tanstack/react-query')?hooks:name==='react/jsx-runtime'?{jsx,jsxs:jsx}:name==='../../api'?bridge:{orderReviewError:String,activityOptions:()=>({}),useEconomicRefresh:()=>()=>{},accountStatusLabel:()=>"ready",accountStatusTone:()=>"ok",usePersonalAccounts:()=>({data:{accounts:[{account_id:"synthetic",environment:"LIVE",allowed_actions:[]}]}}),usePersonalAccountSelection:()=>['synthetic',()=>{}]},ui,require('node:crypto'));
   function render(language='zh'){
     index=0;
     const elements=[];
@@ -110,6 +132,26 @@ async function ticketFlow() {
   console.log('Desktop staged import, explicit review, double click and unknown receipt passed.');
 
   button('新建草稿').props.onClick();
+  // An activation preview can never draw principal, even on a second click.
+  const actions=[];
+  bridge.manualLiveReview=async intent=>{
+    assert.deepEqual(intent,wrapped);
+    actions.push('read');
+    return {id:'start',desk_activation:true,review_sha256:'start-review',summary:'A'};
+  };
+  bridge.manualLiveConfirm=async (id,digest)=>{
+    assert.equal(digest,id+'-review');
+    actions.push(id);
+    return {status:'CONTRACT_COMMITTED'};
+  };
+  render().find(x=>x.type==='textarea').props.onChange({target:{value:JSON.stringify(wrapped)}});
+  await button('检查合同').props.onClick();
+  assert(!button('确认分配本金'));
+  const activate=button('确认启动实盘策略').props.onClick;
+  await Promise.all([activate(),activate()]);
+  assert.deepEqual(actions,['read','start']);
+  button('新建草稿').props.onClick();
+  console.log('Cash activation only, no funding action or duplicate confirmation.');
   button('普通下单').props.onClick();
   let ticket;
   bridge.manualLiveReview=async intent=>{
@@ -129,14 +171,14 @@ async function ticketFlow() {
   };
   for(const [label,value] of Object.entries({'Base asset':spot.base,'Quote asset':spot.quote,
       Quantity:spot.quantity,'Limit price':spot.price,'Ticket budget':spot.capital,'Ticket cap':spot.max_order,
-      'Position cap':spot.max_position_notional,'Fee cap (bps)':spot.fee_upper_bps,
-      'Expiry (local time)':'2031-01-01T02:00'})) change(label,value);
+      'Position cap':spot.max_position_notional,'Fee cap (bps, optional)':spot.fee_upper_bps})) change(label,value);
   await button('Review order','en').props.onClick();
   assert.equal(ticket.execution.instrument,'AAABBB');
+  assert(!ticket.single_execution.wait_policy && Date.parse(ticket.validity.expires_at)>Date.now());
   assert.equal(ticket.limits.fee_upper_bps,10);
   button('Edit','en').props.onClick();
   assert(!button('Confirm and submit','en'));
-  change('Fee cap (bps)','11');
+  change('Fee cap (bps, optional)','11');
   await button('Review order','en').props.onClick();
   assert.equal(ticket.limits.fee_upper_bps,11);
   await button('Confirm and submit','en').props.onClick();

@@ -17,11 +17,11 @@ class DeskTerms(unittest.TestCase):
             venue=dict(credential_ref="acct-sim", credential_revision=2,
                        adapter="BINANCE_NATIVE_LOOPBACK", addr="127.0.0.1:18443"),
             capital_fixture_authority_dir=str(Path(__file__).resolve().parent), recovery={"pg":{}},
-            execution_risk=dict(manual_operator="personal-order-v1",account_watch=True),
+            account_policy=dict(schema="personal-policy/1"), execution_risk=dict(manual_operator="private-operator",account_watch=True),
             allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")],
             execution_authorizations=[], capital=dict(cap=cli.PERSONAL_UNBOUNDED))
         self.terms = dict(grant_id="reviewed", principal_limit="3000", instruments=["BTCUSDT"],
-            max_reinvest_bps=3000, tasks={
+            tasks={
                 "trend": dict(max_principal="2000", allow_rotation=True, allow_additional_principal=False,
                               strategies=["B", "A"]),
                 "hedge": dict(max_principal="500", allow_rotation=False, allow_additional_principal=True,
@@ -37,7 +37,7 @@ class DeskTerms(unittest.TestCase):
         grant = plan["request"]
         del grant["action"], grant["command_id"]
         grant.update(principal="private-operator", credential_binding=plan["service_sha256"], revoked=False)
-        return dict(type="CAPITAL_RESULT", status="OK", capital=dict(projection="DURABLE", grant=grant,
+        return dict(type="CAPITAL_RESULT", status="OK", capital=dict(projection="DURABLE", grant=grant, grant_expired=False,
             allocated_principal="800", task_committed={"trend": "800"}, remaining_principal="2200",
             task_remaining={"trend": "1200", "hedge": "500"}, allocations=[dict(principal_loss="100")]))
 
@@ -51,7 +51,7 @@ class DeskTerms(unittest.TestCase):
         self.assertEqual(result["principal"], "private-operator")
         self.assertEqual(result["credential_revision"], 2)
         self.assertEqual(result["request"], dict(action="AUTHORIZE", grant_id="reviewed", grant_generation=1,
-            command_id="approve", principal_limit="3000", max_reinvest_bps=3000, expires_at_ms=2000,
+            command_id="approve", principal_limit="3000", expires_at_ms=2000,
             instruments=["BTCUSDT"], task_limits={
                 "trend": dict(max_principal="2000", allow_additional_principal=False),
                 "hedge": dict(max_principal="500", allow_additional_principal=True, max_cumulative_notional="700")},
@@ -79,7 +79,7 @@ class DeskTerms(unittest.TestCase):
 
     def test_review_is_bound_to_scope(self):
         original = self.first()["review_sha256"]
-        self.assertNotEqual(original, self.first(max_reinvest_bps=0)["review_sha256"])
+        self.assertNotEqual(original, self.first(principal_limit="2999")["review_sha256"])
         self.terms["tasks"]["trend"]["strategies"].reverse()
         self.assertEqual(original, self.first()["review_sha256"])
         self.terms["tasks"]["trend"]["allow_rotation"] = False
@@ -102,23 +102,84 @@ class DeskTerms(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.renew(status)
 
-    def test_active_renewal_must_extend_and_keep_existing_limits(self):
+    def test_active_renewal_preserves_limits_and_accepts_any_future_term(self):
         status = self.status()
         grant = status["capital"]["grant"]
         grant.update(grant_generation=5, expires_at_ms=4000)
         grant["task_limits"]["hedge"]["max_cumulative_notional"] = "0"
-        for expiry in (3000, 4000, True, 2**63):
+        for expiry in (2500, True, 2**63):
             with self.assertRaises(ValueError):
                 self.renew(status, expiry)
+        for end in (3000,4000):
+            self.assertEqual(self.renew(status, end)["request"]["grant_generation"], 6)
         plan = self.renew(status)
         self.assertEqual(plan["request"]["grant_generation"], 6)
         self.assertEqual(plan["request"]["task_limits"], grant["task_limits"])
+
+    def test_renewal_can_adjust_one_shared_budget_without_moving_cash(self):
+        task = dict(self.terms["tasks"]["trend"])
+        del task["max_principal"]
+        self.terms["tasks"] = {"trend": task}
+        status = self.status()
+        cap = status["capital"]
+        cap["grant_expired"] = False
+        before = deepcopy(cap["grant"])
+        self.assertEqual(before["task_limits"]["trend"]["max_principal"], "3000")
+
+        def review(limit="4500.0000", expiry=2000):
+            return cli.desk_authorization_plan(self.svc, status, command_id="review-budget", now_ms=1500,
+                                               expires_at_ms=expiry, limit=limit)
+
+        plan = review()
+        self.assertEqual(plan["operation"], "RENEW")
+        self.assertEqual(cap["grant"], before)
+        after = dict(self.first()["request"], grant_generation=2, command_id="review-budget", principal_limit="4500")
+        after["task_limits"]["trend"]["max_principal"] = "4500"
+        self.assertEqual(plan["request"], after)
+        self.assertNotEqual(review(limit="4501")["review_sha256"], plan["review_sha256"])
+        for amount,expiry in [("800",2000), ("1000",3000), ("3000",3000), ("4500",3000)]:
+            next_grant = review(amount,expiry)["request"]
+            self.assertEqual(next_grant["principal_limit"], amount)
+            self.assertEqual(next_grant["task_limits"]["trend"]["max_principal"], amount)
+            self.assertEqual(next_grant["expires_at_ms"], expiry)
+            self.assertEqual(next_grant["principal_source"], before["principal_source"])
+        for amount in ("0", "799.99999999", cli.PERSONAL_UNBOUNDED, True):
+            with self.assertRaises(ValueError):
+                review(amount)
+        self.assertEqual(review(expiry=1999)["request"]["expires_at_ms"],1999)
+        cap["grant_expired"] = True
+        with self.assertRaises(ValueError):
+            review(expiry=1999)
+        with self.assertRaises(ValueError):
+            review()
+        self.assertEqual(review("900",2001)["request"]["principal_limit"],"900")
+        cap["grant_expired"] = False
+        cap["grant"]["task_limits"]["trend"]["max_principal"] = "2999"
+        held = review("4000")["request"]
+        self.assertEqual(held["task_limits"]["trend"]["max_principal"], "2999")
+        with self.assertRaises(ValueError):
+            review("2900")  # Original independent task limit exceeds the new total.
+
+    def test_adjust_each_task_only_by_an_explicit_review(self):
+        status = self.status()
+        before = deepcopy(status)
+        rules = status["capital"]["grant"]["task_limits"]
+        self.assertEqual(self.renew(status, limit="4000")["request"]["task_limits"], rules)
+        approved = dict(trend="800", hedge="900")
+        request = self.renew(status, limit="1500", task_limits=approved)["request"]
+        self.assertEqual(status, before)
+        for task, rule in rules.items():
+            self.assertEqual(request["task_limits"][task], dict(rule, max_principal=approved[task]))
+        for changes in (dict(trend="799",hedge="500"),dict(trend="900"),dict(approved,new="300"),
+                        dict(approved,hedge="0"),dict(approved,hedge="1501"),dict(approved,hedge={"max_principal":"900"})):
+            with self.assertRaises(ValueError):
+                self.renew(status,limit="1500", task_limits=changes)
 
     def test_bad_amounts_and_scope(self):
         for value in ("0", "1.000000001", "-1", "1e4", None, 1, True, cli.PERSONAL_UNBOUNDED, "9"*19):
             with self.subTest(amount=value), self.assertRaises(ValueError):
                 self.first(principal_limit=value)
-        for changes in (dict(max_reinvest_bps=True), dict(max_reinvest_bps=10001), dict(max_reinvest_bps=-1),
+        for changes in (dict(reinvest_bps=0), dict(max_reinvest_bps=0),
                         dict(instruments=[]), dict(instruments=["BTCUSDT"]*2), dict(instruments=["ETHUSDT"]),
                         dict(tasks={}), dict(grant_generation=2), dict(amount="800"), dict(principal="agent")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

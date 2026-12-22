@@ -35,7 +35,9 @@ class WorkbenchOpenTests(TestCase):
 
     def test_tool_is_registered_with_a_closed_page_set(self):
         names = [tool.name for tool in server.TOOL_OBJECTS]
-        self.assertEqual(len(names), 68)
+        self.assertNotIn("submit_single_contract", names)
+        self.assertIn("generate_contract", names)
+        self.assertEqual(len(names), 66)
         self.assertEqual(names.count("open_workbench"), 1)
         self.assertEqual(server.TOOL_SCOPES["open_workbench"], ())
         self.assertNotIn("open_workbench", WORKBENCH_TOOLS)

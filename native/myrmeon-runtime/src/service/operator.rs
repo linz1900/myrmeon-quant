@@ -65,7 +65,7 @@ pub(super) fn restore(config: &ServiceConfig, core: &EconomicCore) -> Result<Opt
         return Err(denied());
     }
     let record = core.risk_record(SCOPE);
-    if config.personal_order_owner() {
+    if config.has_manual_book() {
         return if record.is_none() && config.execution_authorizations.is_empty() {
             Ok(None)
         } else {
@@ -102,7 +102,7 @@ pub(super) fn restore(config: &ServiceConfig, core: &EconomicCore) -> Result<Opt
 
 fn operator_lease(rt: &Runtime, owner: &StrategyId) -> bool {
     if rt.config.personal_books() && rt.core().capital().contract(owner).is_some() {
-        let now = (jsonutil::now_ns().max(0) / 1_000_000) as u64;
+        let now = super::capital::contract_now_ms(rt);
         rt.core().capital().active_contract(owner, now).is_some()
             && rt.gateway.capital_lease_active(owner)
     } else {
@@ -128,12 +128,38 @@ pub(super) fn cancellation_allowed(rt: &Runtime, owner: &StrategyId, personal: b
         && matches!(rt.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
         && rt.core().auth_generation() == rt.gateway.auth_generation()
         && ((personal && (rt.core().capital().contract(owner).is_none()
-            || rt.core().capital().confirmed_contract(owner).is_some()))
+            || rt.core().capital().confirmed_contract(owner).is_some()
+            || (rt.config.has_manual_book()
+                && rt.core().capital().cancellation_grant(owner).is_some())))
             || operator_lease(rt, owner) || (rt.config.mode == Mode::LiveControlled
             && rt.core().capital().contract(owner).is_none()))
 }
 
-fn static_cancel_window(config: &ServiceConfig) -> Result<i64> {
+fn cancel_window(rt: &Runtime, owner: &StrategyId, id: &str, key: &LogicalOrderId) -> Result<i64> {
+    let config = &rt.config;
+    let capital = rt.core().capital();
+    if let Some(contract) = capital.contract(owner) {
+        let bound = capital.order_owner(key).ok_or_else(denied)?;
+        if &bound.strategy != owner || bound.contract_id != id
+            || bound.allocation_id != contract.allocation_id
+            || (contract.contract_id == id && bound.generation != contract.generation)
+        {
+            return Err(denied());
+        }
+        if config.has_manual_book() {
+            let grant = capital.grant().ok_or_else(denied)?;
+            if !config.execution_authorizations.is_empty() || !config.accepts_principal_grant(grant)
+                || capital.cancellation_grant(owner) != Some(&bound.grant)
+                || bound.contract_id != contract.contract_id
+                || bound.execution_id != contract.execution_id
+            {
+                return Err(denied());
+            }
+            return Ok(config.order_deadline_ns);
+        }
+    } else if config.has_manual_book() {
+        return Err(denied());
+    }
     let grant = config.sole_execution_grant().ok_or_else(denied)?;
     Ok(grant.max_order_deadline_ns.min(config.order_deadline_ns))
 }
@@ -237,7 +263,7 @@ fn progress(rt: &Runtime,owner:&StrategyId) -> Result<(&'static str, i64)> {
         "STOPPED"
     } else if rt.protection.pending_exit.is_some()
         || !exit_requested(rt, owner)
-        || journal_admission_blocked(rt)
+        || !risk_dispatch::available(rt)
     {
         "WAITING_JOURNAL"
     } else if !cancel_gate(rt, owner) {
@@ -282,6 +308,10 @@ fn operator_wind_down_is_bounded_and_does_not_reset_on_restart() {
 
 // The worker chooses the order under its grant. Verify the reduction before
 // spending an attempt. Core independently reserves the quantity and checks risk.
+pub(super) fn approved_exit(rt: &Runtime, p: &DecisionProposal) -> bool {
+    exit_requested(rt, &p.strategy_instance) && exit_action(rt, p)
+}
+
 fn exit_action(rt: &Runtime, p: &DecisionProposal) -> bool {
     let [Action::PlaceNative {
         venue,
@@ -396,7 +426,7 @@ pub(super) fn attempt(
 
 pub(super) fn durable_reduction_only(rt: &Runtime, owner: &StrategyId) -> bool {
     rt.core().risk_record(&book_key(rt.core(), owner, SCOPE)).is_some_and(|row| {
-        row.uint_field::<u64>("sequence").is_ok_and(|seq| seq > 0 && seq <= rt.journal.durable_prefix())
+        row.uint_field::<u64>("sequence").is_ok_and(|seq| seq > 0 && risk_dispatch::covers(rt, seq))
             && row.get("value").is_some_and(|v| v.str_field("state") == Ok("REDUCING"))
     })
 }
@@ -449,7 +479,7 @@ pub(super) fn exit_requested(rt: &Runtime, owner: &StrategyId) -> bool {
             .core()
             .risk_record(&book_key(rt.core(),owner,SCOPE))
             .and_then(|r| r.uint_field::<u64>("sequence").ok())
-            .is_some_and(|seq| seq <= rt.journal.durable_prefix())
+            .is_some_and(|seq| risk_dispatch::covers(rt, seq))
 }
 
 fn stop(rt: &mut Runtime, id: &str, reason: &str) -> Result<Json> {
@@ -573,13 +603,14 @@ fn retire_working(rt: &mut Runtime, owner: &StrategyId, contract: &str) -> Resul
     ]));
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
-    let window = static_cancel_window(&rt.config)?
+    let window = cancel_window(rt, owner, contract, &order)?
         .min(ttl - now.saturating_sub(start));
     let deadline = mono.ticks_ns.checked_add(window).ok_or_else(denied)?;
     let (seq, intent) = rt.core_mut().operator_cancel(
         owner, order, generation, revision, &key, digest, deadline, &logical, &mono,
     )?;
     rt.operator_cancel = intent.map(|v| (seq, v, false));
+    risk_dispatch::request(rt, seq);
     flush_core_events(rt);
     Ok(())
 }
@@ -646,7 +677,7 @@ fn finish_book(rt:&mut Runtime,owner:&StrategyId,id:&str) {
         || rt.stopped_strategies.contains(owner)
         || rt.gateway.in_flight_count() != 0
         || rt.core().pending_fill_count() != 0
-        || journal_admission_blocked(rt)
+        || !risk_dispatch::available(rt)
     {
         return;
     }
@@ -665,6 +696,7 @@ fn finish_book(rt:&mut Runtime,owner:&StrategyId,id:&str) {
     if !rt.protection.restart_matched(rt) {
         return;
     }
+    if journal_admission_blocked(rt) { return; }
     let status = responsibility::view(rt, Some(owner), None);
     if status.str_field("economic_state") == Ok("CLEAR")
         && status.str_field("orders_state") == Ok("CLEAR")
@@ -804,7 +836,7 @@ fn view(
         || rt.gateway.is_stopped()
         || rt.stopped_strategies.contains(owner);
     let can_cancel =
-        cancellation_allowed(rt, owner, true) && rt.operator_cancel.is_none() && !journal_admission_blocked(rt);
+        cancellation_allowed(rt, owner, true) && rt.operator_cancel.is_none() && risk_dispatch::available(rt);
     let seq: u64 = c
         .risk_record(&book_key(c,owner,SCOPE))
         .map(|v| v.uint_field("sequence"))
@@ -840,7 +872,7 @@ fn view(
     if ready {
         if let Some(key) = selected.or(single).filter(belongs) {
             if let Some(o) = c.order(&key).filter(|o| &o.strategy == owner) {
-                rows.push(order_view(c, o, can_cancel));
+                rows.push(order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok()));
             }
         }
         for o in c
@@ -851,7 +883,7 @@ fn view(
                 truncated = true;
                 break;
             }
-            rows.push(order_view(c, o, can_cancel));
+            rows.push(order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok()));
         }
     }
     let reducing = rt.protection.reducing(owner);
@@ -923,6 +955,7 @@ fn view(
             Json::Bool(
                 supported
                     && can_cancel
+                    && cancel_gate(rt, owner)
                     && matched
                     && !is_draining
                     && c.pending_fill_count() == 0
@@ -1012,10 +1045,16 @@ fn view(
 }
 
 pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
-    let (owner, id) = binding(&rt.config)?;
     let req = msg.get("request").ok_or_else(denied)?;
     let requested = req.str_field("contract")?;
-    let (owner, id) = if requested == id {
+    let original = if rt.config.has_manual_book() {
+        let grant = rt.core().capital().grant().ok_or_else(denied)?;
+        if !rt.config.accepts_principal_grant(grant) {
+            return Err(denied());
+        }
+        None
+    } else { Some(binding(&rt.config)?) };
+    let (owner, id) = if let Some((owner, id)) = original.filter(|(_, id)| *id == requested) {
         (owner.clone(), id.to_owned())
     } else {
         if !rt.config.personal_books() || !matches!(req.str_field("operation")?, "STATUS" | "CANCEL" | "EMERGENCY_STOP" | "CLOSE_AND_STOP" | "REDUCE_ONLY") {
@@ -1166,12 +1205,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             let target = selected.ok_or_else(denied)?;
             let generation = rt.core().auth_generation();
             if !cancellation_allowed(rt, &owner, true)
-                || rt.core().capital().contract(&owner).is_some_and(|contract|
-                    rt.core().capital().order_owner(&target).is_none_or(|bound|
-                        bound.contract_id != id || bound.strategy != owner
-                        || bound.allocation_id != contract.allocation_id
-                        || (contract.contract_id == id && bound.generation != contract.generation)))
-                || journal_admission_blocked(rt)
+                || !risk_dispatch::available(rt)
                 || rt.operator_cancel.is_some()
                 || !rt
                     .core()
@@ -1181,7 +1215,8 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 return Err(EconError::Unsupported("CANCEL_GATE_OR_ORDER_UNAVAILABLE"));
             }
             let fingerprint = Digest::parse_hex(req.str_field("order_revision")?)?;
-            let window = static_cancel_window(&rt.config)?;
+            let window = cancel_window(rt, &owner, &id, &target)
+                .map_err(|_| EconError::Unsupported("CANCEL_GATE_OR_ORDER_UNAVAILABLE"))?;
             let deadline = mono.ticks_ns.checked_add(window).ok_or_else(denied)?;
             let (seq, intent) = rt.core_mut().operator_cancel(
                 &owner,
@@ -1199,6 +1234,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
         }
         _ => return Err(denied()),
     };
+    risk_dispatch::request(rt, seq);
     flush_core_events(rt);
     Ok(view(rt, &owner, &id, selected)?.set("submitted_sequence", Json::str(seq.to_string())))
 }
@@ -1219,33 +1255,30 @@ pub(super) fn defer_authorized_exit(
     if !exit_requested(rt, &order.strategy_instance) {
         return false;
     }
-    // attempt() admits one reduction with no previous order outstanding.
     let through = rt.core().seq().max(cursor);
     rt.protection.pending_exit = Some((through, order.clone(), ticket.clone(),lease));
+    risk_dispatch::request(rt, through);
     true
 }
 
 pub(super) fn release_confirmed(rt: &mut Runtime) {
-    // The verified prefix covers both the attempt counter and its reservation.
-    // Recovery reconciles durable orders and never reconstructs a send queue.
     if rt
         .protection
         .pending_exit
         .as_ref()
-        .is_some_and(|(seq, _, _, _)| *seq <= rt.journal.durable_prefix())
+        .is_some_and(|(seq, order, _, _)| risk_dispatch::covers(rt, *seq)
+            || rt.authority.now().ticks_ns >= order.deadline_mono_ns)
     {
         let (through, order, ticket,lease) = rt.protection.pending_exit.take().unwrap();
         let mono = rt.authority.now();
         let owner = &order.strategy_instance;
-        // The reservation itself advances the financial cut. A subsequent
-        // financial event during the ACK wait invalidates the original proof.
         if cancel_gate(rt, owner)
             && match lease {
                 Some((sid,hash)) => capital::placement_lease(rt,owner,sid)==Some(hash),
                 None => rt.core().capital().contract(owner).is_none(),
             }
             && exit_requested(rt, owner)
-            && !journal_admission_blocked(rt)
+            && risk_dispatch::available(rt)
             && !rt.protection.uncertain(rt)
             && rt.core().evidence_sequence() <= through
             && mono.ticks_ns < order.deadline_mono_ns
@@ -1282,7 +1315,8 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
     if !rt
         .operator_cancel
         .as_ref()
-        .is_some_and(|(seq, _, _)| *seq <= rt.journal.durable_prefix())
+        .is_some_and(|(seq, intent, _)| risk_dispatch::covers(rt, *seq)
+            || rt.authority.now().ticks_ns >= intent.target().deadline_mono_ns)
     {
         return;
     }

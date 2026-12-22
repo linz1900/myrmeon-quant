@@ -122,28 +122,31 @@ fn preview(input: &Value, environment: &str) -> bool {
     fields.iter().all(|(key, value)| match key.as_str() {
         "action" => match action {
             "authorize" | "renew" | "revoke" | "allocate" | "add" | "split" | "return" | "exit"
-            | "profit_policy" | "settle" | "risk_set" | "risk_select" => environment == "live",
+            | "risk_set" | "risk_disable" | "risk_resume" | "risk_select" => environment == "live",
             "contract_check" => true,
             "paper_recovery" | "paper_activate" | "paper_once" => environment == "paper",
             _ => false,
         },
         "allocations" => value.as_array().is_some_and(|rows| {
-            action == "split" && (1..=128).contains(&rows.len()) && rows.iter().all(allocation)
+            action == "split" && (1..=2).contains(&rows.len()) && rows.iter().all(allocation)
+        }),
+        "task_limits" => value.as_object().is_some_and(|limits| {
+            action == "renew" && !limits.is_empty() && limits.iter().all(|(id, limit)| {
+                reference(&Value::String(id.clone())) && amount(limit)
+            })
         }),
         "strategy_ids" => value
             .as_array()
             .is_some_and(|ids| (1..=128).contains(&ids.len()) && ids.iter().all(reference)),
         "allow_additional_principal" | "allow_rotation" => value.is_boolean(),
-        "amount" | "other_cash" | "max_principal" | "task_limit" => amount(value),
-        "reinvest_bps" | "max_reinvest_bps" | "period_ms" | "expires_at_ms" => {
-            value.as_str().is_some_and(digits)
-        }
+        "amount" | "max_principal" | "task_limit" => amount(value),
+        "expires_at_ms" => value.as_str().is_some_and(digits),
         "allocation_id" | "strategy_id" | "task_id" | "scope" | "metric" | "value"
         | "contract_id" | "execution_id" | "approval_id" | "grant_id" | "contract_kind" => {
             reference(value)
         }
         "reason" => value.as_str().is_some_and(|text| {
-            !text.is_empty() && text.chars().count() <= 512 && !text.chars().any(char::is_control)
+            !text.is_empty() && (if matches!(action, "risk_set" | "risk_disable" | "risk_resume") { text.len() } else { text.chars().count() }) <= 512 && !text.chars().any(char::is_control)
         }),
         _ => false,
     })
@@ -248,6 +251,39 @@ mod tests {
         assert!(Status.validate(&confirm).is_err());
         confirm["amount"] = json!("1");
         assert!(Confirm.validate(&confirm).is_err());
+    }
+
+    #[test]
+    fn updating_budget_and_expiry_is_live_only_and_obsolete_profit_actions_are_rejected() {
+        let mut request = json!({"environment":"live","account_id":"fixture",
+            "input":{"action":"renew","max_principal":"3500","expires_at_ms":"3000000000000","task_limits":{"main":"3000"}}});
+        assert!(Preview.validate(&request).is_ok());
+        request["environment"] = json!("paper");
+        assert!(Preview.validate(&request).is_err());
+        request["environment"] = json!("live");
+        for action in ["settle", "profit_policy"] {
+            request["input"] = json!({"action":action});
+            assert!(Preview.validate(&request).is_err());
+        }
+        for key in ["reinvest_bps", "max_reinvest_bps", "period_ms", "other_cash"] {
+            request["input"] = json!({"action":"return","allocation_id":"a","amount":"1"});
+            request["input"][key] = json!("1");
+            assert!(Preview.validate(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn private_risk_reviews_use_the_native_utf8_limit_and_live_scope() {
+        for action in ["risk_set", "risk_disable", "risk_resume"] {
+            let mut request = json!({"environment":"live","account_id":"fixture","input":{
+                "action":action,"scope":"strategy:desk-tickets","reason":"界".repeat(170) + "xy"}});
+            assert!(Preview.validate(&request).is_ok());
+            request["environment"] = json!("paper");
+            assert!(Preview.validate(&request).is_err());
+            request["environment"] = json!("live");
+            request["input"]["reason"] = json!("界".repeat(171));
+            assert!(Preview.validate(&request).is_err());
+        }
     }
 
     #[test]

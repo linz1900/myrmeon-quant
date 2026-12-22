@@ -346,7 +346,7 @@ impl EconomicCore {
             } else {
                 self.order(owner).ok_or(CONFLICT)?
             };
-            if old.strategy != order.strategy
+            if old.strategy != order.strategy && !self.position_transfer_holds(&order.strategy, key)
                 || old.instrument != order.instrument
                 || old.side != Side::Buy
             {
@@ -396,7 +396,7 @@ impl EconomicCore {
         target.map(Some).ok_or(CONFLICT)
     }
 
-    fn lot_fill<'a>(
+    pub(super) fn lot_fill<'a>(
         &self,
         order: &'a OrderEntry,
         key: Digest,

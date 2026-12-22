@@ -160,7 +160,8 @@ def diagnostics_view(status_text, mode_text):
     selected = selection(st.selectbox, t("观测来源", "Observation source"), range(len(records)),
                          key="diagnostic-source", format_func=label)
     source, workspace = records[selected]
-    report = optional(workspace.status)
+    historical = st.button(t("按需核算历史损益", "Calculate historical P&L"), key="diagnostic-pnl")
+    report = optional(lambda: workspace.status(historical_performance=historical))
     if report is None:
         return
     condition = lambda value: t("是", "Yes") if value is True else t("否", "No") if value is False else None

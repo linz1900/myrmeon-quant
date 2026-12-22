@@ -8,6 +8,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
 import test_desk_principal as fixtures
+from funding_bridge import _OWNER_RISK
 from funding_view import project
 
 
@@ -59,26 +60,66 @@ class FundingView(unittest.TestCase):
         row["allow_additional_principal"] = False
         self.assertNotIn("top_up_limit", project(self.ctx)["books"][0])
 
-    def test_native_settlement_schedule_and_sequence(self):
+    def test_realized_profit_and_initial_principal_come_from_owned_counters(self):
         row = self.data.book()
+        row.update(principal_sources=dict(initial="800", split_in="600"), net_inflow="800",
+                   unrealized_profit="7.5", net_realized_profit=None, deployed_capital="50")
+        row["revolving"]["net"] = "40"
+        for incomplete in ({}, {"book_realized_profit": None}):
+            row.update(incomplete)
+            book = project(self.ctx)["books"][0]
+            self.assertIsNone(book["profit"])
+            self.assertEqual(book["quote_realized_net"], "40")
+        row["book_realized_profit"] = "-100"
+        self.risk.update(policy=dict(valuation=dict(day_return_bps=-132)))
+        view = project(self.ctx)
+        book = view["books"][0]
+        self.assertEqual((book["profit"], book["unrealized_profit"], book["initial_principal"]),
+                         ("-100", "7.5", "800"))
+        self.assertEqual(view["risk"]["day_return_bps"], -132)
+        self.assertIsNone(book["returnable"])
+        row["principal_sources"]["initial"] = "0"
+        row["financial_view_unavailable_reason"] = "PENDING"
         book = project(self.ctx)["books"][0]
-        self.assertEqual(book["schedule"], "UNSET")
-        self.assertNotIn("settlement_sequence", book)
-        row.update(profit_policy=dict(reinvest_bps=0), settlement_sequence=0)
-        book = project(self.ctx)["books"][0]
-        self.assertEqual((book["schedule"], book["reinvest_bps"], book["settlement_sequence"]), ("MANUAL", 0, "0"))
-        self.assertNotIn("next_due_ms", book)
-        row.update(profit_policy=dict(reinvest_bps=3000, period_ms=60000, next_due_ms=1234567890000),
-                   settlement_sequence=9007199254740993)
-        book = project(self.ctx)["books"][0]
-        self.assertEqual((book["schedule"], book["reinvest_bps"], book["period_ms"], book["next_due_ms"]),
-                         ("PERIODIC", 3000, 60000, 1234567890000))
-        self.assertEqual(book["settlement_sequence"], "9007199254740993")
-        del row["profit_policy"]["next_due_ms"]
-        row["settlement_sequence"] = False
-        book = project(self.ctx)["books"][0]
-        for key in ("schedule", "next_due_ms", "settlement_sequence"):
+        self.assertIsNone(book["initial_principal"])
+        self.assertIsNone(book["profit"])
+        for key in ("reinvest_bps", "schedule", "next_due_ms", "settlement_sequence"):
             self.assertNotIn(key, book)
+
+    def test_closed_contract_and_expired_grant_cannot_rebind_on_clock_rollback(self):
+        row = self.data.book()
+        row["revolving"]["closed_contract_generation"] = 1
+        self.cap["contracts"] = [dict(strategy_id="A", allocation_id="book-A", contract_id="expired",
+            generation=1, kind="CONTINUOUS", grant_id="reviewed", grant_generation=3, expires_at_ms=100000)]
+        view = project(self.ctx)
+        self.assertNotIn("contract", view["books"][0])
+        self.assertIn("return", view["books"][0]["allowed_actions"])
+        self.cap["grant_expired"] = True
+        self.cap["source_balance"].update(funding_evidence_ready=False, exit_evidence_ready=True)
+        view = project(self.ctx)
+        self.assertNotIn("allocate", view["allowed_actions"])
+        self.assertTrue(view["grant"]["expired"])
+        self.assertEqual(set(view["books"][0]["allowed_actions"]), _OWNER_RISK | {"exit"})
+
+    def test_book_transfer_is_independent_of_exhausted_manual_draw_limit(self):
+        first = self.data.book()
+        second = dict(deepcopy(first), allocation_id="book-B", strategy_id="B", principal="1200",
+                      managed_principal="1100", trading_limit="1100", free_cash="1100",
+                      cash_within_book_limit="1100")
+        self.cap["allocations"].append(second)
+        self.cap.update(allocated_principal="2000", remaining_principal="1000",
+                        task_committed={"trend": "2000"}, task_remaining={"trend": "0"})
+        self.cap["source_balance"]["free"] = "8000"
+        view = project(self.ctx)
+        self.assertNotIn("allocate", view["allowed_actions"])
+        self.assertEqual(view["grant"]["groups"]["trend"]["targets"], ["A", "B"])
+        for book in view["books"]:
+            self.assertNotIn("add", book["allowed_actions"])
+            self.assertIn("split", book["allowed_actions"])
+        second["allow_additional_principal"] = False
+        a, b = project(self.ctx)["books"]
+        self.assertNotIn("split", a["allowed_actions"])  # B cannot receive
+        self.assertIn("split", b["allowed_actions"])  # B can still transfer to A
 
     def test_first_grant_has_explicit_zero_and_only_verified_bounds(self):
         view = project(self.ctx)
@@ -157,12 +198,12 @@ class FundingView(unittest.TestCase):
     def test_revocation_leaves_only_evidenced_exit(self):
         self.data.inactive(revoked=True)
         view = project(self.ctx)
-        self.assertEqual(view["allowed_actions"], [])
-        self.assertEqual(view["books"][0]["allowed_actions"], ["exit"])
+        self.assertEqual(set(view["allowed_actions"]), _OWNER_RISK)
+        self.assertEqual(set(view["books"][0]["allowed_actions"]), _OWNER_RISK | {"exit"})
 
     def test_first_authorization_and_paper_are_separate(self):
         self.ctx.update(status=dict(type="CAPITAL_RESULT", status="UNBOUND"))
-        self.assertEqual(project(self.ctx)["allowed_actions"], ["authorize"])
+        self.assertEqual(set(project(self.ctx)["allowed_actions"]), _OWNER_RISK | {"authorize"})
         self.ctx.update(environment="paper", operator=False, principal="paper", svc=dict(mode="PAPER"),
                         paper_actions=["paper_once", "authorize"], contracts=["id"])
         self.assertEqual(project(self.ctx)["allowed_actions"], ["paper_once"])

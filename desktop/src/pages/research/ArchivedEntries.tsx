@@ -32,7 +32,7 @@ function LedgerPage({data, zh}: {data: Archive; zh:boolean}) {
         {r.signal_second!=null && <>{zh?"信号偏移 ":"Signal offset "}{r.signal_second} s<br/></>}
         {zh?"预算 ":"Budget "}{numberText(r.cap??r.budget)}
       </Step>
-      <Step emphasis={executed} title={zh?"原表成本":"Recorded cost"} value={executed ? numberText(amount) : "—"}>
+      <Step title={zh?"原表成本":"Recorded cost"} value={executed ? numberText(amount) : "—"}>
         {zh?"份数 ":"Shares "}{numberText(quantity)} · {zh?"费用 ":"Fee "}{numberText(r.fee)}
       </Step>
       <Step title={zh?"净损益":"Net P&L"} value={numberText(result)}>

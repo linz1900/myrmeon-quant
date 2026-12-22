@@ -1,0 +1,152 @@
+{
+  "schema": "myrmeon-manual-contract/1",
+  "account": "mock",
+  "initial_allocation": "100.00",
+  "execution": {
+    "venue": "binance",
+    "product": "SPOT",
+    "instrument": "ETHUSDT",
+    "base": "ETH",
+    "quote": "USDT"
+  },
+  "limits": {
+    "max_order": "50",
+    "max_position_notional": "90",
+    "fee_upper_bps": 20
+  },
+  "validity": {
+    "expires_at": "2000-01-01T00:00:00Z"
+  },
+  "strategy": {
+    "execution_scope": {
+      "instrument": "ETHUSDT",
+      "product": "SPOT",
+      "venue": "binance"
+    },
+    "manifest": {
+      "artifact_digest": "4eef96cb72c8d8daa6ed383eb320f45fe1774616191a04e13f5c8f9dcb895acc",
+      "authorized_capabilities": [
+        "READ_MARKET",
+        "VENUE_NATIVE_ORDER"
+      ],
+      "calculation_plan": {
+        "artifact_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "edges": [],
+        "instances": [],
+        "max_depth": 4,
+        "max_nodes": 8,
+        "plan_id": "raw-only",
+        "schema": "myrmeon-calculation-plan/1"
+      },
+      "decision_triggers": [
+        "BOOK_DELTA"
+      ],
+      "declared_dependencies": [],
+      "engine_compat_version": "myrmeon-engine/2",
+      "feature_requirements": [],
+      "input_schema_version": "myrmeon-input/1",
+      "ir_version": "myrmeon-strategy-ir/1",
+      "mode_compat": [
+        "LIVE_CONTROLLED",
+        "LIVE"
+      ],
+      "native_program_digest": "6185c3ac7cdb91944c478a1a0440f33bc79a0cd7b697b0d1e48856c228928278",
+      "numeric_context": "exact-fixed-1e-8",
+      "operator_set_version": "myrmeon-ops/2",
+      "order_deadline_ns": 2000000000,
+      "output_schema_version": "myrmeon-output/1",
+      "parameters_digest": "d1120dd7d41f960e23eedaa9141f896a94aed140786231a78d7fa0fa22d0024c",
+      "product_compat": [
+        "SPOT"
+      ],
+      "required_market_depth": 1,
+      "resource_limits": {
+        "max_actions": 4,
+        "max_event_work": 4096,
+        "max_memory_bytes": 4194304,
+        "max_state_bytes": 262144
+      },
+      "schema_version": "myrmeon-strategy-manifest/2",
+      "source_bindings": [
+        {
+          "alias": "spot-book",
+          "authorized_scope": "data:public:binance-spot",
+          "channel": "BOOK_DELTA",
+          "freshness_ns": 0,
+          "instrument": "ETHUSDT",
+          "product": "SPOT",
+          "required_depth": 1,
+          "required_fields": [
+            "bids",
+            "asks"
+          ],
+          "schema": "myrmeon-source-binding/1",
+          "schema_version": "binance-spot-wire/1",
+          "venue": "binance-spot"
+        }
+      ],
+      "source_build_identity": "myrmeon-core/component-plan-runtime",
+      "state_restore_policy": "EXACT_OR_REWARM",
+      "state_schema_version": "myrmeon-plan-state/1",
+      "strategy_id": "exit-plan",
+      "strategy_version": "v1",
+      "warmup_requirements": 0
+    },
+    "program": {
+      "rules": [
+        {
+          "action": {
+            "kind": "PLACE_NATIVE",
+            "native_order": {
+              "order_type": "LIMIT",
+              "time_in_force": "IOC"
+            },
+            "price": {
+              "kind": "BEST_BID"
+            },
+            "quantity": {
+              "kind": "BASE_FREE"
+            },
+            "side": "SELL"
+          },
+          "id": "close-long",
+          "when": {
+            "items": [
+              {
+                "kind": "COMPARE",
+                "left": {
+                  "field": "EXIT_REQUESTED",
+                  "kind": "ECONOMIC"
+                },
+                "op": "EQ",
+                "right": {
+                  "kind": "CONST",
+                  "value": "1"
+                }
+              },
+              {
+                "kind": "COMPARE",
+                "left": {
+                  "kind": "BASE_FREE"
+                },
+                "op": "GT",
+                "right": {
+                  "kind": "CONST",
+                  "value": "0"
+                }
+              }
+            ],
+            "kind": "AND"
+          }
+        }
+      ],
+      "schema": "myrmeon-strategy-ir/1"
+    },
+    "schema": "myrmeon-manifest-validation-request/1"
+  },
+  "wind_down": {
+    "max_attempts": 2,
+    "interval_ms": 100,
+    "timeout_ms": 5000
+  }
+}

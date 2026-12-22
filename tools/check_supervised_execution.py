@@ -15,6 +15,14 @@ import pg8000.dbapi as pg
 from contextlib import contextmanager
 from check_strategy_paper import address, verify_flat_account
 
+def bind_manual_operator(svc):
+    """Use the current private operator, retaining every synthetic risk ceiling."""
+    assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["adapter"].endswith("_NATIVE_LOOPBACK")
+    svc["execution_risk"]["manual_operator"] = "private-operator"
+    svc["account_policy"] = dict(schema="personal-policy/1",
+                                  sources={key: "EXPLICIT" for key in [*svc["limits"], "capital.cap"]})
+
+
 @contextmanager
 def database(root, pg_bin):
     """Never use an existing database or an ambient PostgreSQL identity."""
@@ -29,7 +37,11 @@ def database(root, pg_bin):
                         "--pwfile", passwd, "--no-locale", "-E", "UTF8"], check=True, **opts)
         passwd.unlink()
         ctl = pg_bin / ("pg_ctl"+EXE)
-        subprocess.run([ctl, "-D", data, "-o", f"-h 127.0.0.1 -p {params['port']}", "-w", "start"], check=True, **opts)
+        # Use TCP loopback only. A private initdb must not require a system socket directory.
+        options = f"-h 127.0.0.1 -p {params['port']}"
+        if os.name == "posix":
+            options += " -c unix_socket_directories="
+        subprocess.run([ctl, "-D", data, "-o", options, "-w", "start"], check=True, **opts)
         try:
             db = pg.connect(**params)
             db.autocommit = True
@@ -70,8 +82,10 @@ def scheduled(kind):
 def stop_test_supervisor(p):
     if p.poll() is None:
         if os.name=='nt':
-            subprocess.run([Path(os.environ['SystemRoot'])/'System32/taskkill.exe',
-                            '/PID',str(p.pid),'/T','/F'],check=True,stdout=subprocess.DEVNULL)
+            result = subprocess.run([Path(os.environ['SystemRoot'])/'System32/taskkill.exe',
+                                     '/PID',str(p.pid),'/T','/F'],stdout=subprocess.DEVNULL)
+            if result.returncode and p.poll() is None:
+                result.check_returncode()
         else:
             p.terminate()
     p.wait(8)
@@ -97,13 +111,13 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
     assert control('credentials','status')['accounts']==[]
     assert control('credentials','apply',data=put)['account']['verification']=='NOT_TESTED'
     count=3 if language in SCHEDULES else 2
-    if retirement:
+    personal = getattr(args,"personal",False)
+    if personal:
+        assert retirement and language=="graph" and args.pool_fixture and not args.second_spot
+        rules = []
+    elif retirement:
         assert not (fee_conflict or changed_source) and language=='graph'
         rules=retirement.rules(product)
-        if getattr(args,'single_first',False):
-            rules=rules[:1]
-            rules[0]['when']={'kind':'ALWAYS'}
-            rules[0]['action']['price']=demo.constant(101)
     elif language in SCHEDULES:
         rules=scheduled(language)
     elif language=='graph':
@@ -125,45 +139,46 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
             (profile/'strategies'/(staged['source_sha256']+('.exe' if language=='RUST_PROCESS' else '.py'))).write_text("# changed bytes")
     scope,binding,base,quote,_=fixture(args,product,rules)
     scope['venue']='binance'
-    terminal=getattr(args,'terminal',False)
-    spec=cli['compose']('single-order' if terminal else 's',scope,binding,rules)
-    spec.update(action='compose')
-    if not retirement:
-        spec['native_ioc']=True
-    if language=='PYTHON':spec['python_worker']=True
-    if language=='RUST_PROCESS':spec['rust_worker']=True
-    result=json.loads(subprocess.check_output([binary('replay'),'--research'],input=json.dumps(spec).encode()))
-    assert result['ok'],result.get('validation')
-    req=result['request']
-    m=req['manifest']
-    assert MODE in m['mode_compat']
-    digest=next(d['sha256'] for d in result['validation']['digests']['values'] if d['name']=='manifest')
     svc=read(out/'service.json')
     svc.pop('strategy_management')
     svc['domain'].update(scope,account=account)
     svc['limits']['price_band_bps']=10000
     svc.update(base=base,quote=quote,mode=MODE,market_sources=[dict(scope,venue=binding['venue'],authorized_scope=binding['authorized_scope'])],
-        balances={'USDT':'10000'},allocations=[dict(strategy='s',asset='USDT',amount='5000')],
-        execution_authorizations=[dict(schema='myrmeon-strategy-execution-authorization/1',strategy_id='s',
-        strategy_version='v1',authorization_ref='fixture-grant',manifest_digest=digest,max_order_deadline_ns=5000000000,auth_generation=1)])
-    if retirement:
-        # Use the same approved-exit policy generator as the private workbench.
-        config=dict(service=svc,live_grant=svc['execution_authorizations'][0])
-        cli['manual_settings'](config,req,None if getattr(args,'pool_fixture',False) and not getattr(args,'shared_exit',False) else dict(max_attempts=2,interval_ms=100,timeout_ms=45000))
-        svc['execution_risk'].update(refresh_ms=5000,valid_ms=15000)
-        if retirement.scenario == 'flat':
-            svc['recovery'].update(pg=read(root/'test.json')['pg'],venue_tape=str(out/'empty-tape.jsonl'),
-                                   account_witness=str(out/'witness.json'))
+        balances={'USDT':'10000'})
     if product=='PERP':svc['perp']=dict(initial_margin_bps=2000,maintenance_margin_bps=500)
-    worker=dict(scope,strategy_id='single-order' if terminal else 's',service_addr=svc['bind'],boot_file=svc['boot_file'],token=svc['token'],
-        logical_run=uid,mode=MODE,manifest=m,program=req['program'],engine='component-plan',
-        decision_triggers=['BOOK_DELTA'],source_bindings=m['source_bindings'],component_plan=m['calculation_plan'],
-        state_path=str(out/'worker-state.json'),log_path=str(out/'worker.jsonl'),ready_file=str(out/'worker-ready.json'))
+    if not personal:
+        spec=cli['compose']('s',scope,binding,rules)
+        spec.update(action='compose')
+        if not retirement:
+            spec['native_ioc']=True
+        if language=='PYTHON':spec['python_worker']=True
+        if language=='RUST_PROCESS':spec['rust_worker']=True
+        result=json.loads(subprocess.check_output([binary('replay'),'--research'],input=json.dumps(spec).encode()))
+        assert result['ok'],result.get('validation')
+        req=result['request']
+        m=req['manifest']
+        assert MODE in m['mode_compat']
+        digest=next(d['sha256'] for d in result['validation']['digests']['values'] if d['name']=='manifest')
+        svc.update(allocations=[dict(strategy='s',asset='USDT',amount='5000')],
+            execution_authorizations=[dict(schema='myrmeon-strategy-execution-authorization/1',strategy_id='s',
+            strategy_version='v1',authorization_ref='fixture-grant',manifest_digest=digest,max_order_deadline_ns=5000000000,auth_generation=1)])
+        if retirement:
+            # Use the same approved-exit policy generator as the private workbench.
+            config=dict(service=svc,live_grant=svc['execution_authorizations'][0])
+            cli['manual_settings'](config,req,None if getattr(args,'pool_fixture',False) and not getattr(args,'shared_exit',False) else dict(max_attempts=2,interval_ms=100,timeout_ms=45000))
+            svc['execution_risk'].update(refresh_ms=5000,valid_ms=15000)
+            if retirement.scenario == 'flat':
+                svc['recovery'].update(pg=read(root/'test.json')['pg'],venue_tape=str(out/'empty-tape.jsonl'),
+                                       account_witness=str(out/'witness.json'))
+        worker=dict(scope,strategy_id='s',service_addr=svc['bind'],boot_file=svc['boot_file'],token=svc['token'],
+            logical_run=uid,mode=MODE,manifest=m,program=req['program'],engine='component-plan',
+            decision_triggers=['BOOK_DELTA'],source_bindings=m['source_bindings'],component_plan=m['calculation_plan'],
+            state_path=str(out/'worker-state.json'),log_path=str(out/'worker.jsonl'),ready_file=str(out/'worker-ready.json'))
+        save(out/'worker.json',worker)
     reader=dict(read(out/'reader.json'),interval_ms=250,publish_depth=2,instrument='BTCUSDT',venue=binding['venue'])
     reader.update(product=product,report_path=str(out/'reader-report.json'))
     if product=='PERP':reader['wire_protocol']='binance-usdm-perp'
     save(out/'reader.json',reader)
-    save(out/'worker.json',worker)
     components={k:dict(program=str(binary(name)),config=str(out/(k+'.json')),log=str(out/(k+'.log')))
         for k,name in dict(journal='journal',reader='reader',worker='strategy-worker',service='trading-service').items()}
     sup=dict(product_lane=True,components=components,scenario=[],work_dir=str(out),boot_file=svc['boot_file'],
@@ -175,9 +190,7 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
     save(out/'supervisor.json',sup)
     management=dict(read(out/'control.json'),scope=sup['scope'],mode=MODE)
     if retirement:
-        management['principal']=config['principal']
-    if getattr(args,"personal",False):
-        management["principal"]="private-operator"
+        management['principal']="private-operator" if personal else config['principal']
     save(out/'control.json',management)
     peer_class=retirement.peer if retirement else NativePeer
     peer=peer_class(product,keys,out,quote_commission=not fee_conflict,full_third=count==3)
@@ -189,20 +202,13 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
             assert product in ("SPOT","PERP") and svc["mode"] == MODE and MODE == "LIVE_CONTROLLED"
             svc.update(capital_fixture_authority_dir=str(profile), recovery={"pg":read(root/'test.json')['pg'],
                 "venue_tape":str(out/"peer-trades.jsonl"), "account_witness":str(out/"peer-account.json")})
-            if getattr(args,'single_first',False):
-                grant=svc['execution_authorizations'][0]
-                grant['single_execution']=dict(id='first',principal='private-operator')
-                grant['program_digest']=__import__('hashlib').sha256(json.dumps(req['program'],sort_keys=True,separators=(',',':')).encode()).hexdigest()
-            svc.setdefault('execution_risk',{})['account_watch']=True
-            svc['allocations'][0]['amount']='2000'
-            if terminal:
-                assert args.single_first
-                svc["allocations"]=[]
-                grant["strategy_id"]="single-order"
+            if personal:
                 if product=="PERP":
                     cli["personal_margin_policy"](svc["domain"])
                 del components["worker"]
-                save(out/"supervisor.json",sup)
+            else:
+                svc.setdefault('execution_risk',{})['account_watch']=True
+                svc['allocations'][0]['amount']='2000'
             svc["capital"]["cap"]="8000"
             if getattr(args,'second_spot',False):
                 svc['domain']['spot_instruments']=[dict(instrument='ETHUSDT',base='ETH',quote='USDT',strategies=[])]
@@ -217,8 +223,8 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                     svc['domain']['spot_instruments']=[]
                     svc['market_sources'].pop()
                     svc['balances'].pop('ETH',None)
-        if getattr(args,'personal',False):
-            assert terminal and args.pool_fixture and not args.second_spot
+        if personal:
+            assert "worker" not in components and not (out/"worker.json").exists()
             if getattr(args,"resting",False):
                 peer.expected_tif="GTC"
                 svc['limits']['price_band_bps']=None
@@ -227,7 +233,8 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
             if getattr(args, "full_desk", False):
                 assert product == "SPOT" and svc["mode"] == "LIVE_CONTROLLED"
                 svc["capital"]["cap"] = svc["allocations"][0]["amount"] = svc["balances"]["USDT"]
-            svc['execution_risk']=dict(manual_operator="personal-order-v1",account_watch=True,refresh_ms=5000,valid_ms=20000)
+            svc['execution_risk']=dict(account_watch=True,refresh_ms=5000,valid_ms=20000)
+            bind_manual_operator(svc)
             if not getattr(args, 'supervised_reader', False):
                 components.pop('reader')
             save(out/'supervisor.json',sup)
@@ -252,9 +259,7 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
         try:
             with patch.dict(os.environ,env), patch.dict(launch.__globals__,binary=lambda n:args.bin_dir/(n+EXE)), patch.object(subprocess,'Popen',record):
                 initial=dict(expires_at_ns=time.time_ns()+20_000_000_000)
-                if getattr(args,'single_first',False):
-                    initial.update(single_execution_id='first',manifest_digest=digest,program_digest=grant['program_digest'])
-                if getattr(args,'personal',False):
+                if personal:
                     with (out/"supervisor.log").open("wb") as log:
                         p=subprocess.Popen([binary("supervisor"),"--config",out/"supervisor.json"],env=env,cwd=out,stdout=log,stderr=log)
                     for i in range(240):
@@ -263,12 +268,20 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
                             break
                         time.sleep(.1)
                     else: raise AssertionError("no verified account evidence")
-                    if not getattr(args, 'supervised_reader', False):
+                    if not getattr(args, 'supervised_reader', False) and not getattr(args, 'defer_reader', False):
                         write_feed(out,product,None,250,lead=8,tail=240)
                         late_readers.append(popen([binary("reader"),"--config",out/"reader.json"],env=env))
                     result=dict(status="SERVICE_AUTHORIZED")
+                elif retirement:
+                    result=launch(out,dict(review_sha256=digest),initial)
                 else:
-                    result=launch(out,dict(review_sha256=digest,book=terminal),initial)
+                    def inspect_fixture(lane, service):
+                        assert lane == out and service == svc and service["mode"] == "LIVE_CONTROLLED"
+                        assert service["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK" and peer.address.startswith("127.0.0.1:")
+                        return cli["review_components"](service, dict(funding_source=None, strategy_grants=svc["execution_authorizations"],
+                            manual_operator=None, required_components=["journal", "reader", "service", "worker"]))
+                    with patch.dict(launch.__globals__, inspect_components=inspect_fixture):
+                        result=launch(out,dict(review_sha256=digest),initial)
             p,=processes
             if '--dynamic' in sys.argv:
                 assert not read(out/'service.json')['domain']['spot_instruments']

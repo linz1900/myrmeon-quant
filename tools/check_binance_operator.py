@@ -3,6 +3,7 @@
 Run with the same validator directory and optional control binary as check_live_connect.py.
 No credentials, approval, supervisor, venue connection or trading service are used.
 """
+import json
 import os
 import runpy
 import unittest
@@ -66,10 +67,17 @@ class BinanceOperator(unittest.TestCase):
             self.parsed = result
         return result
 
+    def sealed_review(self, doc):
+        if "strategy" in doc and doc["execution"]["product"] == "SPOT":
+            # Explicit opening authority belongs to the isolated operator only.
+            intent, account = fixture.operator_module.normalize_contract(doc)
+            return self.op.review(dict(intent, opening_budget="100"), account)
+        return self.op.review(doc, None)
+
     def test_additional_spot_route_is_reviewed_and_sealed(self):
-        doc=self.setup_product("SPOT")
+        doc=self.continuous("SPOT")
         doc["additional_markets"]=[dict(base="BTC",quote="USDT",instrument="BTCUSDT")]
-        preview=self.op.review(doc,None)
+        preview=self.sealed_review(doc)
         self.assertIn("BTCUSDT",preview["summary"])
         path,=self.lane.glob("*/reader_route1.json")
         self.assertEqual(cli.document(path)["instrument"],"BTCUSDT")
@@ -79,7 +87,7 @@ class BinanceOperator(unittest.TestCase):
         self.proc.assert_not_called()
 
     def test_perp_fixed_review(self):
-        doc=self.setup_product("PERP")
+        doc=self.continuous("PERP")
         doc["additional_markets"]=[dict(base="BTC",quote="USDT",instrument="BTCUSDT",strategy_id="second")]
         preview=self.op.review(doc,None)
         self.assertIn("second",preview["summary"])
@@ -94,14 +102,14 @@ class BinanceOperator(unittest.TestCase):
         return contract(product)
 
     def review(self, doc):
-        preview = self.op.review(doc, None)
+        preview = self.sealed_review(doc)
         self.assertEqual(preview["status"], "REVIEW_REQUIRED")
         self.assertNotIn("approval", self.calls)
         self.proc.assert_not_called()
         record = cli.document(self.root / "manual-contracts" / (preview["id"] + ".review.json"))
         lane = self.root / record["lane"]
         service = cli.document(lane / "service.json")
-        worker = cli.document(lane / "worker.json")
+        single = "single_execution" in doc
         product = doc["execution"]["product"]
         self.assertIn("ETHUSDT", preview["summary"])
         self.assertIn(product, preview["summary"])
@@ -111,18 +119,35 @@ class BinanceOperator(unittest.TestCase):
         self.assertEqual(service["venue"]["credential_ref"], "mock")
         self.assertEqual(service["fee_bps"], 20)
         self.assertEqual(service["limits"]["max_position_notional"], "90")
-        self.assertEqual(service["limits"]["max_order_notional"], "50")
+        self.assertEqual(service["limits"]["max_order_notional"], cli.PERSONAL_UNBOUNDED if single else "50")
         self.assertEqual(service["risk_contract_version"], "myrmeon-risk/2")
         self.assertEqual(service["limits"]["confirmed_position_basis"],
                          "GROSS_PERP" if product == "PERP" else "SPOT_REFERENCE")
-        inventory_sale=product=="SPOT" and doc.get("single_execution",{}).get("order",{}).get("side")=="SELL"
-        self.assertEqual(service["allocations"], [dict(strategy=record["strategy"], asset="USDT", amount="0" if inventory_sale else "100")])
+        self.assertEqual(service["allocations"], [dict(strategy="desk-tickets" if single else record["strategy"],
+                                                       asset="USDT", amount="250" if single else "100")])
         if product == "PERP":
             self.assertEqual(service["balances"], {"USDT": "250"})
             self.assertEqual(service["perp"], dict(initial_margin_bps=2000, maintenance_margin_bps=500))
             self.assertEqual(self.parsed["perp_position_mode"], "ONE_WAY")
         else:
             self.assertEqual(service["balances"], {"USDT": "250", "ETH": "0.2", "BNB": "0.01"})
+        if single:
+            self.assertTrue(preview["account_only"])
+            self.assertEqual(service["execution_authorizations"],[])
+            self.assertEqual(service["execution_risk"]["manual_operator"], "private-operator")
+            self.assertNotIn("worker", cli.document(lane/"supervisor.json")["components"])
+            self.assertFalse((lane/"worker.json").exists())
+            self.assertNotIn("--research",self.calls)
+            self.assertNotIn("inspect-live-worker",self.calls)
+            normalized = cli.document(self.root/"manual-contracts"/(preview["id"]+".json"))
+            terms = cli.personal_terms(normalized, service["domain"],
+                                       cli.authorization_expiry_ns(normalized["expires_at"]),1)
+            self.assertEqual(terms["request_id"],doc["single_execution"]["id"])
+            self.assertEqual(terms["order"]["max_order"], doc["limits"]["max_order"])
+            for k,v in doc["single_execution"]["order"].items():
+                self.assertEqual(terms["order"][k], v, k)
+            return preview, service, terms["order"]
+        worker = cli.document(lane/"worker.json")
         grant, = service["execution_authorizations"]
         self.assertEqual(grant["authorization_ref"], service["execution_risk"]["manual_operator"])
         self.assertEqual(grant["expires_at_ns"], cli.authorization_expiry_ns(doc["validity"]["expires_at"]))
@@ -140,21 +165,21 @@ class BinanceOperator(unittest.TestCase):
         self.assertEqual(worker["manifest"]["native_program_digest"], grant["program_digest"])
         return preview, service, worker
 
-    def test_owner_reuse_bound_to_original_market_and_limits(self):
+    def test_registered_wallet_must_match_approved_service(self):
         doc = self.setup_product("SPOT")
         preview, service, _ = self.review(doc)
         self.confirm(preview)
         row = cli.document(self.root / "manual-contracts" / (preview["id"] + ".review.json"))
         lane = self.root / row["lane"]
-        cli.write(lane/"launch.json",{"review":preview["review_sha256"]})
-        self.account["live_enabled"]=True
+        digest = cli._desk_digest(service)
+        self.account.update(live_enabled=True,service_config=str(lane/"service.json"),
+                            registered_revision=3,registered_risk_domain=service["domain"]["risk_domain"],
+                            registered_lane_sha256=digest,approved_lane_sha256=digest)
         doc["single_execution"]["id"]="second"
-        with patch.object(cli,"personal_book",return_value=dict(contract="test",strategy="desk-tickets",allocate=True,renew=True)):
-            second=self.op.review(doc,None)
-            self.assertIn("desk-tickets",second["summary"])
-            doc["limits"]["max_order"]="49"
-            with self.assertRaisesRegex(ValueError,"limits differ"):
-                self.op.review(doc,None)
+        service["limits"]["max_order_notional"]="49"
+        (lane/"service.json").write_text(json.dumps(service),encoding="utf8")
+        with self.assertRaisesRegex(ValueError,"BINDING_DIFFERS"):
+            self.op.review(doc,None)
         self.assertEqual(self.calls.count("approval"),1)
         self.proc.assert_called_once()
 
@@ -167,19 +192,9 @@ class BinanceOperator(unittest.TestCase):
             self.op.confirm(preview["id"], preview["review_sha256"])
 
     def single(self, doc):
-        preview, service, worker = self.review(doc)
-        grant, = service["execution_authorizations"]
-        self.assertEqual(grant["single_execution"], dict(id="once", principal="private-operator"))
-        rule, = worker["program"]["rules"]
-        action = rule["action"]
-        order = doc["single_execution"]["order"]
-        self.assertEqual(rule["when"], {"kind": "ALWAYS"})
-        self.assertEqual(action["kind"], "PLACE_NATIVE")
-        self.assertEqual(action["side"], order["side"])
-        self.assertEqual(action["native_order"], dict(order_type="LIMIT", time_in_force=order["time_in_force"]))
-        self.assertNotIn("total_pusd", action)
-        for key in ("price", "quantity"):
-            self.assertEqual(action[key], dict(kind="CONST", value=order[key]))
+        preview, service, order = self.review(doc)
+        self.assertEqual(order["order_type"],"LIMIT")
+        self.assertNotIn("total_pusd",order)
         self.confirm(preview)
         return service
 
@@ -191,23 +206,18 @@ class BinanceOperator(unittest.TestCase):
             doc["limits"]["ticket_settings"]=dict(max_open_orders=2,max_in_flight_notional="100")
             doc["single_execution"]["order"]=dict(side="BUY",order_type="MARKET",quantity="0.02")
             preview=op.review(doc,None)
+            self.assertTrue(preview["account_only"])
             record=cli.document(op.root/"manual-contracts"/(preview["id"]+".review.json"))
-            self.assertEqual(record["strategy"],"desk-tickets")
             lane=op.root/record["lane"]
             self.assertNotIn("worker",cli.document(lane/"supervisor.json")["components"])
             cfg=cli.document(lane/"service.json")
-            self.assertEqual(cfg["allocations"],[])
+            self.assertEqual(cfg["allocations"],[dict(strategy="desk-tickets",asset="USDT",amount="250")])
             self.assertEqual(cfg["limits"]["max_open_orders"],2)
             self.proc.return_value=dict(status="SERVICE_AUTHORIZED")
-            def check_book(lane,svc,intent,request,expiry,review,*,submit):
-                self.assertEqual("desk-"+review[:32],submit["contract"])
-                self.assertEqual(request["manifest"]["strategy_id"],submit["strategy"])
-                self.assertEqual(submit["generation"],1)
-                return dict(status="CONTRACT_COMMITTED")
-            with patch.object(cli,"personal_book",side_effect=check_book):
-                self.assertEqual(op.confirm(preview["id"],preview["review_sha256"])["status"],"CONTRACT_COMMITTED")
-                with self.assertRaisesRegex(ValueError,"Already"):
-                    op.confirm(preview["id"],preview["review_sha256"])
+            self.assertEqual(op.confirm(preview["id"],preview["review_sha256"])["status"],"PERSONAL_ACCOUNT_ENABLED")
+            with self.assertRaisesRegex(ValueError,"Already"):
+                op.confirm(preview["id"],preview["review_sha256"])
+        self.assertNotIn("--research",self.calls)
 
     def test_sell_inventory_with_no_quote(self):
         doc=self.setup_product("SPOT")
@@ -225,11 +235,10 @@ class BinanceOperator(unittest.TestCase):
                 doc["single_execution"]["order"] = dict(side=side,order_type="MARKET",quantity="0.02")
                 if product=="SPOT" and side=="SELL":
                     doc["execution"]["inventory"]=dict(qty="0.02",cost="36")
-                preview, _, worker = self.review(doc)
-                self.assertIn("MARKET",preview["summary"])
-                action=worker["program"]["rules"][0]["action"]
+                preview, _, action = self.review(doc)
+                self.assertTrue(preview["account_only"])
                 self.assertNotIn("price",action)
-                self.assertEqual(action["native_order"]["order_type"],"MARKET")
+                self.assertEqual(action["order_type"],"MARKET")
 
     def test_spot_single_buy(self):
         self.single(self.setup_product("SPOT"))
@@ -239,7 +248,7 @@ class BinanceOperator(unittest.TestCase):
         doc["execution"]["inventory"] = dict(qty="0.02", cost="36")
         doc["single_execution"]["order"].update(side="SELL", time_in_force="GTC")
         service = self.single(doc)
-        self.assertEqual(service["inventory"], [dict(strategy="single-order", asset="ETH", qty="0.02", cost="36")])
+        self.assertEqual(service["inventory"], [dict(strategy="desk-tickets", asset="ETH", qty="0.02", cost="36")])
 
     def test_perp_single_sell(self):
         doc = self.setup_product("PERP")
@@ -249,6 +258,8 @@ class BinanceOperator(unittest.TestCase):
     def continuous(self, product, *, reduce_only=True, short_only=False, **binding_changes):
         doc = self.setup_product(product)
         doc.pop("single_execution")
+        if product == "SPOT":
+            doc["limits"].pop("capital")
         scope = dict(venue="binance", product=product, instrument="ETHUSDT")
         perp = product == "PERP"
         venue = "binance-usdm" if perp else "binance-spot"
@@ -362,7 +373,7 @@ class BinanceOperator(unittest.TestCase):
                     doc = self.continuous(product, **change)
                     before = self.calls.count("validate-lane")
                     with self.assertRaisesRegex(ValueError, "Strategy binding unavailable on this Binance Reader"):
-                        self.op.review(doc, None)
+                        self.sealed_review(doc)
                     self.assertEqual(self.calls.count("validate-lane"), before + 1)
                     self.assertFalse(list(self.lane.glob("*/connection.json")))
                     self.assertNotIn("approval", self.calls)

@@ -21,6 +21,7 @@ pub mod interval_paper;
 pub mod interval_rollover;
 pub mod journal;
 mod economic_checkpoint;
+pub(crate) mod instrument_precision;
 pub mod market_adapter;
 mod market_publication;
 pub mod jsonutil;

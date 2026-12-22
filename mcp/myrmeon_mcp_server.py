@@ -147,7 +147,7 @@ from myrmeon_mcp_rustbridge import BridgeError, RustBridge, sha256_file
 from myrmeon_mcp_schema import SchemaViolation, validate as validate_schema
 
 MCP_SERVER_NAME = "myrmeon"
-MCP_SERVER_VERSION = "2.3.1"
+MCP_SERVER_VERSION = "2.4.0"
 TOOL_RESULT_SCHEMA = "myrmeon-mcp-tool-result/2"
 REQUEST_SCHEMA = "myrmeon-manifest-validation-request/1"
 
@@ -2771,7 +2771,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     if name in RETIRED_TOOLS or (not instance.local_workbench and name not in PUBLIC_TOOLS):
         return _tool_error(name, "CAPABILITY_RETIRED",
                            "This tool is not part of the AI capability model. Use research, paper or live_proposal.")
-    if name not in ("get_session_context", "read_research_method", "update_research_objective", "propose_contract", "open_workbench"):
+    if name not in ("get_session_context", "read_research_method", "update_research_objective", "generate_contract", "propose_contract", "open_workbench"):
         instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
     # list pages/status) must never wait for a writer, and long external effects
@@ -2793,16 +2793,15 @@ def _capital_tool(instance, name, arguments):
         lane, task = capability["timeline"], capability["task_id"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise BridgeError("CAPITAL_CAPABILITY_REQUIRED", "Connect the private operator-issued task capability") from error
-    scopes = ("capital_use",) if name == "submit_single_contract" else TOOL_SCOPES[name]
     context = {key: arguments[key] for key in product.CAPITAL_GRANT}
     trusted_context = {"lane": lane, "task_id": task, **context}
     try:
-        instance.grants.authorize(scopes, capital_grant=trusted_context)
+        instance.grants.authorize(TOOL_SCOPES[name], capital_grant=trusted_context)
     except PolicyError as error:
         if name != "capital_status" or error.code != "PERMISSION_DENIED":
             raise
         instance.grants.authorize(("capital_manage",), capital_grant=trusted_context)
-    action = "ACTIVATE_CONTRACT" if name == "submit_single_contract" else product.CAPITAL_ACTIONS[name]
+    action = product.CAPITAL_ACTIONS[name]
     if action == "ACTIVATE_CONTRACT" and capability.get("mode") == "LIVE":
         raise BridgeError("LIVE_PROPOSAL_REQUIRED", "Use propose_contract for desktop confirmation")
     request = {**arguments, "action": action}
@@ -2810,10 +2809,8 @@ def _capital_tool(instance, name, arguments):
         request["scope"] = "strategy:" + request.pop("strategy_id")
     activation = None
     if action == "PREFLIGHT":
-        kind = arguments["kind"]
-        execution_id = arguments.get("execution_id")
-        if (kind == "SINGLE_EXECUTION") != (execution_id is not None):
-            raise BridgeError("CAPITAL_CONTRACT_ID_INVALID", "Supply execution_id for a single-execution contract")
+        if arguments["kind"] != "CONTINUOUS" or "execution_id" in arguments:
+            raise BridgeError("LIVE_PROPOSAL_REQUIRED", "Use propose_contract for desktop confirmation")
         strategy = arguments["strategy_request"]
         checked = instance._run_validation(strategy)
         if not checked.get("ok"):
@@ -2824,7 +2821,7 @@ def _capital_tool(instance, name, arguments):
                       "program": strategy["program"]}
         activation = {**context, "command_id": arguments["command_id"], "contract": {
             **{key: arguments[key] for key in product.CAPITAL_CONTRACT_IDENTITY},
-            "strategy_id": manifest["strategy_id"], "kind": kind, "execution_id": execution_id,
+            "strategy_id": manifest["strategy_id"], "kind": "CONTINUOUS", "execution_id": None,
             "definition": definition, "manifest_digest": digests["manifest"], "program_digest": digests["program"],
             "config_digest": sha256_text(canonical_json(definition)),
         }}
@@ -2878,6 +2875,19 @@ def _dispatch(instance, name, arguments):
         except BridgeError as error:
             return _tool_error(name, error.code, error.detail)
         return _result(name, {"ok": True, **receipt}, is_error=False)
+    if name == "generate_contract":
+        from myrmeon_proposals import generate_contract
+        instance._authorize(name)
+        try:
+            contract = generate_contract(arguments, instance.bridge)
+        except BridgeError as error:
+            return _tool_error(name, error.code, error.detail)
+        except (KeyError, TypeError, ArithmeticError, OverflowError, RecursionError):
+            return _tool_error(name, "INVALID_CONTRACT", "Check the market, order and strategy fields.")
+        except ValueError as error:
+            return _tool_error(name, "INVALID_CONTRACT", str(error))
+        return _result(name, {"ok":True, "contract":contract, "execution_authorized":False,
+                              "next_step":"propose_contract"}, is_error=False)
     if name == "propose_contract":
         from myrmeon_proposals import push
         instance._authorize(name)
@@ -2900,27 +2910,8 @@ def _dispatch(instance, name, arguments):
         except (ValueError, TypeError, KeyError, OSError):
             return _tool_error(name, "OBJECTIVE_CONFLICT", "Check the current revision, objective and workspace.")
         return _result(name, {"ok": True, **result}, is_error=False)
-    if name in product.CAPITAL_ACTIONS or (name == "submit_single_contract" and "contract" in arguments):
+    if name in product.CAPITAL_ACTIONS:
         return _capital_tool(instance, name, arguments)
-    if name == "submit_single_contract":
-        try:
-            lane_id = read_json(CONTROL_CONFIG)["timeline"]
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise BridgeError("SINGLE_CONTRACT_UNAVAILABLE", "Configure the approved native lane first.") from error
-        grant = instance.grants.authorize(TOOL_SCOPES[name], execution={**arguments, "lane": lane_id})
-        instance.principal_state.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".single-", dir=instance.principal_state) as folder:
-            request = Path(folder) / "request.json"
-            request.write_text(canonical_json({**arguments, "expires_at_ns": grant["expires_at_ns"]}), encoding="utf-8")
-            response = instance.bridge.control(CONTROL_CONFIG, "arm-single-execution", request_path=request,
-                                               command_id=arguments["execution_id"])
-        reply = response.get("reply") or {}
-        _audit({"event":"single_contract_submit", "principal":PRINCIPAL,
-                "execution_id":arguments["execution_id"], "state":reply.get("state"),
-                "reason":reply.get("reason"), "ts_ns":time.time_ns()})
-        if reply.get("status") != "OK":
-            return _tool_error(name, "SINGLE_CONTRACT_UNAVAILABLE", reply.get("reason") or "No native response. Retry only with the same execution ID and digests.")
-        return _result(name, _public_control(reply), is_error=False)
     if name in ("list_market_captures", "read_market_capture", "read_recent_market"):
         instance._authorize(name)
         return _result(name, _market_capture_view(name, arguments), is_error=False)
@@ -3133,10 +3124,10 @@ async def on_call_tool(
         )
         return _tool_error(name, "INVALID_ARGUMENTS", str(violation))
     try:
-        if (name in ("get_session_context", "update_research_objective") or name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
+        if (name in ("get_session_context", "update_research_objective", "generate_contract") or name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
                 or name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
                     "list_market_captures", "read_market_capture", "read_recent_market",
-                    "submit_single_contract", "open_workbench",
+                    "open_workbench",
                     "prepare_backtest_data", "submit_backtest", "submit_strategy_plan")):
             return await asyncio.to_thread(dispatch_tool, name, raw_arguments)
         return dispatch_tool(name, raw_arguments)

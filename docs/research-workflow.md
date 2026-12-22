@@ -151,9 +151,9 @@ Native Replay shows up to 100 orders and the first eight reported fills per orde
 
 ## Event-time review
 
-In **Strategy center → Backtests and experiments**, select a frozen study for a single signal or choose **Event study** for the cohort. In a native report, select an order and use **Open event study**. Replay history is decoded only on request. The ordinary verified trade chart still shows candles where available. Result-only records keep their structured review.
+In **Strategy center → Backtests and experiments**, select a frozen study to review a single signal. In a native report, select an order and choose **Review order**. The desktop shows one event at a time. Replay history is decoded only on request. The ordinary verified trade chart still shows candles where available. Result-only records keep their structured review.
 
-Use `read_event_study` with exactly one of the following inputs. Substitute real IDs from the experiment or report.
+For custom charts or comparisons across events, an agent can call the read-only MCP tool `read_event_study` and plot the returned data. Choose exactly one of the following inputs. Substitute real IDs from the experiment or report.
 
 | Source | Example input | Zero |
 | --- | --- | --- |
@@ -163,7 +163,7 @@ Use `read_event_study` with exactly one of the following inputs. Substitute real
 
 Obtain the complete report hash from `read_backtest_result` without a field and the order identity from `orders_log`. Prices use Replay availability time with the recorded rebase. A separate layer shows each market or ready numeric component. Fill prices appear only on the matching instrument, product and venue. Price edits alone cannot establish an executable book. Unverified series are omitted with a status. If the frozen input or method changes, only the checked export remains available. The analysis cannot submit an order, register a dataset or run a strategy.
 
-**Event study** covers the entire selected scenario or order log, independent of the single-record page and its reason filter. Use `group` to select `all`, `entered`, `skipped` or `unknown`. External studies also allow `won` and `lost` where outcome evidence exists. In a frozen study, entry means an estimate and unknown means an unsettled estimate. For Replay, entry requires positive filled quantity. Unresolved orders remain separate. Choosing a group by its outcome is retrospective.
+The MCP aggregate covers the entire selected scenario or order log, independent of the single-record page and its reason filter. Use `group` to select `all`, `entered`, `skipped` or `unknown`. External studies also allow `won` and `lost` where outcome evidence exists. In a frozen study, entry means an estimate and unknown means an unsettled estimate. For Replay, entry requires positive filled quantity. Unresolved orders remain separate. Choosing a group by its outcome is retrospective.
 
 Each of 12 half-open bins takes the last available observation per event. The final pre-event bin supplies the baseline. Events lacking it cannot contribute, even if they have later observations. Missing intervals stay empty and declared gaps block changes across them. Prices show side-adjusted changes in basis points. Book series use midpoints except for next-book cohorts, which use the selected outcome's ask. Indicators and probabilities use differences in original units. Inspect per-bin counts and coverage, since membership can vary. The range is the 25th to 75th percentile. The graph describes observations and does not establish causation or investment returns.
 

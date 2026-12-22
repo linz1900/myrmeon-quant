@@ -14,7 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "mcp"))
-from product_probe import Client, EXE, HERE, StdioServerParameters, save, setup
+from mcp import Client, StdioServerParameters
+from product_probe import EXE, HERE, save, setup
 
 STRATEGY = "research-spot"
 PRODUCT = "PREDICTION_CLAIM"

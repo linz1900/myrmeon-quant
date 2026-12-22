@@ -697,7 +697,7 @@ def _open_evidence(h, case_id):
                 "market_spec": {"asset_id": "512", "tick_size": "0.01", "fee_upper_bps": 1000,
                                 "market": {"id": "512", "conditionId": "0x" + "2" * 64,
                                            "version": "v2", "negRisk": False}}}
-    buy_terms = {"schema": "myrmeon-order-request/1", "request_id": buy_rid,
+    buy_terms = {"schema": "myrmeon-order-request/2", "request_id": buy_rid,
                  "account_scope": account, "book": "personal", "origin": "PERSONAL",
                  "policy_version": 1, "authorization_generation": 1,
                  "deadline_ns": str(t0 + 120_000_000_000), "wait_policy": "UNTIL_DEADLINE",

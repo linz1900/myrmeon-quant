@@ -1,5 +1,7 @@
 """Loopback-only cold restart with real Journal, Supervisor, Service, Reader and CLI."""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,19 +14,37 @@ from check_supervised_execution import EXE, cli, database, read, save, stop_test
 from check_supervised_retirement import Retirement, wait_for
 
 
-def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None, after_stop=None):
+def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None, after_stop=None, candidate_switch=False):
     service = read(out / "service.json")
     assert service["mode"] == "LIVE_CONTROLLED" and service["venue"]["addr"].startswith("127.0.0.1:")
     report = out / "supervisor-report.json"
     first = wait_for(lambda: read(report), lambda r: r["state"] == "READY")
     if not (out / "launch.json").exists():
         save(out / "launch.json", dict(review="fixture-reader", at_ns=time.time_ns()))
+    command_id = ("p1-" if candidate_switch else "") + uuid.uuid4().hex
+    reason = "P1 candidate version switch" if candidate_switch else "maintenance-upgrade-reader"
     ack = control("--config", str(out / "control.json"), "--action", "stop",
-                  "--command-id", uuid.uuid4().hex, "--reason", "maintenance-upgrade-reader")
+                  "--command-id", command_id, "--reason", reason)
     assert ack["durable_ack"] and not posts()
+    if candidate_switch:
+        record = read(Path(service["stop_file"]))
+        assert record["command_id"] == command_id
+        digest = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if after_stop is not None:
         after_stop()
     stop_test_supervisor(proc)
+    if os.name == "posix":
+        # The process group receives SIGTERM together. The supervisor can
+        # exit before its children. Require the real owner check to succeed.
+        deadline = time.monotonic() + 8
+        while True:
+            try:
+                cli["verified_owner_exit"](out)
+                break
+            except ValueError as exc:
+                if str(exc) != "Previous process still present" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
     refresh()
 
     # Only the LIVE-only approval projection is simulated. The original
@@ -32,7 +52,7 @@ def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=No
     def projection(lane, original, **kwargs):
         assert lane == out and original == service
         return cli["review_components"](service, dict(funding_source="desk-tickets",
-            manual_operator="personal-order-v1", strategy_grants=[],
+            manual_operator=service["execution_risk"]["manual_operator"], strategy_grants=[],
             required_components=["journal", "service", "reader"]))
 
     seen = []
@@ -49,6 +69,8 @@ def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=No
             if fault == "changed-reader":
                 config = out / "reader.json"
                 save(config, dict(read(config), interval_ms=499))
+        if candidate_switch:
+            kwargs["maintenance_stop_sha256"] = digest
         return cli["personal_control"](lane, operation, *args, **kwargs)
 
     def confirm(*args):
@@ -106,8 +128,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("pg_bin", type=Path)
+    parser.add_argument("--candidate-switch", action="store_true")
     parser.add_argument("--fault", choices=("late-stop", "changed-reader"))
-    parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
+    parser.set_defaults(personal=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True)
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
@@ -130,5 +153,5 @@ if __name__ == "__main__":
                     peer.interrupt = True
                 with patch.dict(os.environ, env):
                     cold_recovery(out, args.bin_dir, proc, control, refresh, lambda: peer.submitted,
-                                  delayed=True, fault=args.fault)
+                                  delayed=True, fault=args.fault, candidate_switch=args.candidate_switch)
                 assert not peer.interrupt

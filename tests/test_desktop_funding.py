@@ -57,10 +57,10 @@ class FundingReviewTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.lane = Path(tmp.name)
-        cli.write(self.lane / "control.json", dict(mode="LIVE", principal="private-operator"))
+        cli.write(self.lane / "control.json", dict(mode="LIVE_CONTROLLED", principal="private-operator"))
         scope = dict(venue="binance", product="SPOT", instrument="ETHUSDT")
         self.svc = dict(domain=dict(scope, account="fixture"), timeline="fixture",
-                        venue=dict(credential_revision=1), mode="LIVE", base="ETH", quote="USDT",
+                        venue=dict(credential_revision=1), mode="LIVE_CONTROLLED", account_schema="myrmeon-account/2", base="ETH", quote="USDT",
                         execution_authorizations=[], limits={}, capital=dict(cap=cli.PERSONAL_UNBOUNDED))
         self.intent = dict(kind="CONTINUOUS", capital="3000", expires_at="2099-01-01T00:00:00Z")
         self.request = dict(execution_scope=scope, manifest=dict(strategy_id="A"), program={})
@@ -91,7 +91,6 @@ class FundingReviewTests(unittest.TestCase):
         grant = dict(grant_id="desk-"+sha256(b"fixture").hexdigest()[:24],
                      grant_generation=7, revoked=False, instruments=["ETHUSDT"],
                      principal_limit="3000", expires_at_ms=self.expires//1_000_000,
-                     max_reinvest_bps=3000,
                      task_limits=dict(desktop=dict(max_principal="2000", allow_additional_principal=False)))
         self.state = dict(grant=grant, projection="DURABLE", remaining_principal="3000",
                           task_committed={}, contracts=[], allocations=[])
@@ -110,7 +109,7 @@ class FundingReviewTests(unittest.TestCase):
             self.assertFalse(self.writes)
 
     def test_personal_account_never_uses_static_grants_for_strategy_funding(self):
-        self.svc.update(execution_risk=dict(manual_operator="personal-order-v1", account_watch=True),
+        self.svc.update(account_policy=dict(schema="personal-policy/1"), execution_risk=dict(manual_operator="private-operator", account_watch=True),
                         allocations=[dict(strategy="desk-tickets", asset="USDT", amount="10000")])
         account = dict(account_id="fixture", revision=1)
         static = dict(authorization_ref="operator-a", strategy_id="single-order",
@@ -122,7 +121,7 @@ class FundingReviewTests(unittest.TestCase):
             with self.subTest(grants=grants), patch.object(cli, "static_operator_grant") as lookup, \
                     patch.object(cli, "local_live_confirm") as approval, patch.object(cli, "write") as write, \
                     patch.object(cli, "native") as native:
-                with self.assertRaisesRegex(ValueError, "个人账策略拨款和激活尚未开放，仍可按原单核账"):
+                with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED" if grants else "Desktop continuous contract required"):
                     cli.additional_contract(None, self.lane, self.intent, account, self.expires)
                 lookup.assert_not_called()
                 approval.assert_not_called()
@@ -130,19 +129,38 @@ class FundingReviewTests(unittest.TestCase):
                 native.assert_not_called()
 
     def test_static_owner_must_be_unambiguous_before_additional_review(self):
-        grant = dict(authorization_ref="operator-a", strategy_id="single-order",
-                     single_execution=dict(id="original"))
+        self.svc["domain"]["product"] = "PERP"
+        grant = dict(authorization_ref="operator-a", strategy_id="A")
         self.svc["execution_risk"] = dict(manual_operator="operator-a", account_watch=True)
         self.svc["execution_authorizations"] = [grant]
-        self.assertTrue(cli.is_ticket_owner(self.svc))
+        self.assertEqual(cli.static_operator_grant(self.svc), grant)
         for grants in (None, [], [None], [{}], [grant, grant], [dict(grant, authorization_ref="operator-b")]):
             self.svc["execution_authorizations"] = grants
-            self.assertFalse(cli.is_ticket_owner(self.svc))
+            with self.assertRaises(ValueError):
+                cli.static_operator_grant(self.svc)
             (self.lane / "service.json").unlink(missing_ok=True)
             cli.write(self.lane / "service.json", self.svc)
-            with self.assertRaisesRegex(ValueError, "original execution grant|operator binding"):
+            with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED" if grants is None or grants == [None] else "original execution grant|operator binding"):
                 cli.additional_contract(None, self.lane, self.intent, {}, self.expires)
         self.assertFalse(self.writes)
+
+    def test_static_ticket_cannot_be_used_for_review_or_funding(self):
+        grant = dict(authorization_ref="operator-a", strategy_id="single-order",
+                     single_execution=dict(id="once", principal="private-operator"))
+        self.svc.update(execution_risk=dict(manual_operator="operator-a", account_watch=True),
+                        execution_authorizations=[grant])
+        cli.write(self.lane / "service.json", self.svc)
+        with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
+            cli.static_operator_grant(self.svc)
+        with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
+            cli.additional_contract(None, self.lane, self.intent, {}, self.expires)
+        self.assertEqual(self.writes, [])
+
+    def test_static_cash_live_cannot_enroll_another_strategy(self):
+        self.svc["mode"] = "LIVE"
+        with self.assertRaisesRegex(ValueError, "Funding"):
+            self.book()
+        self.assertEqual(self.writes, [])
 
     def test_first_grant_is_finite_and_bound_to_review(self):
         preview = self.book()
@@ -155,12 +173,12 @@ class FundingReviewTests(unittest.TestCase):
         self.assertEqual(grant["principal_limit"], "3000")
         self.assertEqual(grant["task_limits"]["desktop"], preview["funding"]["task"])
         self.assertEqual(grant["task_limits"]["desktop"], dict(max_principal="3000", allow_additional_principal=False))
-        self.assertEqual(grant["max_reinvest_bps"], 0)
+        self.assertNotIn("max_reinvest_bps", grant)
 
     def test_existing_is_reused_with_no_new_approval(self):
         self.existing()
         preview = self.book()
-        self.assertEqual(preview["funding"]["max_reinvest_bps"], 3000)
+        self.assertNotIn("reinvest_bps", preview["funding"])
         self.assertEqual(preview["funding"]["task"]["max_principal"], "2000")
         with self.assertRaises(Captured):
             self.book(preview)
@@ -172,7 +190,7 @@ class FundingReviewTests(unittest.TestCase):
         self.svc["capital"]["cap"] = "5000"
         grant = self.existing()
         preview = self.book()
-        grant["max_reinvest_bps"] = 0
+        grant["principal_limit"] = "2500"
         with self.assertRaises(ValueError):
             self.book(preview)
         for changes in (dict(expires_at_ms=1), dict(revoked=True), dict(task_limits={})):

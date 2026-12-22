@@ -1303,28 +1303,6 @@ impl MultiDomain {
             .and_then(|entry| entry.get(strategy))
     }
 
-    /// Replace only the current placement target. Historical orders retain
-    /// their original identity and reservations when the next ticket is armed.
-    pub fn select_personal_claim(&mut self, domain: &RiskDomainId, auth: StrategyDomainAuthorization) -> Result<()> {
-        let core = self.core(domain).ok_or(EconError::Unsupported("missing personal domain"))?;
-        let id = auth.instruments.iter().next().ok_or(EconError::Unsupported("missing ticket instrument"))?;
-        let contract = core.capital().confirmed_contract(&auth.strategy)
-            .ok_or(EconError::Unsupported("ticket not durable"))?;
-        if auth.strategy.as_str() != "desk-tickets" || contract.execution_id.is_none()
-            || contract.definition.get("personal_ticket_cap_v1").is_none()
-            || contract.definition.str_field("instrument")? != id.as_str()
-            || auth.instruments.len() != 1 || !auth.can_trade
-            || auth.products != BTreeSet::from([core.config().descriptor.product])
-            || core.personal_markets().is_empty()
-            || (id != &core.config().descriptor.instrument && !core.personal_markets().contains_key(id)) {
-            return Err(EconError::Unsupported("unconfirmed private claim"));
-        }
-        let slot = self.authorizations.get_mut(domain).and_then(|m|m.get_mut(&auth.strategy))
-            .ok_or(EconError::Unsupported("missing private book"))?;
-        *slot = auth;
-        Ok(())
-    }
-
     /// Extend only the owner bound to the confirmed pair.
     pub fn extend_controlled_pair(&mut self,domain:&RiskDomainId,strategy:&StrategyId, pair:&crate::core::IntervalPair)->Result<()> {
         if !self.core(domain).is_some_and(|c|c.registered_for(strategy,pair)){

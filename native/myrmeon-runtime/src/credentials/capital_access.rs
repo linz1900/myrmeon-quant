@@ -111,13 +111,17 @@ fn read_store(store: &Store) -> Result<Json> {
 
 fn key(token: &str) -> String { Digest::of(token.as_bytes()).hex() }
 
-// The only original approvals permitting task delegation used unallocated
-// funds. A personal or static book never grants a bearer access to the desk.
-pub(crate) fn require_delegable_source(lane: &ServiceConfig) -> Result<()> {
-    if lane.opening_book != Some(crate::service::OpeningBook::Unallocated) {
-        return Err(error("CAPITAL_DELEGATION_NOT_AUTHORIZED"));
+// Only the isolated loopback fixture exercises bearer delegation. A
+// configured exchange account cannot issue or reuse a task capability.
+pub(crate) fn require_delegable_source(_lane: &ServiceConfig) -> Result<()> {
+    #[cfg(feature = "capital-controlled-fixtures")]
+    if _lane.mode == myrmeon_core::ids::Mode::LiveControlled
+        && _lane.capital_fixture.is_some()
+        && _lane.opening_book == Some(crate::service::OpeningBook::ControlledFixture)
+    {
+        return Ok(());
     }
-    Ok(())
+    Err(error("CAPITAL_DELEGATION_NOT_AUTHORIZED"))
 }
 
 pub(crate) fn authenticate(config: &ServiceConfig, token: &str) -> Result<Capability> {
@@ -192,7 +196,7 @@ fn t25_capability_needs_a_current_instrument_intersection() {
         .set("credential_binding", Json::str(Digest::of(b"t25-intersection").hex()));
     let command = Json::parse(r#"{"action":"AUTHORIZE","command_id":"authorize",
         "grant_id":"owner","grant_generation":1,"principal":"private-operator",
-        "principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+        "principal_limit":"50","instruments":["BTCUSDT"],
         "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}}}"#).unwrap()
         .set("expires_at_ms", Json::int(expiry))
         .set("credential_binding", fields.get("credential_binding").unwrap().clone());

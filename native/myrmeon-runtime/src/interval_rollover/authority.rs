@@ -210,6 +210,7 @@ pub(crate) fn discover(src: &Json, index: i64) -> Result<String> {
 }
 
 pub(crate) fn inspect(src: &Json) -> Result<Json> {
+    crate::service::ServiceConfig::require_current_opening(src)?;
     inspect_inner(src, false)
 }
 fn inspect_inner(src: &Json, projection: bool) -> Result<Json> {
@@ -367,7 +368,6 @@ fn inspect_inner(src: &Json, projection: bool) -> Result<Json> {
         || v["allocations"][0]["strategy"] != id
         || v["allocations"][0]["asset"] != "pUSD"
         || cap > Cash::parse(required(&v["allocations"][0], "amount")?)?
-        || !matches!(v.get("capital_management"), None | Some(serde_json::Value::Bool(false)))
         || v.get("strategy_management").is_some()
         || v.get("inventory")
             .is_some_and(|i| !i.as_array().is_some_and(Vec::is_empty))

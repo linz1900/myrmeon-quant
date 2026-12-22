@@ -53,11 +53,12 @@ function Flow({language, scope, controlled, view, action, book, strategyId, late
   const zh = language === "zh";
   const t = (cn:string,en:string) => zh ? cn : en;
   const title: Record<FundingAction,string> = {
-    authorize:t("设置循环额度授权","Authorize revolving principal"), renew:t("续期授权","Renew authorization"),
+    authorize:t("确认策略资金权限","Confirm funding permissions"), renew:t("调整预算与期限","Budget and expiry"),
     revoke:t("撤销授权","Revoke authorization"), allocate:t("给策略分配本金","Allocate principal"),
-    add:t("追加本金","Add principal"), split:t("拆分本金","Split principal"), return:t("原路退回本金","Return principal"),
-    exit:t("退出并退回本金","Exit and return principal"), profit_policy:t("利润再投资","Reinvestment policy"),
-    settle:t("按政策结算","Settle profit"), risk_set:t("个人风险保护","Personal protection"),
+    add:t("从 Manual 追加","Add funds from Manual"), split:t("转给其他策略","Transfer to strategies"), return:t("转回 Manual","Return to Manual"),
+    exit:t("转回 Manual","Return to Manual"),
+    risk_set:t("调整风控阈值","Adjust risk threshold"), risk_disable:t("停用单项风控","Disable risk metric"),
+    risk_resume:t("申请恢复","Request resumption"),
     risk_select:t("委派风险保护","Delegated protection"), contract_check:t("检查策略合同","Check strategy contract"),
     paper_recovery:t("申请模拟经济恢复","Request paper recovery"),paper_activate:t("启动持续合同","Activate continuous contract"),
     paper_once:t("运行一次","Run once"),
@@ -83,7 +84,6 @@ function Flow({language, scope, controlled, view, action, book, strategyId, late
   const allowed = !stale && scope.environment === view.environment && scope.account_id === view.account_id &&
     (!action.startsWith("paper_") || scope.environment === "paper") &&
     (book?.allowed_actions ?? view.allowed_actions).includes(action) && initialRevision === view.revision &&
-    !(action === "profit_policy" && view.grant?.max_reinvest_bps == null) &&
     !(action === "paper_recovery" && !view.approvals?.length) &&
     !(strategyId && !view.strategies.includes(strategyId) && !book && !(action === "authorize" && !view.strategies.length));
   useLayoutEffect(() => {
@@ -109,18 +109,21 @@ function Flow({language, scope, controlled, view, action, book, strategyId, late
       const raw = typeof e === "object" && e && "code" in e ? e.code : e;
       const code = typeof raw === "string" && /^[A-Z0-9_]{2,80}$/.test(raw) ? raw : "";
       const reasons: Record<string,string> = {
-        FUNDING_PLAN_BLOCKED: ["add","allocate"].includes(action) && limit
-          ? t(`未提交。请核对金额是否超过本次上限 ${limit}，以及任务和策略是否在授权范围内。`,
-              `Nothing submitted. Check the current limit of ${limit} and the approved task and strategy.`)
+        FUNDING_PLAN_BLOCKED: action==="renew"
+          ? t("未提交。请核对预算与已占额度、账户上限及有效期。过期后必须延长截止时间。","Nothing submitted. Verify budget, commitments, account limit and expiry. Expired permissions require an extension.")
+          : ["add","allocate"].includes(action) && limit
+          ? t(`未提交。请核对金额是否超过本次上限 ${limit}，以及策略是否在授权范围内。`,
+              `Nothing submitted. Check the current limit of ${limit} and the approved strategy list.`)
           : t("未提交。请核对额度、授权范围与未结责任。","Nothing submitted. Check limits, grant scope and outstanding obligations."),
         FUNDING_INPUT_INVALID:t("请检查金额、编号和输入格式。","Check amounts, IDs and input formats."),
         FUNDING_ACTION_DENIED:t("操作权限已变更，请刷新账户。","Permissions changed. Refresh the account."),
         CONTRACT_GRANT_INVALID:t("请核对合同期限和授权有效期。","Check contract and grant expiry."),
         CONTRACT_ARTIFACT_MISMATCH:t("策略制品已变化，请重新检查。","Strategy artifact changed. Run the check again."),
-        RISK_NO_CHANGE:t("阈值未变化。","Threshold unchanged."),
+        RISK_NO_CHANGE: action === "risk_resume" ? t("当前没有已触发的保护需要恢复。","No triggered protection to resume.")
+          : action === "risk_disable" ? t("这项保护尚未启用。","This metric is already off.") : t("阈值未变化。","Threshold unchanged."),
         RISK_RELAXATION_REFUSED:t("阈值只能收紧。","The limit can only be tightened."),
-        RISK_LOCKED_OR_STALE:t("保护锁定或估值过期，请核对账户。","Protection locked or valuation stale. Check the account."),
-        PROFIT_EVIDENCE_REQUIRED:t("请先核对仓位、费用和资金费。","Verify positions, fees and funding first."),
+        RISK_LOCKED_OR_STALE:t("保护记录或估值尚未核实，请刷新账户。","Refresh to verify the policy and valuation."),
+        RISK_STATUS_UNAVAILABLE:t("保护状态或估值尚未核实，请刷新。","Refresh to verify the risk status and valuation."),
         RISK_DELEGATION_REQUIRED:t("请核对委派权限。","Check delegated permission.")
       };
       const timeout = code === "BRIDGE_TIMEOUT" || (e instanceof Error && e.message === "BRIDGE_TIMEOUT");
@@ -180,21 +183,24 @@ function Flow({language, scope, controlled, view, action, book, strategyId, late
     <header>
       <strong>{scope.environment === "paper" ? t("模拟","Paper") : controlled ? t("受控实盘","Controlled live") : t("实盘","Live")}</strong> · {scope.account_id} · {view.asset ?? "—"}
       <h2 tabIndex={-1} ref={heading} id="funding-flow-title">{title[action]}{operation ? t(" · 回执"," · Receipt") : review ? t(" · 查看影响"," · Review") : ""}</h2>
-      {book && <small>{book.task_id} · {book.strategy_id} · {book.allocation_id}</small>}
+      {book && <small>{book.strategy_id}</small>}
     </header>
+    {action === "renew" && !receipt && <p role="alert">{t("确认后将换发资金授权，即使预算和期限不变，原合同也会关闭。重新交易需另签合同。原挂单与成交仍按原分账核对。","Confirmation replaces the grant and closes existing contracts even if budget and expiry are unchanged. Trading requires new contracts. Existing orders and fills stay with their original books.")}</p>}
     {!review && ["add","allocate"].includes(action) && <p>{t("手动可用","Manual free")} {view.manual_free ?? "—"} · {t("授权剩余","Grant left")} {view.grant?.remaining ?? "—"} · {action === "add" ? t("最多可追加","Top-up limit") : t("可分","Allocatable")} {limit ?? "—"}</p>}
     <form hidden={!!review} id="funding-form" onInput={() => setError("")} onSubmit={e => {e.preventDefault();preview(e.currentTarget);}}>
       <fieldset disabled={!!busy || !allowed}><FundingForm {...fields}/></fieldset>
     </form>
     {operation ? <section aria-live="polite">
       <h3>{stages[operation.stage] ?? operation.stage}</h3>
+      {operation.stage === "DURABLE" && ["authorize","renew"].includes(action) &&
+        <p>{t("权限已记录，未划款。关闭后核对最新余额，另行确认划拨。","Permission recorded. No funds moved. Close this receipt, check current balances and confirm the transfer separately.")}</p>}
       {operation.stage === "STALE" && <p>{t("原预览不再有效，请关闭后刷新账户，重新检查影响。","Close this review, refresh the account and review the impact again.")}</p>}
       {operation.stage === "REJECTED" && <p>{t("请先核对当前权限、余额与未结责任。","Check permissions, balance and outstanding liabilities.")}</p>}
       {!busy && ["UNKNOWN","PENDING","PARTIAL"].includes(operation.stage) && <p>{t("请按原号核对，不要重复提交。","Check the original operation without resubmitting.")}</p>}
       {operation.message && <p>{receiptMessage(operation.message,t)}</p>}
       <p>{t("操作号","Operation")} · {operation.operation_id}</p>
       {operation.steps?.length ? operation.steps.filter(step => step.command_id !== operation.operation_id || step.stage !== operation.stage).map(step => <p key={step.command_id}>{step.command_id} · {stages[step.stage] ?? step.stage}</p>) :
-        operation.command_ids.map(id => <p key={id}>{id}</p>)}
+        operation.command_ids.filter(id=>id!==operation.operation_id).map(id => <p key={id}>{id}</p>)}
       {action.startsWith("paper_") && <small>{t("请分别核对进程、发送权限和实际成交。","Verify process, send permission and fills separately.")}</small>}
       {review && <details><summary>{t("原预览","Original review")}</summary><FundingFormReview review={review} zh={zh}/></details>}
     </section> : review && <FundingFormReview review={review} zh={zh}/>}

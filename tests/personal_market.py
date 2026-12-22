@@ -21,10 +21,12 @@ class MarketOnly(unittest.TestCase):
         self.lane.mkdir(parents=True)
         self.account = dict(account_id="mock", revision=1, live_enabled=True, venue="binance", product="SPOT",
                             service_config=str(self.lane/"service.json"))
-        domain = dict(venue="binance", product="SPOT", instrument="ETHUSDT", account="mock")
-        service = dict(domain=domain, execution_risk=dict(manual_operator="personal-order-v1"),
-                       venue=dict(credential_revision=1), account_policy={}, limits={}, capital={})
+        domain = dict(venue="binance", product="SPOT", instrument="ETHUSDT", account="mock", risk_domain="fixture")
+        service = dict(account_schema="myrmeon-account/2",domain=domain, fee_bps=20, execution_authorizations=[], execution_risk=dict(manual_operator="private-operator"),
+                       venue=dict(credential_revision=1), account_policy=dict(schema="personal-policy/1"), limits={}, capital={})
         cli.write(self.lane/"service.json", service)
+        self.account.update(registered_revision=1, registered_risk_domain="fixture",
+            registered_lane_sha256=cli._desk_digest(service), approved_lane_sha256=cli._desk_digest(service))
         for name in ("control", "reader", "journal", "supervisor"):
             cli.write(self.lane/(name+".json"), {})
         self.args = SimpleNamespace(config_root=root, input=root/"intent.json", start=True, language="zh",
@@ -117,6 +119,8 @@ class MarketOnly(unittest.TestCase):
         service["domain"].update(venue="polymarket", product="PREDICTION_CLAIM", instrument="existing")
         (self.lane/"service.json").unlink()
         cli.write(self.lane/"service.json", service)
+        self.account.update(registered_revision=1, registered_risk_domain="fixture",
+            registered_lane_sha256=cli._desk_digest(service), approved_lane_sha256=cli._desk_digest(service))
         template = "live-polymarket.lane.json"
         cli.write(cli.PROGRAM/"config"/template, cli.document(src/"release/templates"/template))
         self.intent = dict(kind="SINGLE_EXECUTION", execution_id="fixture", capital="15", max_order="10",
@@ -130,6 +134,17 @@ class MarketOnly(unittest.TestCase):
         self.assertEqual(self.run_cli(review["review_sha256"])["status"], "MARKET_SUBSCRIBED")
         self.args.begin_submission.assert_not_called()
         self.assertNotIn("SUBMIT", self.operations)
+
+    def test_slow_market_check_never_submits(self):
+        digest = self.run_cli()["review_sha256"]
+        self.replies = ["MARKET_CHECKING", "MARKET_JOURNAL", "MARKET_SUBSCRIBED"]
+        now = [0]
+        def advance(_):
+            now[0] += 4
+        with patch.object(cli.time, "monotonic", lambda: now[0]), patch.object(cli.time, "sleep", advance):
+            self.assertEqual(self.run_cli(digest)["status"], "MARKET_SUBSCRIBED")
+        self.assertNotIn("SUBMIT", self.operations)
+        self.args.begin_submission.assert_not_called()
 
     def test_gtc_timeout(self):
         self.intent["order"]["time_in_force"] = "GTC"

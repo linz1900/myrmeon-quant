@@ -734,22 +734,21 @@ fn core_entries(out: &mut BTreeMap<String, String>) {
         2,
     );
 
-    // The current writer adds original proposals and fully scoped fill evidence.
-    // Verify its live/replay identity, then read the actual pre-upgrade wire for
-    // the frozen R08 commitments. Each historical event hash is pinned below.
-    let current = fixture.core.drain_events();
-    let mut current_replay = EconomicCore::from_state_json(&opening).expect("restore opening");
-    current_replay.replay_events(&current).expect("replay current writer");
-    assert_eq!(current_replay.semantic_digest(), fixture.core.semantic_digest());
+    // Keep a negative wire fixture to ensure a pre-upgrade journal cannot be traded.
     let archive = Json::parse(include_str!("fixtures/r08-legacy-spot-journal.json"))
         .expect("frozen legacy journal JSON");
-    let events: Vec<_> = archive.as_array().unwrap().iter()
-        .map(myrmeon_core::event::DomainEvent::from_json).collect::<myrmeon_core::error::Result<_>>().unwrap();
-    let mut legacy = EconomicCore::from_state_json(&opening).expect("original opening");
-    legacy.replay_events(&events).expect("original durable prefix");
-    assert_eq!(legacy.ledger(), fixture.core.ledger());
-    fixture.core = legacy;
-    // Durable identity anchors after the historical journal prefix.
+    assert!(!archive.as_array().unwrap().is_empty());
+    for row in archive.as_array().unwrap() {
+        let err = myrmeon_core::event::DomainEvent::from_json(row).unwrap_err();
+        assert!(err.to_string().contains("REINITIALIZE_REQUIRED"), "{err}");
+    }
+    // Pin the complete current wire, including proposals and scoped fill evidence.
+    let events: Vec<_> = fixture.core.drain_events().iter().map(|event| {
+        let bytes = event.to_json().canonical_string();
+        let decoded = myrmeon_core::event::DomainEvent::from_json(&Json::parse(&bytes).unwrap()).unwrap();
+        assert_eq!(decoded.to_json().canonical_string(), bytes);
+        decoded
+    }).collect();
     record(
         out,
         "core/live/semantic-digest",
@@ -806,6 +805,7 @@ fn core_entries(out: &mut BTreeMap<String, String>) {
     // Durable replay must reproduce the exact semantic identity from the opening state.
     let mut replayed = EconomicCore::from_state_json(&opening).expect("restore opening state");
     replayed.replay_events(&events).expect("replay prefix");
+    assert_eq!(replayed.to_state_json(), fixture.core.to_state_json());
     record(
         out,
         "core/replay/semantic-digest",

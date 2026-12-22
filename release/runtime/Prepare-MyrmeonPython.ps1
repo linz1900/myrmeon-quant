@@ -13,7 +13,7 @@ $probe = Join-Path $PSScriptRoot 'probe_python_dependencies.py'
 $venv = [IO.Path]::GetFullPath($VenvPath)
 $venvPython = Join-Path $venv 'Scripts/python.exe'
 $marker = Join-Path $venv '.myrmeon-venv'
-$runtimeCheck = 'import platform,struct,sys; raise SystemExit(0 if sys.implementation.name == "cpython" and sys.version_info[:2] == (3,12) and struct.calcsize("P") == 8 and platform.machine().lower() in ("amd64","x86_64") else 1)'
+$runtimeCheck = 'import platform,struct,sys; raise SystemExit(0 if sys.implementation.name == ''cpython'' and sys.version_info[:2] == (3,12) and struct.calcsize(''P'') == 8 and platform.machine().lower() in (''amd64'',''x86_64'') else 1)'
 
 function Test-MyrmeonRuntime([string]$Executable) {
     if (-not (Test-Path -LiteralPath $Executable -PathType Leaf) -or $Executable -match '[/\\]Microsoft[/\\]WindowsApps[/\\]') { return $false }

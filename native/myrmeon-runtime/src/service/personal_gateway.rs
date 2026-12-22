@@ -15,7 +15,7 @@ fn unavailable() -> EconError {
 fn bound<'a>(rt: &'a Runtime, id: &str) -> Option<&'a OrderEntry> {
     let a = rt.core().personal_order_ref(id)?;
     let o = rt.core().order(&a.logical_order_id)?;
-    (rt.config.personal_order_owner()
+    (rt.config.manual_orders_authorized()
         && o.strategy == a.strategy_instance
         && o.client_order_id == a.client_order_id
         && o.instrument == a.instrument
@@ -141,35 +141,37 @@ fn can_cancel(rt: &Runtime, o: &OrderEntry) -> bool {
     matches!(o.state, OrderState::Acked | OrderState::PartiallyFilled)
         && operator::cancellable(o, rt.core().auth_generation())
         && rt.operator_cancel.is_none()
-        && !journal_admission_blocked(rt)
+        && risk_dispatch::available(rt)
         && operator::cancellation_allowed(rt, &o.strategy, true)
+}
+
+pub(super) fn activity_order(rt: &Runtime, o: &OrderEntry, allow_cancel: bool) -> Json {
+    operator::order_view(rt.core(), o, allow_cancel)
+        .set("client_order_id", Json::str(o.client_order_id.as_str()))
+        .set(
+            "venue_order_id",
+            o.venue_order_id.as_deref().map_or(Json::Null, Json::str),
+        )
+        .set("venue", Json::str(o.venue.as_str()))
+        .set("product", Json::str(o.product.as_str()))
+        .set("created_ns", Json::str(o.created_logical_ns.to_string()))
+        .set(
+            "fills",
+            Json::array(o.fills.iter().map(|f| f.to_state_json()).collect()),
+        )
 }
 
 pub(super) fn orders(rt: &Runtime, id: &str) -> Json {
     Json::array(
         bound(rt, id)
-            .map(|o| {
-                operator::order_view(rt.core(), o, can_cancel(rt, o))
-                    .set("client_order_id", Json::str(o.client_order_id.as_str()))
-                    .set(
-                        "venue_order_id",
-                        o.venue_order_id.as_deref().map_or(Json::Null, Json::str),
-                    )
-                    .set("venue", Json::str(o.venue.as_str()))
-                    .set("product", Json::str(o.product.as_str()))
-                    .set("created_ns", Json::str(o.created_logical_ns.to_string()))
-                    .set(
-                        "fills",
-                        Json::array(o.fills.iter().map(|f| f.to_state_json()).collect()),
-                    )
-            })
+            .map(|o| activity_order(rt, o, can_cancel(rt, o)))
             .into_iter()
             .collect(),
     )
 }
 
 pub(super) fn status(rt: &Runtime, id: &str) -> Result<Json> {
-    if !rt.config.personal_order_owner() {
+    if !rt.config.manual_orders_authorized() {
         return Err(unavailable());
     }
     let mut row = rt.core().personal_request(id).ok_or_else(unavailable)?;
@@ -271,6 +273,7 @@ pub(super) fn cancel(rt: &mut Runtime, msg: &Json) -> Result<Json> {
         &owner, target, generation, revision, &key, digest, deadline, &logical, &mono,
     )?;
     rt.operator_cancel = intent.map(|v| (seq, v, true));
+    risk_dispatch::request(rt, seq);
     flush_core_events(rt);
     Ok(status(rt, id)?.set("submitted_sequence", Json::int(seq as i64)))
 }

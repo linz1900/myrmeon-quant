@@ -13,6 +13,59 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
+#[test]
+fn spot_fee_ceiling_combines_role_side_special_and_tax() {
+    let fees = Json::parse(r#"{
+        "symbol":"BTCUSDT",
+        "standardCommission":{"maker":"0.0009","taker":"0.0006","buyer":"0","seller":"0.0001"},
+        "specialCommission":{"maker":"0.0001","taker":"0","buyer":"0","seller":"0"},
+        "taxCommission":{"maker":"0","taker":"0","buyer":"0","seller":"0.00000001"}
+    }"#).unwrap();
+    let read = |expected: &str, rates: Json| {
+        account::verified_fee_bps(Product::Spot, expected, "BTCUSDT", |spec| {
+            assert_eq!(spec.method, Method::GET);
+            match spec.path {
+                "/api/v3/account" => Json::parse(r#"{"accountType":"SPOT","uid":123}"#),
+                "/api/v3/account/commission" => {
+                    assert_eq!(expected, "123");
+                    assert_eq!(spec.fields, vec![("symbol", "BTCUSDT".to_owned())]);
+                    Ok(rates.clone())
+                }
+                _ => unreachable!(),
+            }
+        })
+    };
+    assert_eq!(read("123", fees.clone()).unwrap(), 12);
+    assert!(read("999", fees.clone()).is_err());
+    assert!(read("123", fees.clone().set("symbol", Json::str("ETHUSDT"))).is_err());
+    assert!(read("123", fees.set("specialCommission", Json::Null)).is_err());
+}
+
+#[test]
+fn usdm_fee_ceiling_covers_taker_and_optional_rpi() {
+    let read = |rates: Json| {
+        account::verified_fee_bps(Product::Perpetual, "u", "BTCUSDT", |spec| {
+            assert_eq!(spec.method, Method::GET);
+            match spec.path {
+                "/fapi/v3/balance" => Json::parse(r#"[{"asset":"USDT","accountAlias":"u","balance":"0","availableBalance":"0","crossWalletBalance":"0","crossUnPnl":"0"}]"#),
+                "/fapi/v1/positionSide/dual" => Ok(Json::object().set("dualSidePosition", Json::Bool(false))),
+                "/fapi/v1/multiAssetsMargin" => Ok(Json::object().set("multiAssetsMargin", Json::Bool(false))),
+                "/fapi/v1/commissionRate" => {
+                    assert_eq!(spec.fields, vec![("symbol", "BTCUSDT".to_owned())]);
+                    Ok(rates.clone())
+                }
+                _ => unreachable!(),
+            }
+        })
+    };
+    let fees = Json::parse(r#"{"symbol":"BTCUSDT","makerCommissionRate":"0.0002","takerCommissionRate":"0.0005"}"#).unwrap();
+    assert_eq!(read(fees.clone()).unwrap(), 5);
+    assert_eq!(read(fees.clone().set("makerCommissionRate", Json::str("-0.0001"))).unwrap(), 5);
+    assert!(read(fees.clone().set("takerCommissionRate", Json::str("-0.0001"))).is_err());
+    assert_eq!(read(fees.clone().set("rpiCommissionRate", Json::str("0.00051"))).unwrap(), 6);
+    assert!(read(fees.set("takerCommissionRate", Json::str("missing"))).is_err());
+}
+
 fn scope(product: Product) -> Scope {
     Scope { extra:Default::default(),
         live: false,
@@ -557,7 +610,6 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
             key: Zeroizing::new("local".into()),
             secret: Zeroizing::new("local-fixture".into()),
             recv_window: 5000,
-            rules: BTreeMap::new(),
             monitor_capacity: 1,
             active_monitors: AtomicUsize::new(0),
             sink,
@@ -1875,8 +1927,72 @@ pub(crate) fn t16_spot_peer() -> (Arc<BinanceTransport>, std::thread::JoinHandle
 }
 
 #[test]
+fn precision_public_levels_and_market_filters_are_exact() {
+    let mut grid = crate::market_adapter::SymbolRules {
+        price_tick: Some("1e-8".into()), qty_step: Some("0.00000001000".into()),
+        max_qty: Some("184467440737.095516150".into()), ..Default::default()
+    };
+    let level = myrmeon_core::event::Level { price: Price::from_raw(1), qty: Qty::from_raw(u64::MAX) };
+    grid.validate_levels(&[level], &[]).unwrap();
+    grid.max_qty = Some("184467440737.09551616".into());
+    assert!(grid.validate_levels(&[], &[]).unwrap_err().to_string().contains("maxQty=184467440737.09551616"));
+    let row = Json::parse(r#"{"filters":[
+        {"filterType":"PRICE_FILTER","minPrice":"1e-8","maxPrice":"100","tickSize":"1e-8"},
+        {"filterType":"LOT_SIZE","stepSize":"1e-8","minQty":"0","maxQty":"100"},
+        {"filterType":"MARKET_LOT_SIZE","stepSize":"0","minQty":"0","maxQty":"184467440737.09551616"}
+    ]}"#).unwrap();
+    assert!(precision::Limits::parse(&row).err().unwrap().to_string().contains("MARKET_LOT_SIZE.maxQty"));
+}
+
+#[test]
+fn precision_refresh_is_symbol_local_and_preserves_existing_cancel_scope() {
+    for product in [Product::Spot, Product::Perpetual] {
+        let adapter = native_client_with_scope("127.0.0.1:1".parse().unwrap(), scope(product), Arc::new(|_| true));
+        let scope = &adapter.client.scope;
+        let btc = InstrumentId::new("BTCUSDT").unwrap();
+        let eth = InstrumentId::new("ETHUSDT").unwrap();
+        for (id, base) in [(&btc, "BTC"), (&eth, "ETH")] {
+            scope.extra.write().unwrap().insert(id.clone(), (base.into(), Some(Arc::new(TradingRules {
+                order_types: vec!["LIMIT".into()], maker_fee_supported: true, ..Default::default()
+            }))));
+        }
+        let _busy = adapter.client.reserve_monitor().unwrap();
+        let send = |id: &InstrumentId| {
+            let mut order = approved(product);
+            order.instrument = id.clone();
+            adapter.send_order(&protocol::approved_venue_order(&order, "precision"), &mut |_| panic!("unexpected write")).unwrap_err()
+        };
+        let update = |tick: &str, step: &str, cap: &str| {
+            let row = Json::parse(r#"{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","status":"TRADING",
+                "filters":[{"filterType":"PRICE_FILTER","minPrice":"1e-8","maxPrice":"92233720368.54775807","tickSize":"TICK"},
+                {"filterType":"LOT_SIZE","stepSize":"STEP","minQty":"0.0000000100","maxQty":"CAP"}]}"#
+                .replace("TICK",tick).replace("STEP",step).replace("CAP",cap).as_str()).unwrap();
+            precision::refresh(scope, &btc, &Json::object().set("symbols", Json::array(vec![row]))).unwrap();
+        };
+        let max = "184467440737.09551615";
+        update("1e-8", "1e-8", max);
+        assert_eq!(send(&btc).kind(), io::ErrorKind::WouldBlock);
+        for tick in ["1e-9", "1e-10", "1e-12"] {
+            update(tick, "1e-8", max);
+            let error = send(&btc).to_string();
+            assert!(error.contains(tick) && error.contains("tickSize") && error.contains("0.00000001"), "{error}");
+            assert_eq!(send(&eth).kind(), io::ErrorKind::WouldBlock);
+            assert!(scope.includes(&btc));
+            assert!(RequestSpec::cancel(product, &btc, &approved(product).client_order_id).is_ok());
+        }
+        update("1e-8", "1e-9", max);
+        assert!(send(&btc).to_string().contains("stepSize"));
+        update("1e-8", "1e-8", "184467440737.09551616");
+        assert!(send(&btc).to_string().contains("maxQty"));
+        update("0.0000000100", "1e-8", max);
+        assert_eq!(send(&btc).kind(), io::ErrorKind::WouldBlock);
+        assert!(precision::Limits::parse(&Json::object()).err().unwrap().to_string().contains("tickSize=<missing>"));
+    }
+}
+
+#[test]
 fn t16_published_spot_orders_use_their_own_price_and_quantity_grid() {
-    let mut adapter = native_client("127.0.0.1:1".parse().unwrap());
+    let adapter = native_client("127.0.0.1:1".parse().unwrap());
     let rules = |symbol: &str, tick: &str, step: &str| TradingRules {
         grid: crate::market_adapter::SymbolRules {
             symbol: symbol.into(),
@@ -1890,8 +2006,8 @@ fn t16_published_spot_orders_use_their_own_price_and_quantity_grid() {
     };
     let btc = InstrumentId::new("BTCUSDT").unwrap();
     let eth = InstrumentId::new("ETHUSDT").unwrap();
-    Arc::get_mut(&mut Arc::get_mut(&mut adapter).unwrap().client).unwrap()
-        .rules.insert(btc.clone(), rules("BTCUSDT", "0.01", "0.01"));
+    adapter.client.scope.extra.write().unwrap().insert(btc.clone(),
+        ("BTC".into(), Some(Arc::new(rules("BTCUSDT", "0.01", "0.01")))));
     // The controlled endpoint never loads public exchangeInfo. Supply the
     // checked result at the same staging boundary as a live symbol.
     *adapter.staged_symbol.lock().unwrap() = Some((

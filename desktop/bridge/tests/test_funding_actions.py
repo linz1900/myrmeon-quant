@@ -61,7 +61,7 @@ class FundingActions(unittest.TestCase):
 
     def test_grant_renew_and_revoke_use_native_operator_and_no_draw(self):
         args = dict(action="authorize", grant_id="reviewed", max_principal="3000", task_limit="2000",
-                    task_id="trend", strategy_ids=["A", "B"], max_reinvest_bps="3000",
+                    task_id="trend", strategy_ids=["A", "B"],
                     allow_rotation=True, allow_additional_principal=True, expires_at_ms="3000000000000")
         self.denied(args)
         with patch.dict(self.ctx, status=dict(type="CAPITAL_RESULT", status="UNBOUND")):
@@ -122,9 +122,8 @@ class FundingActions(unittest.TestCase):
         self.native.assert_not_called()
         self.ctx["call"].assert_not_called()
 
-    def test_add_and_split_preserve_loss_and_watermark(self):
+    def test_add_and_split_preserve_loss(self):
         book = self.fixture.book()
-        book["profit_high_water"] = "12"
         self.denied(self.allocate)
         args = dict(action="add", allocation_id="book-A", amount="1200")
         self.denied(dict(args, amount="1200.00000001"))
@@ -137,19 +136,18 @@ class FundingActions(unittest.TestCase):
         targets = [dict(strategy_id=name, allocation_id="book-" + name, amount="350",
                         allow_additional_principal=False) for name in ("B", "C")]
         args = dict(action="split", allocation_id="book-A", allocations=targets)
-        for rows in (targets[:1], targets[:1]*2, [targets[0], dict(targets[1], task_id="other")]):
+        for rows in ([], targets*2, targets[:1]*2, [targets[0], dict(targets[1], task_id="other")]):
             self.denied(dict(args, allocations=rows))
         with patch.dict(self.cap, contracts=[dict(strategy_id="A", expires_at_ms=50000)]):
             self.denied(args)
         split, changes = self.review(args)
         self.assertEqual(split["request"]["allocations"], targets)
-        self.assertEqual((changes["managed_after"], changes["loss"], changes["profit_high_water"]), ("0", "100", "12"))
+        self.assertEqual((changes["managed_after"], changes["loss"]), ("0", "100"))
         self.assertEqual(changes["manual_before"], changes["manual_after"])
         self.assertEqual(changes["task_before"], changes["task_after"])
 
     def test_return_and_one_time_exit_never_restore_inactive_authority(self):
-        book = self.fixture.book()
-        book["profit_high_water"] = "0"
+        self.fixture.book()
         args = dict(action="return", allocation_id="book-A", amount="700")
         self.denied(dict(args, amount="700.00000001"))
         self.denied(dict(args, other_cash="1"))
@@ -166,6 +164,90 @@ class FundingActions(unittest.TestCase):
         self.assertEqual(exit_plan["request"]["expires_at_ms"], 60000)
         self.operator(exit_plan, "exit-principal")
 
+    def test_partial_surplus_return_and_transfer_preserve_approval(self):
+        book = self.fixture.book()
+        book.update(surplus="50", free_cash="750", cash_within_book_limit="750", trading_limit="750",
+                    net_realized_profit="-50")
+        book["revolving"]["net"] = "-50"
+        for amount, principal, surplus, left in [("35", "0", "35", "2200"),
+                                                 ("55", "5", "50", "2205"),
+                                                 ("750", "700", "50", "2900")]:
+            plan, changes = self.review(dict(action="return", allocation_id="book-A", amount=amount))
+            self.assertEqual((plan["request"]["amount"], plan["request"]["other_cash"]), (principal, surplus))
+            self.assertEqual((changes["amount"], changes["principal_amount"], changes["other_cash"],
+                              changes["grant_after"], changes["maximum"]), (amount, principal, surplus, left, "750"))
+        self.denied(dict(action="return", allocation_id="book-A", amount="750.00000001"))
+        target = dict(allocation_id="book-B", strategy_id="B", amount="15", allow_additional_principal=True)
+        args = dict(action="split", allocation_id="book-A", allocations=[target])
+        plan, changes = self.review(args)
+        self.assertEqual((changes["amount"], changes["principal_amount"], changes["other_cash"],
+                          changes["grant_after"], changes["managed_after"]), ("15", "0", "15", "2200", "700"))
+        self.assertEqual(plan["destinations"], [None])
+        with patch.dict(self.ctx["status"], workers=[dict(strategy_id="B")]):
+            self.denied(args)
+        with patch.dict(self.cap, contracts=[dict(strategy_id="B", allocation_id="book-B",
+                                                  generation=1, expires_at_ms=99999)]):
+            self.denied(args)
+        current = dict(deepcopy(book), allocation_id="book-B", strategy_id="B")
+        self.cap["allocations"].append(current)
+        updated, _ = self.review(args)
+        self.assertEqual(updated["destinations"], [current])
+        self.assertNotEqual(updated["review_sha256"], plan["review_sha256"])
+        self.denied(dict(args, allocations=[dict(target, allocation_id="not-B")]))
+        with patch.dict(self.ctx["status"], workers=[dict(strategy_id="B")]):
+            self.denied(args)
+        with patch.dict(self.cap, contracts=[dict(strategy_id="B", allocation_id="book-B",
+                                                  generation=1, expires_at_ms=99999)]):
+            self.denied(args)
+            current["revolving"]["closed_contract_generation"] = 1
+            self.review(args)
+
+    def test_change_budget_or_extend_same_grant_once_without_releasing_losses(self):
+        grant = self.cap["grant"]
+        args = dict(action="renew", max_principal="3500", expires_at_ms=str(grant["expires_at_ms"]))
+        original, _ = self.review(args)
+        self.assertEqual(original["request"]["task_limits"]["trend"]["max_principal"], "2000")
+        self.assertEqual(original["request"]["principal_limit"], "3500")
+        self.fixture.book()  # 800 committed including 100 of loss
+        grant["task_limits"]["trend"]["max_principal"] = grant["principal_limit"]
+        self.cap["task_remaining"]["trend"] = self.cap["remaining_principal"]
+        for override in [dict(max_principal="0"), dict(expires_at_ms="10000"),
+                         dict(strategy_ids=["C"]), dict(allow_rotation=True), dict(max_principal="799.99999999")]:
+            self.denied(dict(args, **override))
+        for amount, end in [("3000", args["expires_at_ms"]), ("800", "1999999999999"),
+                            ("3500", args["expires_at_ms"]), ("800", args["expires_at_ms"]),
+                            ("3500", "3000000000000"), ("800", "3000000000000")]:
+            plan, changes = self.review(dict(args, max_principal=amount, expires_at_ms=end))
+            self.assertEqual((changes["previous_max_principal"], changes["max_principal"], changes["amount"],
+                              changes["committed"]), ("3000", amount, "0", "800"))
+            request = plan["request"]
+            self.assertEqual(request["action"], "AUTHORIZE")
+            self.assertEqual(request["grant_generation"], grant["grant_generation"] + 1)
+            self.assertEqual(request["principal_source"], grant["principal_source"])
+            self.assertEqual(request["task_limits"]["trend"]["max_principal"], amount)
+            self.assertEqual(str(request["expires_at_ms"]), end)
+            self.operator(plan, "grant")
+        self.cap["grant_expired"] = True
+        self.denied(args)
+        self.review(dict(args, max_principal="800", expires_at_ms="3000000000000"))
+
+    def test_renew_independent_group_budgets_with_one_complete_review(self):
+        grant = self.cap["grant"]
+        self.fixture.book()
+        grant["task_limits"]["second"] = dict(max_principal="500", allow_additional_principal=False)
+        grant["principal_source"]["strategies_by_task"]["second"] = ["C"]
+        self.cap["task_remaining"]["second"] = "500"
+        args = dict(action="renew", max_principal="1100", expires_at_ms="1999999999999",
+                    task_limits=dict(trend="800", second="300"))
+        plan, changes = self.review(args)
+        self.assertEqual(plan["request"]["principal_limit"], "1100")
+        self.assertEqual(plan["request"]["task_limits"]["second"], dict(
+            max_principal="300", allow_additional_principal=False))
+        self.assertEqual(json.loads(changes["group_budgets"])["trend"]["committed"], "800")
+        for invalid in [dict(trend="800"), dict(trend="799", second="300"), dict(trend="800", second="1101"),
+                        dict(trend="800", other="300"), dict(trend="800", second={"max_principal":"300"})]:
+            self.denied(dict(args, task_limits=invalid))
+
     def test_operator_review_alone_is_not_a_durable_receipt(self):
         plan, _ = self.review(dict(action="revoke"))
         self.native.return_value = dict(status="INCOMPLETE", operator_review_recorded=True, members=[
@@ -176,7 +258,7 @@ class FundingActions(unittest.TestCase):
         self.ctx["call"].assert_not_called()
 
     def test_lost_exit_reply_reconciles_original_command_without_reissuing(self):
-        self.fixture.inactive(revoked=True)["profit_high_water"] = "0"
+        self.fixture.inactive(revoked=True)
         root = self.enterContext(TemporaryDirectory())
         self.ctx.update(lane=Path(root).resolve(), now_ms=funding_bridge._now())
         self.enterContext(patch.object(funding_bridge, "_resolve", return_value=self.ctx))

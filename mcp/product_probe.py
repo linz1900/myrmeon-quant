@@ -20,7 +20,6 @@ import sys
 import time
 from pathlib import Path
 
-from mcp import Client, StdioServerParameters
 from paper_delivery_probe import DeliveryRelay
 from myrmeon_mcp_proc import pid_alive
 
@@ -99,6 +98,7 @@ def setup(args):
 
 
 async def probe(args):
+    from mcp import Client, StdioServerParameters
     out,uid,principal=setup(args)
     relay=DeliveryRelay(json.loads((out/"venue.json").read_text(encoding="utf-8")))
     service_config=json.loads((out/"service.json").read_text(encoding="utf-8"))

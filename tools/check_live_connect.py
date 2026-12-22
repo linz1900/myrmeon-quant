@@ -22,6 +22,8 @@ sys.path.insert(0, str(root / "mcp"))
 import myrmeon_mcp_product as product
 import myrmeon_mcp_server as server
 import myrmeon_proposals
+sys.path.insert(0, str(root / "tests"))
+from live_strategy_fixture import prediction_strategy
 real = cli.native
 launch = cli.launch_reviewed
 if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
@@ -46,11 +48,16 @@ class Connect(unittest.TestCase):
                 bridge.control(config,command)
         cap = dict(mode="LIVE",principal=server.PRINCIPAL,timeline="demo",task_id="demo",
                    schema="myrmeon-capital-capability/1")
-        instance = Mock()
+        instance = Mock(local_workbench=False)
+        args = dict.fromkeys(product.CAPITAL_GRANT,"demo")
+        with patch.object(server,"facade",return_value=instance):
+            retired = server.dispatch_tool("submit_single_contract", args).structured_content
+            self.assertFalse(retired["ok"])
+            self.assertIn(retired["error"], {"CAPABILITY_RETIRED","TOOL_NOT_AVAILABLE"})
+            instance.ensure_recovered.assert_not_called()
         with patch.object(server,"_env_opt_path",return_value=config), patch.object(server,"read_json",return_value=cap):
-            for name in ("submit_single_contract","capital_activate_contract"):
-                with self.assertRaisesRegex(BridgeError,"LIVE_PROPOSAL_REQUIRED"):
-                    server._capital_tool(instance,name,dict.fromkeys(product.CAPITAL_GRANT,"demo"))
+            with self.assertRaisesRegex(BridgeError,"LIVE_PROPOSAL_REQUIRED"):
+                server._capital_tool(instance,"capital_activate_contract",args)
         instance.bridge.control.assert_not_called()
 
     def test_agent_draft_to_personal_desktop(self):
@@ -152,7 +159,9 @@ class Connect(unittest.TestCase):
                 path.write_bytes(data)
                 digest=sha256(data).hexdigest()
                 for _ in range(2):
-                    self.assertEqual(operator.stage_strategy(path,lang,digest)["digest"],digest)
+                    imported=operator.stage_strategy(path,lang,digest)
+                    self.assertEqual(imported["digest"],digest)
+                    self.assertEqual(imported["filename"],name)
                 path.write_bytes(b"different")
                 with self.assertRaises(ValueError):
                     operator.stage_strategy(path,lang,digest)
@@ -162,7 +171,9 @@ class Connect(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.args = argparse.Namespace(config_root=self.root, input=self.root / "intent.json",
+        # The isolated operator uses the same direct order as the desktop.
+        # Static Worker grants are exercised with independent, continuous strategies.
+        self.args = argparse.Namespace(config_root=self.root, input=self.root / "intent.json", manual_operator=True,
                        start=True, window=False, confirm=None, language="zh", pg_config=self.root / "pg.json", account=None)
         cli.write(self.root / "pg.json", dict(host="127.0.0.1", port=1, database="mock", user="mock"))
         self.intent = dict(kind="SINGLE_EXECUTION", execution_id="sample", capital="15", max_order="10",
@@ -208,17 +219,17 @@ class Connect(unittest.TestCase):
     def test_manual_share_terms_and_fee_floor(self):
         for side,tif in (("BUY","GTC"),("SELL","GTC"),("SELL","FAK"),("SELL","FOK")):
             intent=dict(self.intent,order=dict(side=side,order_type=tif,quantity="5",price="0.5"))
-            _,request=cli.connection_plan(intent,self.account,cli.authorization_expiry_ns(intent["expires_at"]),reuse=True)
-            action=request["program"]["rules"][0]["action"]
-            self.assertEqual(action["side"],side)
-            self.assertEqual(action["native_order"]["order_type"],tif)
+            expiry=cli.authorization_expiry_ns(intent["expires_at"])
+            spec,worker=cli.connection_plan(intent,self.account,expiry,reuse=True)
+            self.assertIsNone(worker)
+            action=cli.personal_terms(intent,spec["service"]["domain"],expiry,1)["order"]
+            self.assertEqual((action["side"], action["order_type"], action["quantity_kind"]), (side,tif,"SHARES"))
             self.assertNotIn("total_pusd",action)
+        self.assertNotIn("--research",self.calls)
         small=dict(self.intent,max_order="0.2",order=dict(side="BUY",order_type="GTC",quantity="2",price="0.05"))
         for reuse in (False,True):
             spec,_=cli.connection_plan(small,self.account,cli.authorization_expiry_ns(small["expires_at"]),reuse=reuse)
             self.assertEqual(spec["service"]["limits"]["min_order_notional"],"0")
-        old=dict(limits=dict(min_order_notional="1",max_order_notional="0.2",max_in_flight_notional="0.2"))
-        self.assertEqual(cli.ticket_floor_repair(old,small),"0.00000001")
         self.intent["ticket_settings"]={"min_order_notional":"1"}
         self.intent["fee_upper_bps"]=100
         self.intent["order"]["total_pusd"]="1"
@@ -232,6 +243,11 @@ class Connect(unittest.TestCase):
             self.assertEqual(spec["service"]["fee_bps"], fee)
             self.assertEqual(spec["service"]["venue"]["claims"][0]["fee_upper_bps"], fee)
 
+    def continuous(self):
+        draft = {k:v for k,v in self.intent.items() if k not in ("execution_id","order")}
+        draft["opening_budget"] = draft.pop("capital")
+        return dict(draft, kind="CONTINUOUS", strategy=prediction_strategy(cli,self.intent["market"]))
+
     def operator(self):
         obj = operator_module.Operator(self.root, installed)
         # Deliberately mocked only for the synthetic native-validator flow.
@@ -242,20 +258,23 @@ class Connect(unittest.TestCase):
 
     def test_personal_account_and_ticket_are_separate(self):
         intent=dict(self.intent,capital="20",max_order="6")
-        svc=cli.connection_plan(intent,self.account,cli.authorization_expiry_ns(intent["expires_at"]))[0]["service"]
-        cli.apply_personal_limits(svc,intent)
-        self.assertEqual(svc["limits"]["max_order_notional"],"20")
+        def opening():
+            spec,_ = cli.connection_plan(intent,self.account,cli.authorization_expiry_ns(intent["expires_at"]))
+            svc = spec["service"]
+            cli.personal_wallet(svc,intent=intent)
+            return svc["limits"]
+        self.assertEqual(opening()["max_order_notional"],cli.PERSONAL_UNBOUNDED)
         self.assertEqual(intent["max_order"],"6")
         intent["ticket_settings"]={"max_in_flight_notional":"8"}
-        cli.apply_personal_limits(svc,intent)
-        self.assertEqual(svc["limits"]["max_order_notional"],"8")
-        self.assertEqual(svc["limits"]["max_in_flight_notional"],"8")
+        self.assertEqual(opening()["max_in_flight_notional"],"8")
+        self.assertEqual(opening()["max_order_notional"],cli.PERSONAL_UNBOUNDED)
 
     def test_extra_outcomes_have_independent_readers(self):
         market=self.intent["market"]
         choices=cli.native("myrmeon-reader","--polymarket-claims",request=[market])[0]["outcomes"]
         other,=[r for r in choices if r["asset_id"]!=self.intent["asset_id"]]
         later=dict(market,id="404",conditionId="0x"+format(768,"064x"),positionIds=["768","769"])
+        self.intent = self.continuous()
         self.intent["additional_markets"]=[
             dict(market=m,asset_id=a,outcome=other["name"],tick_size=self.intent["tick_size"])
             for m,a in [(market,other["asset_id"]),(later,"769")]]
@@ -285,37 +304,63 @@ class Connect(unittest.TestCase):
         self.proc.assert_called_once()
         self.assertEqual(self.calls.count("approval"), 1)
 
-    def test_second_ticket_uses_original_lane_and_requires_own_confirmation(self):
+    def test_registered_tickets_cannot_start_a_worker_or_resubmit_after_response_loss(self):
         op = self.operator()
         first = op.review(self.intent, "mock")
+        self.assertTrue(first["account_only"])
         op.confirm(first["id"], first["review_sha256"])
-        lane, = self.lane.glob("*/service.json")
-        cli.write(lane.parent/"launch.json", {"review":first["review_sha256"]})
-        self.account["live_enabled"] = True
-        intent = dict(self.intent, execution_id="another-order")
-        def personal(l, svc, i, req, exp, binding, submit=False):
-            self.assertEqual(l, lane.parent)
-            self.assertEqual(req["manifest"]["strategy_id"], "desk-tickets")
-            preview = dict(contract="desk-"+binding[:32], strategy="desk-tickets", allocate=True, renew=True)
-            if not submit:
-                return preview
-            self.assertEqual(submit, preview)
-            return dict(status="CONTRACT_COMMITTED")
-        with patch.object(cli, "personal_book", personal):
-            second = op.review(intent, "mock")
-            with self.assertRaisesRegex(ValueError,"changed"):
-                op.confirm(second["id"],first["review_sha256"])
-            result = op.confirm(second["id"],second["review_sha256"])
-            self.assertEqual(result["status"], "CONTRACT_COMMITTED")
-            with self.assertRaisesRegex(ValueError,"Already"):
-                op.confirm(second["id"],second["review_sha256"])
+        path, = self.lane.glob("*/service.json")
+        svc = cli.document(path)
+        self.assertFalse(svc["execution_authorizations"])
+        self.assertFalse((path.parent/"worker.json").exists())
+        digest = cli._desk_digest(svc)
+        self.account.update(live_enabled=True, service_config=str(path), registered_revision=3,
+                            registered_risk_domain=svc["domain"]["risk_domain"],
+                            registered_lane_sha256=digest, approved_lane_sha256=digest)
+        submissions = []
+        def control(exe,*cmd,**kw):
+            if cmd[:1] != ("--config",):
+                return self.isolated(exe,*cmd,**kw)
+            self.assertEqual(cmd[1:3],(str(path.parent/"control.json"),"--action"))
+            if cmd[3] == "status":
+                return dict(auth_generation=2, economic_restore_complete=True, send_control="AUTHORIZED")
+            self.assertEqual(cmd[3], "personal-order")
+            row = cli.document(Path(cmd[-1]))
+            self.assertEqual(row["terms"]["request_id"],row["request_id"])
+            self.assertEqual(row["terms"]["authorization_generation"],2)
+            if row["operation"] == "PREVIEW":
+                return dict(status="OK",request_id=row["request_id"],allowed=True,verdict="READY",review_sha256="b"*64)
+            self.assertEqual(row["operation"],"SUBMIT")
+            self.assertEqual(row["review_sha256"],"b"*64)
+            submissions.append(row["request_id"])
+            if row["request_id"] == "lost":
+                raise OSError("lost response")
+            return dict(status="OK",request_id=row["request_id"],state="WORKING")
+
+        with patch.object(cli,"native",control):
+            for key in ("second","lost"):
+                order=op.review(dict(self.intent,execution_id=key),"mock")
+                with self.assertRaisesRegex(ValueError,"changed"):
+                    op.confirm(order["id"],first["review_sha256"])
+                if key=="lost":
+                    with self.assertRaisesRegex(OSError,"lost response"):
+                        op.confirm(order["id"],order["review_sha256"])
+                else:
+                    result=op.confirm(order["id"],order["review_sha256"])
+                    self.assertEqual(result["status"],"PERSONAL_ORDER_RECEIVED")
+                with self.assertRaisesRegex(ValueError,"Already"):
+                    op.confirm(order["id"],order["review_sha256"])
+        self.assertEqual(submissions,["second","lost"])
+        self.assertNotIn("--research", self.calls)
+        self.assertNotIn("inspect-live-worker", self.calls)
+        self.assertFalse((path.parent/"worker.json").exists())
         self.proc.assert_called_once()
         self.assertEqual(self.calls.count("approval"),1)
-        self.assertEqual(len(list(self.lane.glob("*/service.json"))),1)
+        self.assertEqual(list(self.lane.glob("*/service.json")), [path])
 
     def test_operator_management_is_bound_to_one_confirmed_contract(self):
         op = self.operator()
-        preview = op.review(self.intent, "mock")
+        preview = op.review(self.continuous(), "mock")
         self.assertEqual(op.submitted(), [])
         with self.assertRaises(OSError):
             op.manage(dict(id=preview["id"], operation="STATUS"))
@@ -370,7 +415,7 @@ class Connect(unittest.TestCase):
         self.assertEqual(self.calls.count("approval"),1)
 
     def test_operator_exit_policy_and_rust_operand_use_native_validators(self):
-        _, base = cli.connection_plan(self.intent, self.account, cli.authorization_expiry_ns(self.intent["expires_at"]))
+        base = prediction_strategy(cli, self.intent["market"])
         scope = base["execution_scope"]
         book = base["manifest"]["source_bindings"][0]
         registry = real("myrmeon-replay", "--research", request={"action":"rust_functions"})
@@ -386,6 +431,7 @@ class Connect(unittest.TestCase):
         self.assertTrue(result["ok"],result["validation"])
         self.intent.pop("order")
         self.intent.pop("execution_id")
+        self.intent["opening_budget"] = self.intent.pop("capital")
         self.intent.update(kind="CONTINUOUS",strategy=result["request"])
         policy=dict(max_attempts=3,interval_ms=100,timeout_ms=10000)
         for invalid in [dict(policy,max_attempts=True),dict(policy,timeout_ms=99),dict(policy,unlimited=True)]:
@@ -414,7 +460,7 @@ class Connect(unittest.TestCase):
         module_spec = importlib.util.spec_from_file_location("strategy_contract", example)
         sample = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(sample)
-        _, base = cli.connection_plan(self.intent, self.account, cli.authorization_expiry_ns(self.intent["expires_at"]))
+        base = prediction_strategy(cli, self.intent["market"])
         registry = real("myrmeon-replay", "--research", request={"action":"rust_functions"})
         from hashlib import sha256
         rust = language == "RUST_PROCESS"
@@ -444,8 +490,10 @@ class Connect(unittest.TestCase):
         contract = dict(schema="myrmeon-manual-contract/1", strategy=composed["request"],
                         execution=dict(venue="polymarket", product="PREDICTION_CLAIM",
                             **{k:self.intent[k] for k in ("market","asset_id","outcome","tick_size")}),
-                        limits={k:self.intent[k] for k in ("capital","max_order","fee_upper_bps")},
+                        limits={k:self.intent[k] for k in ("max_order","fee_upper_bps")},
                         validity=dict(expires_at=self.intent["expires_at"]), wind_down=policy)
+        contract, _ = operator_module.normalize_contract(contract)
+        contract["opening_budget"] = "15"
         op = self.operator()
         if python_worker or rust:
             source = self.root/"strategies"/(rules[0]["action"]["source_sha256"]+(".exe" if rust else ".py"))
@@ -613,7 +661,10 @@ print('independent synthetic owner launched')
     def test_connect(self):
         result = cli.connect_live(self.args)
         self.assertEqual(result["status"],"REVIEW_REQUIRED")
-        self.assertIn("含费预算",result["summary"])
+        self.assertIn("不提交订单",result["summary"])
+        self.assertEqual(result["strategy"],"personal-account")
+        self.assertFalse((Path(result["lane"])/"worker.json").exists())
+        self.assertNotIn("--research", self.calls)
         self.assertNotIn("password",json.dumps(result))
         self.assertNotIn("approval",self.calls)
         self.proc.assert_not_called()
@@ -624,6 +675,7 @@ print('independent synthetic owner launched')
 
 
     def test_window_cancel_and_mismatched_review(self):
+        self.args.input.write_text(json.dumps(self.continuous()))
         review = cli.connect_live(self.args)["review_sha256"]
         self.args.confirm = "0"*64
         with self.assertRaises(ValueError):
@@ -644,8 +696,9 @@ print('independent synthetic owner launched')
         self.proc.assert_not_called()
 
     def test_owner_and_tampering(self):
+        self.args.input.write_text(json.dumps(self.continuous()))
         self.account["live_enabled"] = True
-        with self.assertRaisesRegex(ValueError, "owner"):
+        with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
             cli.connect_live(self.args)
         self.account["live_enabled"] = False
         self.args.confirm = cli.connect_live(self.args)["review_sha256"]
@@ -661,10 +714,7 @@ print('independent synthetic owner launched')
         self.proc.assert_not_called()
 
     def test_continuous_authorize_only(self):
-        spec, request = cli.connection_plan(self.intent, self.account, cli.authorization_expiry_ns(self.intent["expires_at"]))
-        self.intent.pop("execution_id")
-        self.intent.pop("order")
-        self.intent.update(kind="CONTINUOUS", strategy=request)
+        self.intent = self.continuous()
         self.args.input.write_text(json.dumps(self.intent))
         self.args.start = False
         result = cli.connect_live(self.args)
@@ -677,7 +727,7 @@ print('independent synthetic owner launched')
         self.assertEqual(self.calls.count("approval"), 1)
 
     def test_adaptive_budget_composes_for_continuous_only(self):
-        _, base = cli.connection_plan(self.intent, self.account, cli.authorization_expiry_ns(self.intent["expires_at"]))
+        base = prediction_strategy(cli, self.intent["market"])
         scope = base["execution_scope"]
         book = base["manifest"]["source_bindings"][0]
         avg = {"kind": "ECONOMIC", "field": "POSITION_AVG_ENTRY_PRICE"}
@@ -699,6 +749,7 @@ print('independent synthetic owner launched')
         self.assertIn("PREDICTION_BUDGET_BUY", request["manifest"]["authorized_capabilities"])
         self.intent.pop("execution_id")
         self.intent.pop("order")
+        self.intent["opening_budget"] = self.intent.pop("capital")
         self.intent.update(kind="CONTINUOUS", strategy=request)
         self.args.input.write_text(json.dumps(self.intent))
         self.args.start = False
@@ -717,30 +768,43 @@ print('independent synthetic owner launched')
         self.assertEqual(result["request"]["program"]["rules"][0]["action"]["kind"], "PLACE_NATIVE_BOUND")
 
     def test_invalid_intents(self):
-        for change in ({"outcome":"No"}, {"max_order":"1"}, {"capital":"500"},
+        for change in ({"outcome":"No"}, {"max_order":"1"}, {"capital":"0"},
                        {"expires_at":"2001-01-01T00:00:00Z"}, {"fee_upper_bps":0}, {"extra":"x"}):
             with self.subTest(change=change):
                 self.args.input.write_text(json.dumps({**self.intent, **change}))
                 with self.assertRaises(ValueError):
                     cli.connect_live(self.args)
+        sealed = self.continuous()
+        for forbidden in ({}, {"capital":"15"}, {"reinvest_bps":0}):
+            self.args.input.write_text(json.dumps(dict({k:v for k,v in sealed.items() if k != "opening_budget"}, **forbidden)))
+            with self.assertRaises(ValueError):
+                cli.connect_live(self.args)
+        self.args.input.write_text(json.dumps(dict(sealed, opening_budget="500")))
+        with self.assertRaisesRegex(ValueError, "Capital exceeds observed collateral"):
+            cli.connect_live(self.args)
         self.assertFalse(list(self.lane.glob("*/connection.json")))
         self.assertNotIn("approval", self.calls)
 
     def test_revised_after_cancellation(self):
+        first = cli.connect_live(self.args)
         self.args.window = True
-        self.assertEqual(cli.connect_live(self.args)["status"], "CANCELLED")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            cli.connect_live(self.args)
         self.intent["order"]["order_type"] = "FOK"
         self.args.input.write_text(json.dumps(self.intent))
         self.args.window = False
         result = cli.connect_live(self.args)
-        self.assertIn("FOK", result["summary"])
+        self.assertNotEqual(result["review_sha256"], first["review_sha256"])
+        self.assertEqual(result["lane"],first["lane"])
+        self.args.confirm = first["review_sha256"]
+        with self.assertRaises(ValueError):
+            cli.connect_live(self.args)
         self.assertNotIn("approval", self.calls)
 
     @patch.object(cli, "launch_components", lambda lane: {"journal","service","reader","worker"})
-    def test_launch_stop_and_lost_reply(self):
+    def test_launch_stop_and_ready_do_not_arm_an_order(self):
         self.lane.mkdir(parents=True)
-        grant = dict(expires_at_ns=2_000_000_000_000_000_000, single_execution_id="id",
-                     program_digest="p", manifest_digest="m")
+        grant = dict(expires_at_ns=2_000_000_000_000_000_000)
         result = dict(review_sha256="a")
         child = Mock(pid=1)
         child.poll.return_value = None
@@ -759,9 +823,10 @@ print('independent synthetic owner launched')
                 return child
             spawn.side_effect = start_fixture
             ok = dict(economic_restore_complete=True, send_control="AUTHORIZED", stopped=False, gateway_stopped=False)
-            with patch.object(cli, "native", side_effect=[ok, OSError()]) as control:
-                self.assertEqual(launch(other, result, grant)["status"], "SUBMISSION_UNKNOWN")
-                self.assertEqual(control.call_count, 2)
+            with patch.object(cli, "native", return_value=ok) as control:
+                self.assertEqual(launch(other, result, grant)["status"], "SERVICE_AUTHORIZED")
+                control.assert_called_once()
+                self.assertIn("status",control.call_args.args)
 
 if __name__ == "__main__":
     unittest.main()

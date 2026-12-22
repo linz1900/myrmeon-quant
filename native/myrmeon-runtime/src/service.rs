@@ -230,7 +230,8 @@ fn parse_market_sources(
 pub(crate) enum OpeningBook {
     DeskTickets,
     Static(StrategyId),
-    Unallocated,
+    #[cfg(feature = "capital-controlled-fixtures")]
+    ControlledFixture,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +284,7 @@ pub struct ServiceConfig {
     pub(crate) live_config_digest: Option<Digest>,
     pub(crate) paper_service_digest: Option<Digest>,
     pub(crate) live_opening_digest: Option<Digest>,
+    account_origin: Digest,
     live_programs: BTreeMap<StrategyId, Digest>,
     live_strategy_expiries: BTreeMap<StrategyId, i64>,
     single_contract: Option<SingleContract>,
@@ -329,7 +331,45 @@ fn cash_map(value: &Json) -> Result<Vec<(String, Cash)>> {
         .collect()
 }
 
+const ACCOUNT_SCHEMA: &str = "myrmeon-account/2";
+
 impl ServiceConfig {
+    // Version the existing durable epoch even when the account has never traded.
+    // A changed origin must never replay a valid journal onto a different opening.
+    fn epoch_record(&self, epoch: u64) -> Json {
+        Json::object().set("schema", Json::str(ACCOUNT_SCHEMA))
+            .set("origin", Json::str(self.account_origin.hex()))
+            .set("epoch", Json::int(epoch as i64))
+    }
+
+    pub(crate) fn read_epoch(&self) -> Result<u64> {
+        let path = self.status_file.with_extension("epoch");
+        if !path.try_exists().map_err(|e| EconError::InvalidInput(e.to_string()))? {
+            if self.status_file.try_exists().unwrap_or(true)
+                || self.status_file.with_extension("strategy-stops.json").try_exists().unwrap_or(true)
+            {
+                return Err(EconError::Conflict { what: "prior Service epoch unavailable" });
+            }
+            return Ok(0);
+        }
+        let prior = jsonutil::load(&path)?;
+        if prior.as_i64().is_some() {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: legacy Service epoch"));
+        }
+        let epoch = prior.uint_field::<u64>("epoch")?;
+        if epoch == 0 || prior != self.epoch_record(epoch) {
+            return Err(EconError::Conflict { what: "invalid prior Service epoch or opening identity" });
+        }
+        Ok(epoch)
+    }
+
+    pub(crate) fn controlled_fixture(&self) -> bool {
+        #[cfg(feature = "capital-controlled-fixtures")]
+        { self.opening_book == Some(OpeningBook::ControlledFixture) }
+        #[cfg(not(feature = "capital-controlled-fixtures"))]
+        { false }
+    }
+
     fn verify_venue_binding(&self, binding: &Json) -> Result<()> {
         let bases = jsonutil::object(binding, "base_by_instrument")?;
         if binding.str_field("venue")? != self.venue_name
@@ -348,64 +388,73 @@ impl ServiceConfig {
         Ok(())
     }
 
-    // Supplement the original private book in place. Never bootstrap a second
-    // ledger, expose a delegated endpoint, or mix margin strategies.
-    fn manual_ticket_owner(&self) -> bool {
-        self.allocations.is_empty() && self.inventory.is_empty()
-            && self.single_contract.as_ref().is_some_and(|s| s.strategy.as_str()=="single-order")
-            && self.execution_risk.as_ref().is_some_and(|r| r.bool_field("account_watch")==Ok(true))
-    }
-
-    pub(crate) fn personal_order_owner(&self) -> bool {
+    // Resolve the immutable owner once, without constructing a strategy.
+    // A static strategy remains pinned to its original operator.
+    fn desktop_opening(&self) -> Option<OpeningBook> {
         let enabled = self.mode == Mode::Live;
         #[cfg(feature="capital-controlled-fixtures")]
         let enabled = enabled || (self.mode == Mode::LiveControlled && self.capital_fixture.is_some());
-        enabled && self.recovery.is_some()
-            && self.execution_authorizations.is_empty() && self.single_contract.is_none()
-            && !self.perp_hedge_mode
-            && matches!(self.allocations.as_slice(), [(name, _, _)] if name == "desk-tickets")
-            && self.execution_risk.as_ref().is_some_and(|r|
-                r.str_field("manual_operator")==Ok("personal-order-v1")
-                && r.bool_field("account_watch")==Ok(true) && r.get("manual_exit").is_none())
+        if !enabled || self.recovery.is_none() { return None; }
+        let risk = self.execution_risk.as_ref()?;
+        let operator = risk.str_field("manual_operator").ok()?;
+        let watched = risk.bool_field("account_watch") == Ok(true);
+        match self.execution_authorizations.as_slice() {
+            [] if operator == "private-operator"
+                && watched && risk.get("manual_exit").is_none()
+                && self.single_contract.is_none() && !self.perp_hedge_mode
+                && matches!(self.allocations.as_slice(), [(name, _, _)] if name == "desk-tickets")
+                => Some(OpeningBook::DeskTickets),
+            [grant] if operator == grant.authorization_ref && (risk.get("manual_exit").is_none() || watched)
+                && (self.product != Product::Perpetual || !self.perp_hedge_mode &&
+                    (!self.spot_instruments.is_empty() || self.fixed_usdm_books && watched))
+                => Some(OpeningBook::Static(grant.strategy_id.clone())),
+            _ => None,
+        }
     }
 
-    fn spot_desk_owner(&self) -> bool {
+    pub(crate) fn has_manual_book(&self) -> bool {
         self.opening_book == Some(OpeningBook::DeskTickets)
-            && self.personal_order_owner()
-            && self.binance.is_some() && self.venue_name == "binance"
-            && self.product == Product::Spot
+    }
+
+    fn manual_orders_authorized(&self) -> bool {
+        self.has_manual_book() && self.manual_operator().is_some()
+    }
+
+    fn principal_desk_owner(&self) -> bool {
+        self.has_manual_book()
             && self.spot_fees == myrmeon_core::event::SpotFeePolicy::Quote
+            && match self.product {
+                Product::Spot => self.binance.is_some() && self.venue_name == "binance" && self.polymarket.is_none(),
+                Product::PredictionClaim => self.venue_name == "polymarket" && self.quote == "pUSD"
+                    && self.polymarket.is_some() && self.binance.is_none()
+                    && matches!(self.allocations.as_slice(), [(_, asset, _)] if asset == &self.quote),
+                _ => false,
+            }
     }
 
     // Configuration scope only. The authenticated owner and each submission
     // must independently match the approved credential revision and service.
     pub(crate) fn live_desk_owner(&self) -> bool {
-        self.mode == Mode::Live && self.spot_desk_owner()
+        self.mode == Mode::Live && self.principal_desk_owner()
             && self.live_config_digest.is_some() && self.live_opening_digest.is_some()
             && self.live_credential_ref().is_some()
     }
 
     pub(crate) fn accepts_principal_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
-        (self.mode == Mode::LiveControlled && self.spot_desk_owner()
-            || self.live_desk_owner() && grant.max_reinvest_bps == 0)
+        (self.mode == Mode::LiveControlled && self.principal_desk_owner()
+            || self.live_desk_owner())
             && grant.principal == "private-operator"
             && grant.desk_source.as_ref().is_some_and(|source|
-                source.matches_account(self.mode, &self.account, &self.quote))
-    }
-
-    // Strategy and profit operations remain exclusive to controlled fixtures.
-    pub(crate) fn accepts_desk_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
-        self.mode == Mode::LiveControlled && self.accepts_principal_grant(grant)
+                source.matches_account(self.mode, &self.venue_name, self.product, &self.account, &self.quote))
     }
 
     // Watch and recovery must select the same narrow resource policy. This is
     // evaluated at initialization, never on the order-writing hot path.
     fn managed_personal_resource_scope(&self) -> bool {
-        self.personal_order_owner()
+        self.has_manual_book()
             && self.product == Product::PredictionClaim
             && self.polymarket.is_some()
             && self.binance.is_none()
-            && self.execution_authorizations.is_empty()
             && self.managed_personal_without_whole_account_witness()
     }
 
@@ -433,47 +482,28 @@ impl ServiceConfig {
         }
     }
 
-    // Legacy single-order accounts protect their static strategy but assign
-    // the main symbol to the ticket book. Never infer either from list order.
     fn original_book_owner(&self) -> Result<&str> {
-        if self.personal_order_owner() {
-            return Ok("desk-tickets");
+        match &self.opening_book {
+            Some(OpeningBook::DeskTickets) => Ok("desk-tickets"),
+            Some(OpeningBook::Static(id)) => Ok(id.as_str()),
+            _ => Err(EconError::Unsupported("PERSONAL_OWNER_BINDING_MISMATCH")),
         }
-        self.sole_execution_grant()
-            .filter(|_| self.personal_books())
-            .map(|grant| grant.strategy_id.as_str())
-            .ok_or(EconError::Unsupported("PERSONAL_OWNER_BINDING_MISMATCH"))
-    }
-
-    fn primary_symbol_owner(&self) -> Result<&str> {
-        let original = self.original_book_owner()?;
-        Ok(if self.manual_ticket_owner() { "desk-tickets" } else { original })
     }
 
     pub(crate) fn personal_books(&self) -> bool {
-        if self.personal_order_owner() { return true; }
-        let enabled = self.mode == Mode::Live;
-        #[cfg(feature="capital-controlled-fixtures")]
-        let enabled = enabled || self.capital_fixture.is_some();
-        enabled && self.recovery.is_some()
-            && (self.product != Product::Perpetual || (!self.spot_instruments.is_empty() || self.manual_ticket_owner() || self.fixed_usdm_books && self.execution_risk.as_ref().is_some_and(|r|r.bool_field("account_watch")==Ok(true))) && !self.perp_hedge_mode)
-            && self.sole_execution_grant().zip(self.execution_risk.as_ref()).is_some_and(|(grant, risk)| {
-                risk.str_field("manual_operator").ok() == Some(grant.authorization_ref.as_str())
-                    && (risk.get("manual_exit").is_none() || risk.bool_field("account_watch") == Ok(true))
-            })
+        self.original_book_owner().is_ok()
     }
 
     pub(crate) fn manual_operator(&self) -> Option<&str> {
         let id = self.execution_risk.as_ref()?.str_field("manual_operator").ok()?;
-        (self.personal_order_owner() || self.sole_execution_grant()
+        (self.has_manual_book() || self.sole_execution_grant()
             .is_some_and(|grant| id.starts_with("operator-") && grant.authorization_ref == id))
             .then_some(id)
     }
 
     pub(crate) fn required_components(&self) -> Vec<&'static str> {
         let mut components = vec!["journal", "service", "reader"];
-        if !self.execution_authorizations.is_empty()
-            && !(self.manual_ticket_owner() && self.manual_operator().is_some()) {
+        if !self.execution_authorizations.is_empty() {
             components.push("worker");
         }
         components
@@ -521,14 +551,27 @@ impl ServiceConfig {
         self.binance.as_ref().and_then(|c| c.credential.clone()).or_else(|| self.polymarket.as_ref().and_then(|v| crate::credentials::Reference::parse(v).ok().flatten()))
     }
 
+    // Do not derive authority from a retired opening, even with an existing approval.
+    pub(crate) fn require_current_opening(value: &Json) -> Result<()> {
+        if value.get("capital_management").is_some()
+            || value.get("account_schema").is_some() && value.str_field("account_schema") != Ok(ACCOUNT_SCHEMA)
+            || value.str_field("mode") == Ok("LIVE") && (value.str_field("account_schema") != Ok(ACCOUNT_SCHEMA)
+            || value.get("execution_authorizations").and_then(Json::as_array)
+                .is_some_and(|grants| grants.iter().any(|g| g.get("single_execution").is_some()
+                    || g.str_field("strategy_id") == Ok("desk-tickets"))))
+            || value.get("execution_risk").is_some_and(|risk| risk.str_field("manual_operator") == Ok("personal-order-v1"))
+        {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: retired account configuration or approval"));
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<ServiceConfig> {
         let value = jsonutil::load(path)?;
+        Self::require_current_opening(&value)?;
         // The authenticated operator document pins all parameters except
         // the identities derived by the Service from official public data.
         let lane_identity = Digest::of_json(&value);
-        // Interpret the old key only on the original document. Neither the
-        // credential digest nor the separate economic opening is normalized.
-        let legacy_pool = value.config_bool("capital_management")? == Some(true);
         #[cfg(feature="interval")]
         let rolling_source = crate::interval_rollover::authority::rolling(&value).then(||value.clone());
         #[cfg(feature = "interval")]
@@ -645,11 +688,7 @@ impl ServiceConfig {
             .map(myrmeon_core::perp_execution::PerpExecutionPolicy::from_json).collect::<Result<Vec<_>>>()?;
         if !perp_execution_policies.is_empty() && (product != Product::Perpetual
             || perp_execution_policies.iter().any(|policy| policy.instrument.as_str() != instrument
-                || !(allocations.iter().any(|(strategy, _, _)| strategy == policy.strategy.as_str())
-                    || (allocations.is_empty() && inventory.is_empty()
-                        && domain.config_str("margin_policy").ok().flatten()==Some("FIXED_USDM_BOOKS_V1")
-                        && policy.strategy.as_str()=="desk-tickets" && policy.close_sides.is_empty()
-                        && policy.estimate_opening && policy.authority_ref=="personal-market-v1")))
+                || !allocations.iter().any(|(strategy, _, _)| strategy == policy.strategy.as_str()))
             || !mode.uses_native_venue() && perp_execution_policies.iter().any(|policy| !policy.close_sides.is_empty()))
         {
             return Err(EconError::InvalidInput("USD-M execution policy disagrees with the installed account, strategy or mode".into()));
@@ -701,7 +740,7 @@ impl ServiceConfig {
                     live_strategy_expiries.insert(StrategyId::new(grant.str_field("strategy_id")?)?, expiry);
                 }
                 if let Some(execution) = grant.get("single_execution") {
-                    if !matches!(mode, Mode::Live | Mode::LiveControlled | Mode::Paper) || single_contract.is_some()
+                    if !matches!(mode, Mode::LiveControlled | Mode::Paper) || single_contract.is_some()
                         || (mode == Mode::Paper) != execution.get("paper_program").is_some() {
                         return Err(EconError::InvalidInput("one single-execution contract per eligible lane is supported".into()));
                     }
@@ -732,15 +771,8 @@ impl ServiceConfig {
         // Validate optional managed recovery memory budgets at startup, before a
         // strategy is allowed to accumulate a recovery suffix.
         worker_history_limits(value.config_object("strategy_management")?)?;
-        if allocations.is_empty() && !perp_execution_policies.is_empty()
-            && !(single_contract.as_ref().is_some_and(|c| c.strategy.as_str()=="single-order")
-                && matches!(execution_authorizations.as_slice(), [grant]
-                    if value.get("execution_risk").is_some_and(|r| r.bool_field("account_watch")==Ok(true)
-                        && r.str_field("manual_operator")==Ok(grant.authorization_ref.as_str())))) {
-            return Err(EconError::Unsupported("unbound personal perpetual book"));
-        }
         #[cfg(feature = "capital-controlled-fixtures")]
-        let capital_fixture = if (legacy_pool || value.get("capital_fixture_authority_dir").is_some()) && mode == Mode::LiveControlled {
+        let capital_fixture = if value.get("capital_fixture_authority_dir").is_some() && mode == Mode::LiveControlled {
             let loopback = |addr: &str| addr.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback());
             if !matches!(requested_adapter, Some("BINANCE_NATIVE_LOOPBACK" | "POLYMARKET_NATIVE_LOOPBACK"))
                 || !loopback(value.str_field("bind")?) || !loopback(journal.str_field("addr")?)
@@ -758,14 +790,9 @@ impl ServiceConfig {
         let capital_allowed = mode == Mode::Live;
         #[cfg(feature = "capital-controlled-fixtures")]
         let capital_allowed = capital_allowed || capital_fixture.is_some();
-        if legacy_pool && (!capital_allowed || recovery.is_none()
-            || value.get("interval_paper").is_some() || value.get("series_authority").is_some()
-            || value.get("execution_risk").is_some_and(|r| r.get("manual_operator").is_some() || r.get("manual_exit").is_some())
-            || !allocations.is_empty() || !inventory.is_empty() || !execution_authorizations.is_empty()
-            || value.get("strategy_management").is_some_and(|v| *v != Json::Null))
-        {
-            return Err(EconError::Unsupported("capital management requires an exclusive native account owner with recovery and no static strategy grants"));
-        }
+        let account_origin = Digest::of_json(&Json::array(
+            ["account_schema","logical_run","timeline","domain","base","quote","balances","allocations","inventory","client_namespace"]
+                .iter().map(|key| value.get(key).cloned().unwrap_or(Json::Null)).collect()));
         let mut parsed = ServiceConfig {
             #[cfg(feature = "interval")]
             interval_paper: value.get("interval_paper").cloned(),
@@ -827,8 +854,8 @@ impl ServiceConfig {
             single_contract,
             live_config_digest: official.map(|_| lane_identity),
             paper_service_digest: None,
-            live_opening_digest: official.map(|_| Digest::of_json(&Json::array(["logical_run","timeline","domain","base","quote","balances","allocations","inventory","client_namespace"]
-                .iter().map(|key| value.get(key).cloned().unwrap_or(Json::Null)).collect()))),
+            account_origin,
+            live_opening_digest: official.map(|_| account_origin),
             venue_token: if binance.is_some() || polymarket.is_some() { String::new() } else { jsonutil::string(venue, "token")? },
             binance,polymarket,
             journal_addr: jsonutil::string(journal, "addr")?,
@@ -851,15 +878,18 @@ impl ServiceConfig {
         {
             parsed.paper_service_digest = Some(lane_identity);
         }
-        parsed.opening_book = if legacy_pool {
-            Some(OpeningBook::Unallocated)
-        } else if parsed.personal_order_owner() {
-            Some(OpeningBook::DeskTickets)
-        } else if parsed.personal_books() {
-            parsed.sole_execution_grant().map(|grant| OpeningBook::Static(grant.strategy_id.clone()))
-        } else {
-            None
-        };
+        parsed.opening_book = parsed.desktop_opening();
+        // Explicit loopback fixtures may test delegated authority with an empty
+        // synthetic account. This is never a production funding source.
+        #[cfg(feature = "capital-controlled-fixtures")]
+        if parsed.capital_fixture.is_some() && parsed.recovery.is_some()
+            && parsed.allocations.is_empty() && parsed.inventory.is_empty()
+            && parsed.execution_authorizations.is_empty() && parsed.strategy_management.is_none()
+            && value.get("interval_paper").is_none() && value.get("series_authority").is_none()
+            && !parsed.execution_risk.as_ref().is_some_and(|r| r.get("manual_operator").is_some() || r.get("manual_exit").is_some())
+        {
+            parsed.opening_book = Some(OpeningBook::ControlledFixture);
+        }
         if capital_allowed && parsed.execution_authorizations.is_empty() && parsed.opening_book.is_none() {
             return Err(EconError::Unsupported("empty grants require an approved account owner"));
         }
@@ -867,20 +897,32 @@ impl ServiceConfig {
             .is_some_and(|r| r.get("manual_operator").is_some()) && parsed.manual_operator().is_none() {
             return Err(EconError::Unsupported("manual operator does not match the original grant"));
         }
-        if parsed.personal_order_owner() {
-            // Preserve explicit and unknown settings. Never infer provenance
-            // from a numeric value alone or rewrite the approved file.
-            if let Some(sources) = value.get("account_policy")
-                .filter(|p| p.str_field("schema")==Ok("personal-policy/1"))
-                .and_then(|p|p.get("sources")) {
-                if sources.str_field("max_open_orders")==Ok("DEFAULT") {
-                    parsed.limits.max_open_orders=9_007_199_254_740_991;
-                }
-                parsed.personal_wallet_cash = parsed.managed_personal_resource_scope()
-                    && sources.str_field("capital.cap")==Ok("DEFAULT")
-                    && value.get("capital").and_then(|v|v.str_field("cap").ok())==Some("999999999999999999.99999999")
-                    && matches!(parsed.allocations.as_slice(), [(_,asset,_)] if asset==&parsed.quote);
+        let sources = value.get("account_policy")
+            .filter(|p| p.str_field("schema")==Ok("personal-policy/1"))
+            .and_then(|p| p.get("sources"));
+        // The service digest covers the complete policy and opening. A principal
+        // alone cannot turn a static strategy or controlled fixture into Manual.
+        let private = parsed.execution_risk.as_ref()
+            .is_some_and(|r| r.str_field("manual_operator") == Ok("private-operator"));
+        if private {
+            let known = |key: &str| sources.is_some_and(|s|
+                matches!(s.str_field(key), Ok("DEFAULT" | "EXPLICIT" | "UNKNOWN")));
+            // USD-M uses the same account identity but never a cash principal grant.
+            let margin = parsed.product == Product::Perpetual && parsed.venue_name == "binance"
+                && parsed.binance.is_some() && parsed.fixed_usdm_books && parsed.has_manual_book();
+            if !(margin || parsed.principal_desk_owner())
+                || value.get("execution_authorizations").is_none()
+                || !known("capital.cap") || !limits.as_object().is_some_and(|fields| fields.keys().all(|k| known(k)))
+                || !matches!(parsed.allocations.as_slice(), [(_, asset, amount)] if asset == &parsed.quote
+                    && *amount >= Cash::ZERO && *amount <= parsed.capital.cap
+                    && *amount <= parsed.balances.iter().find(|(a, _)| a == asset).map_or(Cash::ZERO, |(_, q)| *q))
+                || parsed.inventory.iter().any(|(owner, _, _, _)| owner != "desk-tickets")
+            {
+                return Err(EconError::Unsupported("private operator requires a reviewed Manual opening and account policy"));
             }
+            parsed.personal_wallet_cash = parsed.managed_personal_resource_scope()
+                && sources.is_some_and(|s| s.str_field("capital.cap")==Ok("DEFAULT"))
+                && value.get("capital").and_then(|v|v.str_field("cap").ok())==Some("999999999999999999.99999999");
         }
         if let Some(contract) = parsed.single_contract.as_ref().filter(|c| c.paper_qty.is_some()) {
             let local = |addr: &str| addr.parse::<std::net::SocketAddr>().is_ok_and(|s| s.ip().is_loopback());
@@ -3983,6 +4025,7 @@ enum Event {
     VenueReport(VenueReport, MonoTime),
     /// An authenticated Journal session opened (WELCOME). The Runtime adopts its identity.
     JournalWelcome(Json),
+    RiskRecorded(Result<u64>),
     /// A raw `JOURNAL_ACK` frame. ONLY the Runtime's trusted handler validates it.
     JournalAckFrame(Json),
     /// The Journal transport/session died; retained raw copies are kept for exact resend.
@@ -4138,9 +4181,6 @@ fn paper_single_ready(rt: &Runtime, contract: &SingleContract) -> bool {
 
 fn arm_single_execution(runtime: &mut Runtime, message: &Json) -> Result<Json> {
     let deny = |reason: &str| EconError::InvalidInput(reason.into());
-    if runtime.config.manual_ticket_owner() {
-        return Err(deny("TICKET_BOOK_ONLY"));
-    }
     let contract = runtime.config.single_contract.as_ref().ok_or_else(|| deny("SINGLE_CONTRACT_UNAVAILABLE"))?;
     let request = message.get("request").ok_or_else(|| deny("SINGLE_CONTRACT_IDENTITY_REQUIRED"))?;
     if contract.paper_qty.is_some() {
@@ -4202,9 +4242,12 @@ mod operator;
 mod personal;
 mod personal_gateway;
 mod exit_journal;
+mod risk_dispatch;
 mod exit_guard;
 
 struct Runtime {
+    #[cfg(feature = "polymarket-native")]
+    prediction_transport: Option<Arc<crate::polymarket::transport::Transport>>,
     #[cfg(feature = "interval")]
     interval_paper: Option<crate::interval_paper::Pin>,
     #[cfg(feature="interval")]
@@ -4280,6 +4323,7 @@ struct Runtime {
     /// The Journal contract is fail-closed (transport/session/ACK fault): new risk is refused,
     /// already-retained raw copies are kept and retransmitted.
     journal_blocked: bool,
+    local_risk: risk_dispatch::LocalRisk,
     /// Produced events the bounded retained outbox refused (a real resource fault). They are
     /// NOT retained raw copies (`P` did not advance); they are retried after an ACK frees
     /// capacity. The admission reserve keeps this path unreachable in normal operation.
@@ -5594,6 +5638,77 @@ fn control_result(
         .set("reason", Json::str(reason))
 }
 
+fn control_status(runtime: &Runtime, request: &Json) -> Json {
+    let metrics = runtime.core().metrics();
+    let status = protocol::status_report(
+        runtime.config.mode.as_str(),
+        runtime.stopped || runtime.core().is_stopped(),
+        metrics.seq,
+        metrics.financial_revision,
+        metrics.open_orders,
+        metrics.fills,
+        runtime.journal.received_prefix(),
+        runtime.journal.durable_prefix(),
+        runtime.gateway.sent_count(),
+    )
+    .set("writer_instance_id", Json::str(&runtime.writer_instance_id))
+    .set(
+        "economic_restore_complete",
+        Json::Bool(runtime.economic_restore_complete),
+    )
+    .set("journal", runtime.journal.watermarks_json())
+    .set(
+        "journal_backpressure",
+        Json::Bool(journal_admission_blocked(runtime)),
+    )
+    .set("recovery_correction_end", Json::int(runtime.restore.correction_end as i64))
+        .set("reconciled_in_memory", Json::Bool(runtime.restore.reconciled_in_memory))
+        .set("restore_reason", Json::str(runtime.restore.reason.clone()))
+    .set("restore_epoch", Json::int(runtime.restore.epoch as i64))
+    .set(
+        "durable_prefix",
+        Json::int(runtime.restore.durable_prefix as i64),
+    )
+    .set(
+        "auth_generation",
+        Json::int(runtime.core().auth_generation() as i64),
+    )
+    .set(
+        "gateway_auth_generation",
+        Json::int(runtime.gateway.auth_generation() as i64),
+    )
+    .set("send_control", Json::str(runtime.send_control))
+    .set("stop_reason", match runtime.core().stop_reason() {
+        Some(reason) => Json::str(reason),
+        None => Json::Null,
+    })
+    .set("pending_events", Json::int(runtime.journal.pending_events() as i64))
+.set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped()))
+    .set(
+        "gateway_claimed",
+        Json::int(runtime.gateway.claimed_count() as i64),
+    )
+    .set("scope", Json::str(runtime.config.scope.as_str().to_string()));
+    let status = attach_observability(runtime, status);
+    let status = if let Some((pin, state)) = runtime.config.single_contract.as_ref()
+        .filter(|pin| pin.paper_qty.is_some()).zip(runtime.single_execution.as_ref()) {
+        let ready = state.receipt.is_none() && state.armed_until_ns.is_none() && paper_single_ready(runtime, pin);
+        status.set("single_execution", single_execution_view(pin, state, runtime.journal.durable_prefix())
+            .set("ready_to_arm", Json::Bool(ready)))
+    } else { status };
+    if request.str_field("performance") == Ok("historical")
+        && runtime.config.mode.uses_native_venue() && runtime.economic_restore_complete {
+        let core = runtime.core();
+        let strategies = core.ledger().strategies().map(|(owner, _)| {
+            core.realized_performance(owner).unwrap_or_else(|error| Json::object()
+                .set("strategy", Json::str(owner.as_str()))
+                .set("realized_pnl_status", Json::str("UNAVAILABLE"))
+                .set("unavailable_reasons", Json::array(vec![Json::str(error.to_string())])))
+        }).collect();
+        status.set("strategy_performance", Json::array(strategies))
+    } else { status }
+}
+
 fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> bool {
     let Ok(command) = protocol::control_from(message) else {
         send_to_id(
@@ -5659,78 +5774,7 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
             handle_request_recovery(runtime, session_id, &command, approval_ref.as_deref());
         }
         ControlAction::Status => {
-            let metrics = runtime.core().metrics();
-            let status = protocol::status_report(
-                runtime.config.mode.as_str(),
-                runtime.stopped || runtime.core().is_stopped(),
-                metrics.seq,
-                metrics.financial_revision,
-                metrics.open_orders,
-                metrics.fills,
-                runtime.journal.received_prefix(),
-                runtime.journal.durable_prefix(),
-                runtime.gateway.sent_count(),
-            )
-            .set("writer_instance_id", Json::str(&runtime.writer_instance_id))
-            .set(
-                "economic_restore_complete",
-                Json::Bool(runtime.economic_restore_complete),
-            )
-            .set("journal", runtime.journal.watermarks_json())
-            .set(
-                "journal_backpressure",
-                Json::Bool(journal_admission_blocked(runtime)),
-            )
-            .set("recovery_correction_end", Json::int(runtime.restore.correction_end as i64))
-    .set("reconciled_in_memory", Json::Bool(runtime.restore.reconciled_in_memory))
-    .set("restore_reason", Json::str(runtime.restore.reason.clone()))
-            .set("restore_epoch", Json::int(runtime.restore.epoch as i64))
-            .set(
-                "durable_prefix",
-                Json::int(runtime.restore.durable_prefix as i64),
-            )
-            .set(
-                "auth_generation",
-                Json::int(runtime.core().auth_generation() as i64),
-            )
-            .set(
-                "gateway_auth_generation",
-                Json::int(runtime.gateway.auth_generation() as i64),
-            )
-            .set("send_control", Json::str(runtime.send_control))
-            .set("stop_reason", match runtime.core().stop_reason() {
-                Some(reason) => Json::str(reason),
-                None => Json::Null,
-            })
-            .set("pending_events", Json::int(runtime.journal.pending_events() as i64))
-        .set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped()))
-            .set(
-                "gateway_claimed",
-                Json::int(runtime.gateway.claimed_count() as i64),
-            )
-            .set("scope", Json::str(runtime.config.scope.as_str().to_string()));
-            // The management status reply carries the same per-session backlog and market
-            // dispatch observability as the status file, read without blocking delivery.
-            let status = attach_observability(runtime, status);
-            let status = if let Some((pin, state)) = runtime.config.single_contract.as_ref()
-                .filter(|pin| pin.paper_qty.is_some()).zip(runtime.single_execution.as_ref()) {
-                let ready = state.receipt.is_none() && state.armed_until_ns.is_none() && paper_single_ready(runtime, pin);
-                status.set("single_execution", single_execution_view(pin, state, runtime.journal.durable_prefix())
-                    .set("ready_to_arm", Json::Bool(ready)))
-            } else { status };
-            // Native execution has no Paper lifecycle registry. Project the actual
-            // strategy sub-accounts for this authenticated operator query only.
-            let status = if runtime.config.mode.uses_native_venue() && runtime.economic_restore_complete {
-                let core = runtime.core();
-                let strategies = core.ledger().strategies().map(|(owner, _)| {
-                    core.realized_performance(owner).unwrap_or_else(|error| Json::object()
-                        .set("strategy", Json::str(owner.as_str()))
-                        .set("realized_pnl_status", Json::str("UNAVAILABLE"))
-                        .set("unavailable_reasons", Json::array(vec![Json::str(error.to_string())])))
-                }).collect();
-                status.set("strategy_performance", Json::array(strategies))
-            } else { status };
-            send_to_id(&runtime.sessions, session_id, &status);
+            send_to_id(&runtime.sessions, session_id, &control_status(runtime, message));
         }
         ControlAction::RequestModeStart { approval_ref, .. } => {
             let result = start_recovered_strategy(runtime, &command,
@@ -6176,6 +6220,9 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
         .and_then(Json::as_str).and_then(|host| host.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback());
     let live = runtime.config.mode == Mode::Live;
     let paper = runtime.config.mode == Mode::Paper && runtime.config.binance.is_none() && loopback(&runtime.config.venue_addr) && local_pg;
+    // A reviewed account may resume observation and manual orders. Its
+    // historical funded strategies must never use a static restart grant.
+    if runtime.config.has_manual_book() { return deny("FRESH_CONTRACT_REQUIRED"); }
     if !(live || paper) || runtime.restore.epoch <= 1 || !loopback(&runtime.config.journal_addr)
         || runtime.restore.previous_writer.is_none() || runtime.restore.current_writer.is_none() {
         return deny(if live { "LIVE_RESTART_WITNESS_REQUIRED" } else { "ORDINARY_PAPER_RESTART_POLICY_REQUIRED" });
@@ -6193,6 +6240,9 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
         return deny("INDEPENDENT_ACCOUNT_WITNESS_REQUIRED");
     };
     let Some(strategy) = tag.and_then(|tag| StrategyId::new(tag).ok()) else { return deny("RESTART_STRATEGY_REQUIRED"); };
+    if live && runtime.config.live_strategy_expiries.contains_key(&strategy) {
+        return deny("FRESH_CONTRACT_REQUIRED");
+    }
     if runtime.stopped_strategies.contains(&strategy) || runtime.restart_grants.contains_key(&strategy) {
         return deny("STRATEGY_STOPPED_OR_GRANT_ALREADY_INSTALLED");
     }
@@ -6568,7 +6618,8 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         .collect();
     let requested = message.str_field("execution_instrument").unwrap_or(&runtime.config.instrument);
     let Ok(symbol) = InstrumentId::new(requested) else {return true;};
-    if !runtime.domains.authorization(&runtime.risk_domain,&strategy).is_some_and(|auth|auth.instruments.contains(&symbol)) {
+    if !runtime.domains.authorization(&runtime.risk_domain,&strategy)
+        .is_some_and(|auth| auth.can_trade && auth.instruments.contains(&symbol)) {
         send_to_id(&runtime.sessions,session_id,&protocol::error_message("INSTRUMENT_NOT_AUTHORIZED",requested)); return true;
     }
     if !lifecycle::worker_allowed(runtime,strategy.as_str(),message,&manifest) {
@@ -7333,7 +7384,9 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         };
         Some(lease)
     } else { None };
-    if journal_admission_blocked(runtime) {
+    if journal_admission_blocked(runtime) && !(risk_dispatch::available(runtime)
+        && (message.get("protection_leg").is_some()
+            || operator::approved_exit(runtime, &proposal))) {
         return refuse_proposal(runtime, session_id, &proposal, "JOURNAL_BACKPRESSURE");
     }
     let mono = runtime.authority.now();
@@ -7631,6 +7684,9 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 capital::single_decided(runtime, &proposal.strategy_instance, capital_lease.expect("single lease"),
                     &receipt, placement);
             } else {
+                if !submission_refs.is_empty() {
+                    protection::refresh_resource(runtime);
+                }
                 for order in &submission_refs {
                     let ticket = market_tickets.get(&order.instrument).cloned();
                     if operator::defer_authorized_exit(runtime, order, &ticket, receipt.accepted_cursor,capital_lease.map(|hash|(session_id,hash))) {
@@ -7919,6 +7975,10 @@ fn handle_market_event(runtime: &mut Runtime, session_id: u64, message: &Json) -
     }
     paper_margin::observe(runtime, session_id, &events, message);
     lifecycle::capture(runtime,&events);
+    #[cfg(feature = "polymarket-native")]
+    if let Some(venue) = &runtime.prediction_transport {
+        venue.observe_ticks(&events);
+    }
     #[cfg(feature = "interval")]
     if let Some(pin) = runtime.interval_paper.as_mut() {
         pin.observe(&events, false);
@@ -8053,6 +8113,10 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
         .insert(scope.clone(), cut.cut_ref.clone());
     paper_margin::observe(runtime, session_id, &typed_events, message);
     lifecycle::capture(runtime,&typed_events);
+    #[cfg(feature = "polymarket-native")]
+    if let Some(venue) = &runtime.prediction_transport {
+        venue.observe_ticks(&typed_events);
+    }
     runtime.market_stats.cuts_received += 1;
     let mut new_liquidity_baseline = false;
     if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
@@ -8089,7 +8153,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
         let paired=runtime.interval_paper.as_ref().is_some_and(|p|p.pair_book_ready(&cut.instrument).is_some());
         #[cfg(not(feature="interval"))]
         let paired=false;
-        if paired || runtime.config.personal_order_owner() || runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
+        if paired || runtime.config.has_manual_book() || runtime.restore.current_writer.is_some() && runtime.restore.epoch > 1 {
             let cut_window = cut.cut_ref.original_deadline_ns.saturating_sub(cut.cut_ref.available_at_ns.max(cut.cut_ref.logical_time.ticks_ns));
             let delivery_age = message.get("published_utc_ns").and_then(Json::as_i64)
                 .map_or(0, |published| runtime.authority.utc_now_ns().saturating_sub(published).max(0));
@@ -8856,9 +8920,16 @@ fn spawn_journal_transport(
     let (sender, receiver) = mpsc::sync_channel::<JournalWire>(4);
     thread::spawn(move || {
         loop {
-            let command = match receiver.recv_timeout(Duration::from_millis(20)) {
+            let command = match receiver.recv_timeout(Duration::from_secs(20)) {
                 Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if write_frame(&mut stream, &protocol::message(protocol::JOURNAL_PING)).is_ok()
+                        && read_frame(&mut stream).is_ok_and(|reply| reply.str_field("type") == Ok(protocol::JOURNAL_PONG))
+                    {
+                        continue;
+                    }
+                    JournalWire::Reconnect
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let mut lost = matches!(command, JournalWire::Reconnect);
@@ -8896,32 +8967,13 @@ fn spawn_journal_transport(
                 continue;
             }
             let _ = urgent.send(Event::JournalSessionLost);
-            // Reconnect loop: a Journal restart (or its socket death) is fully independent of
-            // the Service. Re-authenticate and let the next WELCOME drive the exact resend.
             loop {
-                match TcpStream::connect(&config.journal_addr) {
-                    Ok(mut candidate) => {
-                        if set_timeouts(&candidate, 10_000, 10_000).is_ok() {
-                            match myrmeon_platform::ipc::handshake_client(
-                                &mut candidate,
-                                PeerRole::Journal,
-                                &config.journal_token,
-                                &boot,
-                                "trading-service",
-                            ) {
-                                Ok(welcome) => {
-                                    stream = candidate;
-                                    let _ = urgent.send(Event::JournalWelcome(welcome));
-                                    break;
-                                }
-                                Err(_) => thread::sleep(Duration::from_millis(100)),
-                            }
-                        } else {
-                            thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                if let Ok((candidate, welcome)) = connect_journal(&config, &boot) {
+                    stream = candidate;
+                    let _ = urgent.send(Event::JournalWelcome(welcome));
+                    break;
                 }
+                thread::sleep(Duration::from_millis(200));
             }
         }
     });
@@ -9031,13 +9083,13 @@ pub(crate) fn configured_core(config: &ServiceConfig, timeline: &TimelineId) -> 
         return Ok(core);
     }
     if config.product == Product::Perpetual && (!config.spot_instruments.is_empty()
-        || config.fixed_usdm_books && config.personal_books() && !config.manual_ticket_owner()) {
+        || config.fixed_usdm_books && config.personal_books()) {
         if !config.personal_books() || config.binance.is_none() ||
             !config.execution_risk.as_ref().is_some_and(|r| r.bool_field("account_watch")==Ok(true)) {
             return Err(EconError::Unsupported("perpetual books require a monitored owner"));
         }
         let mut bindings=vec![(InstrumentId::new(&config.instrument)?,AssetId::new(&config.base)?,
-            StrategyId::new(config.primary_symbol_owner()?)?)];
+            StrategyId::new(config.original_book_owner()?)?)];
         for (symbol,(base,owners)) in &config.spot_instruments {
             if owners.len()!=1 { return Err(EconError::Unsupported("one owner required per perpetual instrument")); }
             bindings.push((InstrumentId::new(symbol)?,AssetId::new(base)?,StrategyId::new(owners.first().unwrap())?));
@@ -9094,6 +9146,9 @@ pub fn trusted_domain_config(config: &ServiceConfig) -> Result<TrustedDomainConf
     }
     for tag in strategies {
         let mut auth = StrategyDomainAuthorization::full(StrategyId::new(&tag)?);
+        // Opening ownership preserves routing and reconciliation, never
+        // Worker permission. Direct tickets carry their own one-use proof.
+        auth.can_trade = !config.has_manual_book();
         auth.instruments.insert(InstrumentId::new(&config.instrument)?);
         for (symbol,(_,members)) in &config.spot_instruments {
             if members.contains(&tag) { auth.instruments.insert(InstrumentId::new(symbol)?); }
@@ -9338,6 +9393,16 @@ fn restore_group_claims(domain: &RiskDomainId, core: &EconomicCore, groups: &[Li
     }
 }
 
+// A missing lease is unrestricted at the writer. Recreate a closed lease on
+// recovery so even a clock rollback cannot turn the original pin into a grant.
+fn bind_static_leases(config: &ServiceConfig, gateway: &gateway::GatewayWriter, restart: bool) {
+    if let Some(digest) = config.live_config_digest {
+        for (strategy, &expiry) in &config.live_strategy_expiries {
+            gateway.bind_strategy_lease(strategy, digest, if restart { 0 } else { expiry });
+        }
+    }
+}
+
 fn run_lane(
     config: ServiceConfig,
     groups: Vec<LiveGroup>,
@@ -9367,6 +9432,8 @@ fn run_lane(
         }
         Ok::<_, EconError>(pin)
     }).transpose()?;
+    let initial_epoch = config.read_epoch()?;
+    crate::economic_checkpoint::preflight(&config.status_file, initial_epoch)?;
     let boot = boot_namespace(&config.boot_file)
         .map_err(|e| EconError::InvalidInput(format!("boot namespace: {e}")))?;
     let timeline = TimelineId::new(config.timeline.clone())?;
@@ -9404,20 +9471,16 @@ fn run_lane(
         let path=config.status_file.with_extension("opening.json");
         if config.status_file.with_extension("epoch").try_exists().map_err(|e|EconError::InvalidInput(e.to_string()))?{
             if jsonutil::load(&path)?!=*opening{return Err(EconError::Unsupported("rolling opening changed"));}
-        }else{ jsonutil::save_durable(&path,opening)?; }
+        }
     }
     let mut core = configured_core(&config, &timeline)?;
     // Persisted stream epoch: each service start is a new segment (a run generation, not a
     // reset of the economic sequence). Write it durably before any event can reference it.
     let epoch_path = config.status_file.with_extension("epoch");
-    let previous_epoch = match std::fs::read_to_string(&epoch_path) {
-        Ok(text) => text.trim().parse::<u64>().ok().filter(|n| *n > 0)
-            .ok_or_else(|| EconError::InvalidInput("invalid prior Service epoch".into()))?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-            && !config.status_file.try_exists().unwrap_or(true)
-            && !config.status_file.with_extension("strategy-stops.json").try_exists().unwrap_or(true) => 0,
-        Err(err) => return Err(EconError::InvalidInput(format!("prior Service epoch unavailable: {err}"))),
-    };
+    let previous_epoch = config.read_epoch()?;
+    if previous_epoch != initial_epoch {
+        return Err(EconError::Conflict { what: "Service epoch changed during startup" });
+    }
     let (mut journal_stream,journal_welcome)=connect_journal(&config,&boot)?;
     let stream_id=recovery::RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain);
     let periodic_options = crate::economic_checkpoint::Options::parse(config.recovery.as_ref())?;
@@ -9426,8 +9489,19 @@ fn run_lane(
     }
     write_frame(&mut journal_stream,&protocol::message(protocol::JOURNAL_STREAM_HEAD).set("stream_id",Json::str(&stream_id)))
         .map_err(|err|EconError::InvalidInput(format!("journal history query: {err}")))?;
-    let head=read_frame(&mut journal_stream).map_err(|err|EconError::InvalidInput(format!("journal history unavailable: {err}")))?;
+    let mut head=read_frame(&mut journal_stream).map_err(|err|EconError::InvalidInput(format!("journal history unavailable: {err}")))?;
+    if writer_lease.is_some() {
+        risk_dispatch::recover(&config, previous_epoch, &stream_id, &mut head, &journal_welcome, &mut journal_stream)?;
+    }
     let last_epoch=head.int_field("last_epoch")?;
+    if last_epoch > 0 {
+        match head.get("first_event_schema").and_then(Json::as_str) {
+            Some("myrmeon-domain-event/1") => return Err(EconError::Unsupported(
+                "REINITIALIZE_REQUIRED: previous PostgreSQL Journal stream")),
+            Some(myrmeon_core::EVENT_SCHEMA) => {}
+            _ => return Err(EconError::Conflict { what: "Journal opening event missing or invalid" }),
+        }
+    }
     if head.str_field("type")?!=protocol::JOURNAL_STREAM_HEAD || head.str_field("stream_id")?!=stream_id || last_epoch<0 || last_epoch as u64 > previous_epoch {
         return Err(EconError::InvalidInput("local Service epoch is behind independent durable Journal history".into()));
     }
@@ -9655,6 +9729,9 @@ fn run_lane(
                         }
                     }
                     Err(err) => {
+                        if err.to_string().contains("REINITIALIZE_REQUIRED") {
+                            return Err(err);
+                        }
                         economic_restore_complete = false;
                         restore.restore_complete = false;
                         restore.reason = "RESTORE_FAILED".to_string();
@@ -9810,7 +9887,7 @@ fn run_lane(
     #[cfg(feature = "polymarket-native")]
     let mut managed_redemption = None;
     #[cfg(feature = "polymarket-native")]
-    let mut ticket_transport = None;
+    let mut prediction_transport = None;
     let mut capital_venue_funding_verified = false;
     let mut capital_usdm_transport = None;
     let mut personal_binance = None;
@@ -9825,7 +9902,7 @@ fn run_lane(
             let venue = crate::binance::BinanceTransport::new(&expanded, native, venue_sink, restart)?;
             if config.personal_books() {personal_binance=Some(venue.clone());}
             if protection::watching(&config)? {observer=Some(venue.watch(&expanded));}
-            if fresh_live || config.opening_book == Some(OpeningBook::Unallocated) && !restart { venue.verify_live_opening(&config)?; }
+            if fresh_live || config.controlled_fixture() && !restart { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
             if config.opening_book.is_some() {
                 capital_venue_funding_verified = match config.product {
@@ -9870,11 +9947,11 @@ fn run_lane(
         #[cfg(feature="polymarket-native")]
         (None, Some(native)) => {
             let venue=crate::polymarket::transport::Transport::new(&config,native,venue_sink)?;
-            if config.personal_books() && (config.manual_ticket_owner() || config.personal_order_owner()) {
+            prediction_transport = Some(venue.clone());
+            if config.has_manual_book() {
                 for (id, row) in core.personal_markets() {
                     venue.install_ticket_market(id, row)?;
                 }
-                ticket_transport = Some(venue.clone());
             } else if !core.personal_markets().is_empty() {
                 return Err(EconError::Unsupported("ticket markets require the original personal account"));
             }
@@ -9882,7 +9959,7 @@ fn run_lane(
             {rolling=controlled_series::rolling::open(&config,venue.clone(),&core,local_addr.to_string())?;}
             if protection::watching(&config)? {observer=Some(venue.watch());}
             managed_redemption = prediction_redemption::ManagedRedemption::prepare(&config, native, venue.clone())?;
-            let verify_opening_funding = fresh_live || (config.opening_book == Some(OpeningBook::Unallocated) && !restart);
+            let verify_opening_funding = fresh_live || (config.controlled_fixture() && !restart);
             if verify_opening_funding { venue.verify_live_opening(&config)?; }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
             if config.opening_book.is_some() {
@@ -9933,7 +10010,13 @@ fn run_lane(
         lease.rewind().and_then(|_| lease.set_len(0)).and_then(|_| lease.write_all(&owner.canonical_bytes()))
             .and_then(|_| lease.sync_all()).map_err(|e| EconError::InvalidInput(format!("writer lease: {e}")))?;
     }
-    jsonutil::save_durable(&epoch_path, &Json::int(epoch as i64))?;
+    #[cfg(feature="interval")]
+    if previous_epoch == 0 {
+        if let Some(opening) = &config.rolling_opening {
+            jsonutil::save_durable(&config.status_file.with_extension("opening.json"), opening)?;
+        }
+    }
+    jsonutil::save_durable(&epoch_path, &config.epoch_record(epoch))?;
     management_stopped |= !credential_writes;
 
     // 5. Journal transport + trusted outbox owner + Gateway actual writer.
@@ -10171,11 +10254,7 @@ fn run_lane(
         }
         _ => None,
     };
-    if let Some(digest) = config.live_config_digest {
-        for (strategy, &expiry) in &config.live_strategy_expiries {
-            gateway.bind_strategy_lease(strategy, digest, expiry);
-        }
-    }
+    bind_static_leases(&config, &gateway, restart);
     let single_execution = config.single_contract.as_ref().map(|contract| {
         let receipt = domains.core(&risk_domain).expect("installed execution domain")
             .worker_decision_history(&contract.strategy, &contract.version)
@@ -10188,6 +10267,8 @@ fn run_lane(
         SingleExecution { armed_until_ns: None, paper_deadline_mono_ns: None, receipt, pending: None }
     });
     let mut runtime = Runtime {
+        #[cfg(feature = "polymarket-native")]
+        prediction_transport,
         #[cfg(all(feature="interval",feature="polymarket-native"))]
         rolling,
         #[cfg(feature = "interval")]
@@ -10246,6 +10327,7 @@ fn run_lane(
         journal_tx,
         journal_awaiting_ack: false,
         journal_blocked: false,
+        local_risk: risk_dispatch::LocalRisk::new(writer_lease.is_some()),
         journal_deferred: Vec::new(),
         journal_invalid_batch: false,
         journal_retry_after: None,
@@ -10280,7 +10362,7 @@ fn run_lane(
         writer_instance_id: writer_instance_id.clone(),
     };
     #[cfg(feature="polymarket-native")]
-    if let Some(venue) = ticket_transport {
+    if let Some(venue) = runtime.prediction_transport.clone().filter(|_| config.has_manual_book()) {
         capital::restore_ticket_markets(&mut runtime, venue)?;
     }
     if config.product == Product::Perpetual && config.binance.is_some() && runtime.capital_owner.is_some() {
@@ -10476,6 +10558,7 @@ fn run_lane(
         if let Some(redemption) = &mut managed_redemption {
             redemption.tick(&mut runtime);
         }
+        risk_dispatch::schedule(&mut runtime, &urgent);
         let next = match priority_rx.try_recv() {
             Ok(event) => Ok(event),
             Err(_) => match archive_lane.next(&mut runtime) {
@@ -10570,10 +10653,16 @@ fn run_lane(
                 if let Some((order, _, was_uncertain)) = prior {
                     if !was_uncertain && report.kind == myrmeon_core::event::VenueReportKind::Unknown
                         && runtime.core().order(&order).is_some_and(|o| o.state.as_str() == "UNKNOWN") {
+                        let mut evidence = Json::object().set("logical_order_id", Json::str(order.hex()));
+                        if let Some(reason) = report.provenance.strip_prefix("polymarket:unresolved:") {
+                            if reason.len() <= 32 && reason.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') {
+                                evidence = evidence.set("reply", Json::str(reason));
+                            }
+                        }
                         write_fault(&runtime, runtime.faults.observe("GATEWAY", "VENUE_REPORT",
                             "OBSERVED", "VENUE_REPLY_UNRESOLVED")
                             .set("order_disposition", Json::str("UNKNOWN"))
-                            .set("evidence", Json::object().set("logical_order_id", Json::str(order.hex()))));
+                            .set("evidence", evidence));
                     }
                 }
                 let reported = runtime.core().order_by_client_id(&report.client_order_id).map(|o| o.id);
@@ -10635,6 +10724,7 @@ fn run_lane(
                 }
                 flush_core_events(&mut runtime);
             }
+            Ok(Event::RiskRecorded(result)) => risk_dispatch::complete(&mut runtime, result),
             Ok(Event::JournalWelcome(welcome)) => {
                 handle_journal_welcome(&mut runtime, &welcome);
             }
@@ -11361,8 +11451,44 @@ mod i05_merge_tests {
 
     mod operator_sim {
         include!("service/operator_sim_tests.rs");
+        include!("service/account_format_tests.rs");
         include!("service/exit_journal_tests.rs");
         include!("service/exit_guard_tests.rs");
+        include!("service/risk_dispatch_tests.rs");
+    }
+
+    #[test]
+    fn account_format_rejects_retired_openings_and_preserves_epoch_evidence() {
+        let live = Json::object().set("mode", Json::str("LIVE"));
+        assert!(ServiceConfig::require_current_opening(&live).unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
+        let current = live.set("account_schema", Json::str(ACCOUNT_SCHEMA));
+        ServiceConfig::require_current_opening(&current).unwrap();
+        for mode in ["PAPER", "LIVE_CONTROLLED", "LIVE"] {
+            let old = current.clone().set("mode", Json::str(mode)).set("capital_management", Json::Bool(false));
+            assert!(ServiceConfig::require_current_opening(&old).unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
+        }
+        let mut config = service_config("format", "synthetic", "BTCUSDT");
+        let dir = std::env::temp_dir().join(format!("account-format-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        config.status_file = dir.join("status.json");
+        config.opening_book = Some(OpeningBook::DeskTickets);
+        let (owner, version) = crate::history::live_identity(&dir, &config).unwrap();
+        assert_eq!(owner.as_str(), "desk-tickets");
+        assert!(version.is_none());
+        config.opening_book = None;
+        assert!(crate::history::live_identity(&dir, &config).is_err());
+        let path = config.status_file.with_extension("epoch");
+        assert_eq!(config.read_epoch().unwrap(), 0);
+        std::fs::write(&path, b"7").unwrap();
+        assert!(config.read_epoch().unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"7");
+        let current = config.epoch_record(7).canonical_bytes();
+        std::fs::write(&path, &current).unwrap();
+        assert_eq!(config.read_epoch().unwrap(), 7);
+        config.account_origin = Digest::of(b"other account");
+        assert!(!config.read_epoch().unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn service_config(risk_domain: &str, account: &str, instrument: &str) -> ServiceConfig {
@@ -11421,6 +11547,7 @@ mod i05_merge_tests {
             live_config_digest: None,
             paper_service_digest: None,
             live_opening_digest: None,
+            account_origin: Digest::ZERO,
             live_programs: BTreeMap::new(),
             live_strategy_expiries: BTreeMap::new(),
             single_contract: None,
@@ -12765,9 +12892,8 @@ mod durable_worker_tests {
         assert_eq!(recovery.last_appended, 5);
         // A crash-truncated final line is not accepted as data, and it is repaired so the
         // next append starts from a valid complete prefix.
-        let segment = std::fs::read_dir(&suffix_root).unwrap()
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .next().unwrap();
+        // Directory iteration may return suffix-meta.json before the input segment.
+        let segment = reopened.active.as_ref().unwrap().path.clone();
         let mut bytes = std::fs::read(&segment).unwrap();
         bytes.extend_from_slice(b"{\"schema\":\"myrmeon-worker-input-suffix-line/1\",\"cursor\":6");
         std::fs::write(&segment, &bytes).unwrap();

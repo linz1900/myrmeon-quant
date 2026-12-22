@@ -1,4 +1,4 @@
-"""B08 synthetic migration checks. Run python -B tests/migration_preflight.py.
+"""Breaking-upgrade rejection checks. Run python -B tests/migration_preflight.py.
 
 Launcher tests use the checkout's Python entry points with an in-memory
 inspect-live response. They cannot verify Rust parsing, durable authorization
@@ -25,27 +25,12 @@ def digest(service):
 
 
 def personal(**legacy):
-    return dict(mode="LIVE", domain=dict(account="fixture", venue="binance", product="SPOT"),
+    return dict(mode="LIVE", account_schema="myrmeon-account/2", domain=dict(account="fixture", venue="binance", product="SPOT"),
                 venue=dict(credential_revision=1), capital={}, limits={}, balances=[],
                 allocations=[dict(strategy="desk-tickets", amount="100")], inventory=[],
-                execution_risk=dict(manual_operator="personal-order-v1", account_watch=True),
+                execution_risk=dict(manual_operator="private-operator", account_watch=True),
+                account_policy=dict(schema="personal-policy/1"),
                 execution_authorizations=[], market_sources=[], **legacy)
-
-
-def check_empty_baseline(service):
-    """Restricted to the synthetic empty-grant SPOT fixtures below."""
-    legacy = service.get("capital_management", False)
-    if type(legacy) is not bool or service["execution_authorizations"] != []:
-        raise ValueError("Unexpected baseline")
-    if legacy:
-        if service["allocations"] or service["inventory"] or service["execution_risk"].get("manual_operator"):
-            raise ValueError("Dedicated pool mixed with existing ownership")
-        return "UNALLOCATED"
-    risk = service["execution_risk"]
-    if (risk.get("manual_operator") != "personal-order-v1" or risk.get("account_watch") is not True
-            or [row["strategy"] for row in service["allocations"]] != ["desk-tickets"]):
-        raise ValueError("Incomplete personal binding")
-    return "desk-tickets"
 
 
 class Launcher(unittest.TestCase):
@@ -90,28 +75,50 @@ class Launcher(unittest.TestCase):
         finally:
             self.assertEqual(self.source.read_bytes(), raw)
 
+    def test_retired_operator_cannot_be_reviewed_or_authorized(self):
+        for venue, product in (("binance", "SPOT"), ("polymarket", "PREDICTION_CLAIM")):
+            for extra in ({}, {"capital_management": False}):
+                service = personal(**extra)
+                service["domain"].update(venue=venue, product=product)
+                service["execution_risk"]["manual_operator"] = "personal-order-v1"
+                for inspect in (True, False):
+                    with self.subTest(venue=venue, extra=extra, inspect=inspect), self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
+                        self.review(service, digest(service), inspect=inspect)
+                    self.assertEqual(self.calls, [])
+
+    def test_no_funding_yet_still_requires_current_opening(self):
+        for version in (None, "myrmeon-account/1"):
+            service = personal()
+            if version is None:
+                del service["account_schema"]
+            else:
+                service["account_schema"] = version
+            for inspect in (True, False):
+                with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
+                    self.review(service, digest(service), inspect=inspect)
+                self.assertEqual(self.calls, [])
+
     def test_original_and_copy(self):
         old = personal(capital_management=False)
         new = personal()
         pool = dict(personal(capital_management=True), allocations=[], execution_risk={})
-        for service, funding in ((old, "desk-tickets"), (new, "desk-tickets"), (pool, "UNALLOCATED")):
-            with self.subTest(funding=funding, approved=digest(service)):
-                summary = self.review(service, digest(service), funding=funding, inspect=True)
-                self.assertEqual(summary["lane"]["lane_sha256"], digest(service))
-                self.assertEqual(summary["lane"]["funding_source"], funding)
+        for service in (pool, old, personal(capital_management=None), personal(capital_management="false")):
+            for inspect in (True, False):
+                with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
+                    self.review(service, digest(service), inspect=inspect)
                 self.assertEqual(self.calls, [])
-                if "capital_management" in service:
-                    with self.assertRaisesRegex(ValueError, "has been removed"):
-                        self.review(service, digest(service), funding=funding)
-                    self.assertEqual(self.calls, [])
-                    continue
-                result = self.review(service, digest(service), funding=funding)
-                self.assertEqual(result["approved_lane_sha256"], digest(service))
-                self.assertEqual(len(self.calls), 1)
-                self.assertTrue(self.calls[0]["initial_or_same"])
-        for source, copy in ((old, new), (new, old), (old, dict(old, venue=dict(credential_revision=2)))):
-            with self.assertRaises(ValueError):
-                self.review(copy, digest(source))
+        summary = self.review(new, digest(new), inspect=True)
+        self.assertEqual(summary["lane"]["lane_sha256"], digest(new))
+        self.assertEqual(summary["lane"]["funding_source"], "desk-tickets")
+        self.assertEqual(self.calls, [])
+        result = self.review(new, digest(new))
+        self.assertEqual(result["approved_lane_sha256"], digest(new))
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.calls[0]["initial_or_same"])
+        self.assertNotIn("replace_unused", self.calls[0])
+        for source in (old, dict(new, venue=dict(credential_revision=2))):
+            with self.assertRaisesRegex(ValueError, "changed between inspection"):
+                self.review(new, digest(source))
             self.assertEqual(self.calls, [])
 
     def test_worker_and_grant(self):
@@ -121,17 +128,16 @@ class Launcher(unittest.TestCase):
         service = dict(personal(), execution_risk={}, execution_authorizations=[grant],
                        allocations=[dict(strategy="A", amount="100")])
         (self.lane / "worker.json").write_text(json.dumps(worker), encoding="utf-8")
-        for static in (service, dict(service, capital_management=False)):
-            summary = self.review(static, digest(static), grants=[grant], worker=worker, funding=None, inspect=True)
-            self.assertEqual(summary["worker"], worker)
+        obsolete = dict(service, capital_management=False)
+        for inspect in (True, False):
+            with self.assertRaisesRegex(ValueError, "REINITIALIZE_REQUIRED"):
+                self.review(obsolete, digest(obsolete), grants=[grant], worker=worker, funding=None, inspect=inspect)
             self.assertEqual(self.calls, [])
-            if "capital_management" in static:
-                with self.assertRaisesRegex(ValueError, "has been removed"):
-                    self.review(static, digest(static), grants=[grant], worker=worker, funding=None)
-                self.assertEqual(self.calls, [])
-            else:
-                self.review(static, digest(static), grants=[grant], worker=worker, funding=None)
-                self.assertEqual(len(self.calls), 1)
+        summary = self.review(service, digest(service), grants=[grant], worker=worker, funding=None, inspect=True)
+        self.assertEqual(summary["worker"], worker)
+        self.assertEqual(self.calls, [])
+        self.review(service, digest(service), grants=[grant], worker=worker, funding=None)
+        self.assertEqual(len(self.calls), 1)
         for changed in (dict(worker, strategy_id="B"), dict(worker, order_deadline_ns=21)):
             with self.assertRaises(ValueError):
                 self.review(service, digest(service), grants=[grant], worker=changed, funding=None)
@@ -141,7 +147,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_paper_delegation(self):
-        paper = dict(personal(capital_management=False), mode="PAPER", order_deadline_ns=20)
+        paper = dict(personal(), mode="PAPER", order_deadline_ns=20)
         for name in ("control.json", "venue.json"):
             (self.lane / name).write_bytes(b"{}")
         self.source.write_bytes(json.dumps(paper).encode())
@@ -151,7 +157,7 @@ class Launcher(unittest.TestCase):
                      (personal(), 1, 20, 99)):
             with self.assertRaises(ValueError):
                 cli.delegated_expiry(self.lane, *args)
-        del paper["capital_management"]
+        paper["order_deadline_ns"] = 21
         self.source.write_bytes(json.dumps(paper).encode())
         with self.assertRaises(ValueError):
             cli.delegated_expiry(self.lane, paper, 1, 20, 99)
@@ -185,28 +191,7 @@ def original_owner(candidate, records):
     return matches[0].owner
 
 
-def rollback(before, current, readable_versions, readbacks, *, writer_exited):
-    """Evidence only. A compatible reader must preserve even post-upgrade facts."""
-    if writer_exited is not True or not before or current[:len(before)] != before:
-        return False
-    if any(version not in readable_versions for version, _ in current):
-        return False
-    return len(readbacks) == 2 and all(replayed == current for replayed in readbacks)
-
-
 class EvidenceReview(unittest.TestCase):
-    def test_empty_grant_matrix(self):
-        for service in (personal(), personal(capital_management=False)):
-            self.assertEqual(check_empty_baseline(service), "desk-tickets")
-        pool = dict(personal(capital_management=True), allocations=[], execution_risk={})
-        self.assertEqual(check_empty_baseline(pool), "UNALLOCATED")
-        for service in (personal(capital_management=True), dict(personal(), execution_risk={}),
-                        dict(personal(), allocations=[]), dict(pool, inventory=[{"asset": "ETH"}]),
-                        dict(pool, execution_authorizations=[{"strategy_id": "A"}]),
-                        *(personal(capital_management=bad) for bad in (None, "false", 0, 1, [], {}))):
-            with self.subTest(service=service), self.assertRaises(ValueError):
-                check_empty_baseline(service)
-
     def test_alias(self):
         old = Binding("first", "LIVE", "binance", "wallet-1", "SPOT", "A", "log-1",
                       digest(personal(capital_management=False)), 1, 7)
@@ -220,22 +205,6 @@ class EvidenceReview(unittest.TestCase):
         for change in (dict(verified_wallet=""), dict(environment="PAPER"), dict(product="USD-M")):
             with self.assertRaises(ValueError):
                 original_owner(replace(alias, **change), [old])
-
-    def test_rollback(self):
-        old = ((1, "allocated-100"),)
-        tail = old + ((1, "fee-1"),)
-        upgraded = tail + ((2, "returned-25"),)
-        for current, versions, reads, exited, expected in (
-            (tail, {1}, [tail, tail], True, True),
-            (tail, {1}, [tail, tail], False, False),
-            (tail, {1}, [tail], True, False),
-            (tail, {1}, [tail, old], True, False),
-            (upgraded, {1}, [upgraded, upgraded], True, False),
-            (upgraded, {1, 2}, [old, old], True, False),
-            (upgraded, {1, 2}, [upgraded, upgraded], True, True),
-        ):
-            with self.subTest(current=current, versions=versions, reads=reads, exited=exited):
-                self.assertEqual(rollback(old, current, versions, reads, writer_exited=exited), expected)
 
 
 if __name__ == "__main__":

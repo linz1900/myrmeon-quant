@@ -38,19 +38,20 @@ fn v06_fixture() -> Sim {
     rt.config.execution_authorizations.clear();
     rt.config.execution_risk = Some(
         Json::object()
-            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("manual_operator", Json::str("private-operator"))
             .set("account_watch", Json::Bool(true))
             .set("refresh_ms", Json::int(5000))
             .set("valid_ms", Json::int(20000)),
     );
     rt.config.recovery = Some(Json::object());
     rt.config.capital_fixture = Some((Digest::of(b"v06-history"), sim._scratch.0.clone()));
+    rt.config.opening_book = rt.config.desktop_opening();
     let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
     rt.domains = domains;
     rt.risk_domain = lanes.pop().unwrap();
     rt.gateway.authorize_strategy("desk-tickets");
     rt.gateway.set_auth_generation(rt.core().auth_generation());
-    assert!(rt.config.personal_order_owner());
+    assert!(rt.config.has_manual_book());
     assert!(rt.config.managed_personal_resource_scope());
     sim
 }
@@ -64,26 +65,7 @@ fn v06_ack_all(sim: &mut Sim) {
 }
 
 fn v06_admit(sim: &mut Sim, slot: u32, claim_id: &str) -> (ApprovedOrderRef, VenueReport) {
-    let mut proposal = resting_claim(&sim.rt, slot, Side::Buy);
-    if let Action::PlaceNative { qty, .. } = &mut proposal.actions[0] {
-        *qty = Qty::parse("2").unwrap();
-    }
-    let mono = sim.rt.authority.now();
-    let logical = sim.rt.visible_time(&mono, None);
-    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
-    let receipt = sim
-        .rt
-        .core_mut()
-        .admit_at_trigger_deadline(
-            &proposal,
-            &logical,
-            &mono,
-            Some(Price::parse("0.5").unwrap()),
-            deadline,
-        )
-        .unwrap();
-    assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
-    let order = receipt.order_refs[0].clone();
+    let order = manual_fixture_order(&mut sim.rt, slot, CLAIM, Side::Buy, "2");
     let accepted = accept_identified(&mut sim.rt, &order, claim_id);
     (order, accepted)
 }
@@ -247,7 +229,7 @@ fn v06_install_clean(sim: &mut Sim, active: &[ApprovedOrderRef], history: usize)
 
 fn v06_preview_message(rt: &Runtime) -> Json {
     let terms = Json::object()
-        .set("schema", Json::str("myrmeon-order-request/1"))
+        .set("schema", Json::str("myrmeon-order-request/2"))
         .set("request_id", Json::str("v06-preview"))
         .set("account_scope", Json::str(&rt.config.account))
         .set("book", Json::str("personal"))
@@ -259,7 +241,7 @@ fn v06_preview_message(rt: &Runtime) -> Json {
         .set("policy_version", Json::int(1))
         .set(
             "deadline_ns",
-            Json::str((rt.authority.now().ticks_ns + 60_000_000_000).to_string()),
+            Json::str((rt.authority.utc_now_ns() + 60_000_000_000).to_string()),
         )
         .set("wait_policy", Json::str("UNTIL_DEADLINE"))
         .set(
@@ -305,6 +287,8 @@ fn v06_timing_summary(values: &[u64]) -> Json {
         )
         .set("p50_ns", Json::int(pick(0.50)))
         .set("p90_ns", Json::int(pick(0.90)))
+        .set("p95_ns", Json::int(pick(0.95)))
+        .set("p99_ns", Json::int(pick(0.99)))
         .set(
             "max_ns",
             Json::int(sorted.last().copied().unwrap_or(0) as i64),
@@ -340,6 +324,22 @@ fn v06_one(history: usize) {
     v06_install_clean(&mut sim, &active, history);
     assert!(v06_watch_ready(&sim.rt));
 
+    let mut status_ns = Vec::new();
+    let status = Json::object();
+    let historical = Json::object().set("performance", Json::str("historical"));
+    for _ in 0..V06_REPEAT {
+        let started = Instant::now();
+        let reply = control_status(&sim.rt, &status);
+        status_ns.push(started.elapsed().as_nanos() as u64);
+        assert!(reply.get("strategy_performance").is_none());
+    }
+    let mut historical_ns = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        let reply = control_status(&sim.rt, &historical);
+        historical_ns.push(started.elapsed().as_nanos() as u64);
+        assert!(reply.get("strategy_performance").and_then(Json::as_array).is_some_and(|rows| !rows.is_empty()));
+    }
     let mut refresh_ns = Vec::new();
     for _ in 0..V06_REPEAT {
         let started = Instant::now();
@@ -349,6 +349,23 @@ fn v06_one(history: usize) {
 
     let preview_message = v06_preview_message(&sim.rt);
     let warm = personal::dispatch(&mut sim.rt, &preview_message).unwrap();
+    assert_ne!(warm.str_field("reason"), Ok("REQUEST_EXPIRED"));
+    let terms = preview_message.get("request").unwrap().get("terms").unwrap();
+    let sell = terms.clone().set("order", terms.get("order").unwrap().clone().set("side", Json::str("SELL")));
+    let manual = StrategyId::new("desk-tickets").unwrap();
+    let mut balance_ns = Vec::new();
+    let mut sell_ns = Vec::new();
+    for _ in 0..V06_REPEAT {
+        let core = sim.rt.core();
+        let started = Instant::now();
+        let available = std::hint::black_box(core.ledger().strategy(&manual).unwrap()
+            .assets.balance(&core.config().quote).free);
+        balance_ns.push(started.elapsed().as_nanos() as u64);
+        assert!(available.is_positive());
+        let started = Instant::now();
+        assert!(core.personal_reduction_available(&manual, &sell, None).unwrap());
+        sell_ns.push(started.elapsed().as_nanos() as u64);
+    }
     let mut preview_ns = Vec::new();
     for _ in 0..V06_REPEAT {
         let started = Instant::now();
@@ -417,6 +434,8 @@ fn v06_one(history: usize) {
         .set("reserved", Json::str(format!("{reserved:?}")))
         .set("cold_cycle", v06_timing_summary(&full))
         .set("cold_dispatch", v06_timing_summary(&dispatch))
+        .set("status", v06_timing_summary(&status_ns))
+        .set("historical_status", v06_timing_summary(&historical_ns))
         .set("history", Json::int(history as i64))
         .set("active_obligations", Json::int(V06_ACTIVE as i64))
         .set("core_orders", Json::int(core_orders as i64))
@@ -424,6 +443,8 @@ fn v06_one(history: usize) {
         .set("setup_ns", Json::int(setup_ns as i64))
         .set("observe_inventory", v06_timing_summary(&observe_ns))
         .set("refresh_resource", v06_timing_summary(&refresh_ns))
+        .set("balance", v06_timing_summary(&balance_ns))
+        .set("sell_available", v06_timing_summary(&sell_ns))
         .set("preview", v06_timing_summary(&preview_ns))
         .set("gateway_first_write", v06_timing_summary(&gateway_ns))
         .set(
@@ -447,6 +468,20 @@ fn v06_one(history: usize) {
         std::fs::write(dir.join(format!("v06-{history}.json")), &line).unwrap();
     }
     sim.rt.gateway.shutdown();
+}
+
+#[test]
+fn status_omits_historical_performance_unless_requested() {
+    let mut sim = v06_fixture();
+    let before = sim.rt.core().to_state_json();
+    let status = Json::object();
+    let detailed = status.clone().set("performance", Json::str("historical"));
+    assert!(control_status(&sim.rt, &status).get("strategy_performance").is_none());
+    assert!(control_status(&sim.rt, &detailed).get("strategy_performance")
+        .and_then(Json::as_array).is_some_and(|rows| !rows.is_empty()));
+    sim.rt.economic_restore_complete = false;
+    assert!(control_status(&sim.rt, &detailed).get("strategy_performance").is_none());
+    assert_eq!(sim.rt.core().to_state_json(), before);
 }
 
 #[test]
@@ -677,6 +712,38 @@ fn t08_missing_evidence_needs_explicit_consent_and_submit_rechecks() {
 }
 
 #[test]
+fn account_activity_pages_include_strategy_orders_and_requests() {
+    let (mut sim, owner, venue) = desk_resting_order(Product::PredictionClaim, false);
+    let base = v06_preview_message(&sim.rt);
+    let req = base.get("request").unwrap();
+    for i in 0..25 {
+        let id = format!("mixed-{i}");
+        let terms = req.get("terms").unwrap().clone().set("request_id", Json::str(&id));
+        let proof = Json::object().set("request_id", Json::str(&id))
+            .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+        let mono = sim.rt.authority.now();
+        let logical = sim.rt.visible_time(&mono, None);
+        sim.rt.core_mut().submit_personal_request(&terms, &proof, &logical, &mono).unwrap();
+    }
+    let query = Json::object().set("operation", Json::str("ACCOUNT_ACTIVITY"))
+        .set("account_id", Json::str(&sim.rt.config.account)).set("request_id", Json::str("read"))
+        .set("limit", Json::int(25));
+    let first = personal::dispatch(&mut sim.rt, &base.clone().set("request", query.clone())).unwrap();
+    assert_eq!(first.get("requests").unwrap().as_array().unwrap().len(), 25);
+    assert!(first.get("orders").unwrap().as_array().unwrap().is_empty());
+    let second = personal::dispatch(&mut sim.rt, &base.set("request",
+        query.set("cursor", first.get("next_cursor").unwrap().clone()))).unwrap();
+    let rest = second.get("orders").unwrap().as_array().unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].str_field("_strategy_id"), Ok(owner.as_str()));
+    assert_eq!(rest[0].str_field("venue_order_id"), Ok(venue.as_str()));
+    assert_eq!(rest[0].int_field("_activity_rank"), Ok(0));
+    let recovered = myrmeon_core::core::EconomicCore::from_state_json(&sim.rt.core().to_state_json()).unwrap();
+    assert_eq!(sim.rt.core().account_activity_page(None, 30).unwrap(),
+        recovered.account_activity_page(None, 30).unwrap());
+}
+
+#[test]
 fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
     let mut sim = v06_fixture();
     v06_install_clean(&mut sim, &[], 0);
@@ -704,9 +771,24 @@ fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
     let pending = personal::dispatch(&mut sim.rt, &activity(None)).unwrap();
     let row = &pending.get("requests").unwrap().as_array().unwrap()[0];
     assert_eq!(row.str_field("state"), Ok("AWAITING_JOURNAL"));
+    let original = sim.rt.core().personal_terms("b").unwrap().clone();
+    let digest = Digest::of_json(&original).hex();
+    assert_eq!(row.str_field("review_sha256"), Ok(digest.as_str()));
+    let submitted = row.str_field("_activity_ns").unwrap();
     assert_eq!(row, &personal::dispatch(&mut sim.rt, &single).unwrap()
+        .set("_activity_ns", Json::str(submitted))
         .set("available_actions", Json::array(vec![])));
     let seq = sim.rt.core().seq();
+    // A different review must never take over an ID, even before the first ACK.
+    let changed_terms = original.set("deadline_ns", Json::str((i64::MAX - 1).to_string()));
+    for operation in ["PREVIEW", "PREPARE_MARKET", "SUBMIT"] {
+        let conflict = base.clone().set("request", req.clone().set("request_id", Json::str("b"))
+            .set("operation", Json::str(operation))
+            .set("review_sha256", Json::str(Digest::of_json(&changed_terms).hex()))
+            .set("terms", changed_terms.clone()));
+        assert!(matches!(personal::dispatch(&mut sim.rt, &conflict),
+            Err(EconError::DuplicateConflict { .. })));
+    }
     v06_ack_all(&mut sim);
     assert_eq!(sim.rt.core().seq(), seq);
     let old = activity(Some(pending.str_field("next_cursor").unwrap()));
@@ -715,10 +797,12 @@ fn t15_activity_and_single_status_share_ack_gate_reasons_and_page_identity() {
     assert!(changed.get("requests").unwrap().as_array().unwrap().is_empty());
     personal::advance(&mut sim.rt);
     let actual = personal::dispatch(&mut sim.rt, &single).unwrap();
+    assert_eq!(actual.str_field("review_sha256"), Ok(digest.as_str()));
     let mut ids = Vec::new();
     let mut page = personal::dispatch(&mut sim.rt, &activity(None)).unwrap();
     assert_eq!(page.get("requests").unwrap().as_array().unwrap()[0],
-        actual.clone().set("available_actions", actual.get("actions").unwrap().clone()));
+        actual.clone().set("_activity_ns", Json::str(submitted))
+            .set("available_actions", actual.get("actions").unwrap().clone()));
     loop {
         for row in page.get("requests").unwrap().as_array().unwrap() {
             ids.push(row.str_field("request_id").unwrap().to_owned());
@@ -740,11 +824,12 @@ fn binance_personal_fixture(product: Product) -> Sim {
     rt.config.allocations[0].0 = "desk-tickets".into();
     rt.config.execution_authorizations.clear();
     rt.config.execution_risk = Some(Json::object()
-        .set("manual_operator", Json::str("personal-order-v1"))
+        .set("manual_operator", Json::str("private-operator"))
         .set("account_watch", Json::Bool(true))
         .set("refresh_ms", Json::int(5000)).set("valid_ms", Json::int(20000)));
     rt.config.recovery = Some(Json::object());
     rt.config.capital_fixture = Some((Digest::of(b"t16"), sim._scratch.0.clone()));
+    rt.config.opening_book = rt.config.desktop_opening();
     rt.config.market_sources = vec![MarketSource {
         venue: "binance".into(), product, instrument: "BTCUSDT".into(),
         authorized_scope: "data:controlled:read".into(), channels: vec![ChannelKind::BookDelta],
@@ -963,6 +1048,7 @@ fn t16_prepare_market_is_separate_from_order_authority() {
 #[test]
 fn t16_inventory_guard_allows_only_a_new_market_review_before_outcome_registration() {
     let mut sim = v06_fixture();
+    sim.rt.config.fee_bps = myrmeon_core::Bps(100);
     sim.rt.config.market_sources = vec![MarketSource {
         venue: "polymarket".into(), product: Product::PredictionClaim, instrument: CLAIM.into(),
         authorized_scope: "data:public:polymarket".into(), channels: vec![ChannelKind::BookDelta],
@@ -977,12 +1063,12 @@ fn t16_inventory_guard_allows_only_a_new_market_review_before_outcome_registrati
         .set("negRisk", Json::Bool(false));
     let outcome = crate::polymarket::market_outcomes(&market).unwrap().remove(0);
     let spec = Json::object().set("market", market).set("asset_id", Json::str(outcome.asset_id))
-        .set("tick_size", Json::str("0.01")).set("fee_upper_bps", Json::int(rt.config.fee_bps.0));
+        .set("tick_size", Json::str("0.01")).set("fee_upper_bps", Json::int(500));
     let message = v06_preview_message(rt);
     let req = message.get("request").unwrap();
     let base = req.get("terms").unwrap();
     let order = base.get("order").unwrap().clone().set("instrument", Json::str(outcome.instrument.as_str()))
-        .set("market_spec", spec).set("order_type", Json::str("FAK")).set("quantity_kind", Json::str("TOTAL_PUSD"));
+        .set("market_spec", spec).set("fee_upper_bps", Json::int(500)).set("order_type", Json::str("FAK")).set("quantity_kind", Json::str("TOTAL_PUSD"));
     let terms = base.clone().set("order", order).set("schema", Json::str("myrmeon-order-request/2"))
         .set("wait_policy", Json::str("NO_WAIT")).set("deadline_ns", Json::str(i64::MAX.to_string()));
     let call = |operation: &str, digest: &str| message.clone().set("request", req.clone()

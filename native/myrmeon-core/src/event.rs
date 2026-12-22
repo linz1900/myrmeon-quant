@@ -1124,7 +1124,7 @@ impl DomainEvent {
 
     fn identity_json(&self) -> Json {
         Json::object()
-            .set("schema", Json::str("myrmeon-domain-event/1"))
+            .set("schema", Json::str(crate::EVENT_SCHEMA))
             .set("domain_id", Json::str(self.domain_id.as_str()))
             .set("stream_epoch", Json::int(self.stream_epoch as i64))
             .set("sequence", Json::int(self.sequence as i64))
@@ -1160,7 +1160,7 @@ impl DomainEvent {
 
     pub fn to_json(&self) -> Json {
         Json::object()
-            .set("schema", Json::str("myrmeon-domain-event/1"))
+            .set("schema", Json::str(crate::EVENT_SCHEMA))
             .set("domain_id", Json::str(self.domain_id.as_str()))
             .set("stream_epoch", Json::int(self.stream_epoch as i64))
             .set("sequence", Json::int(self.sequence as i64))
@@ -1214,6 +1214,13 @@ impl DomainEvent {
     }
 
     pub fn from_json(value: &Json) -> Result<DomainEvent> {
+        match value.str_field("schema")? {
+            crate::EVENT_SCHEMA => {}
+            "myrmeon-domain-event/1" => return Err(EconError::Unsupported(
+                "REINITIALIZE_REQUIRED: previous Journal event format; verify exchange state before creating a new profile",
+            )),
+            _ => return Err(EconError::Unsupported("unrecognized Journal event format")),
+        }
         let causal = value
             .get("causal_refs")
             .and_then(Json::as_array)

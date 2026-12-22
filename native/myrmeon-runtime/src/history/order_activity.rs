@@ -22,7 +22,9 @@ pub(super) fn orders_page(
     let mut index: BTreeMap<_,_> = selected.clone().map(|(id,_)| (**id,(Vec::new(),None,0))).collect();
     for e in events {
         let Some((rows,reason,omitted)) = e.order_ref.as_ref().and_then(|id|index.get_mut(id)) else {continue};
-        if e.strategy_instance.as_ref()!=Some(owner) {continue;}
+        if e.strategy_instance.as_ref()!=Some(owner)
+            && !(e.event_type == DomainEventType::OrderInstalled && e.strategy_instance.is_none()
+                && e.payload.str_field("personal_book") == Ok(owner.as_str())) {continue;}
         let p=&e.payload;
         let kind=if e.event_type==DomainEventType::TransportInstalled {
             let stage=p.str_field("kind").unwrap_or("TRANSPORT_INSTALLED");

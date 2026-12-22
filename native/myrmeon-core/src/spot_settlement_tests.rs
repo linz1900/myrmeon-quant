@@ -245,6 +245,17 @@ fn live_spot_unseen_earlier_buy_reorders_intact_inventory_across_restart() {
         );
         let mut replay = EconomicCore::from_state_json(&opening).unwrap();
         for event in &events {
+            if event.payload.get("spot_fifo_before_v1").is_some() {
+                // A valid envelope cannot substitute for the missing FIFO proof.
+                let mut missing = event.clone();
+                let Json::Object(row) = &mut missing.payload else { unreachable!() };
+                row.remove("spot_fifo_before_v1");
+                missing.payload_digest = Digest::of_json(&missing.payload);
+                missing.event_id = missing.compute_event_id();
+                let before = replay.semantic_digest();
+                assert!(replay.replay_event(&missing).is_err());
+                assert_eq!(replay.semantic_digest(), before);
+            }
             replay.replay_event(event).unwrap();
             if event.payload.get("spot_fifo_before_v1").is_some() {
                 replay =
@@ -295,7 +306,7 @@ fn live_spot_unseen_earlier_execution_stays_fenced_after_a_sale() {
 }
 
 #[test]
-fn live_spot_preserves_but_fences_inverted_legacy_lots_on_reconciliation() {
+fn live_spot_rejects_inverted_journal_and_fences_inconsistent_checkpoint() {
     let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
     let opening = f.core.to_state_json();
     f.core.drain_events();
@@ -311,34 +322,34 @@ fn live_spot_preserves_but_fences_inverted_legacy_lots_on_reconciliation() {
     let history = f.core.drain_events();
     let snapshot = f.core.to_state_json();
     let mut replay = EconomicCore::from_state_json(&opening).unwrap();
-    replay.replay_events(&history).unwrap();
-    assert_eq!(replay.to_state_json(), snapshot);
+    assert!(matches!(replay.replay_events(&history),
+        Err(EconError::Conflict { what: "replayed fill settlement mismatch" })));
+    // Even if an inconsistent checkpoint has the current format, an
+    // authenticated cut must fence it without rewriting any previous fill.
     let mut restart = EconomicCore::from_state_json(&snapshot).unwrap();
     let page = spot_page(&reports);
-    for core in [&mut replay, &mut restart] {
-        let old_ledger = core.ledger().to_state_json();
-        let result = core.reconcile(&page, &f.logical, &f.mono).unwrap();
-        assert!(!result.can_send && result.unresolved_fills.contains(&"99".to_owned()));
-        assert!(core.settlement_blocked(&f.strategy));
-        assert_eq!(old_ledger, core.ledger().to_state_json());
-        let events = core.drain_events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].payload.str_field("disposition"),
-            Ok("FILL_CONFLICT")
-        );
-        let mut restored = EconomicCore::from_state_json(&snapshot).unwrap();
-        restored.replay_events(&events).unwrap();
-        assert_eq!(core.to_state_json(), restored.to_state_json());
-        assert!(
-            !restored
-                .reconcile(&page, &f.logical, &f.mono)
-                .unwrap()
-                .can_send
-        );
-        assert!(restored.drain_events().is_empty());
-    }
-    assert_eq!(replay.to_state_json(), restart.to_state_json());
+    let core = &mut restart;
+    let old_ledger = core.ledger().to_state_json();
+    let result = core.reconcile(&page, &f.logical, &f.mono).unwrap();
+    assert!(!result.can_send && result.unresolved_fills.contains(&"99".to_owned()));
+    assert!(core.settlement_blocked(&f.strategy));
+    assert_eq!(old_ledger, core.ledger().to_state_json());
+    let events = core.drain_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].payload.str_field("disposition"),
+        Ok("FILL_CONFLICT")
+    );
+    let mut restored = EconomicCore::from_state_json(&snapshot).unwrap();
+    restored.replay_events(&events).unwrap();
+    assert_eq!(core.to_state_json(), restored.to_state_json());
+    assert!(
+        !restored
+            .reconcile(&page, &f.logical, &f.mono)
+            .unwrap()
+            .can_send
+    );
+    assert!(restored.drain_events().is_empty());
 }
 
 #[test]

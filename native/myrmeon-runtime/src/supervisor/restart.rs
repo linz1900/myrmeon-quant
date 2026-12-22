@@ -175,7 +175,7 @@ impl Policy {
                 continue;
             }
             slot.attempts += 1;
-            match start_component(name, &child.spec, placement) {
+            match launch_component(name, &child.spec, placement, slot.attempts) {
                 Ok(handle) => {
                     let pid = i64::from(handle.pid);
                     child.handle = handle;

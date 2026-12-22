@@ -4,7 +4,7 @@ Use the Windows x64 ZIP and its matching SHA-256 from the [latest release](https
 
 Already installed? Say **Myrmeon** in your connected Agent. Ask separately to open the desktop, inspect data or resume a study. [Agent entry](AGENTS.md)
 
-Installing through Codex, Claude Code or another local MCP client? Start with [Install and connect from an Agent](INSTALL.md#install-and-connect-from-an-agent).
+For a first installation or upgrade, have your Agent read [INSTALL.md](INSTALL.md) before setup. Connected Paper and Live need PostgreSQL 16. You can keep your current database arrangements or ask about [managed startup and recovery](docs/postgres-service.md).
 
 Myrmeon is local quantitative research and trading infrastructure for an operator and their AI agent. Use it to inspect live and recorded market data, compose and train strategies, run native backtests, and operate approved Paper strategies. The Windows x64 package includes the native Release binaries, a local Tauri desktop workbench and a stdio MCP server. `RELEASE-MANIFEST.json` records the build identity, and the internal `SHA256SUMS` covers the package files. [Release notes](RELEASE-NOTES.md)
 

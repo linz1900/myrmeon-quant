@@ -1,38 +1,41 @@
-# Live account upgrades and rollback
+[简体中文](live-account-upgrades_CN.md)
 
-## Identify the original owner
+# Trading account reset
 
-Review an existing account in place. Match the environment, venue, verified wallet, product and responsibility scope, then check the credential revision, approved Service digest, Journal and current writer generation. Another API key, nickname or instrument can refer to that same wallet. If ownership conflicts or verification is incomplete, suspend new risk for that wallet and reconcile the discrepancy before proceeding.
+The desktop reports an unreachable local PostgreSQL endpoint separately from `REINITIALIZE_REQUIRED`. Starting the original database cannot convert an old service. For an unused Polymarket binding see [ADR-0013](adr/0013-polymarket-handoff.md). An empty current order list alone cannot establish the absence of outstanding obligations.
 
-Use one recovery owner and Journal per wallet and responsibility scope. Inspect `manual_operator`, `funding_source`, `strategy_grants` and `required_components` together. Use the rows below to verify evidence on that owner.
-
-New preparations and new Live approvals must omit `capital_management`. Never edit an approved file to qualify it for a new review. Use a matching launcher and native build together.
-
-| Reviewed account | What to verify |
-|---|---|
-| Personal | The desktop account review binds the manual operator, manual book, account watch and recovery configuration. Empty static grants alone prove nothing. |
-| Fixed strategy | Match each original grant, strategy, program, funding limits and required Worker. Preserve the original recovery obligations. |
-| Legacy dedicated pool | Verify the original approved `UNALLOCATED` source and keep its funding records, approval and scoped delegation. Do not create a manual balance or use the old configuration to authorize another account. |
-
-For a new personal account use desktop account activation. Review strategy limits, task scope, reinvestment and expiry separately. Keep existing cumulative limits. A connection, restart or return of funds grants no additional spending authority. Do not assume automatic migration, revolving credit, permission to withdraw funds or simultaneous independent USD-M positions. Resolve product-specific restrictions before enabling a new operation.
-
-The personal book (`desk-tickets`) remains under local operator control. The desktop will refuse a strategy draw from a personal Live account before consulting legacy grants. Keep using the original order ID for reconciliation. Do not switch the funding source or create a second account owner to retry.
-
-Allocation, top-ups, splits, returns and separately confirmed activation from the personal book have been exercised only in the isolated Binance Spot `LIVE_CONTROLLED` fixture with quote-currency fees. An allocation receipt proves only the transfer. Contract preflight has its own expiry and must be followed by explicit confirmation. After an interrupted confirmation, query the original command. A recovered contract receipt does not restart a Worker. A persisted loss or statistics record can still block these transfers even when no threshold has tripped. Keep that record intact.
-
-A fixture receipt grants no Live authority. Existing fixed programs retain their reviewed limits. Only the original approved pool can use the [legacy Live grant procedure](lane-operations.md#set-up-a-capital-managed-live-owner).
+**Breaking change. Reconcile actual exchange state before reinitializing.** Start with a new, isolated account profile, an empty database and fresh approvals. There is no supported import of prior account configuration, balances, contracts, receipts, snapshots or events. When a legacy approval, an unsupported record or `REINITIALIZE_REQUIRED` blocks startup, retain the original data and stop.
 
 ## Which files to keep
 
-- **Approved configuration.** Keep the original bytes and digest for as long as an existing Service, reconciliation or an outstanding obligation depends on that approval. The original may contain `"capital_management": true`, `"capital_management": false` or no field. Even removing an explicit false can change the approved digest.
-- **Duplicates and drafts.** The field alone cannot tell you whether a file is safe to delete. Once you verify there are no references to the copy and a trusted original is available, you need not keep the duplicate. Unused, unreferenced drafts need not be kept either. If dependencies are unclear, verify them before cleanup. The upgrade does not automatically migrate or delete these files.
-- **Journal and ledger data.** The economic checkpoint also uses the key `capital_management` for persisted ledger state. Preserve that object and the Journal's `CAPITAL_MANAGEMENT_INSTALLED` records. Neither supplies a configuration option or grants authority to another wallet.
+Keep the previous binaries, configuration, receipts and a consistent database backup offline. Stop new submissions and verify that every old writer has exited. Do not bypass ownership checks with a different alias. Never run two writers or change the schema label on an existing record.
 
-## Decide whether the previous build can resume
+## Before starting over
 
-1. Reconcile opening balances, deposits to each book, actual returns, fees, losses, reinvestment, protection levels, open contracts and in-flight orders with the original Journal. Preserve command IDs and receipts. Record the last durable event and verify the previous writer has exited before replacing it.
-2. In an isolated read-only rehearsal compare full replay with checkpoint plus all later events. Repeat after a second restart. Compare balances, outstanding principal, task totals, protection state, order ownership and receipt uniqueness. Stop on missing evidence or any mismatch.
-3. Check Spot settlement order across the checkpoint boundary. A late purchase can carry the versioned `spot_fifo_before_v1` insertion anchor. Preserve the anchor where recorded and leave older events without it unchanged. Compare the ordered lots, remaining cost basis and realized profit after sales. An older reader that silently ignores the anchor can produce the same quantity with a different cost basis. Block rollback if the reader cannot honor these events.
-4. Use the previous build only if it reads every persisted format and reproduces the complete current state. If a later event is incompatible, use a compatible build or fix forward. Never replace later funding or fill records with an earlier snapshot, repeat a settlement or resend an old order.
+Reconcile exchange balances, holds, live and partially filled orders, unresolved submissions and cancellations, recent fills, fees and external activity. Check Spot inventory and quote balances, Polymarket pUSD, outcome tokens, outstanding redemptions and chain fees, and USD-M wallet liability, positions, leverage, collateral and funding. Resolve discrepancies and outstanding obligations in the original channel before starting again. Stopping a process does not cancel venue orders. New accounts do not adopt old orders or infer their FIFO cost.
 
-Keep reconciliation, report intake and eligible cancellation available while new risk is suspended. A program rollback cannot reverse transactions. These checks describe operator review and do not perform a migration.
+## New opening
+
+Live orders use native requests. Retired single-shot strategy grants, prior personal-account identities and incompatible request or funding records require a fresh start. A new review cannot replace an expired or unused approval, adjust legacy limits or convert a static strategy account into a Manual account. Never resubmit an old request. Review and confirm new orders individually. Resume a Manual account by registered account ID. A contract receipt cannot restart it.
+
+Use a separate, empty profile and database. Re-register and verify the account. Review the observed opening, ownership, settlement currency, market, fees and risk limits. Never add historical sub-balances to the new opening. Approving the account does not authorize placement. Review individual orders or separately authorize strategy principal, allocate it and confirm the exact contract.
+
+The shared Spot, Polymarket and USD-M manual account principal is `private-operator`. USD-M retains fixed margin books. The Manual-funded cash book uses `myrmeon-capital-management/6` events, `myrmeon-capital-state/4` state and `myrmeon-desk-contract-expired/1` expiry facts. Keep the matching binaries together. Restore Live from its own complete journal. Economic checkpoint plus suffix recovery is available for core comparison tests and eligible exclusive ordinary Paper services. Verify balances, reservations, principal, FIFO, fees, orders, fills, closed generations and STOP against the full replay. A failed reconciliation blocks new risk. Never truncate a log or retry an unknown order with a new identity. Downgrading to a prior binary on a new ledger is unsupported. After new activity, preserve the latest state and repair forward.
+
+Live openings use `myrmeon-account/2`, journal events use `myrmeon-domain-event/2` and economic checkpoints use `myrmeon-economic-checkpoint/3`. Preserve expiry facts and historical commitments. See [cash books](cash-books.md).
+
+Old configuration objects containing `reinvest_realized_approved` are rejected even when false. Review new fixed-budget backtest inputs. Keep prior signed grants, replay samples and ledgers intact.
+
+No fabricated history is needed for an account without fills. Check prior registration, unresolved requests and external holds. A fresh database cannot clear existing credential ownership. For an unused legacy Polymarket service see below.
+
+## Archive an unused Polymarket service · unreleased
+
+Only the local wallet wizard can retire a reviewed legacy Polymarket opening. The same wallet gets a new credential revision with trading disabled. An independent new opening, Grant, allocation and strategy contract each need confirmation.
+
+The operator must stop the old service, retain a consistent offline backup and confirm no previous orders, fees, redemptions or unsettled obligations. The wizard checks the registered service digest, credential revision, local reconciliation and zero order counters. It then reads wallet authority, matching collateral and complete empty open-order and position lists. Any failed check leaves the registration intact. A snapshot cannot prove all historical obligations have settled.
+
+In local account setup choose Polymarket, then the option to archive a never-traded service. Check the account and revision and type the exact confirmation shown. Cancel if any responsibility is uncertain. The local ID and verified wallet remain. Check that live sending is off before preparing a fresh service directory and empty journal. Use the newly observed balance only once. Do not run the old service or restore its catalogue over the new one.
+
+Isolated credential tests passed 40 with one ignored. Coverage includes an occupied writer, unavailable observations, nonempty orders or positions, retention of the other account, old revision rejection and an independently approved new lease. The wizard has not been run against a real account. [ADR-0013](adr/0013-polymarket-handoff.md)
+
+For an unreachable local endpoint see [PostgreSQL service recovery](postgres-service.md).

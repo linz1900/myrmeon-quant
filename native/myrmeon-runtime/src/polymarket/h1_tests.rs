@@ -660,7 +660,7 @@ impl Fixture {
                 (claim.clone(), Price::parse("0.01").unwrap()),
             )]),
             claim_fees: Default::default(),
-            ticket_fees: Default::default(),
+            rules: Default::default(),
             rolling_claims: Default::default(),
             fee_bps: Bps(100),
             order_identities: dir.clone(),

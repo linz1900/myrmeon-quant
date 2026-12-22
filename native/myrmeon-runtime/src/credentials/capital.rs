@@ -7,7 +7,7 @@ use super::{
 use crate::control_client::{self, ControlClientConfig};
 use crate::jsonutil;
 use crate::service::{OpeningBook, ServiceConfig};
-use myrmeon_core::capital::{CapitalAccountLiability, CapitalAction, CapitalCommand};
+use myrmeon_core::capital::{CapitalAccountLiability, CapitalAction, CapitalCommand, CapitalGrant};
 use myrmeon_core::error::Result;
 use myrmeon_core::fixed::Cash;
 use myrmeon_core::ids::{Digest, Mode, Product};
@@ -18,7 +18,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use zeroize::Zeroizing;
 
-const REVIEW_SCHEMA: &str = "myrmeon-capital-operator-review/1";
+const REVIEW_SCHEMA: &str = "myrmeon-capital-operator-review/2";
 const MAX_REVIEW_BYTES: u64 = 256 * 1024;
 const MAX_MEMBERS: usize = 32;
 
@@ -118,7 +118,26 @@ pub(super) fn capital_credential_binding_in(store: &Store, lane: &ServiceConfig)
 }
 
 fn reviews(store: &Store) -> Result<Json> {
+    load_reviews(store).map(|(_, value)| value)
+}
+
+fn load_reviews(store: &Store) -> Result<(std::path::PathBuf, Json)> {
+    let versioned = store.path.join("capital-reviews-v2.sec");
+    if versioned.try_exists().map_err(|_| error("CAPITAL_OPERATOR_REVIEW_UNREADABLE"))? {
+        return read_reviews(&versioned).map(|row| (versioned, row));
+    }
     let path = store.path.join("capital-reviews.sec");
+    let value = read_reviews(&path)?;
+    if value.str_field("schema") == Ok("myrmeon-capital-operator-review/1") {
+        if store.read()?.0.0.get("retired").and_then(Json::as_object).is_none_or(|rows| rows.is_empty()) {
+            return Err(error("REINITIALIZE_REQUIRED: retired capital reviews"));
+        }
+        return read_reviews(&versioned).map(|row| (versioned, row));
+    }
+    Ok((path, value))
+}
+
+fn read_reviews(path: &Path) -> Result<Json> {
     let value = match storage::read(&path) {
         Ok(bytes) => parse(&bytes)?.0.clone(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -130,7 +149,8 @@ fn reviews(store: &Store) -> Result<Json> {
         }
         Err(_) => return Err(error("CAPITAL_OPERATOR_REVIEW_UNREADABLE")),
     };
-    if value.str_field("schema") != Ok(REVIEW_SCHEMA) {
+    if value.str_field("schema") != Ok(REVIEW_SCHEMA)
+        && !(path.ends_with("capital-reviews.sec") && value.str_field("schema") == Ok("myrmeon-capital-operator-review/1")) {
         return Err(error("CAPITAL_OPERATOR_REVIEW_INVALID"));
     }
     Ok(value)
@@ -269,10 +289,22 @@ fn member(store: &Store, entry: &Json, expected: &str) -> Result<Member> {
         }
         let instruments = request.get("instruments").and_then(Json::as_array)
             .filter(|rows| !rows.is_empty() && rows.len() <= 64).ok_or_else(|| error("CAPITAL_REVIEW_INSTRUMENTS_REQUIRED"))?;
-        if instruments.iter().any(|row| row.as_str().is_none_or(|instrument|
-            instrument != lane.instrument && !lane.spot_instruments.contains_key(instrument)))
-        {
-            return Err(error("CAPITAL_REVIEW_INSTRUMENT_OUTSIDE_LANE"));
+        for row in instruments {
+            let instrument = row.as_str().ok_or_else(|| error("CAPITAL_REVIEW_INSTRUMENT_OUTSIDE_LANE"))?;
+            if instrument == lane.instrument || lane.spot_instruments.contains_key(instrument) {
+                continue;
+            }
+            if lane.product != Product::PredictionClaim || !lane.live_desk_owner()
+                || principal != "private-operator" || reviewed.and_then(Json::as_str) != Some(identity.binding.hex().as_str())
+            {
+                return Err(error("CAPITAL_REVIEW_INSTRUMENT_OUTSIDE_LANE"));
+            }
+            let boot = boot_namespace(&client.boot_file).map_err(|_| error("CAPITAL_CONTROL_BOOT_UNAVAILABLE"))?;
+            let query = Json::object().set("action", Json::str("STATUS")).set("claim_instrument", row.clone());
+            let status = control_client::capital(&client, &boot, principal, &query)?;
+            if status.get("registered_claim").is_none() || status.str_field("desk_binding")? != identity.binding.hex() {
+                return Err(error("CAPITAL_REVIEW_INSTRUMENT_OUTSIDE_LANE"));
+            }
         }
     }
     let command = CapitalCommand::from_json(&request)?;
@@ -290,14 +322,14 @@ fn member(store: &Store, entry: &Json, expected: &str) -> Result<Member> {
     }
     if matches!(command.action, CapitalAction::ExitPrincipal { .. })
         && (command.to_json() != request || principal != "private-operator"
-            || !(lane.mode == Mode::LiveControlled || live_desk) || !lane.personal_order_owner()
-            || lane.opening_book != Some(OpeningBook::DeskTickets) || lane.live_credential_ref().is_none())
+            || !(lane.mode == Mode::LiveControlled || live_desk) || !lane.has_manual_book()
+            || lane.live_credential_ref().is_none())
     {
         return Err(error("DESK_CAPITAL_EXIT_REVIEW_REQUIRED"));
     }
     if let CapitalAction::Authorize(grant) = &command.action {
         if paper_review && (grant.generation != 1 || grant.desk_source.is_some()
-            || grant.max_reinvest_bps != 0 || grant.task_limits.values().any(|task| task.allow_additional_principal))
+            || grant.task_limits.values().any(|task| task.allow_additional_principal))
         {
             return Err(error("PAPER_CAPITAL_INITIAL_GRANT_REQUIRED"));
         }
@@ -306,25 +338,10 @@ fn member(store: &Store, entry: &Json, expected: &str) -> Result<Member> {
         {
             return Err(error("DESK_CAPITAL_NOT_ENABLED"));
         }
-        let admission = if lane.opening_book == Some(OpeningBook::DeskTickets)
-            && grant.generation == 1 && grant.desk_source.is_none()
-        {
-            Err(error("DESK_CAPITAL_SOURCE_REQUIRED"))
-        } else {
-            grant.validate_new_principal_limits(lane.capital.cap)
-        };
-        if let Err(reason) = admission {
-            // An exact historical retry must already have all three records.
-            // record_batch checks the complete envelope and generation proof.
-            let reviewed = reviews(store)?;
-            let key = generation_key(&grant.grant_id, request.int_field("grant_generation")?);
-            if !exact_review(&reviewed, &identity, &command.command_id, &request)
-                || reviewed.get("batches").and_then(|rows| rows.get(&grant.grant_id)).is_none()
-                || reviewed.get("generations").and_then(|rows| rows.get(&key)).is_none()
-            {
-                return Err(reason);
-            }
+        if lane.opening_book == Some(OpeningBook::DeskTickets) && grant.desk_source.is_none() {
+            return Err(error("DESK_CAPITAL_SOURCE_REQUIRED"));
         }
+        grant.validate_new_principal_limits(lane.capital.cap)?;
         match (lane.product, grant.account_liability) {
             (Product::Perpetual, CapitalAccountLiability::AllocatedCapital) => {
                 return Err(error("CAPITAL_USDM_FULL_WALLET_APPROVAL_REQUIRED"));
@@ -402,7 +419,16 @@ fn validate_batch(entries: &[Member], limits: &Json, batch_id: &str) -> Result<(
         canonical_limits = canonical_limits.set(asset, Json::str(limit.to_canonical()));
     }
     shares.sort_by_key(Json::canonical_string);
-    let envelope = Digest::of_json(&Json::array(vec![canonical_limits, Json::array(shares)]));
+    // A single desk owner signs the exact limits in each generation. Keep
+    // that owner immutable across budget changes. Multi-owner batches still
+    // need their original per-owner shares and aggregate asset limits.
+    let envelope = if entries.len() == 1 && first.request.get("principal_source").is_some() {
+        Digest::of_json(&Json::array(vec![
+            Json::str("desk"), Json::str(first.identity.binding.hex()), Json::str(&first.asset),
+        ]))
+    } else {
+        Digest::of_json(&Json::array(vec![canonical_limits, Json::array(shares)]))
+    };
     Ok((generation, envelope))
 }
 
@@ -508,22 +534,24 @@ fn check_replacement(entry: &Member, expired: &Json, status: &Json, now: i64) ->
     let original_id = previous.str_field("command_id")?;
     let until = previous.int_field("expires_at_ms")?;
     let next = CapitalCommand::from_json(&entry.request)?;
-    let CapitalAction::Authorize(mut prior) = next.action else { return Err(invalid()); };
-    if next.command_id == original_id || prior.generation < 2 || until <= 0 || until > now
+    if next.command_id == original_id || next.grant_ref().generation < 2 || until <= 0 || until > now
         || entry.request.int_field("expires_at_ms")? <= now || status.str_field("status")? != "OK"
     {
         return Err(invalid());
     }
-    let capital = status.get("capital").ok_or_else(invalid)?;
-    let current = capital.get("grant").ok_or_else(invalid)?;
-    prior.grant.generation -= 1;
-    let expiry = current.uint_field("expires_at_ms")?;
-    if prior.expires_at_ms <= expiry { return Err(invalid()); }
-    prior.expires_at_ms = expiry;
-    if capital.str_field("projection")? != "DURABLE" || capital.get("pending") != Some(&Json::Null)
-        || current != &prior.to_json()
-    {
-        return Err(invalid());
+    // The lost request proves only the previous review. Its replacement
+    // must independently fit the current durable grant and retained charges.
+    validate_renewal(entry, status)?;
+    // Non-desk approvals still require an exact extension of the old terms.
+    if let CapitalAction::Authorize(mut prior) = next.action {
+        if prior.desk_source.is_none() {
+            let current = status.get("capital").and_then(|v| v.get("grant")).ok_or_else(invalid)?;
+            let expiry = current.uint_field("expires_at_ms")?;
+            if prior.expires_at_ms <= expiry { return Err(invalid()); }
+            prior.grant.generation -= 1;
+            prior.expires_at_ms = expiry;
+            if current != &prior.to_json() { return Err(invalid()); }
+        }
     }
     Ok(Replacement { proposed: proof(entry.identity.binding, &entry.request), previous })
 }
@@ -544,7 +572,7 @@ fn validate_renewal(entry: &Member, status: &Json) -> Result<()> {
         || current.uint_field::<u64>("grant_generation")?.checked_add(1) != Some(next.generation)
         || current.str_field("credential_binding")? != next.credential_binding.hex()
         || current.str_field("principal")? != next.principal
-        || current.get("principal_source") != entry.request.get("principal_source")
+        || next.desk_source.is_none() && current.get("principal_source") != entry.request.get("principal_source")
         || current.get("account_liability") != entry.request.get("account_liability")
         || Cash::parse(capital.str_field("allocated_principal")?)? > next.principal_limit
     {
@@ -560,25 +588,18 @@ fn validate_renewal(entry: &Member, status: &Json) -> Result<()> {
         }
     }
     if next.desk_source.is_some() {
-        if entry.client.mode == Mode::Live {
-            // Live renewals may extend the original terms, never replace them.
-            let extended = current.clone()
-                .set("expires_at_ms", Json::int(next.expires_at_ms as i64))
-                .set("grant_generation", Json::int(next.generation as i64));
-            if status.str_field("desk_binding")? != entry.identity.binding.hex()
-                || next.expires_at_ms <= current.uint_field::<u64>("expires_at_ms")?
-                || extended != next.to_json()
-            {
-                return Err(denied());
-            }
+        let previous = CapitalGrant::read(current)?;
+        if entry.client.mode == Mode::Live && status.str_field("desk_binding")? != entry.identity.binding.hex()
+            || previous.to_json() != *current
+            || entry.request.int_field("expires_at_ms")? <= jsonutil::now_ns() / 1_000_000
+            || capital.bool_field("grant_expired")? && next.expires_at_ms <= previous.expires_at_ms
+        {
+            return Err(denied());
         }
-        let prior = current.get("task_limits").and_then(Json::as_object).ok_or_else(denied)?;
-        for (task, limit) in &next.task_limits {
-            if limit.allow_additional_principal
-                && !prior.get(task).ok_or_else(denied)?.bool_field("allow_additional_principal")?
-            {
-                return Err(denied());
-            }
+        if capital.bool_field("grant_expired")? {
+            previous.validate_expired_renewal(&next)?;
+        } else {
+            previous.validate_renewal(&next)?;
         }
     }
     Ok(())
@@ -613,7 +634,7 @@ fn inspect_exit(store: &Store, document: &Json) -> Result<Vec<Json>> {
     }
     let denied = || error("DESK_CAPITAL_EXIT_REVIEW_REQUIRED");
     let CapitalAction::ExitPrincipal {
-        grant, allocation_id, amount, financial_revision, expires_at_ms,
+        grant, allocation_id, amount, other_cash, financial_revision, expires_at_ms,
     } = CapitalCommand::from_json(request)?.action else { return Err(denied()); };
     let status = owner_status(&entry, request.int_field("grant_generation")?)?;
     let now = u64::try_from(jsonutil::now_ns() / 1_000_000).map_err(|_| denied())?;
@@ -628,28 +649,39 @@ fn inspect_exit(store: &Store, document: &Json) -> Result<Vec<Json>> {
         || current.str_field("principal")? != entry.principal
         || current.str_field("credential_binding")? != entry.identity.binding.hex()
         || current.get("principal_source").and_then(Json::as_object).is_none()
-        || (!current.bool_field("revoked")? && current.uint_field::<u64>("expires_at_ms")? > now)
+        || (!current.bool_field("revoked")? && !capital.bool_field("grant_expired")?
+            && current.uint_field::<u64>("expires_at_ms")? > now)
         || balance.bool_field("funding_evidence_ready")? || !balance.bool_field("exit_evidence_ready")?
         || balance.uint_field::<u64>("financial_revision")? != financial_revision
-        || !amount.is_positive() || expires_at_ms <= now
+        || expires_at_ms <= now
         || expires_at_ms - now > CapitalCommand::MAX_EXIT_REVIEW_MS
     {
         return Err(denied());
     }
     let book = capital.get("allocations").and_then(Json::as_array).ok_or_else(denied)?
         .iter().find(|b| b.str_field("allocation_id") == Ok(allocation_id.as_str())).ok_or_else(denied)?;
+    validate_exit_book(book, financial_revision, amount, other_cash)?;
+    Ok(vec![proof(entry.identity.binding, request)])
+}
+
+// A withdrawal is independent of the expired strategy's trading limit.
+// Bind both amounts to the same durable, flat projection checked by Core.
+fn validate_exit_book(book: &Json, financial_revision: u64, amount: Cash, other_cash: Cash) -> Result<()> {
+    let denied = || error("DESK_CAPITAL_EXIT_REVIEW_REQUIRED");
+    let managed = Cash::parse(book.str_field("managed_principal")?)?;
+    let surplus = Cash::parse(book.str_field("surplus")?)?;
     if book.uint_field::<u64>("financial_revision")? != financial_revision
         || book.get("financial_view_unavailable_reason").is_some()
-        || Cash::parse(book.str_field("managed_principal")?)? < amount
-        || Cash::parse(book.str_field("cash_within_book_limit")?)? < amount
-        || Cash::parse(book.str_field("free_cash")?)? < amount
+        || amount.is_negative() || amount > managed || other_cash.is_negative() || surplus.is_negative()
+        || amount.is_zero() && other_cash.is_zero()
+        || other_cash > surplus || amount.is_positive() && other_cash != surplus
+        || Cash::parse(book.str_field("free_cash")?)? != managed.checked_add(surplus)?
         || !Cash::parse(book.str_field("deployed_capital")?)?.is_zero()
-        || !Cash::parse(book.str_field("unsettled_profit")?)?.is_zero()
         || !Cash::parse(book.get("revolving").ok_or_else(denied)?.str_field("deficit")?)?.is_zero()
     {
         return Err(denied());
     }
-    Ok(vec![proof(entry.identity.binding, request)])
+    Ok(())
 }
 
 fn validate_live_desk_opening(entry: &Member, status: &Json) -> Result<()> {
@@ -711,9 +743,10 @@ fn inspect_renewals(store: &Store, document: &Json) -> Result<(Vec<Json>, Option
             continue;
         }
         let status = owner_status(&entry, entry.request.int_field("grant_generation")? - 1)?;
-        validate_renewal(&entry, &status)?;
         if let Some(expired) = expired {
             replacement = Some(check_replacement(&entry, expired, &status, jsonutil::now_ns() / 1_000_000)?);
+        } else {
+            validate_renewal(&entry, &status)?;
         }
         checked.push(proof(entry.identity.binding, &entry.request));
     }
@@ -752,7 +785,7 @@ fn record_reviews(
     checked: &[Json],
     replacement: Option<&Replacement>,
 ) -> Result<()> {
-    let mut reviewed = reviews(store)?;
+    let (review_path, mut reviewed) = load_reviews(store)?;
     if batch.is_some_and(|(_, generation, _)| generation > 1)
         || entries.iter().any(|entry| entry.request.str_field("action") == Ok("EXIT_PRINCIPAL")
             || entry.client.mode == Mode::Live && entry.request.get("principal_source").is_some())
@@ -789,7 +822,7 @@ fn record_reviews(
         )?;
     }
     storage::replace(
-        &store.path.join("capital-reviews.sec"),
+        &review_path,
         Zeroizing::new(reviewed.canonical_bytes()),
     )
     .map_err(|_| error("CAPITAL_OPERATOR_REVIEW_COMMIT_UNCONFIRMED"))
@@ -909,6 +942,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exit_review_requires_exact_flat_cash_without_inheriting_trading_limits() {
+        let book = Json::parse(r#"{"managed_principal":"300","surplus":"50","free_cash":"350",
+            "financial_revision":9,"deployed_capital":"0","revolving":{"deficit":"0"}}"#).unwrap();
+        let check = |row: &Json, p: &str, extra: &str| {
+            validate_exit_book(row, 9, Cash::parse(p).unwrap(), Cash::parse(extra).unwrap())
+        };
+        check(&book, "0", "1").unwrap();
+        check(&book, "1", "50").unwrap();
+        check(&book, "300", "50").unwrap();
+        for (p, extra) in [("1","0"),("0","51"),("301","0"),("300","49"),("300","51"),("0","0"),("-1","0"),("1","-1")] {
+            assert!(check(&book, p, extra).is_err());
+        }
+        for stale in [
+            book.clone().set("financial_revision", Json::int(8)),
+            book.clone().set("deployed_capital", Json::str("1")),
+            book.clone().set("revolving", Json::object().set("deficit", Json::str("1"))),
+            book.clone().set("free_cash", Json::str("349.99999999")),
+            book.clone().set("financial_view_unavailable_reason", Json::str("pending")),
+        ] {
+            assert!(check(&stale, "300", "50").is_err());
+        }
+        let surplus_only = book.set("managed_principal", Json::str("0")).set("free_cash", Json::str("50"));
+        check(&surplus_only, "0", "50").unwrap();
+    }
+
+    #[test]
+    fn retired_operator_reviews_require_reset_and_are_unchanged() {
+        let store = Store { path: std::env::temp_dir().join(format!(
+            "myrmeon-old-review-{}-{}", std::process::id(), jsonutil::now_ns())) };
+        let _edit = store.edit_lock().unwrap();
+        let path = store.path.join("capital-reviews.sec");
+        let retired = Json::object().set("schema", Json::str("myrmeon-capital-operator-review/1"));
+        storage::replace(&path, Zeroizing::new(retired.canonical_bytes())).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(reviews(&store).unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut catalogue = store.read().unwrap();
+        catalogue.0.0 = catalogue.0.0.clone().set("retired",Json::object().set("wallet:1",Json::object()));
+        store.save(&catalogue).unwrap();
+        let (next, empty) = load_reviews(&store).unwrap();
+        assert_ne!(next, path);
+        assert_eq!(empty.str_field("schema"), Ok(REVIEW_SCHEMA));
+        assert!(empty.get("commands").unwrap().as_object().unwrap().is_empty());
+        storage::replace(&next,Zeroizing::new(empty.canonical_bytes())).unwrap();
+        assert_eq!(reviews(&store).unwrap(), empty);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
     fn live_desk_requires_the_approved_opening_and_independent_private_binding() {
         use crate::credentials::{authorize_live, tests::account_compatibility::{fixture, load, personal}};
         // Same catalogue path as a real Live review, with synthetic material only.
@@ -933,7 +1015,7 @@ mod tests {
             "control_token":"separate","boot_file":"boot","mode":"LIVE","scope":"binance-BTCUSDT",
             "timeline":"timeline","principal":"private-operator"}"#).unwrap()).unwrap();
         let grant = Json::parse(r#"{"action":"AUTHORIZE","command_id":"first","grant_id":"owner",
-            "grant_generation":1,"principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+            "grant_generation":1,"principal_limit":"50","instruments":["BTCUSDT"],
             "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}},
             "principal_source":{"schema":"myrmeon-desk-principal/1","book":"desk-tickets","venue":"binance",
             "product":"SPOT","mode":"LIVE","account":"example","settlement_asset":"USDT","rule":"REVOLVING",
@@ -963,18 +1045,18 @@ mod tests {
             else { panic!("expected initial grant") };
         let status = Json::parse(r#"{"status":"OK"}"#).unwrap().set("desk_binding", Json::str(binding.hex()))
             .set("capital", Json::parse(r#"{"projection":"DURABLE","pending":null,
-                "allocated_principal":"0","task_committed":{}}"#).unwrap().set("grant", current.to_json()));
+                "allocated_principal":"0","task_committed":{},"grant_expired":false}"#).unwrap().set("grant", current.to_json()));
         let renewal = grant.set("command_id", Json::str("renew")).set("grant_generation", Json::int(2))
             .set("expires_at_ms", Json::int(i64::MAX));
         let renew = |request| member(&store, &entry.clone().set("request", request), "AUTHORIZE").unwrap();
         validate_renewal(&renew(renewal.clone()), &status).unwrap();
-        assert!(validate_renewal(&renew(renewal.set("task_limits", Json::parse(
-            r#"{"desktop":{"max_principal":"40","allow_additional_principal":false}}"#).unwrap())), &status).is_err());
+        validate_renewal(&renew(renewal.set("task_limits", Json::parse(
+            r#"{"desktop":{"max_principal":"40","allow_additional_principal":false}}"#).unwrap())), &status).unwrap();
         let revoke = Json::parse(r#"{"action":"REVOKE","command_id":"revoke","grant_id":"owner",
             "grant_generation":1}"#).unwrap();
         member(&store, &entry.clone().set("request", revoke), "REVOKE").unwrap();
         let exit = Json::parse(r#"{"action":"EXIT_PRINCIPAL","command_id":"exit","grant_id":"owner",
-            "grant_generation":1,"allocation_id":"a","amount":"50","financial_revision":4}"#).unwrap()
+            "grant_generation":1,"allocation_id":"a","amount":"50","other_cash":"3","financial_revision":4}"#).unwrap()
             .set("expires_at_ms", Json::int(jsonutil::now_ns() / 1_000_000 + 30000));
         let exit = member(&store, &entry.clone().set("request", exit), "EXIT_PRINCIPAL").unwrap();
         // A valid member alone never authorizes exit. Require the owner's inactive-grant evidence.
@@ -1132,14 +1214,17 @@ mod controlled_reviews {
             "limits":{"max_order_notional":"50","min_order_notional":"0","max_in_flight_notional":"50",
             "max_open_orders":1,"price_band_bps":null},"ready_file":"ready","status_file":"status","stop_file":"stop",
             "execution_authorizations":[],"allocations":[{"strategy":"desk-tickets","asset":"USDT","amount":"50"}],
-            "execution_risk":{"manual_operator":"personal-order-v1","account_watch":true}
+            "execution_risk":{"manual_operator":"private-operator","account_watch":true},
+            "account_policy":{"schema":"personal-policy/1","sources":{"capital.cap":"EXPLICIT",
+            "max_order_notional":"EXPLICIT","min_order_notional":"EXPLICIT","max_in_flight_notional":"EXPLICIT",
+            "max_open_orders":"EXPLICIT","price_band_bps":"EXPLICIT"}}
         }"#).unwrap().set("capital_fixture_authority_dir", Json::str(dir.to_str().unwrap()));
         let control = Json::parse(r#"{"control_addr":"127.0.0.1:1111","token":"fixture","control_token":"separate",
             "boot_file":"boot","mode":"LIVE_CONTROLLED","scope":"binance-BTCUSDT","timeline":"timeline"}"#).unwrap();
         jsonutil::save(&dir.join("lane.json"), &lane).unwrap();
         jsonutil::save(&dir.join("control.json"), &control).unwrap();
         let command = Json::parse(r#"{"command_id":"first","grant_id":"owner","grant_generation":1,"action":"AUTHORIZE",
-            "principal_limit":"50","max_reinvest_bps":0,"instruments":["BTCUSDT"],
+            "principal_limit":"50","instruments":["BTCUSDT"],
             "task_limits":{"desktop":{"max_principal":"50","allow_additional_principal":false}},
             "principal_source":{"schema":"myrmeon-desk-principal/1","book":"desk-tickets","venue":"binance","product":"SPOT",
             "mode":"LIVE_CONTROLLED","account":"example","settlement_asset":"USDT","rule":"REVOLVING",
@@ -1185,21 +1270,112 @@ mod controlled_reviews {
     }
 
     #[test]
-    fn exact_legacy_review_can_be_retried_but_cannot_authorize_edits() {
-        let (store, _, mut entry) = fixture("history");
-        let mut original = member(&store, &entry, "AUTHORIZE").unwrap();
-        let mut command = entry.get("request").unwrap().clone().set("principal_limit", Json::str("49"));
-        object(&mut command).unwrap().remove("principal_source");
-        original.request = command.clone()
-            .set("credential_binding", Json::str(original.identity.binding.hex()))
-            .set("principal", Json::str(&original.principal));
-        persist(&store, original).unwrap();
-        let before = reviews(&store).unwrap();
-        entry = entry.set("request", command.clone());
-        persist(&store, member(&store, &entry, "AUTHORIZE").unwrap()).unwrap();
-        let changed = command.set("expires_at_ms", Json::int(i64::MAX - 1));
-        assert!(member(&store, &entry.set("request", changed), "AUTHORIZE").is_err());
-        assert_eq!(reviews(&store).unwrap(), before);
+    fn owner_renewal_reviews_both_limits_and_preserves_every_commitment() {
+        let (store, _, entry) = fixture("budget");
+        let prepare = |request| member(&store, &entry.clone().set("request", request), "AUTHORIZE");
+        let terms = |n: &str| Json::object().set("desktop", Json::object()
+            .set("max_principal", Json::str(n)).set("allow_additional_principal", Json::Bool(false)));
+        let first = entry.get("request").unwrap().clone().set("principal_limit", Json::str("40"))
+            .set("task_limits", terms("40")).set("expires_at_ms", Json::int(i64::MAX - 1));
+        let initial = prepare(first.clone()).unwrap();
+        let CapitalAction::Authorize(grant) = CapitalCommand::from_json(&initial.request).unwrap().action
+            else { panic!("expected initial grant") };
+        let initial = [initial];
+        let limits = Json::object().set("USDT", Json::str("40"));
+        let (generation, envelope) = validate_batch(&initial, &limits, "owner").unwrap();
+        record_reviews(&store, &initial, Some(("owner", generation, envelope)), &[], None).unwrap();
+        let capital = Json::parse(r#"{"projection":"DURABLE","pending":null,"grant_expired":false,
+            "allocated_principal":"40","task_committed":{"desktop":"40"}}"#).unwrap().set("grant", grant.to_json());
+        let status = |projection| Json::object().set("status", Json::str("OK")).set("capital", projection);
+        let current = status(capital.clone());
+        let next = first.set("command_id", Json::str("review-2")).set("grant_generation", Json::int(2))
+            .set("principal_limit", Json::str("50")).set("task_limits", terms("50"));
+        validate_renewal(&prepare(next.clone().set("task_limits", terms("40"))).unwrap(), &current).unwrap();
+        let shorter = prepare(next.clone().set("expires_at_ms", Json::int(i64::MAX - 2))).unwrap();
+        validate_renewal(&shorter, &current).unwrap();
+        assert!(validate_renewal(&shorter, &status(capital.clone().set("grant_expired", Json::Bool(true)))).is_err());
+        for bad in [
+            next.clone().set("expires_at_ms", Json::int(1)),
+            next.clone().set("task_limits", terms("39")),
+            next.clone().set("task_limits", Json::parse(
+                r#"{"desktop":{"max_principal":"50","allow_additional_principal":true}}"#).unwrap()),
+            next.clone().set("principal_source", next.get("principal_source").unwrap().clone()
+                .set("strategies_by_task", Json::object().set("desktop", Json::array(vec![Json::str("B")])))),
+            next.clone().set("principal_limit", Json::str("39")).set("task_limits", terms("39")),
+        ] {
+            assert!(prepare(bad).and_then(|m| validate_renewal(&m, &current)).is_err());
+        }
+        let reviewed = prepare(next.clone()).unwrap();
+        for blocked in [
+            capital.clone().set("grant_expired", Json::Bool(true)),
+            capital.clone().set("grant", grant.to_json().set("revoked", Json::Bool(true))),
+            capital.clone().set("pending", Json::object()),
+            capital.clone().set("projection", Json::str("AWAITING_JOURNAL")),
+        ] {
+            assert!(validate_renewal(&reviewed, &status(blocked)).is_err());
+        }
+        validate_renewal(&reviewed, &current).unwrap();
+        let approved = [proof(reviewed.identity.binding, &reviewed.request)];
+        let entries = [reviewed];
+        let limits = Json::object().set("USDT", Json::str("50"));
+        let (generation, envelope) = validate_batch(&entries, &limits, "owner").unwrap();
+        let batch = Some(("owner", generation, envelope));
+        assert!(record_reviews(&store, &entries, batch, &[], None).is_err());
+        record_reviews(&store, &entries, batch, &approved, None).unwrap();
+        record_reviews(&store, &entries, batch, &[], None).unwrap();
+        let CapitalAction::Authorize(updated) = CapitalCommand::from_json(&entries[0].request).unwrap().action
+            else { unreachable!() };
+        let reduced = next.set("command_id", Json::str("review-3"))
+            .set("grant_generation", Json::int(3))
+            .set("principal_limit", Json::str("40")).set("task_limits", terms("40"));
+        let current = capital.set("grant", updated.to_json());
+        validate_renewal(&prepare(reduced.clone()).unwrap(), &status(current.clone())).unwrap();
+        let extended = reduced.clone().set("expires_at_ms", Json::int(i64::MAX));
+        let with_members = |members: Json| prepare(extended.clone().set("principal_source",
+            extended.get("principal_source").unwrap().clone().set("strategies_by_task",
+                Json::object().set("desktop", members)))).unwrap();
+        let added = with_members(Json::array(vec![Json::str("A"), Json::str("B")]));
+        let expired = status(current.clone().set("grant_expired", Json::Bool(true)));
+        assert!(validate_renewal(&added, &status(current.clone())).is_err());
+        validate_renewal(&added, &expired).unwrap();
+        assert!(validate_renewal(&with_members(Json::array(vec![Json::str("B")])), &expired).is_err());
+        let renewal = prepare(extended).unwrap();
+        validate_renewal(&renewal, &status(current.set("grant_expired", Json::Bool(true)))).unwrap();
+        let proof = [proof(renewal.identity.binding, &renewal.request)];
+        let entries = [renewal];
+        let limits = Json::object().set("USDT", Json::str("40"));
+        let (generation, envelope) = validate_batch(&entries, &limits, "owner").unwrap();
+        record_reviews(&store, &entries, Some(("owner", generation, envelope)), &proof, None).unwrap();
+    }
+
+    #[test]
+    fn independent_task_ceilings_can_change_without_moving_existing_charges() {
+        let (store, _, entry) = fixture("tasks");
+        let prepare = |request| member(&store, &entry.clone().set("request", request), "AUTHORIZE");
+        let terms = |a: &str, b: &str| {
+            let task = |amount: &str| Json::object().set("max_principal", Json::str(amount))
+                .set("allow_additional_principal", Json::Bool(false));
+            Json::object().set("one", task(a)).set("two", task(b))
+        };
+        let first = entry.get("request").unwrap().clone();
+        let source = first.get("principal_source").unwrap().clone()
+            .set("strategies_by_task", Json::parse(r#"{"one":["A"],"two":["B"]}"#).unwrap());
+        let first = first.set("principal_source", source).set("task_limits", terms("30", "20"));
+        let initial = prepare(first.clone()).unwrap();
+        let CapitalAction::Authorize(grant) = CapitalCommand::from_json(&initial.request).unwrap().action
+            else { unreachable!() };
+        let current = Json::parse(r#"{"projection":"DURABLE","pending":null,"grant_expired":false,
+            "allocated_principal":"25","task_committed":{"one":"20","two":"5"}}"#).unwrap().set("grant", grant.to_json());
+        let status = Json::object().set("status", Json::str("OK")).set("capital", current);
+        let next = first.set("command_id", Json::str("adjust")).set("grant_generation", Json::int(2));
+        for (limit, tasks) in [("50", terms("20", "30")), ("25", terms("20", "5"))] {
+            let row = next.clone().set("principal_limit", Json::str(limit)).set("task_limits", tasks);
+            validate_renewal(&prepare(row).unwrap(), &status).unwrap();
+        }
+        for (limit, tasks) in [("24", terms("20", "5")), ("50", terms("19", "31")), ("50", terms("46", "4"))] {
+            let row = next.clone().set("principal_limit", Json::str(limit)).set("task_limits", tasks);
+            assert!(prepare(row).and_then(|m| validate_renewal(&m, &status)).is_err());
+        }
     }
 
     #[test]
@@ -1211,7 +1387,9 @@ mod controlled_reviews {
         };
         let current = grant.to_json().set("expires_at_ms", Json::int(80));
         let capital = Json::object().set("projection", Json::str("DURABLE"))
-            .set("pending", Json::Null).set("grant", current.clone());
+            .set("pending", Json::Null).set("grant", current.clone())
+            .set("grant_expired", Json::Bool(true)).set("allocated_principal", Json::str("0"))
+            .set("task_committed", Json::object());
         let status = |row| Json::object().set("status", Json::str("OK")).set("capital", row);
         let request = entry.get("request").unwrap().clone()
             .set("command_id", Json::str("new"))
@@ -1249,59 +1427,6 @@ mod controlled_reviews {
         assert_eq!(reviewed.get("commands").unwrap().get(&key), Some(&original));
         assert!(!exact_review(&reviewed, &entries[0].identity, "old", &result.previous));
         assert!(retire_expired(&mut reviewed, &entries, &result).is_err());
-    }
-
-    #[test]
-    fn refuse_invalid_renewal_before_persist_and_recover_old_rejected_terms() {
-        for legacy in [false, true] {
-            let (store, _, lane) = fixture(if legacy { "pool-before" } else { "desk-before" });
-            let mut first = lane.get("request").unwrap().clone();
-            if legacy { object(&mut first).unwrap().remove("principal_source"); }
-            let next = first.clone().set("command_id", Json::str("approved"))
-                .set("grant_generation", Json::int(2));
-            let mut invalid = next.clone().set("command_id", Json::str("old")).set("expires_at_ms", Json::int(100));
-            if legacy {
-                invalid = invalid.set("task_limits", Json::parse(
-                    r#"{"desktop":{"max_principal":"39","allow_additional_principal":false}}"#,
-                ).unwrap());
-            } else {
-                object(&mut invalid).unwrap().remove("principal_source");
-            }
-            let prepare = |r| member(&store, &lane.clone().set("request", r), "AUTHORIZE").unwrap();
-            let rejected = prepare(invalid.clone());
-            let accepted = prepare(next);
-            let CapitalAction::Authorize(mut previous) = CapitalCommand::from_json(&accepted.request).unwrap().action
-                else { unreachable!() };
-            previous.grant.generation = 1;
-            previous.expires_at_ms = 80;
-            let status = Json::object().set("status", Json::str("OK")).set("capital", Json::object()
-                .set("projection", Json::str("DURABLE")).set("pending", Json::Null)
-                .set("grant", previous.to_json()).set("allocated_principal", Json::str("40"))
-                .set("task_committed", Json::object().set("desktop", Json::str("40"))));
-            assert!(validate_renewal(&rejected, &status).is_err());
-            validate_renewal(&accepted, &status).unwrap();
-            let revoked = status.clone().set("capital", status.get("capital").unwrap().clone()
-                .set("grant", previous.to_json().set("revoked", Json::Bool(true))));
-            assert!(validate_renewal(&accepted, &revoked).is_err());
-            assert!(persist(&store, rejected).is_err());
-            assert!(!store.path.join("capital-reviews.sec").exists());
-
-            // Previously stored invalid terms can serve only as evidence of
-            // the expired approval. They cannot authorize new amounts.
-            let expired = Json::object().set("command_id", Json::str("old"))
-                .set("expires_at_ms", Json::int(100)).set("request", invalid.clone());
-            let correction = check_replacement(&accepted, &expired, &status, 101).unwrap();
-            let key = review_key(accepted.identity.owner, "old");
-            let old = proof(accepted.identity.binding, &prepare(invalid).request);
-            let record = Json::str(Digest::of_json(&Json::array(vec![old.clone()])).hex());
-            let mut reviewed = reviews(&store).unwrap()
-                .set("commands", Json::object().set(&key, old.clone()))
-                .set("generations", Json::object().set(generation_key("owner", 2), record));
-            let changed = expired.set("request", first);
-            assert!(check_replacement(&accepted, &changed, &status, 101).is_err());
-            retire_expired(&mut reviewed, &[accepted], &correction).unwrap();
-            assert_eq!(reviewed.get("commands").unwrap().get(&key), Some(&old));
-        }
     }
 
     #[test]

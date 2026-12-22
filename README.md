@@ -9,7 +9,6 @@
   <p>
     <strong><a href="https://github.com/linz1900/myrmeon-quant/releases/latest">Download Windows x64</a></strong> ·
     <a href="RELEASE-NOTES.md">Release notes</a> ·
-    <a href="DEVLOG.md">Development log</a> · <a href="defect.md">Defects</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#personal-trading-and-strategy-permissions">Trading Permissions</a> ·
     <a href="#architecture">Architecture</a> ·
@@ -115,9 +114,9 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 <img src="assets/03-account-ledger.svg" width="100%" alt="Personal orders need individual confirmation. Strategies need an approved contract. Both share the account limit, with funds, open orders and fills attributed separately.">
 
-Personal orders and strategies share an account ledger and an overall limit. The ledger tracks funds, orders and fills separately for personal trades and each strategy. **A ledger entry grants no trading authority.** To activate a new personal account, verify the wallet and limits in the desktop. Confirm each order separately. Review strategy budgets, task scope, reinvestment and expiry separately. An Agent proposal cannot change or cancel a personal order.
+Personal orders and strategies share an account ledger and an overall limit. The ledger tracks funds, orders and fills separately for personal trades and each strategy. **A ledger entry grants no trading authority.** To activate a new personal account, verify the wallet and limits in the desktop. Confirm each order separately. Review strategy budgets, scope and expiry separately. An Agent proposal cannot change or cancel a personal order.
 
-**The dedicated pool mechanism is deprecated in the 2.3.1 local candidate.** Omit `capital_management` from new configurations. Keep the exact approved bytes and digest while a Service, reconciliation or outstanding obligation depends on them. Journal and ledger records remain separate from this setting. See [which copies to keep](docs/live-account-upgrades.md#which-files-to-keep). Controlled allocation tests do not establish Live availability.
+**Breaking change requiring a fresh start.** [Reconcile the exchange and preserve old data](docs/live-account-upgrades.md). Omit `capital_management`. Adjust budget and expiry in [Funds & risk](docs/desktop-funding.md), then approve transfers and contracts separately. See [cash book rules](docs/cash-books.md).
 
 [Live account upgrades and rollback](docs/live-account-upgrades.md) · [Agent permissions](mcp/README.md#ai-access-model-current) · [USD-M wallet requirements](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 
@@ -150,11 +149,19 @@ The simulator does not currently model passive order queue priority, market impa
 
 ### Research before returns
 
-A backtest result is the beginning of an investigation, not the end of one. In one synthetic experiment, a strategy turned 500 USDT into 511 USDT, a return of 2.2%. That entire gain came from a single buy-and-sell round trip under a zero-fee assumption. The result tells us what happened in that experiment, but not whether the signal has predictive value or whether the strategy would be profitable in a real market.
+A trading strategy appeared to deliver a 50% return in 62 out of 69 historical backtests. With an apparent success rate of nearly 90%, it looked like a promising candidate for deployment.
 
-The next questions matter more than the headline return: What drove the profit? Would the result survive realistic transaction costs, different market conditions, and unseen data? How sensitive is it to the choice of parameters and execution assumptions? An agent can investigate these questions through further experiments, compare alternative explanations, and document both positive and negative findings. Even an unsuccessful strategy can contribute useful knowledge to the next research project.
+Using Myrmeon, an AI agent investigated what was behind those results.
 
-The goal is to build a research process that produces evidence, learns from it, and improves over time — not simply to search for the highest backtest return.
+- Were the tests independent? The 69 backtests contained only 44 distinct trading paths, many of which shared the same market conditions. A single bull market could account for multiple apparent successes.
+- Would the strategy survive a different starting date? With identical parameters and the same end date, starting in January 2024 produced a 22.25% return. Starting just three months later resulted in a 6.53% loss.
+- Where did the profits actually come from? In a separate attribution test, a single market trend generated 59.68 USDT in gross profit, exceeding the combined gross profit of 52.38 USDT across all holding periods. Every other period combined lost money.
+
+In another experiment, an AI-generated strategy plugin appeared profitable until testing with Myrmeon revealed a look-ahead bias. The strategy had access to information that would not have been available when its trading decisions were made. Once that error was corrected, the apparent edge disappeared.
+
+These are precisely the kinds of problems Myrmeon is designed to help agents uncover. An agent can challenge its own assumptions, investigate unexpected results, run controlled experiments, and retain what it learns for future research.
+
+A strategy that fails under scrutiny can be just as valuable to the research process as one that succeeds.
 
 ## Architecture
 

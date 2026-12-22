@@ -92,6 +92,9 @@ pub const JOURNAL_STREAM_HEAD: &str = "JOURNAL_STREAM_HEAD";
 pub const JOURNAL_ADOPT_CHAIN: &str = "JOURNAL_ADOPT_CHAIN";
 pub const JOURNAL_APPEND: &str = "JOURNAL_APPEND";
 pub const JOURNAL_ACK: &str = "JOURNAL_ACK";
+pub const JOURNAL_VERIFY: &str = "JOURNAL_VERIFY";
+pub const JOURNAL_PING: &str = "JOURNAL_PING";
+pub const JOURNAL_PONG: &str = "JOURNAL_PONG";
 pub const STOP_ACK: &str = "STOP_ACK";
 
 pub fn message(kind: &str) -> Json {

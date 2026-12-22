@@ -4,55 +4,24 @@ use crate::error::{EconError, Result};
 use crate::fixed::{Bps, Cash, Price, Qty};
 use crate::ids::Side;
 
-/// How realized profit may be redeployed. Floating PnL never raises the cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapitalPolicy {
-    FixedCapital,
-    ReinvestRealized,
-}
-
+/// A hard account ceiling. Only a contract can authorize use of a book's surplus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapitalAuthorization {
-    pub policy: CapitalPolicy,
     /// Maximum currently deployed economic occupation, not lifetime turnover.
     pub cap: Cash,
-    /// REINVEST_REALIZED requires explicit prior approval.
-    pub reinvest_realized_approved: bool,
     pub max_cumulative_notional: Option<Cash>,
 }
 
 impl CapitalAuthorization {
     pub fn fixed(cap: Cash) -> CapitalAuthorization {
         CapitalAuthorization {
-            policy: CapitalPolicy::FixedCapital,
             cap,
-            reinvest_realized_approved: false,
             max_cumulative_notional: None,
         }
     }
 
-    pub fn remaining_budget(
-        &self,
-        actual_free: Cash,
-        realized_pnl: Cash,
-        occupied: Cash,
-    ) -> Result<Cash> {
-        let limit =
-            if self.policy == CapitalPolicy::ReinvestRealized && self.reinvest_realized_approved {
-                self.cap.checked_add(realized_pnl.max(Cash::ZERO))?
-            } else {
-                self.cap
-            };
-        Ok(limit
-            .checked_sub(occupied)?
-            .max(Cash::ZERO)
-            .min(actual_free.max(Cash::ZERO)))
-    }
-
-    /// Spending budget = min(actual free assets, authorized cap + approved realized gain).
-    pub fn available_budget(&self, actual_free_assets: Cash, realized_pnl: Cash) -> Cash {
-        self.remaining_budget(actual_free_assets, realized_pnl, Cash::ZERO)
-            .unwrap_or(Cash::ZERO)
+    pub fn remaining_budget(&self, actual_free: Cash, occupied: Cash) -> Result<Cash> {
+        Ok(self.cap.checked_sub(occupied)?.max(Cash::ZERO).min(actual_free.max(Cash::ZERO)))
     }
 }
 
@@ -93,16 +62,6 @@ pub struct RiskView {
 }
 
 impl RiskLimits {
-    /// A personally reviewed single ticket may repair an impossible local
-    /// floor. The original ceilings and every other risk check still apply.
-    pub fn with_ticket_floor(&self, floor: Cash) -> Result<Self> {
-        let ceiling = self.max_order_notional.min(self.max_in_flight_notional);
-        if self.min_order_notional <= ceiling || !floor.is_positive() || floor > ceiling {
-            return Err(EconError::Unsupported("INVALID_TICKET_FLOOR_REPAIR"));
-        }
-        Ok(Self { min_order_notional: floor, ..self.clone() })
-    }
-
     pub fn check_order(
         &self,
         side: Side,
@@ -256,59 +215,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn impossible_ticket_floor_repair_preserves_every_ceiling() {
-        let mut limits = RiskLimits::default();
-        let one=Cash::parse("1").unwrap();
-        let cap=Cash::parse("0.05").unwrap();
-        limits.min_order_notional=one;
-        assert!(limits.with_ticket_floor(cap).is_err());
-        limits.max_order_notional=cap;
-        limits.max_in_flight_notional=cap;
-        for bad in ["0","-0.01","0.05000001"] {
-            assert!(limits.with_ticket_floor(Cash::parse(bad).unwrap()).is_err());
+    fn inconsistent_account_limits_do_not_relax_the_order_floor() {
+        let limits = RiskLimits {
+            min_order_notional: Cash::parse("1").unwrap(),
+            max_order_notional: Cash::parse("0.05").unwrap(),
+            ..RiskLimits::default()
+        };
+        for price in ["0.05", "1"] {
+            assert!(matches!(limits.check_order(
+                Side::Buy, Price::parse(price).unwrap(), Qty::parse("1").unwrap(),
+                None, RiskView::default()
+            ), Err(EconError::LimitExceeded { .. })));
         }
-        let fixed=limits.with_ticket_floor(cap).unwrap();
-        assert_eq!(limits.min_order_notional,one);
-        limits.min_order_notional=cap;
-        assert_eq!(limits,fixed);
-        assert!(fixed.with_ticket_floor(Cash::parse("0.01").unwrap()).is_err());
     }
 
     #[test]
-    fn capital_policy_never_uses_floating_pnl() {
-        let fixed = CapitalAuthorization::fixed(Cash::parse("5000").unwrap());
-        assert_eq!(
-            fixed
-                .available_budget(Cash::parse("6000").unwrap(), Cash::parse("1000").unwrap())
-                .to_canonical(),
-            "5000"
-        );
-        let mut reinvest = CapitalAuthorization {
-            policy: CapitalPolicy::ReinvestRealized,
-            cap: Cash::parse("5000").unwrap(),
-            reinvest_realized_approved: true,
-            max_cumulative_notional: None,
-        };
-        assert_eq!(
-            reinvest
-                .available_budget(Cash::parse("6000").unwrap(), Cash::parse("1000").unwrap())
-                .to_canonical(),
-            "6000"
-        );
-        // Losing more than the cap never authorizes more than actual assets.
-        assert_eq!(
-            reinvest
-                .available_budget(Cash::parse("3000").unwrap(), Cash::parse("-500").unwrap())
-                .to_canonical(),
-            "3000"
-        );
-        reinvest.reinvest_realized_approved = false;
-        assert_eq!(
-            reinvest
-                .available_budget(Cash::parse("6000").unwrap(), Cash::parse("1000").unwrap())
-                .to_canonical(),
-            "5000"
-        );
+    fn account_ceiling_cannot_grow_with_book_profits() {
+        let cash = |amount| Cash::parse(amount).unwrap();
+        let fixed = CapitalAuthorization::fixed(cash("5000"));
+        assert_eq!(fixed.remaining_budget(cash("6000"), Cash::ZERO), Ok(cash("5000")));
+        assert_eq!(fixed.remaining_budget(cash("3000"), Cash::ZERO), Ok(cash("3000")));
+        assert_eq!(fixed.remaining_budget(cash("6000"), cash("4200")), Ok(cash("800")));
     }
 
     #[test]

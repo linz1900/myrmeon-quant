@@ -1,4 +1,4 @@
-"""Personal tickets via the real capital Worker, Gateway and isolated TLS peer."""
+"""Native manual orders through the Gateway and an isolated TLS peer. No Worker."""
 from check_owner_reuse import *
 from check_owner_perp import Wallet
 
@@ -52,7 +52,7 @@ class PerpPeer(TerminalPeer,Wallet):
         return super().route(method,path,params)
 
 def verify(args,root):
-    args.personal="--personal" in sys.argv
+    args.personal=True
     retire=Retirement("full")
     perp="--perp" in sys.argv
     product="PERP" if perp else "SPOT"
@@ -61,18 +61,15 @@ def verify(args,root):
         assert started["status"]=="SERVICE_AUTHORIZED" and not peer.submitted,started
         svc=read(out/"service.json")
         assert svc["mode"]=="LIVE_CONTROLLED" and peer.address.startswith("127.0.0.1:")
-        worker=read(out/"worker.json")
-        scope={k:worker[k] for k in ("instrument","venue","product")}
-        if "--dynamic" in sys.argv:
-            scope["instrument"]="ETHUSDT"
-            worker["source_bindings"][0]["instrument"]="ETHUSDT"
+        assert not (out/"worker.json").exists() and not svc["execution_authorizations"]
+        assert svc["execution_risk"]["manual_operator"] == "private-operator"
+        scope={k:svc["domain"][k] for k in ("instrument","venue","product")}
         expiry=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(timespec="seconds")
         with patch.dict(os.environ,env),patch.dict(cli["native"].__globals__,binary=lambda n:args.bin_dir/(n+EXE)):
-            def operator(**data):
-                save(out/"probe.json",data)
-                return control("--config",str(out/"control.json"),"--action","operator-contract","--request",str(out/"probe.json"),"--command-id",secrets.token_hex(16))
+            op=cli["personal_control"]
+            resting=[]
             sides=("SELL","BUY") if "--short" in sys.argv else ("BUY","SELL")
-            for i,side in enumerate(sides if perp else ("BUY","SELL","BUY","BUY")):
+            for i,side in enumerate(sides if perp or "--personal" in sys.argv else ("BUY","SELL","BUY","BUY")):
                 order=dict(side=side,order_type="MARKET",quantity="0.1")
                 if i>=2:
                     order.update(order_type="LIMIT",time_in_force="GTC",price="95")
@@ -85,82 +82,51 @@ def verify(args,root):
                 if perp:
                     intent["execution"].update(initial_margin_bps=2000,maintenance_margin_bps=500)
                     if i:order["reduce_only"]=True
-                if args.personal:
-                    if i>=2:break
-                    terms=cli["personal_terms"](intent,svc["domain"],time.time_ns()+20000000000,1)
-                    def op(operation,**kw):
-                        return cli["personal_control"](out,operation,terms["request_id"],**kw)
-                    pin=op("PREVIEW",terms=terms)
-                    for _ in range(2):op("SUBMIT",terms=terms,review_sha256=pin["review_sha256"])
-                    for _ in range(80):
-                        state=op("STATUS")
-                        if state["state"] in ("FILLED","REJECTED","PROVEN_NOT_SENT","EXPIRED"):break
-                        time.sleep(.1)
-                    print("order",state,flush=True)
-                    assert state["state"]=="FILLED" and not state["funds_reserved"] and len(peer.orders)==i+1
-                    continue
-                account=dict(account_id="fixture",revision=1,venue="binance",product=product)
-                with patch.dict(cli["native"].__globals__,PROGRAM=Path(__file__).resolve().parents[1]/"release"),patch.dict(cli["native"].__globals__,document=lambda p:read(p.parent.parent/"templates"/p.name) if p.parent.name=="config" else read(p)):
-                    _,req=cli["connection_plan"](intent,account,cli["authorization_expiry_ns"](expiry),reuse=scope["instrument"])
-                # The controlled peer publishes the synthetic alias registered by its Reader.
-                plan=cli["compose"]("desk-tickets",scope,worker["source_bindings"][0],req["program"]["rules"])
-                plan["strategy_version"]=req["manifest"]["strategy_version"]
-                req=cli["native"]("myrmeon-replay","--research",request=dict(plan,action="compose"))["request"]
-                values=out,svc,intent,req,cli["authorization_expiry_ns"](expiry),sha256(str(i).encode()).hexdigest()
-                preview=cli["personal_book"](*values)
-                assert preview["allocate"]==(i==0)
-                receipt=cli["personal_book"](*values,submit=preview)
-                assert receipt["status"]=="CONTRACT_COMMITTED"
+                key=intent["execution_id"]
+                terms=cli["personal_terms"](intent,svc["domain"],time.time_ns()+30000000000,1)
+                def preview():
+                    return op(out,"PREVIEW",key,terms=terms)
+                review=wait_for(preview,lambda r:r["allowed"] or r.get("reason")=="RISK_LIMIT")
                 if "--reject-cap" in sys.argv:
-                    save(out/"status-query.json",dict(action="STATUS",execution_id=intent["execution_id"]))
-                    def decision():
-                        return control("--config",str(out/"control.json"),"--action","capital","--principal","private-operator","--request",str(out/"status-query.json")).get("receipt")
-                    result=wait_for(decision,bool,seconds=12)
-                    assert result["disposition"]==dict(disposition="REJECTED",code="RISK_LIMIT") and not peer.submitted,result
+                    assert not review["allowed"] and not peer.submitted,review
                     print("PASS ticket ceiling blocked before venue")
                     return
-                status=lambda:operator(operation="STATUS",contract=preview["contract"])
-                try:
-                    snap=wait_for(status,lambda v:any(o["state"]=="FILLED" if i<2 else o["cancelable"] for o in v["orders"]),seconds=12)
-                except Exception:
-                    save(out/"status-query.json",dict(action="STATUS",execution_id=intent["execution_id"]))
-                    print(control("--config",str(out/"control.json"),"--action","capital","--principal","private-operator","--request",str(out/"status-query.json")).get("receipt"),flush=True)
-                    print(control("history-live",str(out),"decisions","0","2",preview["contract"])["data"],flush=True)
-                    print(str(read(out/"service-status.json")["responsibilities"]["risk"])[-850:])
-                    print(str(read(out/"service-status.json").get("capital_workers"))[-600:])
-                    raise
-                wait_for(lambda:len(peer.orders),lambda n:n==i+1)
+                assert review["allowed"],review
+                for _ in range(2):
+                    op(out,"SUBMIT",key,terms=terms,review_sha256=review["review_sha256"])
+                state=wait_for(lambda:op(out,"STATUS",key),
+                               lambda x: x.get("state")=="FILLED" if i<2 else "CANCEL" in x.get("actions", ()))
+                assert state["funds_reserved"]==(i>=2) and len(peer.orders)==len(peer.submitted)==i+1,state
                 assert all(row["symbol"]==scope["instrument"] for row,_ in peer.orders.values())
-                print("confirmed",i,side,peer.balances(),flush=True)
-                if i==2:
-                    held=preview["contract"]
-                    row=next(o for o in snap["orders"] if o["cancelable"])
-                if i==3:
-                    assert not peer.cancelled.is_set()
-                    # A later ticket cannot cancel an older order under its own ID.
-                    try:
-                        invalid=operator(operation="CANCEL",contract=preview["contract"],revision=snap["revision"],order=row["id"],order_revision=row["revision"])
-                        assert invalid["status"]!="OK"
-                    except subprocess.CalledProcessError:
-                        pass
-                    assert not peer.cancelled.is_set()
-                    status=lambda:operator(operation="STATUS",contract=held,order=row["id"])
-                    snap=status()
-                    assert snap.get("status")=="OK" and [o["id"] for o in snap["orders"]]==[row["id"]],snap
-                    operator(operation="CANCEL",contract=held,revision=snap["revision"],order=row["id"],order_revision=row["revision"])
-                    assert peer.cancelled.wait(5)
-                    other=operator(operation="STATUS",contract=preview["contract"])
-                    assert len(other["orders"])==1 and other["orders"][0]["cancelable"],other
-                    wait_for(status,lambda v:any(o["state"] in ("CANCELED","CANCELLED") for o in v["orders"]))
+                if i>=2:
+                    row,=state["orders"]
+                    resting.append((key,row))
+            if resting:
+                (first,held),(second,other)=resting
+                cancel=dict(order=held["id"],order_revision=held["revision"])
+                try:
+                    op(out,"CANCEL",second,**cancel)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("cross-ticket cancellation accepted")
+                assert not peer.cancelled.is_set()
+                op(out,"CANCEL",first,**cancel)
+                assert peer.cancelled.wait(5)
+                final=wait_for(lambda:op(out,"STATUS",first),lambda x:x["state"] in ("CANCELED","CANCELLED"))
+                assert not final["funds_reserved"] and final["order_id"]==held["id"]
+                active=op(out,"STATUS",second)
+                assert active["order_id"]==other["id"] and active["funds_reserved"] and "CANCEL" in active["actions"]
+                print("PASS GTC cross-request rejection, cancellation and independent hold")
             if perp:
                 assert peer.snapshot()==(Decimal("9999.99999998"),Decimal(0),[])
                 print("PASS USD-M",sides[0],"and reduce-only",sides[1])
                 return
             assert peer.balances()[:2]==(Decimal(0),Decimal("9999.99999998"))
-            print("PASS Spot buy, sell, cash and inventory" if args.personal else "PASS market buy, market sell after lost response, GTC, cancel, cash and inventory")
+            print("PASS Spot buy, sell, cash and inventory")
 
 if __name__=="__main__":
-    args=SimpleNamespace(bin_dir=Path(sys.argv[1]).resolve(),pg_bin=Path(sys.argv[2]),pool_fixture=True,terminal=True,single_first=True,second_spot="--dynamic" in sys.argv)
+    args=SimpleNamespace(bin_dir=Path(sys.argv[1]).resolve(),pg_bin=Path(sys.argv[2]),pool_fixture=True,second_spot=False)
     with tempfile.TemporaryDirectory() as folder:
         with database(Path(folder),args.pg_bin):
             verify(args,Path(folder))

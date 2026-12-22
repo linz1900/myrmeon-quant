@@ -40,8 +40,7 @@ def exercise(root, product, args):
         print("PASS",product,"GTC",result["state"])
 
 if __name__=="__main__":
-    args=argparse.Namespace(bin_dir=Path(sys.argv[1]).resolve(),personal=True,terminal=True,
-        single_first=True,pool_fixture=True,second_spot=False,resting=True)
+    args=argparse.Namespace(bin_dir=Path(sys.argv[1]).resolve(),personal=True,pool_fixture=True,second_spot=False,resting=True,defer_reader=True)
     with tempfile.TemporaryDirectory() as folder:
         root=Path(folder)
         with database(root,Path(sys.argv[2])):

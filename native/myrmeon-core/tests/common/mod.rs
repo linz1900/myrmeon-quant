@@ -230,3 +230,32 @@ pub fn run_report(
         .apply_report(&report, &fixture.logical.clone(), &fixture.mono.clone())
         .unwrap();
 }
+
+/// Recompute the digest after one deliberate corruption so the decoder must
+/// check the economic evidence, even if the outer checksum is valid.
+pub fn assert_snapshot_field_rejected(
+    core: &EconomicCore,
+    path: &[&str],
+    key: &str,
+    replacement: Option<myrmeon_core::Json>,
+) {
+    use myrmeon_core::Json;
+    let mut body = core.semantic_snapshot();
+    let mut field = &mut body;
+    for part in path {
+        field = match field {
+            Json::Object(map) => map.get_mut(*part).unwrap(),
+            Json::Array(rows) => &mut rows[part.parse::<usize>().unwrap()],
+            _ => panic!("invalid fixture path {path:?}"),
+        };
+    }
+    let Json::Object(fields) = field else { panic!("expected a row at {path:?}") };
+    let previous = fields.remove(key);
+    assert_ne!(previous, replacement, "unchanged fixture field {key}");
+    if let Some(value) = replacement {
+        fields.insert(key.to_owned(), value);
+    }
+    let digest = Digest::of_json(&body);
+    let malformed = body.set("digest", Json::str(digest.hex()));
+    assert!(EconomicCore::from_state_json(&malformed).is_err(), "accepted {path:?}.{key}");
+}

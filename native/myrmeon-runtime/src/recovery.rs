@@ -1248,7 +1248,7 @@ struct EconomicCheckpoint {
     image: Json,
 }
 
-const ECONOMIC_CHECKPOINT_SCHEMA: &str = "myrmeon-economic-checkpoint/1";
+pub(crate) const ECONOMIC_CHECKPOINT_SCHEMA: &str = "myrmeon-economic-checkpoint/3";
 fn read_economic_checkpoint(path: &Path, stream: &str, opening: Digest) -> Result<Option<EconomicCheckpoint>> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
@@ -1264,6 +1264,7 @@ fn read_economic_checkpoint(path: &Path, stream: &str, opening: Digest) -> Resul
     let mut value = Json::parse_persisted_economic_state(std::str::from_utf8(&raw)
         .map_err(|_| EconError::InvalidJson("economic checkpoint UTF-8".into()))?)?;
     drop(raw);
+    crate::economic_checkpoint::reject_legacy(&value)?;
     if value.str_field("schema")? != ECONOMIC_CHECKPOINT_SCHEMA || value.str_field("stream_id")? != stream
         || Digest::parse_hex(value.str_field("opening_digest")?)? != opening {
         return Err(EconError::Conflict { what: "economic checkpoint scope/opening state mismatch" });
@@ -4067,6 +4068,53 @@ mod tests {
     }
 
     #[test]
+    fn account_format_refuses_old_or_orphan_checkpoints_without_writing() {
+        let dir = temp_dir("checkpoint-versions");
+        let status = dir.join("status.json");
+        for (suffix, schema) in [
+            ("economic-checkpoint.json", "myrmeon-economic-checkpoint/1"),
+            ("economic-checkpoint.current.json", "myrmeon-economic-checkpoint-pointer/1"),
+            ("economic-checkpoint.0.json", "myrmeon-economic-checkpoint/2"),
+            ("economic-checkpoint.1.json", "myrmeon-economic-checkpoint/2"),
+        ] {
+            let path = status.with_extension(suffix);
+            let row = Json::object().set("schema", Json::str(schema)).canonical_bytes();
+            std::fs::write(&path, &row).unwrap();
+            for epoch in [0, 4] {
+                let error = crate::economic_checkpoint::preflight(&status, epoch).unwrap_err();
+                assert!(error.to_string().contains("REINITIALIZE_REQUIRED"));
+                assert_eq!(std::fs::read(&path).unwrap(), row);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        let path = status.with_extension("economic-checkpoint.json");
+        let row = Json::object().set("schema", Json::str(ECONOMIC_CHECKPOINT_SCHEMA)).canonical_bytes();
+        std::fs::write(&path, &row).unwrap();
+        assert!(crate::economic_checkpoint::preflight(&status, 0).is_err());
+        let error = read_economic_checkpoint(&path, "domain:synthetic", Digest::ZERO).err().unwrap();
+        assert!(!error.to_string().contains("REINITIALIZE_REQUIRED"));
+        assert_eq!(std::fs::read(&path).unwrap(), row);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn account_format_every_prefix_matches_full_and_compact_replay() {
+        let (expected_digest, expected, events, _, _) = live_core_session();
+        let mut prefix = core_fixture().core;
+        for index in 0..=events.len() {
+            for image in [prefix.recovery_image().unwrap(), prefix.compact_recovery_image().unwrap()] {
+                let mut restored = EconomicCore::from_recovery_image(image).unwrap();
+                restored.replay_events(&events[index..]).unwrap();
+                assert_eq!(restored.semantic_digest(), expected_digest, "cut {index}");
+                assert_eq!(restored.to_state_json(), expected, "cut {index}");
+            }
+            if let Some(event) = events.get(index) {
+                prefix.replay_event(event).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn round9_final_economic_checkpoint_file_scope_seal_and_readback() {
         let dir = temp_dir("economic-checkpoint");
         let path = dir.join("checkpoint.json");
@@ -4125,6 +4173,19 @@ mod tests {
         assert!(load_durable_epochs_after(&mut pg, &stream, None, 1, Some(wrong)).is_err());
         let head = RecoveryAnchor { sequence: 1025, event_id: events[1024].event_id, ..anchor };
         assert!(load_durable_epochs_after(&mut pg, &stream, None, 1, Some(head)).unwrap()[0].events.is_empty());
+        // The first event is current. A legacy tail after a good checkpoint
+        // must fail both paths, without replacing that row or the watermark.
+        pg.simple_query(&format!("BEGIN; UPDATE myrmeon_journal.journal_events
+            SET payload = jsonb_set(payload, '{{schema}}', to_jsonb('myrmeon-domain-event/1'::text))
+            WHERE stream_id = {quoted} AND sequence = 1025")).unwrap();
+        for base in [None, Some(anchor)] {
+            let error = load_durable_epochs_after(&mut pg, &stream, None, 2000, base).unwrap_err();
+            assert!(error.to_string().contains("REINITIALIZE_REQUIRED"), "{error}");
+        }
+        let rows = pg.simple_query(&format!("SELECT payload->>'schema' FROM myrmeon_journal.journal_events
+            WHERE stream_id = {quoted} AND sequence = 1025")).unwrap();
+        assert_eq!(row_text(&rows[0], 0, "schema").unwrap(), "myrmeon-domain-event/1");
+        pg.simple_query("ROLLBACK").unwrap();
         pg.simple_query(&format!("DELETE FROM myrmeon_journal.journal_events WHERE stream_id = {} AND sequence = 1025;", quoted)).expect("remove last row");
         assert!(load_durable_epochs_after(&mut pg, &stream, None, 1, Some(anchor)).is_err());
         let error = load_durable_epochs(&mut pg, &stream, None, 2000).expect_err("second-page gap must fail closed");

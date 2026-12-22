@@ -76,6 +76,17 @@ class ReviewBoundary(unittest.TestCase):
             return self.desk.status
         if request == {"action": "RISK_STATUS", "scope": "account"}:
             return self.risk
+        if request["action"] == "RISK_STATUS":
+            if "reviewed_command" in request:
+                self.lookups.append(request)
+                return dict(type="CAPITAL_RESULT", status="DURABLE", receipt=dict(sequence=12),
+                            command_id=request["reviewed_command"]["command_id"])
+            return dict(self.risk, scope=request["scope"])
+        if request["action"] in ("RISK_SET", "RISK_DISABLE", "RISK_RESUME"):
+            self.posts.append(request)
+            if self.reply == "timeout":
+                raise subprocess.TimeoutExpired(["private-test"], 12)
+            return dict(type="CAPITAL_RESULT", status=self.reply, receipt={"command_id": request["command_id"]})
         if request["action"] == "STATUS":
             self.lookups.append(request)
             result = dict(type="CAPITAL_RESULT", status="OK", receipts=[
@@ -207,7 +218,7 @@ class ReviewBoundary(unittest.TestCase):
     def bind_personal(self, *, verified=False):
         root = self.lane
         if verified:
-            self.lane = root / "personal" / "live" / "registered"
+            self.lane = root / "personal" / "live" / "owner-acct-sim" / ("1" * 24)
             self.lane.mkdir(parents=True)
             self.svc["venue"].update(adapter="BINANCE_NATIVE_LIVE")
             del self.svc["venue"]["addr"], self.svc["capital_fixture_authority_dir"]
@@ -216,8 +227,9 @@ class ReviewBoundary(unittest.TestCase):
             self.control["boot_file"] = self.svc["boot_file"] = str(self.lane / "boot")
             self.desk.status["desk_binding"] = "b" * 64
             grant = self.desk.cap["grant"]
-            grant.update(credential_binding="b" * 64, max_reinvest_bps=0)
+            grant.update(credential_binding="b" * 64)
             grant["principal_source"]["mode"] = "LIVE"
+        self.svc["account_schema"] = "myrmeon-account/2"
         self.svc["mode"] = self.control["mode"] = "LIVE"
         self.write_config()
         self.account.update(environment="LIVE", live_enabled=True,
@@ -229,7 +241,7 @@ class ReviewBoundary(unittest.TestCase):
                                 registered_lane_sha256=self.account["approved_lane_sha256"],
                                 verification="LIVE_ACCOUNT_READ_VERIFIED")
         else:
-            self.enterContext(patch.object(funding.PersonalOperator, "_binding_for", return_value=(self.lane, None)))
+            self.enterContext(patch.object(fixture.cli, "registered_lane", return_value=self.lane))
         self.service_status = dict(mode="LIVE", scope="binance-BTCUSDT", writer_instance_id="private-test",
                                    stopped=False, gateway_stopped=False, send_control="AUTHORIZED",
                                    restore_epoch=2, economic_restore_complete=True,
@@ -238,6 +250,199 @@ class ReviewBoundary(unittest.TestCase):
                                                  account_watch=dict(last_match_ns=33_000_000, trusted=True,
                                                                     account="acct-sim", epoch=2,
                                                                     remaining_ns=10_000_000_000))))
+
+    def bind_prediction(self):
+        self.bind_personal(verified=True)
+        self.account.update(venue="polymarket", product="PREDICTION_CLAIM")
+        self.svc["domain"].update(venue="polymarket", product="PREDICTION_CLAIM", instrument="claim-YES")
+        self.svc.update(base="claim-YES", quote="pUSD")
+        self.svc["capital"]["policy"] = "FIXED_CAPITAL"
+        self.svc["allocations"][0]["asset"] = "pUSD"
+        self.svc["venue"]["adapter"] = "POLYMARKET_NATIVE_LIVE"
+        self.control["scope"] = "polymarket-claim-YES"
+        self.write_config()
+        digest = fixture.cli._desk_digest(self.svc)
+        self.account.update(approved_lane_sha256=digest, registered_lane_sha256=digest)
+        grant = self.desk.cap["grant"]
+        grant["principal_source"].update(fixture.cli._desk_source(self.svc))
+        grant.update(instruments=["claim-YES"])
+        self.desk.cap["source_balance"].update(asset="pUSD", funding_limit="1800")
+        self.service_status.update(scope=self.control["scope"], auth_generation=4)
+        responsibilities = self.service_status["responsibilities"]
+        responsibilities["settlement_pending"] = False
+        risk = responsibilities["risk"]
+        risk["account_watch"]["coverage"] = dict(open_orders=3, balance_assets=["pUSD", "claim-YES"])
+        risk["resource"] = dict(epoch=2, generation=4, observed_wall_ns=33_000_000, conflict=None,
+                                assets={"pUSD": dict(available="101.12345678", locked="0", total="101.12345678"),
+                                        "claim-YES": dict(available="2", locked="0", total="2")},
+                                external_count=2, external_holds={"pUSD": "3", "claim-YES": "1.5"},
+                                stale_assets=[], unavailable_assets=[], unreflected=[dict(order_id="private-test")])
+        return risk
+
+    def test_account_snapshot_selects_the_requested_quote(self):
+        from funding_view import account_snapshot
+        summary = dict(watch=dict(epoch=2), auth_generation=7, last_sync_at_ns=44_000_000,
+                       coverage=dict(balance_assets=["BTC", "USDT"], open_orders=0),
+                       resource=dict(epoch=2, generation=7, observed_wall_ns=44_000_000, conflict=None,
+                                     stale_assets=[], unavailable_assets=[], external_holds={"USDT": "5"},
+                                     assets={"BTC": dict(total="1"), "USDT": dict(total="200")}))
+        snapshot = account_snapshot("USDT", summary)
+        self.assertEqual(snapshot["asset"], "USDT")
+        self.assertEqual(snapshot["total"], "200")
+        self.assertEqual(snapshot["external_hold"], "5")
+        self.assertEqual(snapshot["other_assets"][0]["asset"], "BTC")
+        self.assertEqual(snapshot["other_assets"][0]["total"], "1")
+        self.assertEqual(snapshot["open_orders"], 0)
+        self.assertIsNone(snapshot["settlement_pending"])
+
+    def test_prediction_preserves_one_owner_observation_without_native_desk_authority(self):
+        self.bind_prediction()
+        del self.desk.status["desk_binding"]
+        view = self.invoke("view")
+        self.assertEqual(self.native.call_count, 3)  # Catalogue, one owner status, one capital status.
+        self.assertTrue(view["personal"]["connected"])
+        self.assertTrue(view["personal"]["sync_ready"])
+        self.assertEqual(view["personal"]["product"], "PREDICTION_CLAIM")
+        self.assertEqual(view["personal"]["account_snapshot"], dict(
+            source="ACCOUNT_WATCH", observed_at_ms=33, asset="pUSD", available="101.12345678", locked="0",
+            total="101.12345678", external_hold="3", external_count=2, open_orders=3, settlement_pending=False,
+            other_assets=[dict(asset="claim-YES", available="2", locked="0", total="2", external_hold="1.5")]))
+        self.assertEqual(view["blocked_reasons"], ["LIVE_FUNDING_READ_ONLY"])
+        self.assertFalse(view["allowed_actions"] or view["books"])
+        self.assertIsNone(view["manual_free"])
+        self.assertIsNone(view["allocatable"])
+        for action in funding._RISK | funding._CAPITAL:
+            self.invoke("preview", input=dict(action=action), error="FUNDING_ACTION_DENIED")
+        self.invoke("confirm", review_id="desk-" + "a" * 32, digest="a" * 64, error="FUNDING_ACTION_DENIED")
+        self.assertIsNone(self.invoke("status"))
+        self.assertFalse(self.posts or self.lookups)
+        self.assertFalse((self.lane / ".desktop-funding").exists())
+
+    def test_live_position_transfer_reaches_control_once(self):
+        self.bind_prediction()
+        data = dict(action="transfer_position", task_id="trend", allocation_id="book-A", strategy_id="A",
+                    instrument="claim-YES", asset="claim-YES",
+                    sources=[dict(source_strategy="desk-tickets", quantity="10")],
+                    financial_revision=str(self.desk.cap["source_balance"]["financial_revision"]))
+        ctx = funding._resolve(bridge, "live", "acct-sim")
+        review = funding._preview(ctx, data)
+        for _ in range(2):
+            reply = funding._confirm(ctx, review["review_id"], review["digest"])
+            self.assertEqual(reply["stage"], "DURABLE")
+        self.assertEqual([row["action"] for row in self.posts], ["TRANSFER_POSITION"])
+        self.assertEqual(self.posts[0]["sources"], data["sources"])
+
+    def test_prediction_draw_uses_native_limit_and_reviewed_owner_only(self):
+        risk = self.bind_prediction()
+        balance = self.desk.cap["source_balance"]
+        balance.update(free="101.12345678", funding_limit="98.10845678")
+        view = self.invoke("view")
+        self.assertEqual(self.native.call_count, 4)  # Includes the one shared RISK_STATUS.
+        self.assertTrue(view["risk"] and view["personal"]["account_snapshot"])
+        self.assertEqual(view["allocatable"], "98.10845678")
+        self.assertEqual(view["manual_free"], "101.12345678")
+        self.invoke("preview", input=dict(self.data, amount="99"), error="FUNDING_PLAN_BLOCKED")
+        data = dict(self.data, amount="90")
+        def review():
+            preview = self.invoke("preview", input=data)
+            self.assertEqual(preview["changes"]["maximum"], balance["funding_limit"])
+            self.assertEqual(preview["changes"]["limited_by"], "funding_limit")
+            return dict(review_id=preview["review_id"], digest=preview["digest"])
+        previous = review()
+        balance["funding_limit"] = "93"
+        self.assertEqual(self.invoke("confirm", **previous)["stage"], "STALE")
+        with patch.dict(risk["resource"], generation=0):
+            self.invoke("preview", input=data, error="FUNDING_ACTION_DENIED")
+        with patch.dict(self.desk.cap["grant"]["principal_source"], product="SPOT"):
+            self.invoke("preview", input=data, error="FUNDING_ACTION_DENIED")
+        for action in funding._RISK | funding._PAPER:
+            self.invoke("preview", input=dict(action=action), error="FUNDING_ACTION_DENIED")
+        self.assertFalse(self.posts)
+        confirmed = review()
+        for _ in range(2):
+            self.assertEqual(self.invoke("confirm", **confirmed)["stage"], "DURABLE")
+        self.assertEqual([c["action"] for c in self.posts], ["ALLOCATE"])
+
+    def test_prediction_wallet_gap_blocks_funding_but_keeps_owner_controls(self):
+        self.bind_prediction()
+        self.risk.update(revision=0)
+        self.desk.cap["source_balance"].update(funding_evidence_ready=False, funding_limit=None)
+        view = self.invoke("view")
+        self.assertIn("RECONCILE_REQUIRED", view["blocked_reasons"])
+        self.assertIsNone(view["allocatable"])
+        self.assertEqual(set(view["allowed_actions"]), {"revoke"} | funding._OWNER_RISK)
+        plan = self.invoke("preview", input=dict(action="risk_set", scope="account",
+                           metric="daily_loss", value="5", reason="owner review"))
+        self.assertEqual(plan["changes"]["scope"], "account")
+        self.invoke("preview", input=self.data, error="FUNDING_ACTION_DENIED")
+        review = self.invoke("preview", input=dict(action="revoke"))
+        self.invoke("confirm", review_id=review["review_id"], digest=review["digest"])
+        self.assertEqual([c["action"] for c in self.posts], ["REVOKE"])
+
+    def test_prediction_rejects_foreign_stopped_expired_or_incoherent_observations(self):
+        risk = self.bind_prediction()
+        watch, resource = risk["account_watch"], risk["resource"]
+        status = self.service_status
+        for target, key, value in (
+                (self.account, "registered_risk_domain", "foreign"), (self.account, "verification", "NOT_TESTED"),
+                (self.account, "registered_lane_sha256", "f" * 64), (status, "risk_domain", "foreign"),
+                (status, "scope", "polymarket-other"), (status, "stopped", True),
+                (status, "writer_instance_id", None), (status, "auth_generation", 3),
+                (risk, "conflict", True), (risk["account_runtime"], "sync_ready", False),
+                (watch, "trusted", False), (watch, "account", "other"), (watch, "remaining_ns", 0),
+                (watch, "epoch", 3), (resource, "epoch", 3), (resource, "conflict", "CONFLICT"),
+                (resource, "observed_wall_ns", 32_000_000), (resource, "stale_assets", None),
+                (resource, "unavailable_assets", [None]), (risk, "resource", None)):
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
+                snapshot = self.invoke("view")["personal"]["account_snapshot"]
+                self.assertIsNone(snapshot["observed_at_ms"])
+                self.assertIsNone(snapshot["available"])
+                self.assertIsNone(snapshot["other_assets"])
+        with patch.object(funding.time, "monotonic_ns", side_effect=[0, watch["remaining_ns"]]):
+            self.assertIsNone(self.invoke("view")["personal"]["account_snapshot"]["total"])
+        with patch.object(funding.time, "monotonic_ns", side_effect=[0, 1, 2, watch["remaining_ns"], watch["remaining_ns"]]):
+            expired = self.invoke("view")
+            self.assertIsNone(expired["personal"]["account_snapshot"]["total"])
+            self.assertFalse(expired["allowed_actions"])
+        self.service_status = None
+        personal = self.invoke("view")["personal"]
+        self.assertEqual(personal["service_status"], "control_unavailable")
+        self.assertIsNone(personal["account_snapshot"]["observed_at_ms"])
+
+    def test_registered_static_contract_has_no_manual_funding_permission(self):
+        self.bind_personal(verified=True)
+        self.svc["execution_authorizations"] = [dict(authorization_ref="operator-static", strategy_id="A")]
+        for operator in ("operator-static", "private-operator"):
+            with self.subTest(operator=operator):
+                self.svc["execution_risk"]["manual_operator"] = operator
+                self.write_config()
+                digest = fixture.cli._desk_digest(self.svc)
+                self.account.update(approved_lane_sha256=digest, registered_lane_sha256=digest)
+                view = self.invoke("view")
+                self.assertFalse(view["allowed_actions"])
+                self.assertIsNone(view["manual_free"])
+                self.invoke("preview", input=self.data, error="FUNDING_ACTION_DENIED")
+                self.assertFalse(self.posts)
+                self.assertFalse(self.lookups)
+
+    def test_prediction_keeps_missing_amounts_and_partial_coverage_unknown(self):
+        risk = self.bind_prediction()
+        resource = risk["resource"]
+        resource.update(stale_assets=["claim-YES"], external_count=True, external_holds={})
+        resource["assets"]["pUSD"].update(locked=0, total="-1")
+        snapshot = self.invoke("view")["personal"]["account_snapshot"]
+        self.assertEqual(snapshot["available"], "101.12345678")
+        for key in ("locked", "total", "external_hold", "external_count"):
+            self.assertIsNone(snapshot[key])
+        self.assertIsNone(snapshot["other_assets"][0]["available"])
+        resource.update(stale_assets=[], unavailable_assets=["pUSD"])
+        snapshot = self.invoke("view")["personal"]["account_snapshot"]
+        self.assertIsNone(snapshot["available"])
+        self.assertEqual(snapshot["other_assets"][0]["total"], "2")
+        risk["account_watch"]["coverage"] = dict(balance_assets=["pUSD"])
+        snapshot = self.invoke("view")["personal"]["account_snapshot"]
+        self.assertIsNone(snapshot["other_assets"])
+        self.assertIsNone(snapshot["open_orders"])
 
     def test_unregistered_live_mode_is_read_only_after_binding(self):
         self.bind_personal()
@@ -254,6 +459,28 @@ class ReviewBoundary(unittest.TestCase):
         self.invoke("confirm", review_id="desk-" + "a"*32, digest="a"*64, error="FUNDING_ACTION_DENIED")
         self.assertEqual(self.native.call_count, 5)
         self.assertFalse(self.posts)
+
+    def test_account_offline_requires_verified_exit_and_never_writes(self):
+        self.bind_personal(verified=True)
+        refused = ValueError("control connect: connection refused (os error 10061)")
+        with (patch.object(fixture.cli, "verified_owner_exit") as exited,
+              patch.object(fixture.cli, "local_database_issue", return_value="RECOVERY_DB_UNREACHABLE"),
+              patch.object(fixture.cli, "resume_personal_account") as resume):
+            self.native.side_effect = [{"ok": True, "accounts": [self.account]}, TimeoutError()]
+            self.assertEqual(self.invoke("view")["personal"]["service_status"], "control_unavailable")
+            exited.assert_not_called()
+            for result, expected in [(ValueError("still running"), "control_unavailable"),
+                                     ({"components": {"service": {}, "journal": {}}}, "offline")]:
+                exited.side_effect = [result]
+                self.native.side_effect = [{"ok": True, "accounts": [self.account]}, refused]
+                view = self.invoke("view")
+                info = view["personal"]
+                self.assertEqual(info["service_status"], expected)
+                self.assertIs(info["connected"], False if expected == "offline" else None)
+                self.assertEqual(info["database_issue"], "RECOVERY_DB_UNREACHABLE")
+                self.assertFalse(view["allowed_actions"])
+            self.assertFalse(self.posts)
+            resume.assert_not_called()
 
     def test_personal_stop_sync_timeout_and_owner_mismatch_are_distinct(self):
         self.bind_personal()
@@ -277,10 +504,28 @@ class ReviewBoundary(unittest.TestCase):
         self.assertEqual(self.invoke("view")["personal"]["next_step"], "CHECK_SETTINGS")
         self.assertEqual(self.native.call_count, 2)
 
+    def test_incompatible_configuration_requires_fresh_account_without_writing(self):
+        self.bind_personal(verified=True)
+        path = self.lane / "service.json"
+        original = path.read_bytes()
+        with (patch.object(fixture.cli, "registered_lane", side_effect=ValueError(fixture.cli.REINITIALIZE_REQUIRED)),
+              patch.object(fixture.cli, "local_database_issue", return_value="RECOVERY_DB_UNREACHABLE") as check):
+            view = self.invoke("view")
+            self.assertEqual(view["personal"]["next_step"], "REINITIALIZE_REQUIRED")
+            self.assertEqual(view["personal"]["database_issue"], "RECOVERY_DB_UNREACHABLE")
+            check.assert_called_once()
+            check.reset_mock()
+            self.assertFalse(view["allowed_actions"])
+            self.invoke("preview", input=self.data, error="FUNDING_ACTION_DENIED")
+            check.assert_not_called()
+        self.assertFalse((self.lane / ".desktop-funding").exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(self.posts)
+
     def test_personal_registered_draw_and_original_lookup_after_disconnect(self):
         self.bind_personal(verified=True)
         view = self.invoke("view")
-        self.assertEqual(set(view["allowed_actions"]), {"allocate", "renew", "revoke"})
+        self.assertEqual(set(view["allowed_actions"]), {"allocate", "renew", "revoke"} | funding._OWNER_RISK)
         self.assertTrue(view["personal"]["sync_ready"])
         self.assertEqual(view["manual_free"], "10000")
         review = self.preview()
@@ -331,16 +576,83 @@ class ReviewBoundary(unittest.TestCase):
         self.assertEqual(self.invoke("confirm", **review)["stage"], "STALE")
         self.assertFalse(self.posts)
 
-    def test_personal_actions_never_authorize_risk_contracts_or_execution(self):
+    def test_personal_active_contract_preserves_verified_books_without_granting_actions(self):
+        self.bind_personal(verified=True)
+        self.desk.book()
+        contract = dict(contract_id="desk-first", strategy_id="A", allocation_id="book-A",
+                        kind="CONTINUOUS", grant_id="reviewed", grant_generation=3, generation=1, expires_at_ms=75000)
+        self.desk.cap["contracts"] = [contract]
+        for workers in ([], [dict(strategy_id="A", worker_ready=True)]):
+            self.desk.status["workers"] = workers
+            view = self.invoke("view")
+            self.assertEqual((view["manual_free"], view["managed_principal"]), ("9200", "700"))
+            book, = view["books"]
+            self.assertEqual(book["contract"], "desk-first")
+            self.assertEqual(set(book["allowed_actions"]), funding._OWNER_RISK)
+            self.assertIn("renew", view["allowed_actions"])
+            renewal = self.invoke("preview", input=dict(action="renew", max_principal="3200",
+                task_limits=dict(trend="2100"), expires_at_ms="1999999999999"))
+            self.assertEqual(renewal["changes"]["affected_strategies"], "A")
+            self.assertEqual(renewal["changes"]["committed"], "800")
+            self.assertIn("revoke", view["allowed_actions"])
+        with patch.dict(contract, expires_at_ms=49000):
+            self.desk.status["workers"] = []
+            view = self.invoke("view")
+            self.assertIn("return", view["books"][0]["allowed_actions"])
+            self.assertIn("renew", view["allowed_actions"])
+        for bad in (dict(strategy_id="B"), dict(allocation_id="unknown"), dict(grant_id="other"),
+                    dict(grant_generation=4), dict(contract_id=""), dict(kind="SINGLE_EXECUTION")):
+            with patch.dict(contract, bad):
+                self.assertFalse(self.invoke("view")["allowed_actions"])
+        self.desk.status["workers"] = [dict(strategy_id="B", worker_ready=True)]
+        self.assertFalse(self.invoke("view")["allowed_actions"])
+        self.assertFalse(self.posts)
+
+    def test_personal_risk_reviews_pin_scope_and_recover_each_original_command(self):
+        self.bind_personal(verified=True)
+        self.desk.book()
+        self.desk.cap["grant_expired"] = True
+        self.risk.update(account_loss_latched=True, account_restricted=True, account_valuation_fresh=True,
+                         revision=3, policy=dict(durable=True, restricted=True, loss_latched=True,
+                         valuation_fresh=True, state=dict(daily_loss="50"), valuation=dict(net_daily_loss="3")))
+        self.reply = "timeout"
+        for scope in ("account", "strategy:desk-tickets", "strategy:A"):
+            target = dict(scope=scope)
+            if scope == "strategy:A":
+                target.update(strategy_id="A", allocation_id="book-A")
+            for action in ("risk_set", "risk_disable", "risk_resume"):
+                params = dict(action=action, reason="owner review", **target)
+                if action != "risk_resume":
+                    params["metric"] = "daily_loss"
+                if action == "risk_set":
+                    params["value"] = "100"
+                preview = self.invoke("preview", input=params)
+                review = {key: preview[key] for key in ("review_id", "digest")}
+                count = len(self.posts)
+                with patch.dict(self.risk, revision=4):
+                    self.assertEqual(self.invoke("confirm", **review)["stage"], "STALE")
+                self.assertEqual(self.invoke("confirm", **review)["stage"], "UNKNOWN")
+                self.assertEqual(self.invoke("status", operation_id=review["review_id"])["stage"], "DURABLE")
+                self.assertEqual(self.invoke("confirm", **review)["stage"], "DURABLE")
+                self.assertEqual(len(self.posts), count + 1)
+                original = self.posts[-1]
+                self.assertEqual(self.lookups[-1]["reviewed_command"], original)
+                self.assertEqual(original["scope"], scope)
+                if scope == "strategy:A":
+                    self.assertEqual(original["grant_generation"], self.desk.cap["grant"]["grant_generation"])
+                    self.assertEqual(original["grant_id"], self.desk.cap["grant"]["grant_id"])
+                    self.assertEqual(original["financial_revision"], self.desk.cap["source_balance"]["financial_revision"])
+
+    def test_personal_owner_risk_actions_preserve_contract_and_execution_boundary(self):
         self.bind_personal(verified=True)
         self.desk.book()
         self.desk.cap["grant"]["principal_source"]["strategies_by_task"]["trend"].append("C")
         view = self.invoke("view")
-        self.assertEqual(set(view["books"][0]["allowed_actions"]), {"add", "split", "return"})
+        self.assertEqual(set(view["books"][0]["allowed_actions"]), {"add", "split", "return"} | funding._OWNER_RISK)
         for action in funding._PAPER | funding._RISK:
             self.invoke("preview", input=dict(action=action), error="FUNDING_ACTION_DENIED")
         ctx = funding._resolve(bridge, "live", "acct-sim")
-        for action in ("PREFLIGHT", "RISK_SET", "ACTIVATE_CONTRACT", "DELEGATE", "AUTHORIZE"):
+        for action in ("PREFLIGHT", "RISK_SELECT", "ACTIVATE_CONTRACT", "DELEGATE", "AUTHORIZE"):
             with self.assertRaisesRegex(ValueError, "FUNDING_ACTION_DENIED"):
                 ctx["call"](dict(action=action))
             with self.assertRaisesRegex(ValueError, "FUNDING_ACTION_DENIED"):
@@ -349,8 +661,15 @@ class ReviewBoundary(unittest.TestCase):
 
     def test_personal_grants_and_exit_pin_native_binding_outside_request(self):
         self.bind_personal(verified=True)
+        self.check_personal_grants_and_exit()
+
+    def test_prediction_grants_and_exit_pin_native_binding_outside_request(self):
+        self.bind_prediction()
+        self.check_personal_grants_and_exit()
+
+    def check_personal_grants_and_exit(self):
         args = dict(action="authorize", grant_id="reviewed", max_principal="3000", task_limit="2000",
-                    task_id="trend", strategy_ids=["A", "B"], max_reinvest_bps="0", allow_rotation=True,
+                    task_id="trend", strategy_ids=["A", "B"], allow_rotation=True,
                     allow_additional_principal=True, expires_at_ms="3000000000000")
         def post(data):
             review = self.invoke("preview", input=data)
@@ -360,18 +679,18 @@ class ReviewBoundary(unittest.TestCase):
         unbound = dict(type="CAPITAL_RESULT", status="UNBOUND", desk_binding="b" * 64, source_balance=source)
         with patch.dict(self.desk.status, unbound, clear=True):
             view = self.invoke("view")
-            self.assertEqual(view["allowed_actions"], ["authorize"])
+            self.assertEqual(set(view["allowed_actions"]), {"authorize"} | funding._OWNER_RISK)
             self.assertEqual(view["manual_free"], "10000")
             with patch.dict(source, funding_evidence_ready=False):
                 self.assertFalse(self.invoke("view")["allowed_actions"])
                 self.invoke("preview", input=args, error="FUNDING_ACTION_DENIED")
             with patch.dict(source, book="other"):
                 self.assertIsNone(self.invoke("view")["manual_free"])
-            self.invoke("preview", input=dict(args, max_reinvest_bps="1"), error="FUNDING_PLAN_BLOCKED")
+            self.invoke("preview", input=dict(args, max_reinvest_bps="1"), error="FUNDING_INPUT_INVALID")
             post(args)
         post(dict(action="renew", expires_at_ms="3000000000000"))
         post(dict(action="revoke"))
-        self.desk.inactive(revoked=True)["profit_high_water"] = "0"
+        self.desk.inactive(revoked=True)
         post(dict(action="exit", allocation_id="book-A", amount="700"))
         self.assertEqual([p["action"] for p in self.posts], ["AUTHORIZE", "AUTHORIZE", "REVOKE", "EXIT_PRINCIPAL"])
         with patch.object(self, "service_status", None):
@@ -379,7 +698,14 @@ class ReviewBoundary(unittest.TestCase):
 
     def test_personal_principal_moves_commit_only_the_reviewed_command(self):
         self.bind_personal(verified=True)
-        self.desk.book()["profit_high_water"] = "0"
+        self.check_personal_principal_moves()
+
+    def test_prediction_principal_moves_commit_only_the_reviewed_command(self):
+        self.bind_prediction()
+        self.check_personal_principal_moves()
+
+    def check_personal_principal_moves(self):
+        self.desk.book()
         self.desk.cap["grant"]["principal_source"]["strategies_by_task"]["trend"].append("C")
         targets = [dict(strategy_id=name, allocation_id="book-" + name, amount="350",
                         allow_additional_principal=False) for name in ("B", "C")]
@@ -392,6 +718,50 @@ class ReviewBoundary(unittest.TestCase):
         self.assertEqual([p["action"] for p in self.posts], ["ADD_PRINCIPAL", "SPLIT", "RETURN_PRINCIPAL"])
         self.assertEqual(self.posts[-2]["allocations"], targets)
         self.assertEqual(self.posts[-1]["other_cash"], "0")
+
+    def test_owner_reviews_budget_and_expiry_together_once_with_current_commitment(self):
+        self.bind_personal(verified=True)
+        cap = self.desk.cap
+        grant = cap["grant"]
+        self.assertFalse(self.invoke("view")["grant"]["shared_budget"])
+        self.desk.book()
+        grant["task_limits"]["trend"]["max_principal"] = grant["principal_limit"]
+        cap["task_remaining"]["trend"] = cap["remaining_principal"]
+        view = self.invoke("view")
+        self.assertIn("renew", view["allowed_actions"])
+        self.assertTrue(view["grant"]["shared_budget"])
+        self.assertEqual(view["grant"]["committed"], "800")
+        args = dict(action="renew", max_principal="4000", expires_at_ms=str(grant["expires_at_ms"]))
+        self.invoke("preview", input=dict(args, allow_rotation=True), error="FUNDING_INPUT_INVALID")
+        self.invoke("preview", input=dict(args, task_limits={"trend": 2500}), error="FUNDING_INPUT_INVALID")
+        self.invoke("preview", input=dict(args, task_limits={"unknown": "2500"}), error="FUNDING_PLAN_BLOCKED")
+        self.invoke("preview", input=dict(args, max_principal="799"), error="FUNDING_PLAN_BLOCKED")
+        review = self.invoke("preview", input=args)
+        self.assertFalse(self.posts)
+        self.assertEqual(review["changes"]["amount"], "0")
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        with patch.dict(cap, grant_expired=True):
+            self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        with patch.dict(cap, allocated_principal="900"):
+            self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        self.assertFalse(self.posts)
+        review = self.invoke("preview", input=dict(args, max_principal="800", expires_at_ms="3000000000000"))
+        self.assertEqual(review["changes"]["committed"], "800")
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "DURABLE")
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "DURABLE")
+        self.assertEqual(len(self.posts), 1)
+        request = self.posts[0]
+        self.assertEqual((request["action"], request["principal_limit"], request["expires_at_ms"]),
+                         ("AUTHORIZE", "800", 3000000000000))
+
+    def test_retired_profit_and_stale_funding_inputs_never_reach_the_owner(self):
+        for action in ("profit_policy", "settle"):
+            self.invoke("preview", input=dict(action=action), error="FUNDING_ACTION_DENIED")
+        for name in ("other_cash", "reinvest_bps", "period_ms", "max_reinvest_bps"):
+            self.invoke("preview", input=dict(self.data, **{name: "1"}), error="FUNDING_INPUT_INVALID")
+        self.native.assert_not_called()
+        self.assertFalse(self.posts)
 
     def test_no_user_control_paths_or_task_escalation(self):
         for extra in (dict(amount=1), dict(control="test-secret"), dict(tool="run"), dict(action="STATUS")):

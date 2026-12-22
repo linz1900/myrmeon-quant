@@ -127,7 +127,7 @@ def run(args, product, cancel=False, protective=None):
                                venue="binance", instrument="BTCUSDT", product=product),
                    base="BTC", quote="USDT", fee_bps=10, limits=dict(max_order_notional="2000", min_order_notional="1",
                    max_in_flight_notional="6000", max_open_orders=16, price_band_bps=500),
-                   capital=dict(policy="FIXED_CAPITAL", cap="5000", reinvest_realized_approved=False),
+                   capital=dict(policy="FIXED_CAPITAL", cap="5000"),
                    client_namespace="p02." + run_id, order_deadline_ns=5_000_000_000, risk_contract_version="risk/1",
                    balances={"USDT": "10000"}, allocations=[dict(strategy=strategy, asset="USDT", amount="5000")], inventory=[],
                    venue=dict(adapter="BINANCE_NATIVE_LOOPBACK", addr=peer.address, **vaulted,

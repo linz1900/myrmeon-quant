@@ -31,7 +31,7 @@ fn check_claim_amount(order: &Json, row: &Json, fee: Bps) -> Result<()> {
 fn binding(rt: &Runtime, id: &InstrumentId, spec: &Json) -> Result<Json> {
     let c = &rt.config;
     let fee = Bps::new(spec.int_field("fee_upper_bps")?)?;
-    if fee.0 > c.fee_bps.0 {
+    if c.product != Product::PredictionClaim && fee.0 > c.fee_bps.0 {
         return Err(invalid("MARKET_FEE_EXCEEDS_ACCOUNT_POLICY"));
     }
     match c.product {
@@ -162,13 +162,13 @@ pub(in crate::service) fn subscribed(rt: &Runtime, id: &InstrumentId) -> bool {
     })
 }
 
-fn subscribe(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Digest) -> Result<()> {
+pub(super) fn subscribe(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Digest) -> Result<()> {
     if rt.config.mode != Mode::Live || subscribed(rt, id) {
         return Ok(());
     }
     #[cfg(feature = "polymarket-native")]
     if rt.config.product == Product::PredictionClaim {
-        return subscribe_claim_book(rt, id.clone(), row, key, i64::MAX, true);
+        return subscribe_claim_book(rt, id, row, key);
     }
     let _ = row;
     subscribe_symbol_book(rt, id.as_str(), key)
@@ -213,7 +213,7 @@ pub(in crate::service) fn prepare(
     let order = request
         .get("order")
         .ok_or_else(|| invalid("MISSING_ORDER"))?;
-    if !c.personal_order_owner()
+    if !c.manual_orders_authorized()
         || book.as_str() != "desk-tickets"
         || order.str_field("venue")? != c.venue_name
         || order.str_field("product")? != c.product.as_str()

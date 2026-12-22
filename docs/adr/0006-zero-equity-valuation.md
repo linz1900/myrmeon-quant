@@ -1,8 +1,10 @@
 # ADR 0006 — Revalue strategies at zero equity after transfer confirmation
 
+> Historical decision. [Current cash book rules](../cash-books.md) supersede the funding, contract and profit terms below.
+
 **English** · [简体中文](0006-zero-equity-valuation_CN.md)
 
-**Status** — Retrospective. [G01](../../defect.md) was fixed on 2026-12-20 in `29c17a1`. Acceptance testing covered controlled spot transfers only.
+**Status** — Retrospective. G01 was fixed on 2026-12-20 in `29c17a1`. Acceptance testing covered controlled spot transfers only.
 
 ## Context
 

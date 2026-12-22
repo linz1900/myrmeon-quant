@@ -56,9 +56,40 @@ export function usePersonalAccountSelection(accounts: { account_id: string }[] |
   return [selected, selectPersonalAccount] as const;
 }
 
+export function databaseNotice(issue: string | null | undefined, language: "zh" | "en") {
+  const zh = language === "zh";
+  switch (issue) {
+    case "RECOVERY_DB_UNREACHABLE":
+      return zh ? "本机交易数据库 PostgreSQL 无响应。请先启动原数据库，再重新检查服务。"
+        : "Local PostgreSQL is not responding. Start the original database, then check the service again.";
+    case "RECOVERY_DB_CONFIG_MISMATCH":
+      return zh ? "交易数据库配置不一致。请核对原账本和当前服务使用的数据库。"
+        : "Database settings differ. Check the original journal and current service configuration.";
+    case "RECOVERY_DB_CONFIG_INVALID":
+    case "RECOVERY_CONFIG_UNREADABLE":
+      return zh ? "无法读取有效的交易数据库配置。请检查原服务的本机配置。"
+        : "Trading database settings are invalid or unreadable. Check the original service configuration.";
+    default: return null;
+  }
+}
+
 export function accountStatusLabel(status: PersonalAccountStatus | undefined, language: "zh" | "en"): string {
   const zh = language === "zh";
-  switch (status?.service_status) {
+  if (status?.market_data_disconnected && status.service_status === "available") {
+    return zh ? "账户已同步 · 行情断开" : "Account synced · Market data disconnected";
+  }
+  if (status?.trading_authorized) return zh ? "已授权" : "Authorized";
+  if (status?.detail === "REINITIALIZE_REQUIRED") {
+    return zh ? "旧版账户待迁移"
+      : "Account migration required";
+  }
+  if (status?.service_status === "not_enabled" && status.trading_authorized === false) return zh ? "本机仅查看" : "View only on this device";
+  return serviceStatusLabel(status?.service_status, language);
+}
+
+export function serviceStatusLabel(state: string | undefined, language: "zh" | "en"): string {
+  const zh = language === "zh";
+  switch (state) {
     case "available": return zh ? "可用" : "Available";
     case "sync_unverified": return zh ? "账户尚未核实" : "Account sync unverified";
     case "offline": return zh ? "原服务未运行" : "Service not running";
@@ -66,15 +97,16 @@ export function accountStatusLabel(status: PersonalAccountStatus | undefined, la
     case "maintenance_stopped": return zh ? "维护后待恢复" : "Maintenance stop";
     case "emergency_stopped": return zh ? "已紧急停止" : "Emergency stop active";
     case "needs_review": return zh ? "需核对成交或库存" : "Review required";
-    case "needs_repair": return zh ? "已有绑定待修复" : "Binding needs repair";
+    case "needs_repair": return zh ? "请检查账户设置" : "Check account settings";
     case "stopped": return zh ? "已停止" : "Stopped";
-    case "not_enabled": return zh ? "仅查看 · 尚未启用交易" : "View only · trading not enabled";
+    case "not_enabled": return zh ? "交易服务尚未启用" : "Trading service not set up";
     default: return zh ? "正在核对" : "Checking";
   }
 }
 
 export function accountStatusTone(status: PersonalAccountStatus | undefined): string {
-  if (status?.service_status === "available") return "ok";
+  if (status?.market_data_disconnected) return "bad";
+  if (status?.trading_authorized || status?.service_status === "available") return "ok";
   if (["needs_repair", "needs_review", "emergency_stopped", "stopped", "control_unavailable"].includes(status?.service_status ?? "")) return "bad";
   return "muted";
 }

@@ -78,9 +78,19 @@ def witness(out,svc,peer):
 def check(args,root):
     retire=Retirement('full')
     retire.peer=Peer
-    with supervised(args,root,'SPOT','graph',retirement=retire) as (out,peer,p,result,count,control,env):
+    from check_personal_contract import FixtureProcess
+    def projection(lane,service,**kwargs):
+        assert lane==root/"SPOT-graph" and service==read(lane/"service.json")
+        assert service["mode"]=="LIVE_CONTROLLED" and service["venue"]["adapter"]=="BINANCE_NATIVE_LOOPBACK"
+        assert service["venue"]["addr"].startswith("127.0.0.1:")
+        grant,=service["execution_authorizations"]
+        assert grant["strategy_id"]=="s" and "single_execution" not in grant
+        return cli["review_components"](service,dict(funding_source=None,strategy_grants=[grant],
+            manual_operator=grant["authorization_ref"],required_components=["journal","service","reader","worker"]))
+    with patch.object(subprocess,"Popen",FixtureProcess), patch.dict(cli['native'].__globals__,inspect_components=projection), \
+            supervised(args,root,'SPOT','graph',retirement=retire) as (out,peer,p,result,count,control,env):
         print(result['status'],flush=True)
-        assert p.poll() is None and result['status'] in ('ARMED','SERVICE_AUTHORIZED')
+        assert p.poll() is None and result['status']=='SERVICE_AUTHORIZED'
         svc=read(out/'service.json')
         assert svc['mode']=='LIVE_CONTROLLED' and peer.address.startswith('127.0.0.1:')
         with patch.dict(os.environ,env),patch.dict(cli['native'].__globals__,binary=lambda n:args.bin_dir/(n+EXE)):
@@ -94,137 +104,63 @@ def check(args,root):
                 return call('operator-contract',dict(operation='STATUS',contract=contract))
             def history(contract=None):
                 return control('history-live',str(out),'orders','0','25',*([contract] if contract else []))['data']
-            refs = {}
             expiry=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(timespec='seconds')
             w=read(out/'worker.json')
             scope={k:w[k] for k in ('instrument','venue','product')}
-            def send(i, tif='IOC'):
-                if not i:
-                    rules=retire.rules("SPOT")[:1]
-                    rules[0]['when']['items'][0]['right']=demo.constant(110)
-                    rules[0]['when']['items'].append(cli['compare'](dict(kind='CASH_FREE'),'GT','1950'))
-                    intent=dict(kind='CONTINUOUS',capital='2000',expires_at=expiry)
-                else:
-                    action=dict(kind="PLACE_NATIVE",side='BUY',native_order=dict(order_type='LIMIT',time_in_force=tif),
-                                price=demo.constant(105),quantity=dict(kind='CONST',value='0.01'))
-                    rules=[dict(id='submit',when=dict(kind='ALWAYS'),action=action)]
-                    intent=dict(kind='SINGLE_EXECUTION',capital='1000',expires_at=expiry,execution_id='exec-'+str(i))
-                target='ETHUSDT' if not i and args.second_spot else scope['instrument']
-                plan=cli['compose']('tickets' if i else 'extra',dict(scope,instrument=target),dict(w['source_bindings'][0],instrument=target),rules)
-                plan['strategy_version']='v'+str(i+1)
-                req=cli['native']("myrmeon-replay","--research",request=dict(plan,action="compose"))['request']
-                values=out,svc,intent,req,cli['authorization_expiry_ns'](expiry),sha256(str(i).encode()).hexdigest()
-                if i==1 and i not in refs:
-                    try:
-                        cli['personal_book'](out,svc,dict(intent,capital='7000'),*values[3:])
-                    except ValueError as error:
-                        assert 'Insufficient unallocated' in str(error),error
-                    else:
-                        raise AssertionError("additional order exceeds remaining pool")
-                    assert len(peer.submitted)==2,len(peer.submitted)
-                preview=cli['personal_book'](*values)
-                refs[i]=preview['contract']
-                result=cli['personal_book'](*values,submit=preview)
-                print('committed',i,result['status'],flush=True)
-            send(0)
+            # A second continuous strategy receives its own draw exactly once.
+            # Manual GTC submission and cancellation use check_terminal.py and
+            # check_manual_coexistence.py. This path never creates a ticket.
+            rules=retire.rules("SPOT")[:1]
+            rules[0]['when']['items'][0]['right']=demo.constant(110)
+            rules[0]['when']['items'].append(cli['compare'](dict(kind='BEST_BID'),'EQ','103'))
+            intent=dict(kind='CONTINUOUS',capital='2000',expires_at=expiry)
+            target='ETHUSDT' if args.second_spot else scope['instrument']
+            plan=cli['compose']('extra',dict(scope,instrument=target),dict(w['source_bindings'][0],instrument=target),rules)
+            req=cli['native']("myrmeon-replay","--research",request=dict(plan,action="compose"))['request']
+            values=out,svc,intent,req,cli['authorization_expiry_ns'](expiry),sha256(b'extra').hexdigest()
+            preview=cli['personal_book'](*values)
+            ref=preview['contract']
+            assert preview['allocate'] and preview['renew']
+            assert cli['personal_book'](*values,submit=preview)['status']=='CONTRACT_COMMITTED'
+            wait_for(lambda:len(peer.orders),lambda count:count==2,seconds=12)
+            wait_for(lambda:history(ref),lambda rows:len(rows)==1 and rows[0]["filled_qty"]=="1")
+            assert len(history())==1 and len(peer.submitted)==2
             try:
-                wait_for(lambda:len(peer.orders),lambda x:x>=2,seconds=10)
-            except AssertionError:
-                for f in [*out.rglob('worker.log'), *out.rglob('process.log')]:
-                    print(f.read_text()[-600:])
-                raise
-            time.sleep(1.5)
-            if '--cancel' in sys.argv:
-                send(1,'GTC')
-                current=wait_for(lambda:view(refs[1]),lambda v:v['orders'] and v['orders'][0]['cancelable'],seconds=7)
-                order=current['orders'][0]
-                request=dict(operation='CANCEL',contract=refs[1],revision=current['revision'],order=order['id'],order_revision=order['revision'])
-                ack=call('operator-contract',request)
-                assert ack['status']=='OK' and peer.cancelled.wait(5),ack
-                done=wait_for(lambda:view(refs[1]),lambda v:v['orders'][0]['state'] in ('CANCELED','CANCELLED'))
-                assert not done['orders'][0]['cancelable']
-                print('PASS cancel',done['orders'][0]['state'],flush=True)
-                return
-            samples=[]
-            matches={}
-            for i in range(1,int(sys.argv[3])+1):
-                risk=read(out/'service-status.json')['responsibilities']['risk']['account_watch']
-                print('watch',i,risk['state'],round(risk['remaining_ns']/1e9,2),flush=True)
-                if risk.get("last_match_ns") is not None:
-                    matches[risk["last_match_ns"]]=risk["cut"]
-                start=time.perf_counter()
-                send(i)
-                try:
-                    wait_for(lambda:len(peer.submitted),lambda x:x==i+2,seconds=9)
-                except AssertionError:
-                    print('failure',read(out/'service-status.json').get('capital_workers'))
-                    for f in sorted(out.rglob('worker.log'),key=lambda x:x.stat().st_mtime)[-3:]:
-                        print(f.read_text()[-600:])
-                    cap=cli['capital_command'](SimpleNamespace(input=None,capital_action='status',lane=out,
-                        principal='private-operator',capability=None,execution_id='exec-'+str(i),grant_id='desk-'+sha256(svc['timeline'].encode()).hexdigest()[:24],grant_generation=1))
-                    print('failed attempt',cap)
-                    raise
-                samples.append(round(1000*(time.perf_counter()-start),2))
-                time.sleep(.4)
-            print("preview_to_peer_observed_ms",samples,"watch_cuts",list(matches.values()),flush=True)
-            if "--watch-benchmark" in sys.argv:
-                assert len(set(matches.values()))>=3 and min(matches.values())<max(matches.values()),matches
-            time.sleep(1)
-            count=int(sys.argv[3])
-            assert len(peer.submitted)==count+2 and len(peer.orders)==count
-            assert len(history())==1 and len(history(refs[0]))==1
-            for ix in {1,2,3,count}:
-                rows=history(refs[ix])
-                assert len(rows)==1,rows
-                print('receipt',ix,str(rows[0])[:200],flush=True)
-            assert len(view(refs[count])['orders'])==1
-            for i in (1,count):
-                try:
-                    send(i)
-                except ValueError as exc:
-                    assert 'Execution ID' in str(exc),exc
-                else:
-                    raise AssertionError('repeated execution ID')
-            snapshot=state()
-            assert len(snapshot['allocations'])==2
-            books={row['strategy_id']:row for row in snapshot['allocations']}
+                cli['personal_book'](*values,submit=preview)
+            except ValueError as error:
+                assert 'cannot be overwritten' in str(error),error
+            else:
+                raise AssertionError("duplicate activation accepted")
             primary=history()[0]['client_order_id']
-            extra=history(refs[0])[0]['client_order_id']
-            assert primary != extra and primary in peer.orders and extra in peer.orders
-            if args.second_spot:
-                assert view(refs[0])['instrument']==peer.orders[extra][0]['symbol']=='ETHUSDT'
-                assert all(row['symbol']=='BTCUSDT' for k,(row,_) in peer.orders.items() if k!=extra)
-                print('verified independent BTC and ETH routes',peer.holdings(),flush=True)
-            for strategy,items in [('extra',[peer.orders[extra]]),('tickets',[v for k,v in peer.orders.items() if k not in (primary,extra)])]:
-                book=books[strategy]
-                spent=sum(Decimal(f['price'])*Decimal(f['qty']) for r,fs in items for f in fs)
-                fees=sum(Decimal(f['commission']) for r,fs in items for f in fs)
-                assert Decimal(book['deployed_capital'])==spent,(strategy,book,spent,fees,peer.orders.get(extra))
-                assert Decimal(book['free_cash'])+spent+fees==Decimal(book['principal'])
-            print('verified principal, cash, fills and fees',flush=True)
-            print('balances',peer.balances(),flush=True)
+            extra=history(ref)[0]['client_order_id']
+            assert primary!=extra and peer.orders[extra][0]['symbol']==target
+            book,=state()['allocations']
+            assert book['strategy_id']=='extra' and book['principal']=='2000'
+            row,trades=peer.orders[extra]
+            spent=sum(Decimal(f['price'])*Decimal(f['qty']) for f in trades)
+            fees=sum(Decimal(f['commission']) for f in trades)
+            assert Decimal(book['deployed_capital'])==spent
+            assert Decimal(book['free_cash'])+spent+fees==Decimal(book['principal'])
             if args.shared_exit:
+                # The third send is the exit. The generic peer half-fills its
+                # third IOC by default, but this scenario requires a full exit.
+                peer.full_third=True
                 original=svc['execution_risk']['manual_operator']
                 before_exit=view(original)
-                assert before_exit['exit_supported'] and not view(refs[0])['exit_supported']
+                assert before_exit['exit_supported'] and not view(ref)['exit_supported']
                 call('operator-contract',dict(operation='CLOSE_AND_STOP',contract=original,revision=before_exit['revision']))
                 closed=wait_for(lambda:view(original),lambda v:v['stopped'] and v['retirement_verified'],seconds=32)
-                assert closed['position_count']==0 and not view(refs[0])['stopped'] and not view(refs[count])['stopped']
-                assert len(peer.submitted)==count+3
-                actual={row['asset']:Decimal(row['free']) for row in peer.holdings() if row['asset']!='USDT'}
-                assert actual==({'BTC':Decimal('0.015'),'ETH':Decimal('1')} if args.second_spot else {'BTC':Decimal('1.015')}),actual
-                print('verified scoped wind-down, other holdings unchanged',flush=True)
+                assert closed['position_count']==0 and not view(ref)['stopped']
+                assert len(peer.submitted)==3 and view(ref)['position_count']==1
+                holdings={row["asset"]:Decimal(row["free"]) for row in peer.holdings() if row["asset"]!="USDT"}
+                assert holdings==({"BTC":0,"ETH":1} if args.second_spot else {"BTC":1}),holdings
             stop=control('--config',cfg,'--action','stop','--strategy','extra','--command-id',secrets.token_hex(16),'--reason','manual strategy stop')
             assert stop['status']=='STOPPED' and stop['strategy_stopped'] and not stop['gateway_stopped'],stop
-            assert view(refs[0])['stopped'] and not view(refs[count])['stopped']
-            send(count+1)
-            expected=count+3+int(args.shared_exit)
-            wait_for(lambda:len(peer.submitted),lambda n:n==expected)
-            time.sleep(.7)
+            assert view(ref)['stopped']
             final=state()
             before=len(peer.submitted)
-            assert before==expected
-            assert len(state()['allocations'])==2
+            assert before==2+int(args.shared_exit)
+            assert len(final['allocations'])==1
             stop_test_supervisor(p)
             witness(out,svc,peer)
             restarted=[]
@@ -248,20 +184,22 @@ def check(args,root):
                 if not ready['reconciled_in_memory']:
                     print('restore error',str(read(out/'service-status.recovery.json'))[:1300],flush=True)
                 assert ready['restore_epoch']==2 and ready['reconciled_in_memory'] and ready['stopped']
-                recovered=wait_for(lambda:view(refs[count+1]),lambda v:v['restored'])
-                assert recovered['stopped'] and len(recovered['orders'])==1
+                recovered=wait_for(lambda:view(ref),lambda v:v['restored'])
+                assert recovered['stopped'] and not recovered['lease_active'] and recovered['position_count']==1
                 for field in ('allocations','contracts'):
                     def projection(rows):
                         return sorted([(r['strategy_id'],r.get('contract_id'),r.get('free_cash'),r.get('deployed_capital')) for r in rows])
                     assert projection(state()[field])==projection(final[field])
-                assert len(peer.submitted)==before and len(history(refs[1]))==1
+                assert len(peer.submitted)==before and len(history(ref))==1
                 print('PASS',len(peer.submitted),len(peer.orders),peer.balances(),flush=True)
             finally:
                 for child in restarted:
                     stop_test_supervisor(child)
 
 if __name__=='__main__':
-    args=SimpleNamespace(bin_dir=Path(sys.argv[1]).resolve(),pg_bin=Path(sys.argv[2]),pool_fixture=True,shared_exit='--exit' in sys.argv,second_spot='--second' in sys.argv,single_first='--single' in sys.argv)
+    if set(sys.argv[3:])-{"--exit","--second"}:
+        raise SystemExit("Usage: check_owner_reuse.py BIN PG [--second] [--exit]. Use check_terminal.py for direct orders.")
+    args=SimpleNamespace(bin_dir=Path(sys.argv[1]).resolve(),pg_bin=Path(sys.argv[2]),pool_fixture=True,shared_exit='--exit' in sys.argv,second_spot='--second' in sys.argv)
     with tempfile.TemporaryDirectory() as folder:
         with database(Path(folder),args.pg_bin):
             check(args,Path(folder))

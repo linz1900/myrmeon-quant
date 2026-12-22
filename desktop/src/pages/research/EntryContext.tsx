@@ -46,10 +46,10 @@ export function numberText(v?: Scalar, digits = 8) {
   if (v == null || v === "" || !Number.isFinite(Number(v))) return "—";
   return Number(Number(v).toFixed(digits)).toString();
 }
-export function Step({title, value, children, emphasis}: {
-  title: string; value: ReactNode; children: ReactNode; emphasis?: boolean;
+export function Step({title, value, children}: {
+  title: string; value: ReactNode; children: ReactNode;
 }) {
-  return <div className={emphasis ? "entry-step highlight" : "entry-step"}>
+  return <div className="entry-step">
     <span>{title}</span><strong>{value}</strong><div>{children}</div>
   </div>;
 }
@@ -126,7 +126,7 @@ export function StudyEntries({page,language}: {page: StudyPage; language: Langua
         {proxy?(zh?"成交份数 ":"Trade size "):(zh?"卖一份数 ":"Ask size ")}{n(row.size)}
       </Step>
       <Step title={estimated?(row.partial?(zh?"部分估算买入":"Partial estimate"):reasonLabel(row.reason,zh)):(zh?"跳过":"Skipped")}
-        emphasis value={estimated?n(row.qty)+(zh?" 份 × ":" shares × ")+n(row.price):reasonLabel(row.reason,zh)}>
+        value={estimated?n(row.qty)+(zh?" 份 × ":" shares × ")+n(row.price):reasonLabel(row.reason,zh)}>
         {estimated ? <>{zh?"含费支出 ":"Total cost "}{n(row.spent)} · {zh?"费用 ":"Fee "}{n(row.fee)}</> :
           <>{zh?"候选价 ":"Candidate "}{n(row.price)}{row.reason==="PENDING_SETTLEMENT" && <> · {zh?"占用 ":"Committed "}{n(row.occupied)}</>}
             {page.entry_rule && row.reason==="BUDGET_MIN_QTY" && <> · {zh?"至少 ":"Min "}{page.entry_rule.min_qty}{zh?" 份":" shares"} · {zh?"本金上限 ":"Principal cap "}{n(row.principal_cap)}</>}</>}

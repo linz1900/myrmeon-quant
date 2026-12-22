@@ -2,6 +2,16 @@
 use super::invalid;
 use myrmeon_core::{error::Result, fixed::{Cash, Price, Qty, SCALE}, ids::Side};
 
+#[cfg(feature = "polymarket-native")]
+pub(super) fn tick_rule(field: &str, value: &str) -> Result<Price> {
+    let raw = crate::instrument_precision::check(field, value)?;
+    if raw <= 0 || i128::from(raw) > SCALE / 2 {
+        return Err(invalid(&format!("{field}={value}: expected 0.00000001..0.5")));
+    }
+    Ok(Price::from_raw(raw))
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum OrderTarget {
     BuyCollateral(Cash),
     Shares(Side, Qty),
@@ -15,7 +25,10 @@ pub(crate) fn wire_amounts(
     let p = i128::from(limit.raw());
     let step = i128::from(tick.raw());
     if step <= 0 || p < step || p > SCALE - step || p % step != 0 {
-        return Err(invalid("limit price outside market grid"));
+        return Err(invalid(&format!(
+            "limit price outside market grid: price={} tick_size={} expected tick_size..1-tick_size",
+            limit.to_canonical(), tick.to_canonical()
+        )));
     }
     let (side, size, quote_budget) = match target.into() {
         OrderTarget::BuyCollateral(budget) => (Side::Buy, budget.raw(), true),

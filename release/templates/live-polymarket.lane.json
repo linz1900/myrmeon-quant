@@ -3,6 +3,7 @@
   "mode": "LIVE",
   "principal": "local-research",
   "service": {
+    "account_schema": "myrmeon-account/2",
     "domain": {
       "venue": "polymarket",
       "product": "PREDICTION_CLAIM",

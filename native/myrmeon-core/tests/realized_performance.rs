@@ -4,7 +4,7 @@ use common::*;
 use myrmeon_core::core::{validate_instrument_assets, EconomicCore};
 use myrmeon_core::event::{ApprovedOrderRef, SpotFeePolicy, VenueReportKind};
 use myrmeon_core::ids::{Mode, Product, Side, VenueId};
-use myrmeon_core::{Cash, Digest, Json};
+use myrmeon_core::{Cash, Json};
 
 fn cash(s: &str) -> Cash {
     Cash::parse(s).unwrap()
@@ -131,9 +131,11 @@ fn fifo_matches_buy_fees_only_as_each_lot_is_sold() {
     let second = order(&mut f, 2, Side::Buy, "1", "110");
     post(&mut f, &second, "1", "110", "3", "USDT", "second");
     assert_eq!(pnl(&f).str_field("realized_fees").unwrap(), "0");
+    assert_eq!(pnl(&f).get("closed_entry_cost"), Some(&Json::Null));
     let sell = order(&mut f, 3, Side::Sell, "1", "101.5");
     post(&mut f, &sell, "1", "101.5", "1.015", "USDT", "reduce");
     let view = pnl(&f);
+    assert_eq!(view.str_field("closed_entry_cost").unwrap(), "100");
     check(
         &view,
         [
@@ -276,23 +278,9 @@ fn actual_perp_flip_attributes_fees_to_closed_and_residual_units_in_installation
         direct.realized_performance(&f.strategy).unwrap(),
         journal.realized_performance(&f.strategy).unwrap()
     );
-    // A pre-extension mixed, open snapshot has no cross-order fee history.
-    let mut legacy = f.core.semantic_snapshot();
-    let Json::Object(fields) = &mut legacy else {
-        unreachable!()
-    };
-    let mut perp = fields["perp"].canonical_string();
-    perp = perp.replace("\"open_entry_fees\":\"1.2\",", "");
-    fields.insert("perp".into(), Json::parse(&perp).unwrap());
-    let digest = Digest::of_json(&legacy);
-    let restored =
-        EconomicCore::from_state_json(&legacy.set("digest", Json::str(digest.hex()))).unwrap();
-    assert_eq!(
-        restored
-            .realized_performance(&f.strategy)
-            .unwrap()
-            .get("net_realized_pnl"),
-        Some(&Json::Null)
+    // Missing entry fees would change the next close. Require a complete snapshot.
+    assert_snapshot_field_rejected(
+        &f.core, &["perp", "strategies", "0", "positions", "0"], "open_entry_fees", None,
     );
     f.core = direct;
     let half = order(&mut f, 3, Side::Buy, "0.5", "110");

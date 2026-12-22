@@ -95,9 +95,9 @@ fn divide_ceil(value: i128, denominator: i128) -> Option<i128> {
     })
 }
 
-fn raw_field(value: &Json, name: &str) -> Result<Option<i128>> {
-    value.get(name).map(|_| value.str_field(name)?.parse::<i128>()
-        .map_err(|_| EconError::InvalidInput(format!("invalid {name}")))).transpose()
+fn raw_field(value: &Json, name: &str) -> Result<i128> {
+    value.str_field(name)?.parse::<i128>()
+        .map_err(|_| EconError::InvalidInput(format!("invalid {name}")))
 }
 
 fn raw_notional(price: Price, qty: Cash) -> Result<i128> {
@@ -244,20 +244,16 @@ pub struct PerpPosition {
     pub qty: Cash,
     /// Weighted-average entry price; zero exactly when flat.
     pub entry_price: Price,
-    /// Price atoms times quantity atoms (10^-16 quote units). Missing only in legacy snapshots.
+    /// Price atoms times quantity atoms (10^-16 quote units). Required for all persisted positions.
     pub entry_notional_raw: Option<i128>,
     /// Sub-cash-atom realized value carried to the next settlement.
     pub realized_remainder_raw: i128,
-    /// Verified during old Journal replay, until a separate correction posts to cash.
-    pub(crate) legacy_cash_adjustment: Cash,
-    pub(crate) legacy_display: Option<Price>,
     /// Explicitly posted initial margin in the settlement asset.
     pub margin: Cash,
     pub realized_pnl: Cash,
     pub fees_paid: Cash,
-    /// Quote fees carried by the remaining weighted-average position. Older
-    /// snapshots omit this derived balance. A flat or fee-free position needs none.
-    pub(crate) open_entry_fees: Option<Cash>,
+    /// Quote fees carried by the remaining weighted-average position.
+    pub(crate) open_entry_fees: Cash,
     pub opened_ns: i64,
     pub updated_ns: i64,
     pub fill_count: u64,
@@ -273,12 +269,10 @@ impl PerpPosition {
             entry_price: Price::ZERO,
             entry_notional_raw: Some(0),
             realized_remainder_raw: 0,
-            legacy_cash_adjustment: Cash::ZERO,
-            legacy_display: None,
             margin: Cash::ZERO,
             realized_pnl: Cash::ZERO,
             fees_paid: Cash::ZERO,
-            open_entry_fees: None,
+            open_entry_fees: Cash::ZERO,
             opened_ns: 0,
             updated_ns: 0,
             fill_count: 0,
@@ -300,14 +294,6 @@ impl PerpPosition {
 
     pub fn abs_qty(&self) -> Result<Cash> {
         self.qty.abs()
-    }
-
-    pub(crate) fn remaining_entry_fees(&self) -> Option<Cash> {
-        if self.is_flat() || self.fees_paid.is_zero() {
-            Some(Cash::ZERO)
-        } else {
-            self.open_entry_fees
-        }
     }
 
     /// Absolute notional at a supplied price (mark or entry).
@@ -333,7 +319,7 @@ impl PerpPosition {
     }
 
     fn known_basis(&self) -> Result<i128> {
-        self.entry_notional_raw.or_else(|| self.is_flat().then_some(0))
+        self.entry_notional_raw
             .ok_or(EconError::NotFound { what: "verified perpetual entry notional" })
     }
 
@@ -378,16 +364,12 @@ impl PerpPosition {
         if self.position_epoch != 0 {
             body = body.set("position_epoch", Json::int(self.position_epoch as i64));
         }
-        if let Some(fees) = self.open_entry_fees {
-            body = body.set("open_entry_fees", cash_json(fees));
-        }
         if let Some(basis) = self.entry_notional_raw {
-            body = body.set("entry_notional_raw", Json::str(basis.to_string()))
-                .set("realized_remainder_raw", Json::str(self.realized_remainder_raw.to_string()));
+            body = body.set("entry_notional_raw", Json::str(basis.to_string()));
         }
-        if !self.legacy_cash_adjustment.is_zero() {body=body.set("legacy_cash_adjustment",cash_json(self.legacy_cash_adjustment));}
-        if let Some(p)=self.legacy_display {body=body.set("legacy_display",Json::str(p.to_canonical()));}
         body.set("instrument", Json::str(self.instrument.as_str()))
+            .set("open_entry_fees", cash_json(self.open_entry_fees))
+            .set("realized_remainder_raw", Json::str(self.realized_remainder_raw.to_string()))
             .set("qty", cash_json(self.qty))
             .set("entry_price", Json::str(self.entry_price.to_canonical()))
             .set("margin", cash_json(self.margin))
@@ -399,22 +381,23 @@ impl PerpPosition {
     }
 
     pub fn from_state_json(value: &Json) -> Result<PerpPosition> {
+        if value.get("legacy_cash_adjustment").is_some() || value.get("legacy_display").is_some() {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: old perpetual position adjustment"));
+        }
         let position = PerpPosition {
             instrument: instrument_field(value, "instrument")?,
             position_side: value.config_str("position_side")?.map(PositionSide::parse).transpose()?.unwrap_or_default(),
             qty: cash_field(value, "qty")?,
             entry_price: price_field(value, "entry_price")?,
-            entry_notional_raw: raw_field(value, "entry_notional_raw")?,
-            realized_remainder_raw: raw_field(value, "realized_remainder_raw")?.unwrap_or(0),
-            legacy_cash_adjustment: value.get("legacy_cash_adjustment").map(|_|cash_field(value,"legacy_cash_adjustment")).transpose()?.unwrap_or_default(),
-            legacy_display: value.get("legacy_display").map(|_|price_field(value,"legacy_display")).transpose()?,
+            entry_notional_raw: Some(raw_field(value, "entry_notional_raw")?),
+            realized_remainder_raw: raw_field(value, "realized_remainder_raw")?,
             margin: cash_field(value, "margin")?,
             realized_pnl: cash_field(value, "realized_pnl")?,
             fees_paid: cash_field(value, "fees_paid")?,
-            open_entry_fees: value.get("open_entry_fees").map(|_| cash_field(value, "open_entry_fees")).transpose()?,
+            open_entry_fees: cash_field(value, "open_entry_fees")?,
             opened_ns: value.int_field("opened_ns")?,
             updated_ns: value.int_field("updated_ns")?,
-            fill_count: value.int_field("fill_count")? as u64,
+            fill_count: value.uint_field("fill_count")?,
             position_epoch: value.config_integer_in("position_epoch", 0, i64::MAX)?.unwrap_or(0) as u64,
         };
         position.check_self_consistency()?;
@@ -427,11 +410,17 @@ impl PerpPosition {
         {
             return Err(EconError::Conflict { what: "perpetual hedge position crossed its assigned side" });
         }
-        if self.open_entry_fees.is_some_and(|fee| fee.is_negative() || fee > self.fees_paid || self.is_flat() && !fee.is_zero()) {
+        if self.open_entry_fees.is_negative() || self.open_entry_fees > self.fees_paid
+            || self.is_flat() && !self.open_entry_fees.is_zero()
+        {
             return Err(EconError::Conflict { what: "inconsistent perpetual entry fees" });
         }
+        let basis = self.known_basis()?;
         if self.realized_remainder_raw.unsigned_abs() >= crate::fixed::SCALE as u128
-            || self.entry_notional_raw.is_some_and(|n| n < 0 || (n == 0) != self.is_flat()) {
+            || basis < 0 || (basis == 0) != self.is_flat()
+            || !self.is_flat() && (self.fill_count == 0
+                || basis / self.abs_qty()?.raw() != i128::from(self.entry_price.raw()))
+        {
             return Err(EconError::Conflict { what: "inconsistent perpetual cost basis" });
         }
         if self.margin.is_negative() {
@@ -445,7 +434,7 @@ impl PerpPosition {
                     what: "flat perpetual position carries margin",
                 });
             }
-            if self.entry_price.is_positive() {
+            if self.entry_price != Price::ZERO {
                 return Err(EconError::Conflict {
                     what: "flat perpetual position carries entry price",
                 });
@@ -531,32 +520,6 @@ impl PerpLedger {
         self.positions.get_mut(owner)?.get_mut(&(instrument.clone(), position_side))
     }
 
-    /// Verify the exact v1 cash/display math used in a frozen event. The new position
-    /// retains the reconstructed raw basis while the original cash movement replays.
-    pub(crate) fn historical_settlement(&mut self, owner:&StrategyId, instrument:&InstrumentId,
-            prior:&PerpPosition, side:Side, qty:Cash, price:Price, mut settled:PerpSettlement)->Result<PerpSettlement> {
-        let old=prior.legacy_display.unwrap_or(prior.entry_price);
-        let same=prior.is_flat() || prior.is_long()==(side==Side::Buy);
-        let exact=settled.realized_pnl;
-        if same {
-            let notional=old.mul_qty_floor(prior.abs_qty()?.to_qty()?)?
-                .checked_add(price.mul_qty_floor(qty.to_qty()?)?)?;
-            let q=prior.abs_qty()?.checked_add(qty)?;
-            let average=crate::fixed::scale_ratio(notional,crate::fixed::SCALE,q.raw(),false)?;
-            settled.entry_price_after=Price::from_raw(i64::try_from(average.raw()).map_err(|_|EconError::Overflow("legacy entry"))?);
-        } else {
-            if qty>prior.abs_qty()? {return Err(EconError::Conflict{what:"invalid legacy position flip"});}
-            let entry=old.mul_qty_floor(qty.to_qty()?)?;
-            let exit=price.mul_qty_floor(qty.to_qty()?)?;
-            settled.realized_pnl=if prior.is_long(){exit.checked_sub(entry)?}else{entry.checked_sub(exit)?};
-            settled.entry_price_after=if settled.flat {Price::ZERO} else {old};
-        }
-        let p=self.position_mut(owner,instrument,PositionSide::Both).ok_or(EconError::NotFound{what:"legacy perpetual position"})?;
-        p.legacy_cash_adjustment=prior.legacy_cash_adjustment.checked_add(exact.checked_sub(settled.realized_pnl)?)?;
-        p.legacy_display=(settled.entry_price_after!=p.entry_price).then_some(settled.entry_price_after);
-        Ok(settled)
-    }
-
     pub(crate) fn stage_position(
         &self,
         strategy: &StrategyId,
@@ -608,8 +571,7 @@ impl PerpLedger {
     }
 
     pub fn has_unknown_basis(&self) -> bool {
-        self.strategies().any(|(_, positions)| positions.values().any(|p|
-            ((!p.is_flat() || p.fill_count>0) && p.entry_notional_raw.is_none()) || !p.legacy_cash_adjustment.is_zero() || p.legacy_display.is_some()))
+        self.strategies().any(|(_, positions)| positions.values().any(|p| p.entry_notional_raw.is_none()))
     }
 
     pub fn total_margin(&self) -> Result<Cash> {
@@ -862,12 +824,11 @@ impl PerpLedger {
         // Use this exact settlement's close/open split, even if late reports from
         // different orders arrived out of timestamp order. Keep rounding on the open leg.
         let carried = if closed == old_qty {
-            Some(Cash::ZERO)
+            Cash::ZERO
         } else {
-            position.remaining_entry_fees().map(|fees| {
-                let released = basis_share(fees.raw(), closed.raw(), old_qty.raw())?;
-                fees.checked_sub(Cash::from_raw(released))
-            }).transpose()?
+            let fees = position.open_entry_fees;
+            let released = basis_share(fees.raw(), closed.raw(), old_qty.raw())?;
+            fees.checked_sub(Cash::from_raw(released))?
         };
         let closing_fee = Cash::from_raw(basis_share(fee.raw(), closed.raw(), qty.raw())?);
         let opening_fee = fee.checked_sub(closing_fee)?;
@@ -881,11 +842,7 @@ impl PerpLedger {
         position.margin = position.margin.checked_sub(released)?.checked_add(added)?;
         position.realized_pnl = position.realized_pnl.checked_add(realized_cash)?;
         position.fees_paid = position.fees_paid.checked_add(fee)?;
-        position.open_entry_fees = if position.is_flat() || position.fees_paid.is_zero() {
-            None
-        } else {
-            carried.map(|old| old.checked_add(opening_fee)).transpose()?
-        };
+        position.open_entry_fees = carried.checked_add(opening_fee)?;
         position.fill_count = position.fill_count.checked_add(1).ok_or(EconError::Overflow("perpetual fill count"))?;
         if current.is_zero() || (opposite && opened.is_positive()) {
             position.opened_ns = at_ns;
@@ -939,7 +896,7 @@ impl PerpLedger {
 
     pub fn from_state_json(value: &Json) -> Result<PerpLedger> {
         if value.str_field("schema")? != PERP_STATE_SCHEMA {
-            return Err(EconError::Unsupported("perp state schema"));
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible perpetual ledger"));
         }
         let mut ledger = PerpLedger::default();
         for entry in value

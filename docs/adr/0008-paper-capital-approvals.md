@@ -1,5 +1,7 @@
 # ADR 0008 — Bind Paper capital approvals to one local simulator
 
+> Historical decision. [Current cash book rules](../cash-books.md) supersede the funding, contract and profit terms below.
+
 **English** · [简体中文](0008-paper-capital-approvals_CN.md)
 
 **Status** — Adopted in the working tree on 2026-12-20. This record covers funded Paper Spot contracts for F03, F11 and F12. The checks below use isolated test processes. They establish no installation, publication, desktop interaction or real trading authority.

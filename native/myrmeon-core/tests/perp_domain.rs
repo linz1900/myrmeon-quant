@@ -76,9 +76,8 @@ fn old_perp_snapshot_never_attests_an_unrecorded_margin_policy() {
     use myrmeon_core::{core::EconomicCore, json::Json};
     let document = Json::parse(include_str!("fixtures/v1-perp-cost-journal.json")).unwrap();
     for field in ["opening", "open_snapshot", "flat_snapshot"] {
-        let state = EconomicCore::from_state_json(document.get(field).unwrap()).unwrap();
-        assert_eq!(state.paper_margin_policy_source(), "UNVERIFIED");
-        assert!(state.paper_maintenance_breach().is_none());
+        let err = EconomicCore::from_state_json(document.get(field).unwrap()).err().unwrap();
+        assert!(err.to_string().contains("REINITIALIZE_REQUIRED"), "{field}: {err}");
     }
 }
 

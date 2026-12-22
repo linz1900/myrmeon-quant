@@ -1,5 +1,7 @@
 # ADR 0002 — Share one account ledger and approve trading authority separately
 
+> Historical decision. [Current cash book rules](../cash-books.md) supersede the funding, contract and profit terms below.
+
 **English** · [简体中文](0002-unified-account-ledger_CN.md)
 
 **Status** Accepted. Retrospective for the 2.3.1 local candidate.

@@ -21,6 +21,7 @@ import myrmeon_mcp_studies as studies
 from myrmeon_mcp_reports import page as report_page
 from myrmeon_mcp_ledger import EFFECT_CONTROL, atomic_write_text, canonical_json, sha256_text
 from myrmeon_mcp_rustbridge import BridgeError, sha256_file
+from myrmeon_mcp_schema import validate
 
 ID = {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "[A-Za-z0-9][A-Za-z0-9._:-]*"}
 DIGEST = {"type": "string", "pattern": "[a-f0-9]{64}"}
@@ -52,19 +53,17 @@ CAPITAL_SPLIT_ITEM = {"allocation_id": ID, "strategy_id": ID, "amount": CAPITAL_
                       "allow_additional_principal": {"type": "boolean"}}
 CAPITAL_CONTRACT_IDENTITY = {"allocation_id": ID, "contract_id": ID, "generation": POSITIVE_INT,
                              "expires_at_ms": POSITIVE_INT}
-CAPITAL_CONTRACT_KINDS = {"enum": ["CONTINUOUS", "SINGLE_EXECUTION"]}
 CAPITAL_EXECUTION_SCOPE = schema({"venue": ID, "product": {"enum": ["SPOT", "PERP", "PREDICTION_CLAIM"]},
                                   "instrument": ID}, ("venue", "product", "instrument"))
-CAPITAL_PREFLIGHT = {**CAPITAL_COMMAND, **CAPITAL_CONTRACT_IDENTITY, "kind": CAPITAL_CONTRACT_KINDS,
-                     "execution_id": ID, "strategy_request": schema({"schema": {"type": "string", "const": "myrmeon-manifest-validation-request/1"},
+CAPITAL_PREFLIGHT = {**CAPITAL_COMMAND, **CAPITAL_CONTRACT_IDENTITY, "kind": {"const": "CONTINUOUS"},
+                     "strategy_request": schema({"schema": {"type": "string", "const": "myrmeon-manifest-validation-request/1"},
                          "execution_scope": CAPITAL_EXECUTION_SCOPE, "manifest": OBJ, "program": OBJ},
                          ("schema", "execution_scope", "manifest", "program"))}
-PREPARED_SINGLE = {"execution_id": ID, "manifest_digest": DIGEST, "program_digest": DIGEST}
 
 
-def capital_activation(kind):
-    contract = {**CAPITAL_CONTRACT_IDENTITY, "strategy_id": ID, "kind": {"const": kind},
-                "execution_id": ID if kind == "SINGLE_EXECUTION" else {"type": "null"},
+def capital_activation():
+    contract = {**CAPITAL_CONTRACT_IDENTITY, "strategy_id": ID, "kind": {"const": "CONTINUOUS"},
+                "execution_id": {"type": "null"},
                 "manifest_digest": DIGEST, "program_digest": DIGEST, "config_digest": DIGEST,
                 "definition": schema({"instrument": ID, "manifest": OBJ, "program": OBJ},
                                      ("instrument", "manifest", "program"))}
@@ -77,8 +76,7 @@ RISK_SELECT = {**RISK_TARGET, "command_id": ID, "reason":{"type":"string","minLe
                "expected_revision": INT, "delegation_revision": POSITIVE_INT,
                "metric":{"enum":["daily_loss","drawdown_bps"]}, "value":CAPITAL_AMOUNT}
 CAPITAL_ACTIONS = {"risk_select":"RISK_SELECT", "risk_status":"RISK_STATUS", "capital_allocate": "ALLOCATE", "capital_split": "SPLIT", "capital_top_up": "ADD_PRINCIPAL",
-                   "capital_set_profit_policy": "SET_PROFIT_POLICY",
-                   "capital_settle_profit": "SETTLE_PROFIT", "capital_activate_contract": "ACTIVATE_CONTRACT",
+                   "capital_activate_contract": "ACTIVATE_CONTRACT",
                    "capital_preflight_contract": "PREFLIGHT", "capital_status": "STATUS"}
 INTERVAL_EXECUTION = {
     "target": ID, "base": ID, "quote": ID, "fee_bps": {**INT, "maximum": 10000},
@@ -87,6 +85,55 @@ INTERVAL_EXECUTION = {
     **{key: {"type": "string", "pattern": "^[0-9]{1,18}(?:[.][0-9]{1,8})?$"}
        for key in ("capital", "tick", "step", "min_qty", "min_notional", "max_order_notional")},
 }
+
+INVENTORY_TEMPLATE = schema({"inventory_target": schema({
+    "strategy_id": ID, "strategy_version": ID, "source_binding": workbench.BINDING,
+    "language": {"enum": ["PYTHON", "RUST_PROCESS", "RUST"]}, "source_sha256": DIGEST,
+    "entry": workbench.AMOUNT, "exit": workbench.AMOUNT, "size": workbench.AMOUNT,
+    "order_deadline_ns": {**INT, "minimum": 1}, "native_ioc": {"type": "boolean"},
+}, ("strategy_id", "strategy_version", "source_binding", "language", "source_sha256",
+    "entry", "exit", "size"))}, ("inventory_target",))
+
+
+def inventory_composition(args):
+    validate(INVENTORY_TEMPLATE, args)
+    spec = args["inventory_target"]
+    source = spec["source_binding"]
+    fields = {"BOOK_SNAPSHOT": {"best_bid", "best_ask"}, "BOOK_DELTA": {"bids", "asks"}}.get(source["channel"])
+    if (source["product"] != "SPOT" or not fields or source["required_depth"] < 1
+            or not fields <= set(source["required_fields"])):
+        raise BridgeError("INVALID_INVENTORY_SOURCE", "Select a Spot book snapshot or a two-sided book delta")
+    if not 0 < Decimal(spec["entry"]) < Decimal(spec["exit"]) or Decimal(spec["size"]) <= 0:
+        raise BridgeError("INVALID_INVENTORY_TARGET", "Require 0 < entry < exit and size > 0")
+    options = {}
+    if spec.get("native_ioc"):
+        if "order_deadline_ns" not in spec:
+            raise BridgeError("MISSING_ORDER_DEADLINE", "Native IOC requires order_deadline_ns")
+        options["native_ioc"] = True
+        if spec["language"] != "RUST":
+            options["python_worker" if spec["language"] == "PYTHON" else "rust_worker"] = True
+    execution = {k: source[k] for k in ("venue", "product", "instrument")}
+    if spec.get("native_ioc") and source["venue"] == "binance-spot":
+        execution["venue"] = "binance"
+    inputs = {k: {"kind": "CONST", "value": spec[k]} for k in ("entry", "exit", "size")}
+    inputs.update(bid={"kind": "BEST_BID"}, position={"kind": "POSITION"})
+    callback = {"kind": "CUSTOM_STRATEGY", "name": "inventory_target", "version": 1,
+                "language": spec["language"], "source_sha256": spec["source_sha256"],
+                "inputs": inputs, "outputs": ["target"]}
+    target = {"kind": "TARGET_POSITION_IOC", "price_offset_bps": 0,
+              "quantity": {"kind": "STRATEGY_OUTPUT", "name": "target"}}
+    return {
+        **options,
+        **{k: spec[k] for k in ("strategy_id", "strategy_version", "order_deadline_ns") if k in spec},
+        "execution_scope": execution,
+        "source_bindings": [source], "decision_triggers": [source["channel"]],
+        "component_plan": {"plan_id": "raw-only", "instances": [], "edges": [], "max_nodes": 8, "max_depth": 4},
+        "program": {"schema": "myrmeon-strategy-ir/1", "rules": [
+            {"id": "custom", "when": {"kind": "ALWAYS"}, "action": callback},
+            {"id": "trade", "when": {"kind": "ALWAYS"}, "action": target},
+        ]},
+    }
+
 
 SCHEMAS = {
     "run_interval_series": schema({"spec":OBJ, "seconds":{"type":"integer","minimum":1,"maximum":86400},
@@ -114,8 +161,23 @@ SCHEMAS = {
     "read_recent_market": schema({"key": {"type":"string", "pattern":"^[0-9a-f]{24}$"}, "channel": ID,
         "start_ns": INT, "end_ns": INT, "lookback_ns": {**INT, "minimum":1}, "after_raw_seq": INT,
         "limit": LIMIT, "max_bytes": {"type":"integer", "minimum":1, "maximum":8388608}}, ("key",)),
+    "generate_contract": schema({
+        "account": {"type":"string","pattern":"^[a-z0-9_-]{1,64}$"},
+        "expires_at": {"type":"string","description":"ISO 8601 deadline with timezone"},
+        "market": {"type":"object","oneOf":[
+            schema({"market_id":ID,"outcome":ID}, ("market_id","outcome")),
+            schema({"product":{"enum":["SPOT","PERP"]},"base":ID,"quote":ID,
+                "initial_margin_bps":POSITIVE_INT,"maintenance_margin_bps":POSITIVE_INT},
+                ("product","base","quote"))]},
+        "limits": schema({**{k:{"type":"string"} for k in ("capital","max_order","max_position_notional")},
+                          "fee_upper_bps":{"type":"integer","minimum":0,"maximum":10000}}, ("max_order",)),
+        "execution_id":ID, "order":schema({"side":{"enum":["BUY","SELL"]},
+            "order_type":{"enum":["GTC","FAK","FOK","LIMIT","MARKET"]},
+            "time_in_force":{"enum":["GTC","IOC","FOK"]},"reduce_only":{"type":"boolean"},
+            **{k:{"type":"string"} for k in ("price","quantity","total_pusd")}}, ("side","order_type")),
+        "strategy":OBJ, "initial_allocation":{"type":"string"}, "wind_down":OBJ, "position_transfer":schema({"sources":array(schema({"source":ID,"quantity":{"type":"string"}},("source","quantity")),1,8)},("sources",)),
+    }, ("account","market","limits","expires_at")),
     "propose_contract": schema({"contract":{"type":"object","additionalProperties":True}}, ("contract",)),
-    "submit_single_contract": {"type": "object", "oneOf": [schema(PREPARED_SINGLE, PREPARED_SINGLE), capital_activation("SINGLE_EXECUTION")]},
     "risk_select":schema(RISK_SELECT,RISK_SELECT),
     "risk_status":schema(RISK_TARGET,RISK_TARGET),
     "capital_status": schema({**CAPITAL_GRANT, "execution_id": ID}, CAPITAL_GRANT),
@@ -126,14 +188,10 @@ SCHEMAS = {
                             (*CAPITAL_COMMAND, "source_allocation_id", "allocations")),
     "capital_top_up": schema({**CAPITAL_COMMAND, "allocation_id": ID, "amount": CAPITAL_AMOUNT},
                              (*CAPITAL_COMMAND, "allocation_id", "amount")),
-    "capital_set_profit_policy": schema({**CAPITAL_COMMAND, "allocation_id": ID,
-                                        "reinvest_bps": {"type": "integer", "minimum": 0, "maximum": 10_000},
-                                        "period_ms": POSITIVE_INT}, (*CAPITAL_COMMAND, "allocation_id", "reinvest_bps")),
-    "capital_settle_profit": schema({**CAPITAL_COMMAND, "allocation_id": ID}, (*CAPITAL_COMMAND, "allocation_id")),
     "capital_preflight_contract": schema(CAPITAL_PREFLIGHT, (*CAPITAL_COMMAND, *CAPITAL_CONTRACT_IDENTITY, "kind", "strategy_request")),
-    "capital_activate_contract": capital_activation("CONTINUOUS"),
+    "capital_activate_contract": capital_activation(),
     "get_strategy_language": schema({}),
-    "compose_strategy": {"type": "object", "oneOf": [schema({"interval": OBJ}, ("interval",)), schema({
+    "compose_strategy": {"type": "object", "oneOf": [INVENTORY_TEMPLATE, schema({"interval": OBJ}, ("interval",)), schema({
         "strategy_id": ID, "strategy_version": ID, "execution_scope": schema({"venue": ID, "product": {"enum": ["SPOT", "PERP", "PREDICTION_CLAIM"]}, "instrument": ID}, ("venue", "product", "instrument")),
         "source_bindings": array(OBJ, 1), "component_plan": OBJ, "plan_id": DIGEST, "program": OBJ,
         "decision_triggers": array(ID, 1), "native_ioc": {"type":"boolean"}, "python_worker":{"type":"boolean"}, "rust_worker":{"type":"boolean"}, "custom_sources":array(OBJ,1), "prediction_immediate_replay": {"type": "boolean"}, "order_deadline_ns": {"type":"integer","minimum":1,"maximum":2**63-1},
@@ -158,11 +216,11 @@ SCOPES = {
     "discover_polymarket_markets": ("data",), "read_polymarket_book": ("data",), "read_polymarket_trades": ("data",),
     "list_datasets": ("data",), "get_dataset_quality": ("data",), "read_market_history": ("data",), "get_market_snapshot": ("data",),
     "list_market_captures": ("data",), "read_market_capture": ("data",), "read_recent_market": ("data",),
+    "generate_contract": ("research",),
     "propose_contract": ("research",),
-    "submit_single_contract": ("execute_once",),
     "risk_select":("risk_select",), "risk_status":("risk_select",),
     "capital_status": ("capital_use",), "capital_allocate": ("capital_manage",), "capital_split": ("capital_manage",),
-    "capital_top_up": ("capital_manage",), "capital_settle_profit": ("capital_manage",), "capital_set_profit_policy": ("capital_manage",),
+    "capital_top_up": ("capital_manage",),
     "capital_preflight_contract": ("capital_use",), "capital_activate_contract": ("capital_use",),
     "get_strategy_language": ("research",), "compose_strategy": ("research", "data"), "get_component_plan": ("research",),
     "request_paper_activation": ("deploy",), "get_paper_strategy": ("control",), "get_strategy_versions": ("control",), "read_backtest_result": ("research","data"),
@@ -185,7 +243,7 @@ DESCRIPTIONS = {
     "list_market_captures": "List existing Reader captures under the configured local data root, with their current observed status and archive verification.",
     "read_market_capture": "Read a bounded preview from a finalized, verified Reader archive. Filter by channel and inclusive venue occurrence times. For a running capture this does not supply recent history.",
     "read_recent_market": "Read a bounded live Raw window by local event availability time for a capture found with list_market_captures. Inspect freshness, actual time coverage, feed gaps and truncation. Use a fixed window and next_after_raw_seq for paging.",
-    "submit_single_contract": "Simulation only. For Live use propose_contract. Submit a native single-execution contract. For a capital-managed contract, pass the exact arguments returned by capital_preflight_contract and use your capital_use scope. For a prepared standalone contract, pass the execution ID and two exact digests with execute_once scope. Reuse the same inputs on retry. Verify venue outcomes separately.",
+    "generate_contract": "Build a draft only. Choose Polymarket market_id/outcome or Binance product/base/quote. Provide order and stable execution_id, or the exact compose_strategy request as strategy. Limits need max_order, capital for tickets and PERP, max_position_notional for Binance. Cash strategies may request initial_allocation or position_transfer.sources for existing holdings. Each source uses a strategy ID (desk-tickets for manual holdings) and a quantity in shares or base units. The destination is the contract strategy. Amounts are decimal strings. Returns contract for propose_contract. No inbox write or trading.",
     "propose_contract": "[OPERATIONS] Write a draft to Agent proposals for user confirmation. Research scope. Pass myrmeon-manual-contract/1 or myrmeon-operation-proposal/1 with shared id, revision, operation (REDUCE_ONLY, CLOSE_AND_STOP, EMERGENCY_STOP or CANCEL with order and order_revision). No credentials or code files. For delegated execution use the scoped contract tools.",
     "risk_select":"[OPERATIONS] Select or tighten a delegated strategy threshold. Use the current revisions from risk_status. Requires independent risk_select authority. Cannot disable or unlock.",
     "risk_status":"[OPERATIONS] Read only the authorized strategy protection, valuation and revisions. Requires risk_select.",
@@ -193,12 +251,10 @@ DESCRIPTIONS = {
     "capital_allocate": "Assign unspent authorized principal to a named, independent task and strategy allocation. Requires capital_manage.",
     "capital_split": "Divide an eligible existing allocation into strategy allocations for the same task. The native Service checks each limit. Requires capital_manage.",
     "capital_top_up": "Add principal from the original grant to an eligible allocation within its task limits. Requires capital_manage.",
-    "capital_set_profit_policy": "Set this allocation's reviewed reinvestment ratio in basis points and optional settlement interval. Requires capital_manage.",
-    "capital_settle_profit": "Settle eligible realized profit under the existing allocation policy. Requires capital_manage.",
-    "capital_preflight_contract": "Check a composed strategy, exact market and existing allocation for a continuous or single execution under capital_use. Returns the exact arguments for activation or submission. Preflight consumes no principal.",
+    "capital_preflight_contract": "Check a composed strategy, exact market and existing allocation for a continuous contract under capital_use. Returns the exact arguments for activation. Preflight consumes no principal.",
     "capital_activate_contract": "Simulation only. For Live use propose_contract. Activate a preflighted continuous contract using its exact arguments and stable command ID under capital_use. Inspect worker and order status separately.",
     "get_strategy_language": "Learn the rule IR, manifest composition, configurable windows, source bindings, restoration and reviewed native component extension workflow.",
-    "compose_strategy": "For read-only interval plans pass only interval (see get_strategy_language). Otherwise build and validate a versioned native strategy from typed bindings, rules, optional order deadline and an inline or saved plan. An empty instance array runs zero indicators. Valid plans are saved by digest for reuse.",
+    "compose_strategy": "Pass only inventory_target for the Spot worker template or only interval for a read-only interval plan (see get_strategy_language). Otherwise build and validate a versioned native strategy from typed bindings, rules, optional order deadline and an inline or saved plan. An empty instance array runs zero indicators. Valid plans are saved by digest for reuse.",
     "get_component_plan": "Retrieve your validated, immutable reusable calculation plan by its SHA-256 identifier.",
     "get_paper_strategy": "Read native strategy assets, positions, orders, fills, fees, risk, performance, exceptions or decision traces. Performance reports gross_realized_pnl, realized_fees, funding_cashflow and net_realized_pnl in quote_asset. fees_paid_by_asset includes open inventory. Read unavailable_reasons when a net amount is null. Orders and fills page by row. Decisions accept a byte cursor.",
     "request_paper_activation": "Activate a previously installed Paper task after the actual Worker is ready. With the paper AI capability approval_ref may be omitted: the approval issued for its own installation is reused. The native service still checks the exact artifact, expected generation and command identity.",
@@ -225,6 +281,7 @@ CUSTOM_SOURCE = {
     "operand":{"kind":"RAW_FIELD","alias":"reference","field":"custom.decimal.score"},
 }
 LANGUAGE = {
+    "inventory_target": "Pass inventory_target with strategy_id, strategy_version, source_binding (Spot BOOK_SNAPSHOT with best_bid and best_ask or BOOK_DELTA with bids and asks), language, source_sha256 and positive decimal strings entry < exit and size. Uses inventory_target v1 with TARGET_POSITION_IOC. Supply order_deadline_ns for Paper. For a Binance Spot live-compatible draft explicitly add native_ioc=true and a deadline. Verify mode_compat. Validation does not stage or run the worker.",
     "custom_source": CUSTOM_SOURCE,
     "manifest_schema": "myrmeon-strategy-manifest/2", "program_schema": "myrmeon-strategy-ir/1",
     "expressions": ["ALWAYS", "COMPARE", "AND", "OR", "NOT"], "comparisons": ["LT","LE","EQ","GE","GT"],
@@ -881,6 +938,8 @@ class Product:
             except FileNotFoundError as error:
                 raise BridgeError("PLAN_NOT_FOUND",args["plan_id"]) from error
         if name=="compose_strategy":
+            if "inventory_target" in args:
+                args = inventory_composition(args)
             if "interval" in args:
                 plan = args["interval"]
                 result = self.interval(plan)

@@ -21,6 +21,7 @@ fn maintenance_fields(
     risk_domain: &str,
     auth_generation: u64,
     stop_sequence: u64,
+    binding: Option<Digest>,
 ) -> bool {
     record.str_field("schema") == Ok("myrmeon-stop-revoke/1")
         && record.str_field("risk_domain") == Ok(risk_domain)
@@ -28,9 +29,14 @@ fn maintenance_fields(
             == i64::try_from(auth_generation).ok()
         && record.int_field("economic_stop_sequence").ok()
             == i64::try_from(stop_sequence).ok()
-        && record
-            .str_field("reason")
-            .is_ok_and(|reason| reason.starts_with("maintenance-upgrade-"))
+        && match binding {
+            None => record.str_field("reason").is_ok_and(|r| r.starts_with("maintenance-upgrade-")),
+            Some(digest) => record.str_field("reason") == Ok(EconomicCore::P1_SWITCH_REASON)
+                && record.str_field("writer_state") == Ok("LANE_GATE_CLOSED")
+                && record.str_field("command_id").ok().and_then(|s| s.strip_prefix("p1-"))
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                && Digest::of_json(record) == digest,
+        }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +46,7 @@ enum DurableMaintenance {
         end_sequence: u64,
         stop_sequence: u64,
         reason: String,
+        binding: Option<Digest>,
         auth_generation: u64,
     },
 }
@@ -81,10 +88,9 @@ fn classify_durable_maintenance(
         return Err(());
     }
     let reason = stop.payload.str_field("reason").map_err(|_| ())?.to_string();
-    if !reason.starts_with("maintenance-upgrade-") {
-        return Err(());
-    }
+    let binding = EconomicCore::maintenance_binding(&latest.payload).map_err(|_| ())?;
     Ok(Some(DurableMaintenance::Ended {
+        binding,
         end_sequence: latest.sequence,
         stop_sequence: stop.sequence,
         reason,
@@ -155,12 +161,12 @@ pub(super) fn durable_maintenance_end_pending_archive(
     core: &EconomicCore,
     durable_prefix: u64,
 ) -> bool {
-    if !config.personal_order_owner()
+    if !config.manual_orders_authorized()
         || core.is_stopped() || core.stop_reason().is_some()
     { return false; }
     let auth_generation = core.auth_generation();
     let Ok(Some(DurableMaintenance::Ended {
-        end_sequence, stop_sequence, reason, auth_generation: ended_auth,
+        end_sequence, stop_sequence, reason, binding, auth_generation: ended_auth,
     })) = durable_maintenance_for(config, &config.risk_domain, durable_prefix) else {
         return false;
     };
@@ -177,16 +183,19 @@ pub(super) fn durable_maintenance_end_pending_archive(
     };
     if !stop_exists || archive_exists { return false; }
     let Ok(record)=jsonutil::load(&config.stop_file) else { return false; };
-    maintenance_fields(&record, &config.risk_domain, auth_generation, stop_sequence)
+    maintenance_fields(&record, &config.risk_domain, auth_generation, stop_sequence, binding)
         && record.str_field("reason") == Ok(reason.as_str())
 }
 
 fn status(rt: &Runtime, id: &str) -> Result<Json> {
     let seq = rt.core().personal_sequence(id).ok_or_else(denied)?;
+    // The status must identify the winning submission even before its Journal ACK.
+    let digest = rt.core().personal_terms_digest(id).ok_or_else(denied)?;
     if seq > rt.journal.durable_prefix() {
         return Ok(Json::object()
             .set("status", Json::str("OK"))
             .set("request_id", Json::str(id))
+            .set("review_sha256", Json::str(digest.hex()))
             .set("phase", Json::str("REQUEST"))
             .set("state", Json::str("AWAITING_JOURNAL")));
     }
@@ -196,7 +205,7 @@ fn status(rt: &Runtime, id: &str) -> Result<Json> {
             row = row.set("reason", Json::str(reason));
         }
     }
-    Ok(row)
+    Ok(row.set("review_sha256", Json::str(digest.hex())))
 }
 
 fn restore(rt: &mut Runtime) -> Result<()> {
@@ -261,7 +270,7 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
         };
         match proof {
             Some(DurableMaintenance::Ended {
-                end_sequence, stop_sequence, reason, auth_generation: ended_auth,
+                end_sequence, stop_sequence, reason, binding, auth_generation: ended_auth,
             }) => {
                 if ended_auth != auth_generation
                     || rt.core().is_stopped() || rt.core().stop_reason().is_some()
@@ -289,7 +298,7 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
                     (false, false) => return reply("STOP_REMAINS_ACTIVE"),
                 };
                 if !maintenance_fields(
-                    &record, &rt.config.risk_domain, auth_generation, stop_sequence,
+                    &record, &rt.config.risk_domain, auth_generation, stop_sequence, binding,
                 ) || record.str_field("reason") != Ok(reason.as_str())
                 { return reply("STOP_REMAINS_ACTIVE"); }
                 if rt.personal.maintenance.as_ref().is_some_and(|original| record != *original) {
@@ -312,6 +321,11 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
                     Ok(record) => record,
                     Err(_) => return reply("STOP_EVIDENCE_UNAVAILABLE"),
                 };
+                let binding = if let Some(value) = req.get("maintenance_stop_sha256") {
+                    let digest = Digest::of_json(&record);
+                    if value.as_str() != Some(digest.hex().as_str()) { return reply("STOP_CHANGED"); }
+                    Some(digest)
+                } else { None };
                 let record_sequence=record.int_field("economic_stop_sequence").ok()
                     .and_then(|value| u64::try_from(value).ok());
                 if !rt.core().is_stopped()
@@ -319,7 +333,7 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
                     || rt.core().stop_sequence() != Some(stop_sequence)
                     || rt.core().stop_reason() != record.str_field("reason").ok()
                     || !maintenance_fields(
-                        &record, &rt.config.risk_domain, auth_generation, stop_sequence,
+                        &record, &rt.config.risk_domain, auth_generation, stop_sequence, binding,
                     )
                 { return reply("STOP_REMAINS_ACTIVE"); }
                 if rt.personal.maintenance.as_ref().is_some_and(|original| record != *original) {
@@ -327,7 +341,7 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
                 }
                 let mono=rt.authority.now();
                 let logical=rt.visible_time(&mono,None);
-                if rt.core_mut().end_personal_maintenance(&logical,&mono).is_err() {
+                if rt.core_mut().end_personal_maintenance(&logical,&mono,binding).is_err() {
                     return reply("STOP_REMAINS_ACTIVE");
                 }
                 rt.personal.maintenance=Some(record);
@@ -385,7 +399,7 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
     };
     // A journal ACK can make a pending request actionable without a new
     // economic event. Invalidate older pages at either boundary.
-    let revision = format!("{}-{}", rt.core().seq(), rt.journal.durable_prefix());
+    let revision = format!("{:x}-{:x}", rt.core().seq(), rt.journal.durable_prefix());
     let scope = Json::object()
         .set("account", Json::str(&rt.config.account))
         .set("environment", Json::str(rt.config.mode.as_str()))
@@ -396,11 +410,11 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         .set("mode", Json::str(rt.config.mode.as_str()))
         .set("writer_instance_id", Json::str(&rt.writer_instance_id));
     let revision_json = Json::str(&revision);
-    let mut offset = 0usize;
-    if let Some(cursor) = cursor {
+    let mut after = None;
+    if let Some(cursor) = cursor.as_deref() {
         let (cursor_revision, cursor_offset) = cursor.split_once(':').ok_or_else(denied)?;
-        offset = cursor_offset.parse::<usize>().map_err(|_| denied())?;
-        if cursor_revision != revision || offset == usize::MAX {
+        after = Some(cursor_offset);
+        if cursor_revision != revision {
             return Ok(Json::object()
                 .set("status", Json::str("OK"))
                 .set("request_id", Json::str(id))
@@ -415,24 +429,18 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
                 .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string())));
         }
     }
-    let mut keys: Vec<_> = rt.core().personal_request_index()
-        .map(|(id, seq)| (std::cmp::Reverse(seq), id)).collect();
-    let total = keys.len();
-    if offset > total { return Err(denied()); }
-    if offset > 0 && offset < total {
-        keys.select_nth_unstable(offset);
-    }
-    let tail = &mut keys[offset..];
-    if tail.len() > limit {
-        tail.select_nth_unstable(limit);
-    }
-    let shown = tail.len().min(limit);
-    let page = &mut tail[..shown];
-    page.sort_unstable();
-    let mut requests = Vec::with_capacity(shown);
+    let (page, next) = rt.core().account_activity_page(after, limit)?;
+    let mut requests = Vec::with_capacity(page.len());
     let mut orders = Vec::new();
     let mut unverified = Vec::new();
-    for &(_, request_id) in page.iter() {
+    for (rank, (at, request_id, strategy_order)) in page.into_iter().enumerate() {
+        if let Some(id) = strategy_order {
+            let entry = rt.core().order(&id).ok_or_else(denied)?;
+            orders.push(personal_gateway::activity_order(rt, entry, false)
+                .set("_strategy_id", Json::str(entry.strategy.as_str()))
+                .set("_activity_rank", Json::int(rank as i64)));
+            continue;
+        }
         match status(rt, request_id) {
             Ok(status) => {
                 if status.str_field("phase").ok()==Some("RECONCILIATION")
@@ -447,11 +455,12 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
                 }
                 let actions=status.get("actions").cloned()
                     .unwrap_or_else(|| Json::array(Vec::new()));
-                requests.push(status.set("available_actions", actions));
+                requests.push(status.set("available_actions", actions).set("_activity_ns", Json::str(at.to_string())));
             }
             Err(_) => {
                 unverified.push(Json::str(request_id));
                 requests.push(Json::object()
+                    .set("_activity_ns", Json::str(at.to_string()))
                     .set("request_id", Json::str(request_id))
                     .set("state", Json::str("UNKNOWN"))
                     .set("reason", Json::str("STATUS_UNAVAILABLE"))
@@ -461,9 +470,7 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
             }
         }
     }
-    let next_offset = offset + shown;
-    let next_cursor = (next_offset < total)
-        .then(|| format!("{revision}:{next_offset}"));
+    let next_cursor = next.map(|key| format!("{revision}:{key}"));
     let complete = rt.economic_restore_complete && next_cursor.is_none() && unverified.is_empty();
     let reason = if !rt.economic_restore_complete {
         Json::str("ACCOUNT_RECONCILIATION_INCOMPLETE")
@@ -549,10 +556,17 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     let owner = StrategyId::new("desk-tickets")?;
     let order = terms.get("order").ok_or_else(denied)?;
     let symbol = InstrumentId::new(order.str_field("instrument")?)?;
-    let (quote, market_reason) = match capital::personal_market::quote(rt, &symbol) {
-        Ok(quote) => (Some(quote), None),
-        Err(EconError::InvalidInput(code)) => (None, Some(quote_reason(&code))),
-        Err(e) => return Err(e),
+    let independent = rt.venue_market.is_none()
+        && rt.core().instrument_base(&symbol).is_some()
+        && rt.core().personal_limit_independent(order)?;
+    let (quote, market_reason) = if independent {
+        (None, None)
+    } else {
+        match capital::personal_market::quote(rt, &symbol) {
+            Ok(quote) => (Some(quote), None),
+            Err(EconError::InvalidInput(code)) => (None, Some(quote_reason(&code))),
+            Err(e) => return Err(e),
+        }
     };
     let reference = quote.as_ref().map_or(Price::ZERO, |q| q.0);
     let control = if at >= deadline {
@@ -562,11 +576,21 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
         Some("AUTHORIZATION_CHANGED")
     } else if rt.stopped || rt.core().is_stopped() || rt.gateway.is_stopped() {
         Some("STOP_EFFECTIVE")
-    } else if rt.gateway_disconnected || rt.journal_blocked || rt.backpressure {
-        Some("SERVICE_UNAVAILABLE")
+    } else if rt.gateway_disconnected {
+        Some("GATEWAY_DISCONNECTED")
+    } else if rt.backpressure {
+        Some("SERVICE_BACKPRESSURE")
     } else if !matches!(rt.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
         || rt.gateway.auth_generation() != rt.core().auth_generation() {
         Some("AUTHORITY_INVALIDATED")
+    } else if rt.journal_blocked {
+        Some(if EconomicCore::personal_wait_allowed(terms)
+            && rt.core().personal_terms(terms.str_field("request_id")?) == Some(terms)
+        {
+            "AWAITING_JOURNAL"
+        } else {
+            "JOURNAL_UNAVAILABLE"
+        })
     } else if rt.personal.registration_seq.get(&symbol)
         .is_some_and(|seq| *seq > rt.journal.durable_prefix()) {
         Some("AWAITING_JOURNAL")
@@ -637,7 +661,7 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
 }
 
 pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
-    if !rt.config.personal_order_owner()
+    if !rt.config.manual_orders_authorized()
         || msg.str_field("principal")? != "private-operator"
     {
         return Err(denied());
@@ -664,9 +688,11 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
         op @ ("PREVIEW" | "PREPARE_MARKET" | "SUBMIT") => {
             let terms = req.get("terms").ok_or_else(denied)?;
             let deadline = rt.core().validate_personal_terms(terms)?;
-            let digest = Digest::of_json(terms).hex();
             if terms.str_field("request_id")? != id {
                 return Err(denied());
+            }
+            if op != "SUBMIT" && rt.core().personal_terms(id).is_some_and(|prior| prior != terms) {
+                return Err(EconError::DuplicateConflict { key: id.into() });
             }
             if op == "PREPARE_MARKET" {
                 let expected = capital::personal_market::review(rt, terms)?.ok_or_else(denied)?;
@@ -720,7 +746,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 return Ok(preview
                     .set("status", Json::str("OK"))
                     .set("request_id", Json::str(id))
-                    .set("review_sha256", Json::str(digest))
+                    .set("review_sha256", Json::str(Digest::of_json(terms).hex()))
                     .set("verdict", Json::str(verdict))
                     .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string()))
                     .set("deadline_ns", Json::str(deadline.to_string()))
@@ -846,8 +872,8 @@ fn step(
     if check.reason.is_some() {
         return Ok(check.reason);
     }
-    let (price, books, ticket) = check.quote.ok_or_else(denied)?;
-    if rt.config.spot_instruments.contains_key(symbol.as_str()) {
+    let (price, books, ticket) = check.quote.unwrap_or_else(|| (Price::ZERO, BTreeMap::new(), None));
+    if price.is_positive() && rt.config.spot_instruments.contains_key(symbol.as_str()) {
         rt.core_mut().set_spot_position_mark(&symbol, price);
     }
     if let Some(order) = rt
@@ -874,7 +900,7 @@ fn step(
 }
 
 pub(super) fn advance(rt: &mut Runtime) {
-    if !rt.config.personal_order_owner() || !rt.economic_restore_complete || restore(rt).is_err() {
+    if !rt.config.manual_orders_authorized() || !rt.economic_restore_complete || restore(rt).is_err() {
         return;
     }
     for _ in 0..rt.personal.pending.len().min(8) {
@@ -996,17 +1022,45 @@ mod tests {
     #[test]
     fn maintenance_record_requires_exact_domain_generation_and_sequence() {
         let record = stop_record();
-        assert!(maintenance_fields(&record, "risk-test", 4, 5));
-        assert!(!maintenance_fields(&record, "other-risk", 4, 5));
-        assert!(!maintenance_fields(&record, "risk-test", 3, 5));
-        assert!(!maintenance_fields(&record, "risk-test", 4, 6));
+        assert!(maintenance_fields(&record, "risk-test", 4, 5, None));
+        assert!(!maintenance_fields(&record, "other-risk", 4, 5, None));
+        assert!(!maintenance_fields(&record, "risk-test", 3, 5, None));
+        assert!(!maintenance_fields(&record, "risk-test", 4, 6, None));
         assert!(!maintenance_fields(
-            &record.clone().set("auth_generation", Json::Null), "risk-test", 4, 5
+            &record.clone().set("auth_generation", Json::Null), "risk-test", 4, 5, None
         ));
         assert!(!maintenance_fields(
             &record.clone().set("reason", Json::str("user-emergency")),
-            "risk-test", 4, 5
+            "risk-test", 4, 5, None
         ));
+    }
+
+    #[test]
+    fn candidate_switch_requires_the_reviewed_stop_for_resume_and_replay() {
+        let reason = "P1 candidate version switch";
+        let record = stop_record().set("reason", Json::str(reason))
+            .set("writer_state", Json::str("LANE_GATE_CLOSED"))
+            .set("command_id", Json::str("p1-0123456789abcdef0123456789abcdef"));
+        let binding = Some(Digest::of_json(&record));
+        assert!(!maintenance_fields(&record, "risk-test", 4, 5, None));
+        assert!(!maintenance_fields(&record, "risk-test", 4, 5, Some(Digest::ZERO)));
+        assert!(maintenance_fields(&record, "risk-test", 4, 5, binding));
+        for field in ["command_id", "writer_state", "reason", "scope"] {
+            let changed = record.clone().set(field, Json::str("other"));
+            assert!(!maintenance_fields(&changed, "risk-test", 4, 5, binding));
+        }
+        for r in ["operator stop", "user-emergency", reason] {
+            let stop = control_event(5, DomainEventType::StopEffective, stop_payload(r, 4), 4);
+            let mut events = [ended(r, 4, 5), stop];
+            assert!(classify_durable_maintenance(&events, "risk-test", 6).is_err());
+            events[0].payload = events[0].payload.clone().set("maintenance_stop_sha256", Json::str(binding.unwrap().hex()));
+            let result = classify_durable_maintenance(&events, "risk-test", 6);
+            if r == reason {
+                assert!(matches!(result, Ok(Some(DurableMaintenance::Ended { binding: b, .. })) if b == binding));
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[test]
@@ -1022,6 +1076,7 @@ mod tests {
                 end_sequence: 6,
                 stop_sequence: 5,
                 reason: "maintenance-upgrade-test".into(),
+                binding: None,
                 auth_generation: 4,
             })
         );

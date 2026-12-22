@@ -2321,6 +2321,10 @@ impl JournalOutbox {
         self.retained.values().cloned().collect()
     }
 
+    pub(crate) fn pending_matching(&self, include: impl Fn(&DomainEvent) -> bool) -> bool {
+        self.retained.values().any(include)
+    }
+
     /// Seed the outbox from the durable authority read during recovery, before any new
     /// event is produced. `durable_prefix` is the absolute PG-verified prefix.
     pub fn resume_from_durable(
@@ -2712,6 +2716,22 @@ pub fn run(config_path: &Path) -> Result<()> {
 
 type JournalStreams = std::sync::Arc<std::sync::Mutex<BTreeMap<String,std::sync::Arc<std::sync::Mutex<Option<StreamState>>>>>>;
 
+fn durable_matches(pg: &mut PgConnection, stream_id: &str, epoch: u64, duplicates: &[&DomainEvent]) -> Result<bool> {
+    let expected = duplicates.iter().map(|event| format!("({}::bigint,{},{}::jsonb)",
+        event.sequence, pg::quote_literal(&event.event_id.hex()),
+        pg::quote_literal(&event.to_json().canonical_string()),
+    )).collect::<Vec<_>>().join(",");
+    let rows = pg.simple_query_bounded(&format!(
+        "SELECT count(*) FROM (VALUES {expected}) AS sent(sequence,event_id,payload) \
+         JOIN myrmeon_journal.journal_events AS stored ON stored.stream_id={} AND stored.epoch={epoch} \
+         AND stored.sequence=sent.sequence AND stored.event_id=sent.event_id AND stored.payload=sent.payload",
+        pg::quote_literal(&stream_id),
+    ), pg::QueryBudget::SMALL).map_err(|e| EconError::InvalidInput(format!("pg duplicate envelope verification: {e}")))?;
+    let matched = rows.first().and_then(|row| row.first()).and_then(Option::as_deref)
+        .and_then(|count| count.parse::<usize>().ok());
+    Ok(matched == Some(duplicates.len()))
+}
+
 fn serve_session(
     mut stream: std::net::TcpStream, config: &JournalConfig, boot: &str, streams: JournalStreams,
     prefix_publisher: Option<&prefix::HeadPublisher>,
@@ -2779,6 +2799,22 @@ fn serve_session(
                 }
                 break;
             };
+            if message.str_field("type") == Ok(protocol::JOURNAL_VERIFY) {
+                let (id, epoch, events) = protocol::journal_append_from(
+                    &message.set("type", Json::str(protocol::JOURNAL_APPEND)))?;
+                let rows = events.iter().collect::<Vec<_>>();
+                let verified = !rows.is_empty() && durable_matches(&mut pg, &id, epoch, &rows)?;
+                write_frame(&mut stream, &protocol::message(protocol::JOURNAL_VERIFY)
+                    .set("verified", Json::Bool(verified)))
+                    .map_err(|e| EconError::InvalidInput(e.to_string()))?;
+                continue;
+            }
+            if message.str_field("type") == Ok(protocol::JOURNAL_PING) {
+                pg.simple_query("SELECT 1").map_err(|_| EconError::InvalidInput("Journal database unavailable".into()))?;
+                write_frame(&mut stream, &protocol::message(protocol::JOURNAL_PONG))
+                    .map_err(|e| EconError::InvalidInput(e.to_string()))?;
+                continue;
+            }
             if message.str_field("type") == Ok(protocol::JOURNAL_ADOPT_CHAIN) {
                 if !config.rolling_prefix {
                     write_frame(&mut stream, &protocol::error_message(
@@ -2820,7 +2856,8 @@ fn serve_session(
                     None
                 };
                 let rows=pg.simple_query(&format!("SELECT GREATEST(s.epoch,COALESCE((SELECT MAX(epoch) FROM myrmeon_journal.journal_events WHERE stream_id={literal}),0)), \
-                    COALESCE(w.durable_prefix,0), COALESCE(w.durable_digest,repeat('0',64)), s.epoch \
+                    COALESCE(w.durable_prefix,0), COALESCE(w.durable_digest,repeat('0',64)), s.epoch, \
+                    (SELECT payload->>'schema' FROM myrmeon_journal.journal_events WHERE stream_id={literal} ORDER BY epoch, sequence LIMIT 1) \
                     FROM (SELECT COALESCE(MAX(epoch),0) AS epoch FROM myrmeon_journal.journal_streams WHERE stream_id={literal}) s \
                     LEFT JOIN LATERAL (SELECT durable_prefix,durable_digest FROM myrmeon_journal.journal_streams WHERE stream_id={literal} AND durable_prefix>0 ORDER BY epoch DESC LIMIT 1) w ON TRUE"))
                     .map_err(|err|EconError::InvalidInput(format!("read prior stream epoch: {err}")))?;
@@ -2833,6 +2870,7 @@ fn serve_session(
                 let watermark_epoch = row.get(3).and_then(Option::as_deref).and_then(|s| s.parse::<i64>().ok())
                     .filter(|n| *n >= 0).ok_or(EconError::Unsupported("invalid durable watermark epoch"))?;
                 let reply = protocol::message(protocol::JOURNAL_STREAM_HEAD).set("stream_id",Json::str(id))
+                    .set("first_event_schema", row.get(4).and_then(Option::as_deref).map_or(Json::Null, Json::str))
                     .set("last_epoch", Json::int(epoch)).set("watermark_epoch", Json::int(watermark_epoch))
                     .set("durable_prefix", Json::int(prefix))
                     .set("durable_digest", Json::str(digest.hex()));
@@ -3056,21 +3094,7 @@ fn serve_session(
                 }
             }
             if conflict.is_none() && !duplicates.is_empty() {
-                // Event IDs omit parts of the envelope. Compare all durable bytes
-                // semantically in PG and return only the match count to the reader.
-                let expected = duplicates.iter().map(|event| format!("({}::bigint,{},{}::jsonb)",
-                    event.sequence, pg::quote_literal(&event.event_id.hex()),
-                    pg::quote_literal(&event.to_json().canonical_string()),
-                )).collect::<Vec<_>>().join(",");
-                let rows = pg.simple_query_bounded(&format!(
-                    "SELECT count(*) FROM (VALUES {expected}) AS sent(sequence,event_id,payload) \
-                     JOIN myrmeon_journal.journal_events AS stored ON stored.stream_id={} AND stored.epoch={epoch} \
-                     AND stored.sequence=sent.sequence AND stored.event_id=sent.event_id AND stored.payload=sent.payload",
-                    pg::quote_literal(&stream_id),
-                ), pg::QueryBudget::SMALL).map_err(|e| EconError::InvalidInput(format!("pg duplicate envelope verification: {e}")))?;
-                let matched = rows.first().and_then(|row| row.first()).and_then(Option::as_deref)
-                    .and_then(|count| count.parse::<usize>().ok());
-                if matched != Some(duplicates.len()) {
+                if !durable_matches(&mut pg, &stream_id, epoch, &duplicates)? {
                     conflict = Some("durable duplicate envelope mismatch".into());
                 }
             }
@@ -3398,6 +3422,17 @@ mod tests {
         assert_eq!(ack_two.received_prefix, 6, "R must be absolute");
         assert_eq!(ack_two.durable_prefix, 6, "D must continue at 4..=6");
         assert_eq!(ack_two.verified_digest, epoch_two[2].event_id);
+
+        let mut changed = epoch_one.clone();
+        changed[0].provenance.push_str("-changed");
+        for (events, expected) in [(&epoch_one, true), (&changed, false)] {
+            let verify = protocol::journal_append(&stream_id, 1, events)
+                .set("type", Json::str(protocol::JOURNAL_VERIFY));
+            write_frame(&mut stream, &verify).unwrap();
+            let result = read_frame(&mut stream).unwrap();
+            assert_eq!(result.str_field("type").unwrap(), protocol::JOURNAL_VERIFY);
+            assert_eq!(result.bool_field("verified").unwrap(), expected);
+        }
 
         // A third runtime epoch continues at 7..=8.
         let epoch_three: Vec<DomainEvent> = (7..=8).map(|s| test_event(s, 3, "c")).collect();

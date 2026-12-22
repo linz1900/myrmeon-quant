@@ -1252,6 +1252,7 @@ impl WalletScopeDeadline {
 }
 
 struct LaneGate {
+    clock: AuthorityClockHandle,
     // None only on lanes without a wallet qualification requirement.
     usdm_scope: Option<WalletScopeDeadline>,
     risk: Option<crate::account_watch::Fence>,
@@ -1286,8 +1287,9 @@ struct LaneGate {
 }
 
 impl LaneGate {
-    fn new(config: &GatewayWriterConfig, now_ns: i64) -> LaneGate {
+    fn new(config: &GatewayWriterConfig, now_ns: i64, clock: AuthorityClockHandle) -> LaneGate {
         LaneGate {
+            clock,
             usdm_scope: None, risk:None,risk_epoch:0,risk_strategy_epoch:Default::default(),
             canceled: BTreeSet::new(),
             lane_grant: 0,
@@ -1487,7 +1489,7 @@ impl LaneGate {
         } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
             Some(NotSentReason::StrategyAuthorizationExpired)
         } else if !(cancel && grant.personal_epoch.is_some()) && self.strategy_leases.get(order.strategy_instance.as_str())
-            .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), clock.ticks_ns)) {
+            .is_some_and(|lease| lease.expired(self.clock.contract_now_ns(), clock.ticks_ns)) {
             Some(NotSentReason::StrategyAuthorizationExpired)
         } else if grant.deadline_expired(cancel, clock.ticks_ns, order.deadline_mono_ns) {
             Some(NotSentReason::DeadlineExpired)
@@ -1503,7 +1505,7 @@ impl LaneGate {
             None => expected.is_none(),
             Some(Some(lease)) => !self.capital_risk_blocked && self.capital_unobserved_attempts.is_empty()
                 && expected == Some(lease.approval)
-                && !lease.expired(crate::jsonutil::now_ns(), mono_ns),
+                && !lease.expired(self.clock.contract_now_ns(), mono_ns),
             Some(None) => false,
         }
     }
@@ -1568,7 +1570,7 @@ impl GatewayWriter {
             writer_capability: config.writer_capability.clone(),
         };
         let now_ns = clock.now().ticks_ns;
-        let mut gate = LaneGate::new(&config, now_ns);
+        let mut gate = LaneGate::new(&config, now_ns, clock.clone());
         if config.initial_stopped {
             gate.insert_stop(StopRecord {
                 target: StopTarget::Lane,
@@ -1669,7 +1671,7 @@ impl GatewayWriter {
                     state.grant_for(owner) != *grant || state.strategy_stopped(&lane, owner)
                     || state.identity_conflicts.contains(owner)
                     || state.strategy_leases.get(owner.as_str())
-                        .is_some_and(|lease| lease.expired(crate::jsonutil::now_ns(), now)))
+                        .is_some_and(|lease| lease.expired(state.clock.contract_now_ns(), now)))
             {
                 return Err(refuse());
             }
@@ -1980,7 +1982,7 @@ impl GatewayWriter {
             return;
         }
         let mono = self.clock.now().ticks_ns;
-        let remaining = expires_at_ns.saturating_sub(crate::jsonutil::now_ns()).max(0);
+        let remaining = expires_at_ns.saturating_sub(self.clock.contract_now_ns()).max(0);
         gate.strategy_leases.insert(tag.to_owned(), StrategyLease {
             approval, expires_at_ns, expires_mono_ns: mono.saturating_add(remaining),
         });
@@ -1990,12 +1992,12 @@ impl GatewayWriter {
 
     pub(crate) fn strategy_lease_active(&self, strategy: &StrategyId) -> bool {
         self.lock_gate().strategy_leases.get(strategy.as_str())
-            .is_some_and(|lease| !lease.expired(crate::jsonutil::now_ns(), self.clock.now().ticks_ns))
+            .is_some_and(|lease| !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
     }
 
     pub(crate) fn capital_lease_active(&self, strategy: &StrategyId) -> bool {
         self.lock_gate().capital_leases.get(strategy).and_then(Option::as_ref)
-            .is_some_and(|lease| !lease.expired(crate::jsonutil::now_ns(), self.clock.now().ticks_ns))
+            .is_some_and(|lease| !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
     }
 
     pub(crate) fn close_capital_lease(&self, strategy: &StrategyId) {
@@ -2019,12 +2021,13 @@ impl GatewayWriter {
 
     pub(crate) fn bind_capital_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64, scope_deadline: Option<std::time::Instant>) {
         let mut gate = self.lock_gate();
+        let mono = self.clock.now().ticks_ns;
+        let contract_now = self.clock.contract_now_ns();
         if gate.capital_leases.get(strategy).and_then(Option::as_ref)
             .is_some_and(|lease| lease.approval == approval && lease.expires_at_ns == expires_at_ns) {
             return;
         }
-        let mono = self.clock.now().ticks_ns;
-        let mut remaining = expires_at_ns.saturating_sub(crate::jsonutil::now_ns()).max(0);
+        let mut remaining = expires_at_ns.saturating_sub(contract_now).max(0);
         if let Some(deadline) = scope_deadline {
             let scope_remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_nanos().min(i64::MAX as u128) as i64;
             remaining = remaining.min(scope_remaining);

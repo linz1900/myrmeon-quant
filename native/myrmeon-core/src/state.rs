@@ -15,9 +15,9 @@ use crate::ids::{
     VenueId,
 };
 use crate::json::Json;
-use crate::risk::{CapitalAuthorization, CapitalPolicy, RiskLimits};
+use crate::risk::{CapitalAuthorization, RiskLimits};
 
-pub const CORE_STATE_SCHEMA: &str = "myrmeon-core-state/1";
+pub const CORE_STATE_SCHEMA: &str = "myrmeon-core-state/2";
 
 /// Replay result for one durable domain event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,47 +146,27 @@ fn limits_from_json(value: &Json) -> Result<RiskLimits> {
     })
 }
 
-fn capital_policy_str(policy: CapitalPolicy) -> &'static str {
-    match policy {
-        CapitalPolicy::FixedCapital => "FIXED_CAPITAL",
-        CapitalPolicy::ReinvestRealized => "REINVEST_REALIZED",
-    }
-}
-
-fn capital_policy_parse(text: &str) -> Result<CapitalPolicy> {
-    Ok(match text {
-        "FIXED_CAPITAL" => CapitalPolicy::FixedCapital,
-        "REINVEST_REALIZED" => CapitalPolicy::ReinvestRealized,
-        other => return Err(EconError::InvalidInput(format!("unknown capital policy {other}"))),
-    })
-}
-
 pub fn capital_to_json(capital: &CapitalAuthorization) -> Json {
     let mut row = Json::object();
     if let Some(max) = capital.max_cumulative_notional {
         row = row.set("max_cumulative_notional", cash_to_json(max));
     }
-    row.set("policy", Json::str(capital_policy_str(capital.policy)))
+    row.set("policy", Json::str("FIXED_CAPITAL"))
         .set("cap", cash_to_json(capital.cap))
-        .set(
-            "reinvest_realized_approved",
-            Json::Bool(capital.reinvest_realized_approved),
-        )
 }
 
 pub fn capital_from_json(value: &Json) -> Result<CapitalAuthorization> {
+    if value.str_field("policy")? != "FIXED_CAPITAL"
+        || value.get("reinvest_realized_approved").is_some()
+    {
+        return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: account-level reinvestment is not supported"));
+    }
     Ok(CapitalAuthorization {
-        policy: capital_policy_parse(value.str_field("policy")?)?,
         max_cumulative_notional: value
             .get("max_cumulative_notional")
             .map(|_| cash_from_json(value, "max_cumulative_notional"))
             .transpose()?,
         cap: cash_from_json(value, "cap")?,
-        reinvest_realized_approved: value
-            .get("reinvest_realized_approved")
-            .map(|_| value.bool_field("reinvest_realized_approved"))
-            .transpose()?
-            .unwrap_or(false),
     })
 }
 
@@ -219,7 +199,7 @@ impl EconomicCoreConfig {
 
     pub fn from_json(value: &Json) -> Result<EconomicCoreConfig> {
         if value.str_field("schema")? != CORE_STATE_SCHEMA {
-            return Err(EconError::Unsupported("core config schema"));
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible core config schema"));
         }
         let fee_raw = value.int_field("fee_bps")?;
         if !(0..=10_000).contains(&fee_raw) {
@@ -254,5 +234,15 @@ impl EconomicCoreConfig {
             return Err(EconError::Unsupported("contract revision"));
         }
         Ok(config)
+    }
+}
+
+#[test]
+fn account_cap_rejects_retired_profit_flag_even_when_false() {
+    let raw = Json::object().set("policy", Json::str("FIXED_CAPITAL")).set("cap", Json::str("10"));
+    assert_eq!(capital_to_json(&capital_from_json(&raw).unwrap()), raw);
+    for value in [false, true] {
+        let old = raw.clone().set("reinvest_realized_approved", Json::Bool(value));
+        assert!(capital_from_json(&old).unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
     }
 }

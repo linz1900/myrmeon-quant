@@ -252,6 +252,10 @@ impl ReaderConfig {
                 PathBuf::from(jsonutil::string(&value, "boot_file")?),
             )
         };
+        let persistent_feed = capture_duration_ms.is_none()
+            && value.config_str("wire_public_ws")?.is_some_and(|url| {
+                url == "OFFICIAL" || url == crate::polymarket::feed::PUBLIC_WS
+            });
         Ok(ReaderConfig {
             custom_source,
             service_addr,
@@ -288,7 +292,7 @@ impl ReaderConfig {
                 .map(str::to_string),
             wire_subscribe: value.config_str("wire_subscribe")?
                 .map(str::to_string),
-            max_reconnects: u32::try_from(unsigned("max_reconnects", 3)?).map_err(|_| EconError::InvalidInput("invalid max_reconnects".into()))?,
+            max_reconnects: u32::try_from(unsigned("max_reconnects", if persistent_feed { u32::MAX.into() } else { 3 })?).map_err(|_| EconError::InvalidInput("invalid max_reconnects".into()))?,
             publish_depth,
             snapshot_depth,
             active_refresh,
@@ -2237,6 +2241,7 @@ fn run_wire(
     } else {
         let mut binance = wire_adapter(config)?;
         binance.set_timeline(TimelineId::new(config.timeline.clone())?);
+        binance.set_source_generation(config.source_generation);
         binance.archive_wire(archive);
         Box::new(binance)
     };
@@ -2334,7 +2339,8 @@ fn run_wire(
         .iter()
         .find(|binding| binding.channel == ChannelKind::BookDelta)
         .cloned();
-    let mut last_generation = adapter.generation();
+    let initial_generation = adapter.generation();
+    let mut last_generation = initial_generation;
     let mut rebuilding_book = false;
     let mut reconnect = None;
     let mut gap_generation = None;
@@ -2390,7 +2396,7 @@ fn run_wire(
             });
             faults.queue(row);
             last_generation = generation;
-            stats.reconnects = generation.saturating_sub(1);
+            stats.reconnects = generation.saturating_sub(initial_generation);
             let record = Json::object()
                 .set("schema", Json::str("myrmeon-raw-feed-reconnect/1"))
                 .set("generation", Json::int(generation as i64))
@@ -2587,8 +2593,21 @@ fn run_wire(
     stats.duplicate_occurrences = dedup.suppressed;
     Ok(())
 }
+pub(crate) const RESTART_ATTEMPT: &str = "MYRMEON_READER_RESTART_ATTEMPT";
+
+fn restart_generation(initial: u64, attempt: u32) -> Result<u64> {
+    initial.checked_add(u64::from(attempt) << 32)
+        .filter(|v| *v <= i64::MAX as u64)
+        .ok_or(EconError::Overflow("Reader source generation"))
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
-    run_config(ReaderConfig::load(config_path)?, None)
+    let mut config = ReaderConfig::load(config_path)?;
+    if let Ok(value) = std::env::var(RESTART_ATTEMPT) {
+        let attempt = value.parse().map_err(|_| EconError::Unsupported("invalid Reader restart attempt"))?;
+        config.source_generation = restart_generation(config.source_generation, attempt)?;
+    }
+    run_config(config, None)
 }
 
 pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::feed::PairInput>) -> Result<()> {

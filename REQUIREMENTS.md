@@ -18,4 +18,8 @@ The native PostgreSQL client uses `NoTls`. Use loopback or an approved private l
 
 ## Exchange network setup
 
+After switching networks, VPNs or proxy nodes, check **Settings → Network**. Compare the saved route with the proxy app’s current HTTP address and port. For a refused connection to localhost, check that the proxy is running and listening on that port. Enter the full `http://host:port` or `direct`, select **Save**, then **Test public market**. Check which route the test actually used. Running processes keep their original settings. Coordinate any trading service restart with the user.
+
+If public data works but authenticated requests fail, check the exchange error. For keys with an IP allowlist, ask the user to verify the public egress IP of the actual exchange connection. A browser may use another route. Never add a loopback address to an exchange allowlist.
+
 For native Binance and Polymarket exchange connections, set `MYRMEON_EXCHANGE_PROXY` in the actual Reader, Service and credential verifier launch environment. Use `direct` or the user-provided `http://host:port` of an HTTP CONNECT proxy. Ask for their address; do not guess a port. Use the same setting when launching each process, including on restart. On Windows, a user environment variable persists for newly launched applications. Existing processes retain their own environment. Private HTTPS stays authenticated to the original venue. No proxy password, SOCKS, PAC or automatic Windows proxy discovery is supported by this setting. A successful public probe is separate from a private account verification.

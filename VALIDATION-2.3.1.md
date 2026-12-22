@@ -2,7 +2,45 @@
 
 **English** · [简体中文](VALIDATION-2.3.1_CN.md)
 
+**P1 candidate** · Core passed 418 tests with 9 ignored. Runtime passed 658 with 25 ignored using polymarket-native and capital-controlled-fixtures. Desktop bridge passed 119, cash contract tests passed 57, MCP passed 236 and worker templates passed 5. The TypeScript build, 15 order and 17 funding checks in synthetic Chrome, contract import and return calculations passed.
+
+The controlled Binance Spot peer received fills for separate Python and Rust process runs. A fresh Python callback placed one signed GTC buy for 5 shares at 0.02 on the loopback Polymarket peer. The order reached ACKED. A separate public-market draft went to a temporary inbox. A registered secondary outcome passed grant, activation and recovery tests in Core and a synthetic desktop flow. These separate checks do not establish live venue acceptance. No installation or interactive acceptance of this build.
+
+Fee setup no longer requires a user-supplied rate. Runtime library tests with polymarket-native and capital-controlled-fixtures passed 653, failed 0, ignored 25. Simulation, backtest, scheduled replay, synthetic launcher, proposal archive and browser draft refresh checks passed. Automatic migration of a running reserve basis remains open. No live submit or fill was tested.
+
+**Cross-market fee regression** · A first-market ceiling blocked a 500 bps Polymarket market on a 100 bps service. Native market review now reaches verification. All 16 personal request tests passed, including checkpoint recovery with a separate fee and a lower ticket ceiling. The synthetic launcher, four proposal tests, two public lookup tests and a controlled Polymarket activation and restart without a contract fee passed. The original live request was not resubmitted.
+
+**Preview refusals** · A rejected preview without a request ID hid the local market fee ceiling. The launcher now identifies that refusal. Synthetic native tests retain mismatch handling for unrelated IDs and submissions. Source only. Cross-market fee policy remains open.
+
+## Order dispatch and restart candidate
+
+The core suite passed 414 tests with 9 ignored. Runtime library tests with `polymarket-native,capital-controlled-fixtures` passed 649 with 25 ignored. These are separate from the earlier execution-kit run. The full kit was not repeated on this tree.
+
+Local TLS peers filled eligible fixed GTC orders without a Reader on Polymarket and Binance Spot and USD-M. The duplicate Polymarket request produced one post. The Binance strategy suite reconciled lost replies for graph, Rust and Python on both products and for TWAP, VWAP and iceberg on Spot. Two Spot strategies retained separate orders and balances after restart. All nine Polymarket graph, Rust and Python cases passed, including a crash before acknowledgement and a lost partial-fill response. Controlled callbacks used a standalone copy of CPython 3.12. A virtual environment launcher and a private interpreter failed Windows isolation.
+
+A disposable PostgreSQL cluster retained its idle connection beyond 60 seconds. Offline STOP took effect in memory and persisted after reconnect. A second outage test preserved one waiting request and allowed another to be withdrawn. Neither sent an order. One Binance contract run saw stale fixture data under concurrent builds. An unchanged rerun passed. The cause is unconfirmed.
+
+TypeScript, the synthetic browser receipt flow and 11 registration tests passed. The feed indicator detects missing Reader sessions. Instrument freshness is checked separately. Desktop acceptance, real venue delivery and live recovery remain open.
+
+**Initial funding candidate** · 79 runtime, 117 desktop bridge and four proposal tests passed. Seven bridge cases use synthetic replies for first funding, stale balance, duplicate confirmation, reuse after loss and lost replies. The earlier execution-kit results below apply to an earlier tree. Desktop and venue acceptance remain open.
+
+**2026-12-21 · Windows follow-up** · All 54 execution-kit groups have passing records on tree 73fa4f7. The runner verified the integrated source instead of applying the original patch and used an isolated target. The binary build resumed after Windows denied file replacement. The final expiry case passed separately after a transient projection assertion. The later packaging list adds the service guide and the expiry test now handles pending acknowledgement. Windows Tauri checks, 17 browser scenarios and an eight-check clean package smoke test passed. This is candidate evidence only.
+
+**Candidate only** · 109 bridge tests and five recovery deadline tests passed. An isolated Tauri window using synthetic accounts showed a 6.25 strategy total, verified exit and an unknown service state. Six risk dispatch tests passed with simulated transport. A temporary PostgreSQL cluster accepted matching overlap and rejected altered provenance. Real Binance Spot and Polymarket credential observations on the earlier idle-probe build passed. No real submission, installation or publication.
+
+## 2026-12-21 · Unreleased candidate follow-up
+
+The installed account view returned `control_unavailable` and the recovery probe returned `RECOVERY_DB_UNREACHABLE`. A real Polymarket read succeeded independently. The candidate flagged both the unavailable local database and legacy service. A controlled Spot restart passed with zero order posts. No live migration, order, settlement, upgrade or publication was performed. [Test scope](TESTING.md)
+
 G01 passed on 2026-12-20 using a synthetic spot ledger and loopback services. No real accounts were used and no orders went to a live exchange. See [TESTING.md](TESTING.md) for reproduction steps.
+
+## 2026-12-20 · POLY-01 Personal principal and contract limits
+
+[ADR 0010](docs/adr/0010-prediction-principal.md) extends personal principal operations, reuses redemption postings and restricts active contract top-ups.
+
+Passed 96 Core tests, 79 operator_sim tests with one manual performance check ignored, 88 desktop bridge tests, 43 desk tests, TypeScript and headless funding checks. Synthetic LIVE covered eight principal actions, nine recovery boundaries, restore before acknowledgement and retries with original IDs. Paper simulated two strategies with 100 and 50 shares of one claim. Fees totaled 0.03 pUSD. Combined balances were 1054.97 after full payout and 904.97 after zero payout. Checks included per-book results and limits, duplicate receipts, a reservation checkpoint plus tail and full replay. Active contracts reject new top-ups even when flat.
+
+Tauri window checks used a synthetic account. Manual free was 101.12345678 and the maximum was 98.10845678. Preview rejected 99. A fixed test clock caused the initial preview of 90 to expire. With the clock corrected, bridge preview succeeded and showed 11.12345678 remaining. The desktop reproduced this preview. It was cancelled without submission. The subsequent limit label correction passed bridge and headless checks. Earlier read-only bridge checks returned pUSD and one covered asset from the running service. No real account writes, service restart, production installation or publication.
 
 ## 2026-12-20 · Local Windows upgrade
 
@@ -106,7 +144,7 @@ Coverage excludes the full Runtime suite, live exchanges, sustained database out
 
 ## Outstanding scope from the original plan
 
-**Desktop phase 2B is under test.** The installed candidate predates these changes. Selecting the controlled Spot account in an isolated window showed 9,200 free, 800 managed and 1,200 allocatable, matching the service. Window and service evidence are separate below. See [UI-01](defect.md).
+**Desktop phase 2B is under test.** The installed candidate predates these changes. Selecting the controlled Spot account in an isolated window showed 9,200 free, 800 managed and 1,200 allocatable, matching the service. Window and service evidence are separate below. See UI-01.
 
 **Additional evidence with acceptance still open**
 
@@ -128,3 +166,52 @@ Coverage excludes the full Runtime suite, live exchanges, sustained database out
 | T01–T27 | Partial backend evidence exists without case-by-case sign-off for all 27 groups. Gaps include the full T17 performance matrix and T18 and T27 migration and rollback exercises. |
 
 The rows overlap. Missing evidence does not establish missing functionality. Adding these counts would overstate outstanding work.
+
+<a id="owner-controls"></a>
+
+## 2026-12-21 · First owner protection checks
+
+Independent unreleased candidate following `6ad9c8a`. Published 2.3.1 retains its original validation scope. [ADR-0011](docs/adr/0011-owner-loss-controls.md)
+
+Windows native control and protection tests recorded 99 passes, zero failures and one ignored test (`v06_history_curve`). The 48 post-revocation operations covered two products, three scopes (account, Manual and strategy) and two metrics (daily loss and drawdown). Each combination set 2, raised to 3, lowered to 1 and disabled that metric. There were zero sends, no new contracts and authority stayed revoked. Separate checks covered editing and disabling a triggered limit, retaining the lock on replay, and independent recovery.
+
+Workspace logs are under `work/qa/`. Native results are in `owners-final.log`. The funding bridge passed 69 checks (`bridge-final.log`), desktop checks passed 57 (`desk.log`) and Tauri passed five (`tauri-final.log`). Form checks (`form.log`), 11 returns checks, tsc and Vite passed. Vite emitted a 616.17 kB bundle size warning.
+
+Desktop interaction used a separate Tauri application identifier, the actual funding page, IPC and Python bridge with synthetic account `acct-sim` and a native service double. The double initially decoded UTF-8 as GBK, resulting in UNKNOWN. The original identifier was retained and the corrected double was tested in an independent run. Strategy A daily loss changed from 2 to 3 with a Chinese reason, original-ID reconciliation and independent disabling verified. A separate final UI run switched from the default account to Manual and set 8. The preview showed `strategy:desk-tickets`, the operation was durably recorded, and the account and strategy A stayed unset.
+
+Desktop account submission, recovery, disconnection and full F/U coverage remain untested. Production end-to-end operation, real orders, installation and publication were outside this run.
+
+## 2026-12-21 · Dynamic cancellations and profit evidence · Unreleased
+
+[ADR-0012](docs/adr/0012-desk-cancellation.md) Each market covered personal cancellation while active, expired, revoked and renewed, plus automatic cancellation. The simulated writer received each original order ID once and nothing before acknowledgement. Personal redelivery did not send again. Stale revisions, wrong contracts and wrong principals failed. Group readiness stayed false without a lease. Automatic cancellation waited for both journal acknowledgements.
+
+All 97 capital tests passed, including open positions, POL and pUSD redemption fees, duplicate reports, recovery and replay. The 69 bridge tests, TypeScript and Vite passed with a 616.47 kB bundle warning. The profit notice and cancellation were not exercised in the desktop window.
+
+A cancel request preserves reservations and confers no trading authority. Fills can arrive until the venue confirms cancellation. STOP, identity conflicts and pending ownership changes still apply. Replacement contracts, cancellation across restart and disposal of positions filled after expiry remain open.
+
+## 2026-12-21 · Fill ordering and Windows regression
+
+Polymarket retains native fill IDs for deduplication. Recovery sorts verified fills collected together by block height and numeric log index. Polling orders only the receipts for one order in the current pass, still bounded to two transactions. Existing journal entries are unchanged.
+
+Live arrival across polls and orders, and correction after FIFO lots have already been consumed, remain unresolved. Identical principal commitments under every arrival order have not been demonstrated.
+
+Clearing SystemRoot caused TLS setup to fail before the mocked socket in five Windows route cases. A paired check reproduced the cause. The test preserves that variable while isolating proxies and intercepting the connection. Production networking is unchanged.
+
+Windows results include 413 core passes and nine ignored (97 capital checks included), 101 control and protection passes and one ignored, 51 Polymarket transport and receipt passes, and 107 bridge passes (69 funding checks included). All four runs had zero failures. Both profit notice languages passed rendering checks. See core-all.log, combined.log, chain.log, bridge-all-final.log and form-last.log.
+
+## Archive an unused Polymarket service · unreleased
+
+Isolated credential tests passed 40 with one ignored. Coverage includes an occupied writer, unavailable observations, nonempty orders or positions, retention of the other account, old revision rejection and an independently approved new lease. The wizard has not been run against a real account. [ADR-0013](docs/adr/0013-polymarket-handoff.md)
+
+The expiry check failed once on 9149856. A diagnostic rerun observed a blocked ordinary return with no state change and a successful explicit exit. The revised test waits for durable grant expiry before comparing projections and reports refusal and state differences separately. The original failure did not identify which assertion failed.
+
+## Windows shutdown report polling
+
+A temporary sharing violation on supervisor-report.json interrupted shutdown observation. The launcher now retries only the read within its existing deadline and verifies launch and command IDs. A test supervisor that already exited no longer masks the first error during cleanup. Six launcher identity checks passed. The USD-M restart, synthetic fill and shutdown rerun passed. All 54 accept.py stages ran in segments on Windows with PostgreSQL 16.15. The original package reported PostgreSQL 17.12. The final 12 stages used the corrected launcher and the same native build. The expiry case passed with durable expiry and explicit exit. Browser checks passed 16, manual replay passed 15 and Tauri IPC passed 5. This is an uninstalled candidate.
+
+The desktop funding page in the isolated 9149856 Tauri harness moved 800 of 10000 to A and back. The native loopback service recorded five distinct commands and no orders. Reopening the window retained the 900 daily limit at revision 4. The console archival flow was tested with synthetic input and a simulated wallet. Cancellation preserved both registrations. Confirmation increased revision 1 to 2 and left sending disabled. No real account was archived, authorized or traded.
+
+
+## Desktop account setup and connectivity
+
+The follow-up Windows candidate passed 110 desktop bridge tests, seven native observation tests, synthetic account activation and recovery checks, account display and funding form tests, and the desktop release build. These checks do not establish exchange order permission or desktop acceptance. The earlier full regression applies to the previous candidate.

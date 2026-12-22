@@ -1,3 +1,4 @@
+import { percent } from "./fundingReturns";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -370,6 +371,10 @@ export function TradingRecords({ language, mode }: { language: Language; mode: M
                       <h4>{t(language, "laneKeyMetrics")}</h4>
                       <dl>
                         <div><dt>{t(language, "laneNetPnl")}</dt><dd>{money(performance?.net_realized_pnl, 2)}</dd></div>
+                        {performance?.closed_entry_cost != null && <div>
+                          <dt>{language === "zh" ? "已平仓持仓回报率 · FIFO 费前" : "Closed return · FIFO before fees"}</dt>
+                          <dd>{percent(performance.gross_realized_pnl, performance.closed_entry_cost)}</dd>
+                        </div>}
                         <div><dt>{t(language, "laneGrossPnl")}</dt><dd>{money(performance?.gross_realized_pnl, 2)}</dd></div>
                         <div><dt>{t(language, "laneFees")}</dt><dd>{money(performance?.fees_paid, 4)}</dd></div>
                         <div><dt>{t(language, "laneBought")}</dt><dd>{money(performance?.lifetime_bought, 2)}</dd></div>

@@ -43,7 +43,6 @@ def check(root, once, *, desktop_submit=None, fixture_seconds=90):
     binding = _digest(svc)
     authority = dict(**grant, action="AUTHORIZE", command_id="authorize",
                      principal_limit="500", instruments=[scope["instrument"]], expires_at_ms=expiry,
-                     max_reinvest_bps=0,
                      task_limits={key: dict(max_principal="250", allow_additional_principal=False)
                                   for key in ("task", "other-task")})
     allocation = dict(**grant, action="ALLOCATE", command_id="allocate", strategy_id=strategy,

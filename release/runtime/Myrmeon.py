@@ -52,7 +52,8 @@ def binary(name):
 def native(name, *arguments, request=None, timeout=45):
     encoded = None if request is None else json.dumps(request).encode()
     output = subprocess.run([binary(name), *arguments], input=encoded,
-                            capture_output=True, timeout=timeout, check=False)
+                            capture_output=True, timeout=timeout, check=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if output.returncode:
         raise ValueError(output.stderr.decode(errors="replace").strip()
                          or f"{name} exited with code {output.returncode}")
@@ -86,7 +87,7 @@ def _pg_target(value):
     return {key: value.get(key) for key in ("host", "port", "user", "database")}
 
 
-def _recovery_database(lane, *, deadline=None):
+def _recovery_database(lane, *, deadline=None, local_only=False):
     """Check only the effective Journal target. Never return credentials or start a server."""
     config_root = None
     for ancestor in lane.parents:
@@ -135,12 +136,8 @@ def _recovery_database(lane, *, deadline=None):
             "原账户保存的数据库目标无效；本次恢复未启动服务。 / The saved database target is invalid. No service was started.",
             phase="configuration", component="journal", retryable=False,
         )
-    # The product currently ships no trusted record of a PostgreSQL cluster that
-    # it created and manages. A loopback address in pg.json is only a connection
-    # setting, not proof of ownership, so this path deliberately never launches
-    # a database program or a local script. It only proves whether the exact
-    # configured endpoint accepts a connection; the native Journal verifies
-    # authentication, schema and ledger identity on startup.
+    if local_only and target["host"] not in ("127.0.0.1", "::1", "localhost"):
+        return None
     try:
         with socket.create_connection((str(target["host"]), int(target["port"])), timeout=_recovery_budget(deadline,.75)):
             pass
@@ -298,6 +295,8 @@ def validated_live_request(request, mode="LIVE", *, operator=False):
            for rule in request["program"]["rules"]):
         raise ValueError("External callback is replay-only in this CLI workflow. Use a staged Paper profile or a private operator contract.")
     manifest = request["manifest"]
+    if mode == "LIVE" and manifest["strategy_id"] == "desk-tickets":
+        raise ValueError("Manual is reserved for confirmed orders")
     if mode not in NATIVE_MODE or mode not in manifest["mode_compat"]:
         raise ValueError(f"Compose for the intended scope. This manifest does not declare {mode} compatibility")
     if not manifest.get("order_deadline_ns"):
@@ -471,8 +470,10 @@ def authorization_expiry_ns(value):
     return expiry
 
 
+SINGLE_ACCOUNT_REQUIRED = ("SINGLE_EXECUTION requires a registered Manual account. "
+                           "Use live-connect or the desktop order form.")
 RETIRED_OPTION = ("--capital-management has been removed. Discard unapproved drafts and regenerate "
-                  "the account or strategy preview. Keep approved service files unchanged for recovery.")
+                  "the account or strategy preview. Archive the old service files separately.")
 
 
 def prepare(args):
@@ -489,6 +490,10 @@ def prepare(args):
         raise ValueError(RETIRED_OPTION)
     grant = spec.get("live_grant", {})
     single_id = getattr(args, "single_execution_id", None)
+    if mode == "LIVE":
+        require_current_service(spec["service"])
+        if single_id is not None or "single_execution" in grant:
+            raise ValueError(SINGLE_ACCOUNT_REQUIRED)
     if single_id is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", single_id):
         raise ValueError("--single-execution-id requires a stable ID of 1–96 letters, digits, dots, underscores or hyphens")
     expiry_override = getattr(args, "strategy_authorization_expires_at_ns", None)
@@ -543,12 +548,14 @@ def prepare(args):
     if mode == "PAPER" and (any("single_execution" in g for g in service.get("execution_authorizations", []))
                             or worker_request and (single_id is None or service.get("execution_authorizations"))):
         raise ValueError("Paper workers require a scoped installation through submit_strategy_plan")
-    personal = getattr(args,"personal_account",False)
-    if personal and (not getattr(args,"manual_operator",False) or worker_request or grant
-                     or service.get("execution_authorizations") or service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1"):
-        raise ValueError("Invalid personal account configuration")
-    if mode == "LIVE" and not worker_request and not personal:
-        raise ValueError("Set worker_request to a composed, reviewed native manifest and program JSON")
+    if mode == "LIVE" and not worker_request:
+        # No static authority. Only a private operator can prepare the watched
+        # account and the native inspection must still approve its exact opening.
+        if (not getattr(args,"manual_operator",False) or grant or principal != "private-operator"
+                or service.get("execution_authorizations") != [] or not manual_authority(service)
+                or service["execution_risk"].get("account_watch") is not True
+                or [row["strategy"] for row in service["allocations"]] != ["desk-tickets"]):
+            raise ValueError("Expected a reviewed account opening or a scoped Worker")
     journal_addr, service_addr, sim_addr = ports(3)
     token, control_token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     scope = f"{domain['venue']}-{domain['instrument']}"
@@ -725,6 +732,8 @@ def prepare(args):
                 stage, 1, time.time_ns() + delegation_hours * 3_600_000_000_000))
         write(stage / "approvals.json", {"schema": "myrmeon-mcp-approvals/1", "approvals": []})
         supervision = {}
+        if mode == "LIVE" and getattr(args, "manual_operator", False) and "reader" in configs:
+            supervision["auto_restart"] = {"components": ["reader"]}
         if "auto_restart" in spec:
             policy = spec["auto_restart"]
             if (not isinstance(policy, dict) or set(policy) - {"components", "max_restarts", "backoff_ms"}
@@ -753,7 +762,7 @@ def prepare(args):
         output["account_id"] = domain["account"]
         output["credential_revision"] = service["venue"]["credential_revision"]
         output["timeline"] = uid
-    if mode == "LIVE" and not personal:
+    if mode == "LIVE" and worker_request:
         output["strategy_version"] = result["strategy_version"]
         output["sending_limits"]["strategy_order_deadline_ns"] = result["order_deadline_ns"]
         grant_expiry = prepared_grant.get("expires_at_ns")
@@ -959,8 +968,24 @@ def stop_lane(lane, config, command_id, reason):
         return reply
 
 
+REINITIALIZE_REQUIRED = ("REINITIALIZE_REQUIRED 旧服务须先核对并离线备份。未交易的 Polymarket 账户可在本机向导中归档旧服务，保留原钱包并重新确认开户。"
+                         " / Reconcile and back up the old service offline. For an unused Polymarket account, archive the old service in local setup and review a fresh opening with the same wallet.")
+
+
+def require_current_service(service):
+    grants = service.get("execution_authorizations", [])
+    if (service.get("mode", "LIVE") == "LIVE" and service.get("account_schema") != "myrmeon-account/2"
+            or "capital_management" in service
+            or (service.get("execution_risk") or {}).get("manual_operator") == "personal-order-v1"
+            or not isinstance(grants, list)
+            or any(not isinstance(g, dict) or "single_execution" in g or g.get("strategy_id") == "desk-tickets"
+                   for g in grants)):
+        raise ValueError(REINITIALIZE_REQUIRED)
+
+
 def review_components(service, inspection):
     """Cross-check the native inspection of the original document, never infer rights from absence."""
+    require_current_service(service)
     fields = {"manual_operator", "strategy_grants", "funding_source", "required_components"}
     if not fields.issubset(inspection) or "capital_management" in inspection:
         raise ValueError("Incompatible Live inspection. Use matching runtime and bridge versions")
@@ -968,29 +993,24 @@ def review_components(service, inspection):
     operator = service.get("execution_risk", {}).get("manual_operator")
     source = inspection["funding_source"]
     projected = inspection["strategy_grants"]
-    legacy = service.get("capital_management", False)
-    if (type(legacy) is not bool or operator != inspection["manual_operator"]
+    if (operator != inspection["manual_operator"]
             or not isinstance(grants, list) or not isinstance(projected, list)
             or len(grants) != len(projected)):
         raise ValueError("Original Live identity mismatch")
     expected = {"journal", "reader", "service"}
     if grants:
-        if legacy or source is not None or operator == "personal-order-v1":
+        if source is not None or operator == "private-operator":
             raise ValueError("Static grant identity mismatch")
         fields = ("strategy_id", "strategy_version", "manifest_digest", "program_digest", "authorization_ref",
                   "max_order_deadline_ns", "auth_generation", "expires_at_ns")
         for original, reviewed in zip(grants, projected):
             if (not isinstance(original, dict) or not isinstance(reviewed, dict) or not original.get("strategy_id")
                     or any(original.get(key) != reviewed.get(key) for key in fields)
-                    or (original.get("single_execution") or {}).get("id") != reviewed.get("single_execution_id")):
+                    or reviewed.get("single_execution_id") is not None):
                 raise ValueError("Static grant scope mismatch")
-        if not is_ticket_owner(service):
-            expected.add("worker")
-    elif source == "desk-tickets":
-        if legacy or operator != "personal-order-v1":
-            raise ValueError("Missing approved personal operator")
-    elif source != "UNALLOCATED" or not legacy or operator is not None:
-        raise ValueError("Missing approved funding source")
+        expected.add("worker")
+    elif source != "desk-tickets" or not manual_authority(service):
+        raise ValueError(REINITIALIZE_REQUIRED)
     components = inspection["required_components"]
     if not isinstance(components, list) or len(components) != len(expected) or set(components) != expected:
         raise ValueError("Inconsistent approved components")
@@ -1076,7 +1096,13 @@ def lane_command(args):
         os.replace(temporary, lane / "supervisor-shutdown.json")
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
-            report = document(report_path)
+            try:
+                report = document(report_path)
+            except PermissionError:
+                time.sleep(.2)
+                continue
+            if report.get("launch_id") != request["launch_id"]:
+                raise ValueError("Supervisor changed during shutdown. Check the original launch")
             if report.get("shutdown_command_id") == request["command_id"]:
                 if report["state"] == "EXITED":
                     return report
@@ -1091,8 +1117,7 @@ def lane_command(args):
     account = {"account_id": service["domain"]["account"], "expected_revision": service["venue"]["credential_revision"]}
     if name == "live-verify":
         return native("myrmeon-control", "credentials", "verify", request=account)
-    if name == "live-authorize" and "capital_management" in service:
-        raise ValueError(RETIRED_OPTION)
+    require_current_service(service)
     inspection = native("myrmeon-control", "credentials", "inspect-live", request=lane_request)
     expected = review_components(service, inspection)
 
@@ -1147,13 +1172,11 @@ def lane_command(args):
             raise ValueError("Live lane changed between inspection and authorization")
         if getattr(args, "initial_or_same", False):
             account["initial_or_same"] = True
-        if getattr(args, "replace_unused", None):
-            account["replace_unused"] = dict(args.replace_unused, replacement_sha256=inspection["lane_sha256"])
         return native("myrmeon-control", "credentials", "authorize-live", request={**frozen, **account})
 
 
-CAPITAL_ACTIONS = {"allocate": "ALLOCATE", "split": "SPLIT", "topup": "ADD_PRINCIPAL", "set-profit-policy": "SET_PROFIT_POLICY",
-                   "settle": "SETTLE_PROFIT", "activate": "ACTIVATE_CONTRACT", "submit-single-contract": "ACTIVATE_CONTRACT"}
+CAPITAL_ACTIONS = {"allocate": "ALLOCATE", "split": "SPLIT", "topup": "ADD_PRINCIPAL",
+                   "activate": "ACTIVATE_CONTRACT", "submit-single-contract": "ACTIVATE_CONTRACT"}
 
 
 def capital_member(raw):
@@ -1164,39 +1187,56 @@ def capital_member(raw):
     return {**member, "service_config": str(lane / "service.json"), "control_config": str(lane / "control.json")}
 
 
-def capital_contract(request, mode):
+def _position_transfer_terms(value):
+    """Validate the optional position_transfer declaration of a continuous contract."""
+    if (not isinstance(value, dict) or set(value) != {"sources"} or not isinstance(value["sources"], list)
+            or not 1 <= len(value["sources"]) <= 8):
+        raise ValueError("position_transfer requires 1 to 8 explicit source books")
+    seen, rows = set(), []
+    for row in value["sources"]:
+        if not isinstance(row, dict) or set(row) != {"source", "quantity"}:
+            raise ValueError("Each position_transfer source requires source and quantity")
+        name, quantity = row["source"], row["quantity"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", name) or name in seen:
+            raise ValueError("Invalid or duplicate position_transfer source")
+        if (not isinstance(quantity, str)
+                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:[.][0-9]{1,8})?", quantity)
+                or decimal_cash(quantity) <= 0):
+            raise ValueError("position_transfer quantity must be a positive fixed-point decimal")
+        seen.add(name)
+        rows.append(dict(source=name, quantity=format(decimal_cash(quantity).normalize(), "f")))
+    return dict(sources=rows)
+
+
+def capital_contract(request, mode, *, desk_limits=None):
     identity = {"grant_id", "grant_generation", "command_id", "allocation_id", "contract_id", "generation", "expires_at_ms", "kind"}
-    if set(request) - identity - {"strategy_request", "execution_id","wind_down","personal_ticket_floor_v1","personal_ticket_cap_v1","personal_market_v1","personal_symbol_v1"} or not identity <= set(request):
+    if set(request) - identity - {"strategy_request", "execution_id", "wind_down", "personal_symbol_v1", "position_transfer"} or not identity <= set(request):
         raise ValueError("Provide the grant, command, allocation and contract identity, expiry and composed strategy request")
     kind = request["kind"]
+    if kind == "SINGLE_EXECUTION" and mode != "LIVE_CONTROLLED":
+        raise ValueError(SINGLE_ACCOUNT_REQUIRED)
     execution_id = request.get("execution_id")
     if kind not in ("CONTINUOUS", "SINGLE_EXECUTION") or (kind == "SINGLE_EXECUTION") != (execution_id is not None):
         raise ValueError("Supply execution_id for a SINGLE_EXECUTION contract")
-    strategy, validation = validated_live_request(request["strategy_request"], mode)
+    strategy, validation = validated_live_request(request["strategy_request"], mode, operator=desk_limits is not None)
     digests = {entry["name"]: entry["sha256"] for entry in validation["digests"]["values"]}
     manifest = strategy["manifest"]
     definition = {"instrument": strategy["execution_scope"]["instrument"], "manifest": manifest, "program": strategy["program"]}
-    if "personal_ticket_cap_v1" in request:
-        if kind!="SINGLE_EXECUTION" or decimal_cash(request["personal_ticket_cap_v1"])<=0:
-            raise ValueError("Invalid ticket cap")
-        definition["personal_ticket_cap_v1"]=request["personal_ticket_cap_v1"]
+    if desk_limits is not None:
+        if set(desk_limits) != {"max_order"} or decimal_cash(desk_limits["max_order"]) <= 0:
+            raise ValueError("A desk contract requires only a positive max_order")
+        definition["desk_limits_v2"] = desk_limits
     if "personal_symbol_v1" in request:
         definition["personal_symbol_v1"]=request["personal_symbol_v1"]
-    if "personal_market_v1" in request:
-        if (kind!="SINGLE_EXECUTION" or manifest["strategy_id"]!="desk-tickets"
-                or strategy["execution_scope"]["product"]!="PREDICTION_CLAIM"
-                or "personal_ticket_cap_v1" not in definition):
-            raise ValueError("Market registration requires a personal prediction ticket")
-        definition["personal_market_v1"]=request["personal_market_v1"]
-    if "personal_ticket_floor_v1" in request:
-        if kind!="SINGLE_EXECUTION":
-            raise ValueError("Minimum repair requires a single ticket")
-        definition["personal_ticket_floor_v1"]=request["personal_ticket_floor_v1"]
     if "wind_down" in request:
         if kind!="CONTINUOUS":
             raise ValueError("Exit rules require a continuous contract")
         manual_settings(dict(service=dict(domain=strategy["execution_scope"]),live_grant={}),strategy,request["wind_down"])
         definition["manual_exit"]=request["wind_down"]
+    if "position_transfer" in request:
+        if kind != "CONTINUOUS":
+            raise ValueError("Position transfer requires a continuous contract")
+        definition["position_transfer"] = _position_transfer_terms(request["position_transfer"])
     canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     context = ("grant_id", "grant_generation", "command_id")
     return {**{key: request[key] for key in context}, "contract": {
@@ -1295,6 +1335,8 @@ def capital_command(args):
         if "action" in request:
             raise ValueError("The capital subcommand determines the native action")
         if action in ("activate", "submit-single-contract"):
+            if action == "submit-single-contract" and native_mode != "LIVE_CONTROLLED":
+                raise ValueError(SINGLE_ACCOUNT_REQUIRED)
             kind = "SINGLE_EXECUTION" if action == "submit-single-contract" else "CONTINUOUS"
             if request["contract"]["kind"] != kind:
                 raise ValueError(f"{action} requires a {kind} contract")
@@ -1331,27 +1373,15 @@ def live_review_text(summary, worker, zh=False):
              f'{tr("资金上限", "Capital cap")} {label(lane["capital_cap"])} {quote}  /  '
              f'{tr("单笔上限", "Order cap")} {label(lane["max_order_notional"])} {quote}']
     if worker is None and lane["funding_source"] == "desk-tickets":
-        lines.append(tr("启用个人账户，不提交订单。","Activate personal account without submitting orders."))
+        lines.append(tr("启用交易账户，不提交订单。","Activate the account without submitting orders."))
     elif worker is None and lane["funding_source"] == "UNALLOCATED":
         lines.append(tr("仅绑定资金管理服务，未授予本金。", "Service binding only. No capital grant."))
     else:
         grant, = lane["strategy_grants"]
-        single = grant.get("single_execution_id")
-        lines.append(f'{tr("单次", "Once") if single else tr("持续策略", "Continuous")} · '
+        if grant.get("single_execution_id") is not None:
+            raise ValueError(REINITIALIZE_REQUIRED)
+        lines.append(f'{tr("持续策略", "Continuous")} · '
                      f'{label(grant["strategy_id"])} / {label(grant["strategy_version"])}')
-        if single:
-            rule, = worker["program"]["rules"]
-            action = rule["action"]
-            terms = [label(action["side"]), label(action["native_order"]["order_type"])]
-            if action.get("reduce_only"):
-                terms.append(tr("只减仓","Reduce only"))
-            if "time_in_force" in action["native_order"]:
-                terms.append(label(action["native_order"]["time_in_force"]))
-            for key, cn, en in (("price", "限价", "Limit"), ("quantity", "数量", "Size"),
-                                ("total_pusd", "含费预算 (pUSD)", "Budget incl. fees (pUSD)")):
-                if key in action:
-                    terms.append(f'{tr(cn, en)} {label(action[key]["value"])}')
-            lines.append(" · ".join(terms))
         expiry = grant.get("expires_at_ns")
         until = datetime.fromtimestamp(expiry // 10**9, timezone.utc).astimezone().isoformat() if expiry else tr("未指定", "unspecified")
         lines.append(f'{tr("允许新增委托至", "New orders until")} {until}')
@@ -1379,7 +1409,7 @@ def initial_readings(account):
     snapshot = native("myrmeon-control", "credentials", "read", account["account_id"])
     if (snapshot["account_id"] != account["account_id"] or snapshot["credential_revision"] != account["revision"]
             or snapshot["binding_comparison"] != "MATCH"
-            or snapshot["local_live_sending_approval"] is not bool(account.get("_unused_binding"))):
+            or snapshot["local_live_sending_approval"] is not False):
         raise ValueError("Check the account identity and existing Live owner before onboarding")
     data = snapshot["readings"]
     return data
@@ -1451,12 +1481,6 @@ def binance_opening(account, perp):
     return {k:v for k,v in balances.items() if decimal_cash(v)}
 
 
-def ticket_book(instrument, reuse):
-    if isinstance(reuse, str) and instrument != reuse:
-        return "desk-tickets-" + sha256(instrument.encode()).hexdigest()[:24]
-    return "desk-tickets"
-
-
 def ticket_settings(service,intent,*,reuse=False):
     # Only explicit, reviewed owner settings can replace template defaults.
     options=intent.get("ticket_settings",{})
@@ -1501,9 +1525,16 @@ def check_personal_payment_cap(intent):
         raise ValueError("请填写本单最高支付金额（不含手续费）。 / Enter a finite payment cap for this order, excluding fees.")
 
 
-def binance_connection(intent, account, expires, reuse=False, *, personal=False):
-    if personal:
-        check_personal_payment_cap(intent)
+def _cash_terms(intent):
+    if {"capital", "reinvest_bps", "opening_budget"} & intent.keys():
+        raise ValueError("现金策略合同只复用已有分账。 / Remove legacy capital or profit settings. Manage funds in Funding.")
+
+
+def _cash_strategy(intent):
+    return intent["kind"] == "CONTINUOUS" and intent.get("execution", {}).get("product") != "PERP"
+
+
+def _binance_market(intent, account, reuse):
     binding_spec = intent["execution"]
     product = binding_spec["product"]
     perp = product == "PERP"
@@ -1513,11 +1544,10 @@ def binance_connection(intent, account, expires, reuse=False, *, personal=False)
             or base == quote or symbol != base + quote
             or any(not re.fullmatch(r"[A-Z0-9]{1,20}", x) for x in (base, quote))):
         raise ValueError("Expected exact Binance product and base/quote symbol")
-    cap, limit, position = (decimal_cash(intent[k]) for k in ("capital","max_order","max_position_notional"))
+    limit, position = (decimal_cash(intent[k]) for k in ("max_order","max_position_notional"))
     fees = intent["fee_upper_bps"]
-    sale = not perp and intent["kind"]=="SINGLE_EXECUTION" and intent["order"].get("side")=="SELL"
-    if not (cap > 0 and limit > 0 and (sale or limit <= cap) and position > 0 and type(fees) is int and 0 <= fees <= 10000):
-        raise ValueError("Require positive position and order limits, capital and a fee ceiling")
+    if not (limit > 0 and position > 0 and type(fees) is int and 0 <= fees <= 10000):
+        raise ValueError("Require positive position and order limits and a fee ceiling")
     spec = document(PROGRAM / "config" / ("live-binance-usdm.lane.json" if perp else "live-binance-spot.lane.json"))
     service, reader = spec["service"], spec["reader"]
     if perp:
@@ -1529,12 +1559,11 @@ def binance_connection(intent, account, expires, reuse=False, *, personal=False)
     service["domain"].update(instrument=symbol,account=account["account_id"])
     service["venue"].update(credential_ref=account["account_id"],credential_revision=account["revision"])
     reader["instrument"] = service["market_sources"][0]["instrument"] = symbol
-    service["capital"]["cap"] = intent["capital"]
     service["limits"].update(max_order_notional=intent["max_order"],max_in_flight_notional=intent["max_order"],
-                             max_open_orders=PERSONAL_OPEN_UNBOUNDED if personal else 1,max_position_notional=intent["max_position_notional"],
+                             max_position_notional=intent["max_position_notional"],
                              confirmed_position_basis="GROSS_PERP" if perp else "SPOT_REFERENCE")
-    spec["live_grant"]["expires_at_ns"] = expires
     if intent["kind"] == "SINGLE_EXECUTION":
+        check_personal_payment_cap(intent)
         order = intent["order"]
         market = order["order_type"] == "MARKET"
         fields = {"side","order_type","quantity"} if market else {"side","order_type","quantity","time_in_force","price"}
@@ -1546,61 +1575,16 @@ def binance_connection(intent, account, expires, reuse=False, *, personal=False)
         qty = decimal_cash(order["quantity"])
         if qty <= 0:
             raise ValueError("Quantity must be positive")
-        terms = dict(order_type=order["order_type"])
-        action = dict(kind="PLACE_NATIVE",side=order["side"],native_order=terms,quantity=dict(kind="CONST",value=order["quantity"]))
-        if order.get("reduce_only"):
-            action["reduce_only"]=True
         ticket_settings(service,intent,reuse=reuse)
         minimum = decimal_cash(service["limits"]["min_order_notional"])
         if limit < minimum:
             raise ValueError(f"Order cap below local minimum {minimum} {quote}")
-        if market:
-            if not perp and order["side"]=="BUY":
-                terms["quote_notional_limit"]=intent["max_order"]
-        else:
-            check_ticket_value(order,minimum,limit,quote)
-            terms["time_in_force"]=order["time_in_force"]
-            action["price"]=dict(kind="CONST",value=order["price"])
-        if not personal:
-            scope = dict(venue="binance",product=product,instrument=symbol)
-            book = binding(dict(scope,venue=reader["venue"]),"perp-book" if perp else "spot-book","BOOK_DELTA",reader["wire_protocol"]+"-wire/1",
-                           ["bids","asks"],reader["authorized_scope"])
-            book["required_depth"] = reader["publish_depth"]
-            plan = compose("single-order",scope,book,[dict(id="submit",when=dict(kind="ALWAYS"),action=action)])
-            if reuse:
-                plan.update(strategy_id=ticket_book(scope["instrument"],reuse),strategy_version="v"+sha256(intent["execution_id"].encode()).hexdigest()[:24])
-            request = native("myrmeon-replay","--research",request=dict(plan,action="compose"))["request"]
-    else:
-        request = intent["strategy"]
-    if personal:
-        request, owner = None, "desk-tickets"
-    else:
-        request, _ = validated_live_request(request,operator=True)
-        owner = request["manifest"]["strategy_id"]
-    if reuse:
-        return spec, request
-    balances = binance_opening(account,perp)
-    selling_inventory = not perp and intent["kind"]=="SINGLE_EXECUTION" and order["side"]=="SELL"
-    if not selling_inventory and decimal_cash(balances.get(quote,"0")) < cap:
-        raise ValueError("Insufficient observed quote balance")
-    service["balances"] = balances if perp else {base:"0",**balances}
-    service["allocations"] = [dict(strategy=owner,asset=quote,amount="0" if selling_inventory else intent["capital"])]
-    if "inventory" in binding_spec:
-        inv = binding_spec["inventory"]
-        if (perp or set(inv) != {"qty","cost"} or not 0 < decimal_cash(inv["qty"]) <= decimal_cash(balances.get(base,"0"))
-                or decimal_cash(inv["cost"]) <= 0):
-            raise ValueError("Expected available Spot inventory and verified cost basis")
-        service["inventory"] = [dict(strategy=owner,asset=base,**inv)]
-    if not perp and intent["kind"]=="SINGLE_EXECUTION" and order["side"]=="SELL":
-        if decimal_cash(binding_spec.get("inventory",{}).get("qty","0")) < decimal_cash(order["quantity"]):
-            raise ValueError("Sell exceeds assigned Spot inventory")
-    return spec,request
+        if not market:
+            check_ticket_value(order, minimum, limit, quote)
+    return spec
 
 
-def connection_plan(intent, account, expires, reuse=False, *, personal=False):
-    if "execution" in intent:
-        return binance_connection(intent,account,expires,reuse,personal=personal)
-    # Reuse the shipped template, native claim mapping, IR composer and validator.
+def _prediction_market(intent, account, reuse):
     template = PROGRAM / "config/live-polymarket.lane.json"
     spec = document(template)
     service = spec["service"]
@@ -1613,14 +1597,10 @@ def connection_plan(intent, account, expires, reuse=False, *, personal=False):
         raise ValueError("Resolve one exact market, token and outcome")
     choice = choices[0]
     instrument = choice["instrument"]
-    cap = intent["capital"]
     limit = intent["max_order"]
-    if not 0 < decimal_cash(limit) <= decimal_cash(cap):
-        raise ValueError("Require 0 < order cap <= capital")
-    # A personal wallet can keep a partial buy open while offering filled shares.
-    # Explicit ticket settings and prior wallet policy still take precedence.
-    service["limits"].update(max_order_notional=limit, max_in_flight_notional=limit,
-                             max_open_orders=PERSONAL_OPEN_UNBOUNDED if personal else 1)
+    if decimal_cash(limit) <= 0:
+        raise ValueError("Require positive order limit")
+    service["limits"].update(max_order_notional=limit, max_in_flight_notional=limit)
     if intent["kind"]=="SINGLE_EXECUTION":
         ticket_settings(service,intent,reuse=reuse)
     minimum = service["limits"].get("min_order_notional", "0")
@@ -1638,8 +1618,6 @@ def connection_plan(intent, account, expires, reuse=False, *, personal=False):
     service["base"] = instrument
     service["market_sources"][0]["instrument"] = instrument
     spec["reader"].update(instrument=instrument, polymarket_market=market)
-    service["capital"]["cap"] = cap
-    spec["live_grant"]["expires_at_ns"] = expires
     if intent["kind"] == "SINGLE_EXECUTION":
         order = intent["order"]
         side, tif = order["side"], order["order_type"]
@@ -1660,30 +1638,69 @@ def connection_plan(intent, account, expires, reuse=False, *, personal=False):
                 raise ValueError(f"预留费用后本金低于本机最低金额 {minimum} pUSD，未提交。 / Funded principal below local minimum.")
         else:
             check_ticket_value(order,decimal_cash(minimum),decimal_cash(limit),"pUSD")
-        if not personal:
-            action = {"kind":"PLACE_NATIVE","native_order":{"order_type":tif},"side":side,
-                      **{k:{"kind":"CONST","value":order[k]} for k in ("price",size)}}
-            book = next((row for row in choice["source_bindings"] if row["channel"] == "BOOK_DELTA"), None)
-            if book is None:
-                raise ValueError("No native book binding")
-            scope = {k: service["domain"][k] for k in ("venue", "product", "instrument")}
-            plan = compose("single-order", scope, book, [{"id": "submit", "when": {"kind": "ALWAYS"}, "action": action}])
-            if reuse:
-                plan.update(strategy_id=ticket_book(scope["instrument"],reuse),strategy_version="v"+sha256(intent["execution_id"].encode()).hexdigest()[:24])
-            request = native("myrmeon-replay", "--research", request={**plan, "action": "compose"})["request"]
+    return spec
+
+
+def _market_book(intent, account, owner, reuse):
+    cash = _cash_strategy(intent)
+    if cash and (reuse or owner == "desk-tickets"):
+        _cash_terms(intent)
+        budget = None
     else:
-        request = intent["strategy"]
-    if personal:
-        request = None
-    else:
-        request, _ = validated_live_request(request,operator=True)
+        if cash and ("capital" in intent or "reinvest_bps" in intent):
+            raise ValueError("Legacy cash contract. Review an explicit sealed opening budget.")
+        budget = intent.get("opening_budget" if cash else "capital")
+        sale = (intent["kind"] == "SINGLE_EXECUTION" and intent.get("execution", {}).get("product") == "SPOT"
+                and intent["order"].get("side") == "SELL")
+        if decimal_cash(budget) <= 0 or (not sale and decimal_cash(intent["max_order"]) > decimal_cash(budget)):
+            raise ValueError("Require a positive budget covering the order limit")
+    market = _binance_market if "execution" in intent else _prediction_market
+    spec = market(intent, account, reuse)
+    if budget is not None:
+        spec["service"]["capital"]["cap"] = budget
     if reuse:
-        return spec, request
-    opening = initial_collateral(account)
-    if decimal_cash(opening) < decimal_cash(cap):
-        raise ValueError("Capital exceeds observed collateral")
-    service["balances"] = {"pUSD": opening, instrument: "0"}
-    service["allocations"] = [{"strategy": "desk-tickets" if personal else request["manifest"]["strategy_id"], "asset": "pUSD", "amount": cap}]
+        return spec
+    execution = intent.get("execution")
+    service = spec["service"]
+    base, quote = service["base"], service["quote"]
+    perp = service["domain"]["product"] == "PERP"
+    balances = binance_opening(account, perp) if execution else {quote: initial_collateral(account)}
+    service["balances"] = balances if perp else {base: "0", **balances}
+    service["allocations"] = [dict(strategy=owner, asset=quote, amount=budget or balances.get(quote,"0"))]
+    if execution and "inventory" in execution:
+        inv = execution["inventory"]
+        if (perp or set(inv) != {"qty", "cost"} or not 0 < decimal_cash(inv["qty"]) <= decimal_cash(balances.get(base,"0"))
+                or decimal_cash(inv["cost"]) <= 0):
+            raise ValueError("Expected available Spot inventory and verified cost basis")
+        service["inventory"] = [dict(strategy=owner, asset=base, **inv)]
+    if (execution and not perp and intent["kind"] == "SINGLE_EXECUTION" and intent["order"]["side"] == "SELL"
+            and decimal_cash(execution.get("inventory", {}).get("qty", "0")) < decimal_cash(intent["order"]["quantity"])):
+        raise ValueError("Sell exceeds assigned Spot inventory")
+    return spec
+
+
+def _manual_market(intent, account, *, reuse=False):
+    spec = _market_book(intent, account, "desk-tickets", reuse)
+    spec.pop("worker_request", None)
+    spec.pop("live_grant", None)
+    if not reuse:
+        personal_wallet(spec["service"], intent=intent)
+    return spec
+
+
+def connection_plan(intent, account, expires, reuse=False):
+    """Only a continuous strategy can attach a Worker. Orders use the account's native request."""
+    if intent["kind"] == "SINGLE_EXECUTION":
+        return _manual_market(intent, account, reuse=reuse), None
+    if intent["kind"] != "CONTINUOUS":
+        raise ValueError("Unknown contract kind")
+    request, _ = validated_live_request(intent["strategy"], operator=True)
+    spec = _market_book(intent, account, request["manifest"]["strategy_id"], reuse)
+    service = spec["service"]
+    if not reuse and decimal_cash(service["balances"].get(service["quote"], "0")) < decimal_cash(service["capital"]["cap"]):
+        raise ValueError("Insufficient observed quote balance" if "execution" in intent else "Capital exceeds observed collateral")
+    spec["live_grant"]["expires_at_ns"] = expires
+    service["limits"]["max_open_orders"] = 1
     return spec, request
 
 
@@ -1735,48 +1752,12 @@ def connection_id(lane, intent, start):
     return fingerprint.hexdigest()
 
 
-def owner_review_id(binding, replacement):
-    if not replacement:
-        return binding
-    return sha256(json.dumps(["replace-unused/1", binding, replacement], sort_keys=True).encode()).hexdigest()
-
-
 # Largest amount expressible by the public cash grammar. Zero denies all orders.
 PERSONAL_OPEN_UNBOUNDED = 9007199254740991  # largest portable exact JSON integer
 PERSONAL_UNBOUNDED = "999999999999999999.99999999"
 
 
-def reviewed_wallet_input(root, lane):
-    # Only a completed, hash-bound activation can establish a legacy field's source.
-    folder = root/"manual-contracts"
-    try:
-        digest = document(lane/"launch.json")["review"]
-        for path in folder.glob("*.review.json"):
-            try:
-                record = document(path)
-                if record.get("review") != digest or record.get("lane") != lane.relative_to(root).as_posix():
-                    continue
-                stem = path.name.removesuffix(".review.json")
-                if document(folder/(stem+".submitted.json")).get("review_sha256") != digest:
-                    continue
-                receipt = document(folder/(stem+".result.json"))
-                if receipt.get("review_sha256") != digest:
-                    continue
-                intent = document(folder/(stem+".json"))
-                if record["strategy"] == "personal-account":
-                    approval = document(lane/"live-review.json")["lane"]["lane_sha256"]
-                    if personal_fingerprint(lane,["personal-account/1",approval,True,intent]) == digest:
-                        return intent
-                elif record["strategy"] == "single-order" and document(lane/"connection.json")["review"] == connection_id(lane,intent,False):
-                    return intent
-            except (OSError,KeyError,ValueError,TypeError,AttributeError):
-                continue
-    except (OSError,KeyError,ValueError,TypeError):
-        pass
-    return None
-
-
-def personal_wallet(service, prior=None, *, intent=None, original=None):
+def personal_wallet(service, *, intent=None):
     allocation, = service["allocations"]
     if allocation["strategy"] != "desk-tickets":
         raise ValueError("Expected a personal account allocation")
@@ -1791,36 +1772,6 @@ def personal_wallet(service, prior=None, *, intent=None, original=None):
     cap = PERSONAL_UNBOUNDED
     sources = {key:("EXPLICIT" if key in explicit or key in intent else "DEFAULT") for key in limits}
     sources["capital.cap"]="DEFAULT"
-    if prior:
-        if prior["domain"]["product"]!=service["domain"]["product"] or prior.get("quote",service.get("quote"))!=service.get("quote"):
-            raise ValueError("Existing policy uses another product or currency")
-        old = prior["limits"]
-        old_settings = (original or {}).get("ticket_settings",{})
-        former = prior.get("account_policy",{}).get("sources",{})
-        legacy = prior.get("execution_risk",{}).get("manual_operator")!="personal-order-v1"
-        for key,value in {**old,"capital.cap":prior["capital"]["cap"]}.items():
-            source = former.get(key,"UNKNOWN")
-            if original is not None and key not in former:
-                if key in old_settings or key in ("max_position_notional","max_account_position_notional"):
-                    source="EXPLICIT"
-                elif key=="price_band_bps":
-                    source="DEFAULT"
-                elif key in ("max_order_notional","max_in_flight_notional","capital.cap"):
-                    if value==PERSONAL_UNBOUNDED:
-                        source="DEFAULT"
-                    elif legacy and value==original.get("capital") and "max_in_flight_notional" not in old_settings:
-                        source="TICKET"
-            if key=="price_band_bps" and source=="DEFAULT" and key in explicit:
-                continue
-            if source in ("DEFAULT","TICKET") and key in ("max_open_orders","price_band_bps","max_order_notional","max_in_flight_notional","capital.cap"):
-                continue
-            if key in explicit and explicit[key]!=value:
-                raise ValueError("Existing policy retained: "+key)
-            if key=="capital.cap":
-                cap=value
-            else:
-                limits[key]=value
-            sources[key]=source
     allocation["amount"]=min((opening,cap),key=decimal_cash)
     service["capital"]["cap"]=cap
     service["account_policy"]=dict(schema="personal-policy/1",sources=sources)
@@ -1834,48 +1785,29 @@ def wallet_summary(service, keys, zh):
     return json.dumps(render({k:service.get(k) for k in keys}),ensure_ascii=False)
 
 
-def apply_personal_limits(service,intent):
-    # A bounded order is already compiled with its own price/size or spend.
-    # The owner controls aggregate exposure independently of that first ticket.
-    limits=service["limits"]
-    settings=intent.get("ticket_settings",{})
-    capital=decimal_cash(intent["capital"])
-    if decimal_cash(intent["max_order"])>capital:
-        return  # inventory-backed sale
-    inflight=settings.get("max_in_flight_notional",intent["capital"])
-    if not decimal_cash(intent["max_order"])<=decimal_cash(inflight)<=capital:
-        raise ValueError("Invalid owner in-flight ceiling")
-    limits.update(max_order_notional=inflight,max_in_flight_notional=inflight)
+def manual_authority(service):
+    operator = (service.get("execution_risk") or {}).get("manual_operator")
+    domain = service.get("domain", {})
+    return (operator == "private-operator" and service.get("execution_authorizations", []) == []
+            and (domain.get("venue"), domain.get("product")) in
+                (("binance", "SPOT"), ("binance", "PERP"), ("polymarket", "PREDICTION_CLAIM"))
+            and (service.get("account_policy") or {}).get("schema") == "personal-policy/1")
 
 
-def sole_execution_grant(svc):
+def static_operator_grant(svc):
     grants = svc.get("execution_authorizations")
     if not isinstance(grants, list) or len(grants) != 1 or not isinstance(grants[0], dict):
         raise ValueError("Expected exactly one original execution grant")
     grant, = grants
     if not all(isinstance(grant.get(k), str) and grant[k] for k in ("authorization_ref", "strategy_id")):
         raise ValueError("Incomplete original execution grant")
-    return grant
-
-
-def static_operator_grant(svc):
-    grant = sole_execution_grant(svc)
+    if "single_execution" in grant or grant["strategy_id"] == "desk-tickets":
+        raise ValueError(REINITIALIZE_REQUIRED)
     risk = svc.get("execution_risk")
     if (not isinstance(risk, dict) or risk.get("manual_operator") != grant["authorization_ref"]
             or not grant["authorization_ref"].startswith("operator-")):
         raise ValueError("Original operator binding changed")
     return grant
-
-
-def is_ticket_owner(svc):
-    try:
-        grant = static_operator_grant(svc)
-    except ValueError:
-        return False
-    return (not svc.get("allocations") and not svc.get("inventory")
-            and grant["strategy_id"] == "single-order"
-            and grant.get("single_execution") is not None
-            and svc["execution_risk"].get("account_watch") is True)
 
 
 def personal_margin_policy(domain):
@@ -1886,7 +1818,7 @@ def personal_margin_policy(domain):
 
 
 def margin_review(svc,zh):
-    pairs={svc["domain"]["instrument"]:"desk-tickets" if is_ticket_owner(svc) else svc["allocations"][0]["strategy"]}
+    pairs={svc["domain"]["instrument"]:svc["allocations"][0]["strategy"]}
     pairs.update({r["instrument"]:r["strategies"][0] for r in svc["domain"]["spot_instruments"]})
     warning = ""
     if svc["domain"].get("perp_execution_policies"):
@@ -1925,9 +1857,8 @@ def prepare_desk_routes(spec, intent):
                 raise ValueError("Invalid market binding")
             if perp:
                 owner=row["strategy_id"]
-                if owner=="@tickets":
-                    owner=ticket_book(symbol,domain["instrument"])
-                if not isinstance(owner,str) or not re.fullmatch("[a-zA-Z0-9_-]{1,64}",owner) or owner in assigned:
+                if (not isinstance(owner, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,64}", owner)
+                        or owner == "desk-tickets" or owner in assigned):
                     raise ValueError("Each perpetual instrument requires its own fixed strategy")
                 assigned.add(owner)
                 members=[owner]
@@ -1979,32 +1910,11 @@ def desk_routes(svc):
     return routes
 
 
-def ticket_floor_repair(service, intent):
-    if intent["kind"]!="SINGLE_EXECUTION":
-        return None
-    limits=service["limits"]
-    ceiling=min(decimal_cash(limits["max_order_notional"]),decimal_cash(limits["max_in_flight_notional"]))
-    if decimal_cash(limits["min_order_notional"])<=ceiling:
-        return None
-    floor=intent.get("ticket_settings",{}).get("min_order_notional")
-    # Legacy v1 repair accepts positive values only. Propose the smallest
-    # representable unit for an impossible old template, subject to review.
-    if floor is None and decimal_cash(limits["min_order_notional"])==1:
-        floor="0.00000001"
-    if not floor or not 0<decimal_cash(floor)<=ceiling:
-        raise ValueError(f"原限额冲突。请在高级限额填写本单最低金额，大于 0 且不超过 {ceiling}。 / Conflicting limits. Set a positive local minimum up to {ceiling} for this ticket."
-                         +ticket_risk_summary(service,True))
-    return floor
-
-
-def ticket_claim(intent):
-    # The market identity is stable even as public quotes, descriptions and volume change.
-    market=intent["market"]
-    identity={k:market[k] for k in ("id","version","conditionId","outcomes","negRisk",
-              "clobTokenIds" if market["version"]=="v1" else "positionIds") if k in market}
-    return dict(market=identity, asset_id=intent["asset_id"],
-                tick_size=format(decimal_cash(intent["tick_size"]).normalize(),"f"),
-                fee_upper_bps=intent["fee_upper_bps"])
+def claim_market(claim):
+    # Exclude changing labels and public quotes from the original market identity.
+    market = claim["market"]
+    return {k:market[k] for k in ("id", "version", "conditionId", "outcomes", "negRisk",
+            "clobTokenIds" if market["version"] == "v1" else "positionIds") if k in market}
 
 
 def _desk_digest(value):
@@ -2037,28 +1947,36 @@ def _desk_set(rows):
 
 
 def _desk_source(svc):
+    require_current_service(svc)
     domain, venue, risk = svc["domain"], svc["venue"], svc["execution_risk"]
     account, quote = _desk_id(domain["account"]), _desk_id(svc["quote"])
+    prediction = (domain["venue"], domain["product"]) == ("polymarket", "PREDICTION_CLAIM")
+    if prediction:
+        if quote != "pUSD" or svc["capital"].get("policy") != "FIXED_CAPITAL" or svc.get("inventory"):
+            raise ValueError("Expected an original pUSD personal settlement book")
+    elif (domain["venue"], domain["product"]) != ("binance", "SPOT"):
+        raise ValueError("Unsupported desk venue or product")
+    adapter = "POLYMARKET_NATIVE" if prediction else "BINANCE_NATIVE"
+    specific = {"claims", "polygon_rpc_url", "reconciliation_poll_ms"} if prediction else {"recv_window_ms"}
     if svc["mode"] == "LIVE_CONTROLLED":
-        if venue["adapter"] != "BINANCE_NATIVE_LOOPBACK" or not svc.get("capital_fixture_authority_dir"):
+        if venue["adapter"] != adapter + "_LOOPBACK" or not svc.get("capital_fixture_authority_dir"):
             raise ValueError("Expected a controlled desk fixture")
         local_addr(venue["addr"])
-    elif (svc["mode"] != "LIVE" or venue["adapter"] != "BINANCE_NATIVE_LIVE"
+    elif (svc["mode"] != "LIVE" or venue["adapter"] != adapter + "_LIVE"
           or "capital_fixture_authority_dir" in svc
-          or venue.keys() - {"adapter", "credential_ref", "credential_revision", "timeout_ms", "recv_window_ms"}):
-        raise ValueError("Expected the original native Binance spot desk")
-    if (domain["venue"] != "binance" or domain["product"] != "SPOT"
-            or venue["credential_ref"] != account or type(venue["credential_revision"]) is not int
+          or venue.keys() - {"adapter", "credential_ref", "credential_revision", "timeout_ms"} - specific):
+        raise ValueError("Expected the original native personal desk")
+    if (venue["credential_ref"] != account or type(venue["credential_revision"]) is not int
             or not 0 < venue["credential_revision"] < 2**63 or svc["execution_authorizations"] != []
-            or risk["manual_operator"] != "personal-order-v1" or risk["account_watch"] is not True
+            or not manual_authority(svc) or risk["account_watch"] is not True
             or "manual_exit" in risk or not svc.get("recovery")
             or any(row.get("spot_fees", {"basis":"QUOTE"})["basis"] != "QUOTE" for row in (domain, svc))):
-        raise ValueError("Expected a Binance spot personal account with quote fees")
+        raise ValueError("Expected the approved Manual book with settlement currency fees")
     book, = svc["allocations"]
     if book["strategy"] != "desk-tickets" or book["asset"] != quote:
         raise ValueError("Expected the original personal settlement book")
     return dict(schema="myrmeon-desk-principal/1", book="desk-tickets", rule="REVOLVING",
-                venue="binance", product="SPOT", mode=svc["mode"], account=account, settlement_asset=quote)
+                venue=domain["venue"], product=domain["product"], mode=svc["mode"], account=account, settlement_asset=quote)
 
 
 def _desk_binding(svc, status):
@@ -2074,7 +1992,7 @@ def _desk_binding(svc, status):
 
 
 def _desk_first_terms(terms, source):
-    if set(terms) != {"grant_id", "principal_limit", "max_reinvest_bps", "instruments", "tasks"}:
+    if set(terms) != {"grant_id", "principal_limit", "instruments", "tasks"}:
         raise ValueError("Specify only the initial grant, limits, instruments and task terms")
     limits, owners, rotation = {}, {}, []
     for task, rule in terms["tasks"].items():
@@ -2084,20 +2002,23 @@ def _desk_first_terms(terms, source):
             rotation.append(task)
         owners[task] = _desk_set(rule["strategies"])
         limits[task] = {key: value for key, value in rule.items() if key not in ("allow_rotation", "strategies")}
+        if len(terms["tasks"]) == 1:
+            limits[task].setdefault("max_principal", terms["principal_limit"])
     return dict(grant_id=terms["grant_id"], grant_generation=1, principal_limit=terms["principal_limit"],
-                instruments=_desk_set(terms["instruments"]), max_reinvest_bps=terms["max_reinvest_bps"],
+                instruments=_desk_set(terms["instruments"]),
                 task_limits=limits, principal_source=dict(source, strategies_by_task=owners, rotation_tasks=sorted(rotation)))
 
 
 def _desk_check_terms(svc, source, request):
     _desk_label(request["grant_id"])
     limit = decimal_cash(request["principal_limit"])
-    if (not 0 < limit <= decimal_cash(svc["capital"]["cap"]) or limit >= decimal_cash(PERSONAL_UNBOUNDED)
-            or type(request["max_reinvest_bps"]) is not int or not 0 <= request["max_reinvest_bps"] <= 10000
-            or svc["mode"] == "LIVE" and request["max_reinvest_bps"] != 0):
-        raise ValueError("Invalid grant ceiling or reinvestment percentage")
+    if not 0 < limit <= decimal_cash(svc["capital"]["cap"]) or limit >= decimal_cash(PERSONAL_UNBOUNDED):
+        raise ValueError("Invalid grant ceiling")
     routes = _desk_set(request["instruments"])
-    if routes != request["instruments"] or not set(routes).issubset(desk_routes(svc)):
+    extra = set(routes).difference(desk_routes(svc))
+    if routes != request["instruments"] or extra and not (
+            svc["domain"]["product"] == "PREDICTION_CLAIM" and svc["mode"] == "LIVE"
+            and all(re.fullmatch(r"pm[.][0-9a-f]{64}", route) for route in extra)):
         raise ValueError("Grant instruments outside the reviewed account")
     scope = request["principal_source"]
     tasks, owners, rotation = request["task_limits"], scope["strategies_by_task"], scope["rotation_tasks"]
@@ -2127,7 +2048,7 @@ def _confirmed_desk_grant(status, binding, *, exit_at_ms=None):
         raise ValueError("Confirmed native capital status required")
     grant = status["capital"]["grant"]
     if (set(grant) != {"principal","credential_binding","revoked","expires_at_ms","grant_id",
-                       "grant_generation","principal_limit","max_reinvest_bps","instruments",
+                       "grant_generation","principal_limit","instruments",
                        "task_limits","principal_source"}
             or type(grant["revoked"]) is not bool or grant["principal"] != "private-operator"
             or grant["credential_binding"] != binding or type(grant["expires_at_ms"]) is not int
@@ -2137,12 +2058,12 @@ def _confirmed_desk_grant(status, binding, *, exit_at_ms=None):
     if exit_at_ms is None:
         if grant["revoked"]:
             raise ValueError("Revoked desk grant")
-    elif not grant["revoked"] and grant["expires_at_ms"] > exit_at_ms:
+    elif not grant["revoked"] and status["capital"].get("grant_expired") is not True and grant["expires_at_ms"] > exit_at_ms:
         raise ValueError("A one-time exit requires an expired or revoked grant")
     return grant
 
 
-def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, terms=None):
+def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, terms=None, limit=None, task_limits=None, takeover=None):
     """Build one review, without dispatch or allocation. Native control injects principal and binding."""
     from copy import deepcopy
     if (type(now_ms) is not int or type(expires_at_ms) is not int or not 0 <= now_ms < expires_at_ms < 2**63):
@@ -2153,6 +2074,8 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
         source = _desk_source(svc)
         binding = _desk_binding(svc, status)
         if terms is not None:
+            if limit is not None or task_limits is not None:
+                raise ValueError("Specify opening limits once in grant terms")
             fields = {"type", "status"}
             if svc["mode"] == "LIVE":
                 fields.update(("desk_binding", "source_balance"))
@@ -2167,13 +2090,39 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
             operation = "AUTHORIZE"
             request = _desk_first_terms(terms, source)
         else:
-            operation = "RENEW"
             request = deepcopy(_confirmed_desk_grant(status, binding))
-            if request["expires_at_ms"] >= expires_at_ms or request["grant_generation"] == 2**63 - 1:
-                raise ValueError("Only an unchanged desk grant can be extended")
+            _desk_check_terms(svc, source, request)
+            if request["grant_generation"] == 2**63 - 1:
+                raise ValueError("No further authorization generation available")
+            operation = "RENEW"
+            capital = status["capital"]
+            current = decimal_cash(request["principal_limit"])
+            updated = decimal_cash(limit) if limit is not None else current
+            tasks = request["task_limits"]
+            if task_limits is not None and (not isinstance(task_limits, dict) or set(task_limits) != set(tasks)):
+                raise ValueError("Review the limits of all original tasks")
+            if updated < decimal_cash(capital["allocated_principal"]):
+                raise ValueError("Budget must cover committed principal including losses")
+            request["principal_limit"] = format(updated.normalize(), "f")
+            for task, rule in tasks.items():
+                old = decimal_cash(rule["max_principal"])
+                value = (decimal_cash(task_limits[task]) if task_limits is not None else
+                         updated if len(tasks) == 1 and old == current else old)
+                if value < decimal_cash(capital["task_committed"].get(task, "0")):
+                    raise ValueError("Task budget must cover its committed principal")
+                rule["max_principal"] = format(value.normalize(), "f")
+            if type(capital.get("grant_expired")) is not bool or (
+                    capital["grant_expired"] and expires_at_ms <= request["expires_at_ms"]):
+                raise ValueError("A confirmed expired grant needs a later deadline")
             for key in ("principal", "credential_binding", "revoked"):
                 del request[key]
             request["grant_generation"] += 1
+            if takeover:
+                task, strategy = takeover
+                if not capital["grant_expired"]:
+                    raise ValueError("Only an expired grant can add a new position manager")
+                groups = request["principal_source"]["strategies_by_task"]
+                groups[task] = _desk_set([*groups[task], strategy])
         _desk_check_terms(svc, source, request)
         request.update(action="AUTHORIZE", command_id=_desk_label(command_id), expires_at_ms=expires_at_ms)
         plan = dict(operation=operation, principal="private-operator", service_sha256=_desk_digest(svc),
@@ -2185,13 +2134,26 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
         raise ValueError("Incomplete desk authorization or native status") from error
 
 
+def desk_contract_bound(book, contract, now_ms):
+    """A durably closed generation stays closed after a backward clock adjustment."""
+    generation = contract["generation"]
+    closed = book["revolving"]["closed_contract_generation"]
+    expiry = contract["expires_at_ms"]
+    if (contract["allocation_id"] != book["allocation_id"] or contract["strategy_id"] != book["strategy_id"]
+            or type(generation) is not int or type(closed) is not int or not 0 <= closed <= generation
+            or not 0 < generation < 2**63 or type(expiry) is not int or not 0 < expiry < 2**63):
+        raise ValueError("Unverified contract generation or book")
+    return generation > closed and expiry > now_ms
+
+
 def _desk_return_limit(capital, task_id, book):
-    """Cross-check the native flat-book projection. Do not release losses or other cash."""
+    """Check the flat-book projection without using trading authority as a withdrawal limit."""
     revolving = book["revolving"]
     principal = decimal_cash(book["principal"])
     managed = decimal_cash(book["managed_principal"])
     trading = decimal_cash(book["trading_limit"])
     free = decimal_cash(book["free_cash"])
+    surplus = decimal_cash(book["surplus"])
     committed = decimal_cash(capital["task_committed"][task_id])
     allocated = decimal_cash(capital["allocated_principal"])
     grant = capital["grant"]
@@ -2200,64 +2162,79 @@ def _desk_return_limit(capital, task_id, book):
             or decimal_cash(capital["remaining_principal"]) != max(0, decimal_cash(grant["principal_limit"]) - allocated)
             or decimal_cash(capital["task_remaining"][task_id]) != max(0, task_limit - committed)
             or principal != managed + decimal_cash(revolving["principal_loss"])
-            or trading != managed + decimal_cash(book["available_reinvestment"])
-            or free != trading + decimal_cash(revolving["protected_recovery"])
+            or free != managed + surplus or trading != free
             or decimal_cash(book["cash_within_book_limit"]) != trading
-            or decimal_cash(book["unsettled_profit"])):
-        raise ValueError("Inconsistent desk principal evidence or unsettled cash")
-    return managed
+            or book.get("net_realized_profit") is None):
+        raise ValueError("Inconsistent desk principal or cash evidence")
+    return free
+
+
+def _transfer_parts(book, value):
+    other = min(value, decimal_cash(book["surplus"]))
+    return format((value - other).normalize(), "f"), format(other.normalize(), "f")
 
 
 def desk_principal_plan(svc, status, *, command_id, action, allocation_id, amount,
-                        task_id=None, strategy_id=None, allow_additional_principal=None):
-    """Review principal only. Native admission rechecks time, contracts, obligations and cash at posting."""
+                        task_id=None, strategy_id=None, allow_additional_principal=None, now_ms=None):
+    """The user enters total cash. Non-principal cash moves first."""
     if action not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL"):
         raise ValueError("Unsupported desk principal action")
     return _desk_posting_plan(svc, status, command_id, action, allocation_id, amount,
-                              task_id, strategy_id, allow_additional_principal)
+                              task_id, strategy_id, allow_additional_principal, now_ms=now_ms)
 
 
-def desk_split_plan(svc, status, *, command_id, source_allocation_id, allocations):
-    """Review one atomic split. Both destinations inherit the source task."""
-    return _desk_posting_plan(svc, status, command_id, "SPLIT", source_allocation_id, allocations=allocations)
+def desk_split_plan(svc, status, *, command_id, source_allocation_id, allocations, now_ms=None):
+    """Review one atomic transfer within the same authorized task."""
+    return _desk_posting_plan(svc, status, command_id, "SPLIT", source_allocation_id, allocations=allocations, now_ms=now_ms)
 
 
 def _desk_split_targets(capital, book, allocations):
-    task_id = book["task_id"]
+    task = book["task_id"]
     grant = capital["grant"]
     scope = grant["principal_source"]
-    if (not isinstance(allocations, list) or len(allocations) != 2
-            or task_id not in scope["rotation_tasks"]):
-        raise ValueError("A split requires two new strategies and approved task rotation")
-    ids = {row["allocation_id"] for row in capital["allocations"]}
-    strategies = {row["strategy_id"] for row in capital["allocations"]}
-    targets = []
-    remaining = _desk_return_limit(capital, task_id, book)
+    if (not isinstance(allocations, list) or not 1 <= len(allocations) <= 2
+            or task not in scope["rotation_tasks"]):
+        raise ValueError("Specify one or two targets with approved task rotation")
+    targets, destinations = [], []
+    ids, strategies = {book["allocation_id"]}, {book["strategy_id"]}
+    limit = _desk_return_limit(capital, task, book)
+    total = decimal_cash("0")
     for row in allocations:
         if (not isinstance(row, dict)
                 or set(row) != {"allocation_id", "strategy_id", "amount", "allow_additional_principal"}):
-            raise ValueError("Specify only the new allocation, strategy, amount and top-up permission")
+            raise ValueError("Specify the allocation, strategy, amount and top-up permission")
         allocation = _desk_label(row["allocation_id"])
         strategy = _desk_id(row["strategy_id"])
         additional = row["allow_additional_principal"]
         amount = decimal_cash(row["amount"])
-        if (allocation in ids or strategy in strategies or strategy not in scope["strategies_by_task"][task_id]
-                or type(additional) is not bool or additional and (
-                    book["allow_additional_principal"] is not True
-                    or not grant["task_limits"][task_id]["allow_additional_principal"])):
-            raise ValueError("Split destination conflicts with task, book or top-up permissions")
-        if not 0 < amount <= remaining:
-            raise ValueError("Split exceeds confirmed idle principal or has a nonpositive amount")
-        remaining -= amount
+        if (allocation in ids or strategy in strategies or strategy not in scope["strategies_by_task"][task]
+                or type(additional) is not bool or not 0 < amount <= limit - total):
+            raise ValueError("Invalid split destination, permissions or amount")
+        matches = [b for b in capital["allocations"] if b["allocation_id"] == allocation or b["strategy_id"] == strategy]
+        if matches:
+            dst, = matches
+            if (dst["allocation_id"] != allocation or dst["strategy_id"] != strategy or dst["task_id"] != task
+                    or not additional
+                    or grant["task_limits"][task]["allow_additional_principal"] is not True
+                    or dst["allow_additional_principal"] is not additional
+                    or dst["financial_revision"] != book["financial_revision"]
+                    or dst.get("financial_view_unavailable_reason") or decimal_cash(dst["revolving"]["deficit"])
+                    or decimal_cash(dst["deployed_capital"])):
+                raise ValueError("Existing transfer destination is not eligible")
+        else:
+            dst = None
+            if additional and not grant["task_limits"][task]["allow_additional_principal"]:
+                raise ValueError("Split cannot expand top-up permission")
+        total += amount
         ids.add(allocation)
         strategies.add(strategy)
-        text = row["amount"]
-        targets.append(dict(row, amount=text.rstrip("0").rstrip(".") if "." in text else text))
-    return targets
+        targets.append(dict(row, amount=format(amount.normalize(), "f")))
+        destinations.append(dst)
+    return targets, destinations, total
 
 
 def desk_exit_plan(svc, status, *, command_id, allocation_id, amount, now_ms, expires_at_ms):
-    """Review one principal-only exit. This never renews the grant or submits a command."""
+    """Review a one-time return without renewing the grant or submitting a command."""
     if (type(now_ms) is not int or type(expires_at_ms) is not int
             or not 0 <= now_ms < expires_at_ms < 2**63 or expires_at_ms - now_ms > 60_000):
         raise ValueError("A desk exit must expire within the next 60 seconds")
@@ -2280,7 +2257,8 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount=No
         _desk_check_terms(svc, source, grant)
         capital = status["capital"]
         balance = capital["source_balance"]
-        if (capital["pending"] is not None or decimal_cash(capital["pending_return_principal"]) != 0
+        if (action != "EXIT_PRINCIPAL" and capital.get("grant_expired") is not False
+                or capital["pending"] is not None or decimal_cash(capital["pending_return_principal"]) != 0
                 or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
                 or type(balance["financial_revision"]) is not int or not 0 <= balance["financial_revision"] < 2**63):
             raise ValueError("Pending posting or unverified desk funding evidence")
@@ -2334,14 +2312,13 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount=No
         task_remaining = decimal_cash(capital["task_remaining"][task_id])
         free = decimal_cash(balance["free"])
         if action == "SPLIT":
-            request["allocations"] = _desk_split_targets(capital, book, allocations)
+            request["allocations"], destinations, total = _desk_split_targets(capital, book, allocations)
         elif action in ("RETURN_PRINCIPAL", "EXIT_PRINCIPAL"):
             if value > _desk_return_limit(capital, task_id, book):
-                raise ValueError("Return exceeds confirmed idle principal or requires settlement")
+                raise ValueError("Return exceeds the available cash")
+            request["amount"], request["other_cash"] = _transfer_parts(book, value)
             if action == "EXIT_PRINCIPAL":
                 request.update(financial_revision=balance["financial_revision"], expires_at_ms=expires_at_ms)
-            else:
-                request["other_cash"] = "0"
         else:
             if (known or allow_additional_principal) and not task["allow_additional_principal"]:
                 raise ValueError("Task does not allow further funding")
@@ -2349,13 +2326,31 @@ def _desk_posting_plan(svc, status, command_id, action, allocation_id, amount=No
                 raise ValueError("Strategy rotation is not authorized for this task")
             if action == "ADD_PRINCIPAL" and book["allow_additional_principal"] is not True:
                 raise ValueError("Existing allocation disallows additional principal")
+            if source["product"] == "PREDICTION_CLAIM":
+                free = min(free, decimal_cash(balance["funding_limit"]))
             if value > min(free, remaining, task_remaining, decimal_cash(task["max_principal"])):
                 raise ValueError("Insufficient source cash or approved principal")
+        now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
+        affected = {strategy_id: book}
+        if action == "SPLIT":
+            affected.update((row["strategy_id"], dst) for row, dst in zip(request["allocations"], destinations))
+        if type(now) is not int or now < 0 or any(w["strategy_id"] in affected for w in status["workers"]):
+            raise ValueError("Check the account clock and stop the affected strategies before moving funds")
+        for contract in capital["contracts"]:
+            owner = contract["strategy_id"]
+            if owner in affected:
+                row = affected.pop(owner)
+                if not row or desk_contract_bound(row, contract, now):
+                    raise ValueError("Strategy contract still active or missing its original book")
+                affected[owner] = None  # A second contract for this book is ambiguous.
         plan = dict(operation=action, principal=grant["principal"], service_sha256=_desk_digest(svc),
                     credential_revision=svc["venue"]["credential_revision"], task_id=task_id, strategy_id=strategy_id,
                     grant=deepcopy(grant), source_balance=deepcopy(balance), allocation=deepcopy(book),
                     remaining_principal=capital["remaining_principal"], task_remaining=capital["task_remaining"][task_id],
                     task_committed=capital["task_committed"].get(task_id), request=request)
+        if action == "SPLIT":
+            principal, other = _transfer_parts(book, total)
+            plan.update(principal_amount=principal, other_cash=other, destinations=deepcopy(destinations))
         return dict(plan, review_sha256=_desk_digest(plan))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("Incomplete desk principal terms or native status") from error
@@ -2365,10 +2360,85 @@ def desk_principal_confirmation(plan, review_sha256):
     """Confirm the original preview. The service reconstructs the same digest before posting."""
     from copy import deepcopy
     original = {key: value for key, value in plan.items() if key != "review_sha256"}
-    if (original.get("operation") not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL", "SPLIT")
+    if (original.get("operation") not in ("ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL", "SPLIT", "TRANSFER_POSITION")
             or plan.get("review_sha256") != review_sha256 or _desk_digest(original) != review_sha256):
         raise ValueError("Desk posting differs from the reviewed terms")
     return dict(action="CONFIRM_PRINCIPAL", command=deepcopy(original["request"]), review_sha256=review_sha256)
+
+
+def desk_position_transfer_plan(svc, status, *, command_id, task_id, allocation_id, strategy_id,
+                                instrument, asset, sources, financial_revision):
+    """Review an explicit move of free inventory to a continuous strategy book.
+
+    No cash, principal limit or spending capacity is created. The native service
+    re-resolves every source book and rebuilds the same digest before posting.
+    """
+    from copy import deepcopy
+    try:
+        if type(financial_revision) is not int or not 0 <= financial_revision < 2**63:
+            raise ValueError("Expected the current financial revision")
+        source = _desk_source(svc)
+        binding = _desk_binding(svc, status)
+        grant = _confirmed_desk_grant(status, binding)
+        _desk_check_terms(svc, source, grant)
+        capital = status["capital"]
+        balance = capital["source_balance"]
+        if (capital.get("grant_expired") is not False or capital["pending"] is not None
+                or decimal_cash(capital.get("pending_return_principal", "0")) != 0
+                or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
+                or type(balance["financial_revision"]) is not int
+                or balance["financial_revision"] != financial_revision):
+            raise ValueError("Pending posting or unverified desk funding evidence")
+        if not isinstance(sources, list) or not 1 <= len(sources) <= 8:
+            raise ValueError("Specify explicit source books and quantities")
+        seen, request_sources = set(), []
+        for row in sources:
+            if not isinstance(row, dict) or set(row) != {"source_strategy", "quantity"}:
+                raise ValueError("Each source requires source_strategy and quantity")
+            name = _desk_id(row["source_strategy"])
+            quantity = row["quantity"]
+            if (name == strategy_id or name in seen or not isinstance(quantity, str)
+                    or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:[.][0-9]{1,8})?", quantity)
+                    or decimal_cash(quantity) <= 0):
+                raise ValueError("Invalid or duplicate position transfer source quantity")
+            seen.add(name)
+            if name != "desk-tickets":
+                books = [row for row in capital["allocations"] if row["strategy_id"] == name]
+                if len(books) != 1 or books[0]["task_id"] != task_id:
+                    raise ValueError("Source book is outside the destination task")
+            request_sources.append(dict(source_strategy=name,
+                                        quantity=format(decimal_cash(quantity).normalize(), "f")))
+        allocation = next((b for b in capital["allocations"] if b["allocation_id"] == allocation_id), None)
+        if allocation is not None and (allocation["strategy_id"] != strategy_id
+                                       or allocation["task_id"] != task_id):
+            raise ValueError("Destination allocation belongs to another strategy or task")
+        if allocation is None and any(b["strategy_id"] == strategy_id for b in capital["allocations"]):
+            raise ValueError("Destination strategy already owns another allocation")
+        request = dict(action="TRANSFER_POSITION", command_id=_desk_label(command_id),
+                       grant_id=grant["grant_id"], grant_generation=grant["grant_generation"],
+                       task_id=_desk_label(task_id), allocation_id=_desk_label(allocation_id),
+                       strategy_id=_desk_id(strategy_id), instrument=instrument, asset=asset,
+                       sources=request_sources, financial_revision=financial_revision)
+        transfers = []
+        for row in request_sources:
+            book = next((b for b in capital["allocations"]
+                         if b["strategy_id"] == row["source_strategy"]), None)
+            transfers.append(dict(source_strategy=row["source_strategy"], quantity=row["quantity"],
+                                  allocation_id=book["allocation_id"] if book else None,
+                                  allocation=deepcopy(book)))
+        plan = dict(operation="TRANSFER_POSITION", principal=grant["principal"],
+                    service_sha256=_desk_digest(svc),
+                    credential_revision=svc["venue"]["credential_revision"],
+                    task_id=task_id, strategy_id=strategy_id, grant=deepcopy(grant),
+                    source_balance=deepcopy(balance), allocation=deepcopy(allocation),
+                    remaining_principal=capital["remaining_principal"],
+                    task_remaining=capital["task_remaining"][task_id],
+                    task_committed=capital["task_committed"].get(task_id), request=request)
+        plan["financial_revision"] = financial_revision
+        plan["transfer_sources"] = transfers
+        return dict(plan, review_sha256=_desk_digest(plan))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("Incomplete desk position transfer terms or native status") from error
 
 
 def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
@@ -2390,7 +2460,7 @@ def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
         if reuse or state.get("allocations") or state.get("contracts") or state.get("task_committed"):
             raise ValueError("Missing original grant. Reconcile the existing books")
         # A proposed first grant is no larger than this explicitly reviewed draw.
-        return dict(plan, action="AUTHORIZE", principal_limit=amount, max_reinvest_bps=0,
+        return dict(plan, action="AUTHORIZE", principal_limit=amount,
                     expires_at_ms=authorization_expiry_ns(intent["expires_at"])//1_000_000,
                     instruments=sorted(desk_routes(svc)),
                     task=dict(max_principal=amount, allow_additional_principal=False))
@@ -2414,8 +2484,7 @@ def desktop_funding_plan(svc, intent, strategy, state, *, reuse=False):
         if value > min(remaining, total, task_cap - used):
             raise ValueError("Insufficient unallocated principal or task allowance")
     return dict(plan, action="REUSE", principal_limit=grant["principal_limit"],
-                expires_at_ms=grant["expires_at_ms"], instruments=sorted(grant["instruments"]),
-                max_reinvest_bps=grant["max_reinvest_bps"], task=task)
+                expires_at_ms=grant["expires_at_ms"], instruments=sorted(grant["instruments"]), task=task)
 
 
 def desktop_funding_summary(plan, zh):
@@ -2423,13 +2492,12 @@ def desktop_funding_summary(plan, zh):
     amount = plan["allocation"]
     total = plan["principal_limit"]
     task = plan["task"]["max_principal"]
-    rate = plan["max_reinvest_bps"]
     additional = plan["task"]["allow_additional_principal"]
     if zh:
         return (f"\n从未分配现金拨入 {amount} {unit} · 授权总额 {total} · 桌面任务上限 {task}"
-                f"\n最高复投 {rate} 基点 · 任务后续拨款{'允许' if additional else '禁止'} · 本次不追加已有分账")
+                f"\n任务后续拨款{'允许' if additional else '禁止'} · 本次不追加已有分账")
     return (f"\nDraw {amount} {unit} from unallocated cash · Grant limit {total} · Desktop task limit {task}"
-            f"\nReinvestment ceiling {rate} bps · Further task draws {'allowed' if additional else 'disabled'} · No top-up")
+            f"\nFurther task draws {'allowed' if additional else 'disabled'} · No top-up")
 
 
 class BookSubmissionError(ValueError):
@@ -2452,13 +2520,36 @@ def book_record(folder, name, row):
         os.fsync(stream.fileno())
 
 
+def _book_folder(lane, ref, attempt):
+    if type(attempt) is not int or attempt < 0:
+        raise ValueError("Invalid review attempt")
+    folder = lane / ("flow-"+ref+(f"-{attempt}" if attempt else ""))
+    if folder.resolve() != folder:
+        raise ValueError("Unexpected flow folder")
+    return folder
+
+
+def _desk_attempt(lane, ref, stage):
+    # A lost reply is never a rejection. Keep every attempt immutable and the
+    # native command ID stable when a fresh review follows a definite refusal.
+    attempt = 0
+    while True:
+        folder = _book_folder(lane, ref, attempt)
+        if not folder.exists():
+            return attempt
+        reply = folder/(stage+"-reply.json")
+        if not reply.is_file() or document(reply).get("status") != "BLOCKED":
+            raise ValueError("Already attempted. Check original receipt "+ref)
+        attempt += 1
+
+
 def book_status(lane, svc, book, digest):
     """Called after the bridge verifies the review and current lane binding."""
     ref = book["contract"]
     if not re.fullmatch("desk-[0-9a-f]{32}", ref):
         raise ValueError("Invalid contract reference")
-    folder = lane / ("flow-"+ref)
-    if folder.resolve()!=folder or document(folder/"review.json") != dict(review=digest, book=book):
+    folder = _book_folder(lane,ref,book.get("attempt",0))
+    if document(folder/"review.json") != dict(review=digest, book=book):
         raise ValueError("Book review differs")
     commands = {}
     stages = {}
@@ -2485,12 +2576,8 @@ def book_status(lane, svc, book, digest):
             except ValueError:
                 pass
     query = dict(action="STATUS",desktop_commands=list(commands.values()),grant_generation=book["grant"],
-                 grant_id="desk-"+sha256(svc["timeline"].encode()).hexdigest()[:24])
-    with TemporaryDirectory(dir=lane) as tmp:
-        path = Path(tmp)/"query.json"
-        write(path,query)
-        response = native("myrmeon-control","--config",str(lane/"control.json"),"--action","capital",
-                          "--principal","private-operator","--request",str(path))
+                 grant_id=book["funding"].get("grant_id") or "desk-"+sha256(svc["timeline"].encode()).hexdigest()[:24])
+    response = _desk_control(lane, query)
     if (response.get("status")=="UNBOUND" and book["renew"] and set(commands)=={"grant"}
             and stages["grant"]["status"]!="DURABLE"):
         return dict(contract=ref,stages=stages,worker=None,projection="UNBOUND")
@@ -2509,28 +2596,25 @@ def book_status(lane, svc, book, digest):
 
 
 def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
-    """Use only the owner's authenticated control path, never a second ledger."""
+    """Add a continuous strategy under the original static operator's grant."""
+    if intent["kind"] != "CONTINUOUS":
+        raise ValueError(SINGLE_ACCOUNT_REQUIRED)
     mode = svc['mode']
+    if mode == "LIVE" and svc["domain"]["product"] != "PERP":
+        raise ValueError("A static cash service cannot enroll another strategy. Use Funding on a new private account.")
     desk = 'private-operator'
-    single = intent['kind'] == 'SINGLE_EXECUTION'
     scope = {k:svc['domain'][k] for k in ('venue','instrument','product')}
     routes = desk_routes(svc)
     scope['instrument'] = request['execution_scope']['instrument']
-    new_claim = (single and is_ticket_owner(svc) and scope['venue']=='polymarket'
-                 and scope['product']=='PREDICTION_CLAIM' and scope['instrument'] not in routes
-                 and request['manifest']['strategy_id']=='desk-tickets')
     symbol=scope["instrument"]
     new_symbol=(scope["venue"]=="binance" and scope["product"] in ("SPOT","PERP")
                 and symbol not in routes and symbol.endswith(svc["quote"])
                 and re.fullmatch("[A-Z0-9]{1,20}",symbol[:-len(svc["quote"])]) is not None)
-    if (request['execution_scope'] != scope or scope['instrument'] not in routes and not (new_claim or new_symbol)
-            or single and intent.get('wind_down')):
-        raise ValueError('This contract requires a different execution route or exit policy')
+    if request['execution_scope'] != scope or symbol not in routes and not new_symbol:
+        raise ValueError("This contract requires a different execution route")
     strategy = request['manifest']['strategy_id']
     if scope['product']=='PERP':
         fixed={r['instrument']:r['strategies'] for r in svc['domain'].get('spot_instruments',[])}
-        if is_ticket_owner(svc):
-            fixed[svc["domain"]["instrument"]]=["desk-tickets"]
         if (svc['domain'].get('margin_policy')!='FIXED_USDM_BOOKS_V1' or not new_symbol and fixed.get(scope['instrument'])!=[strategy]
                 or mode=='LIVE' and svc['domain'].get('position_mode','ONE_WAY')!='ONE_WAY'):
             raise ValueError('Unconfirmed perpetual market assignment or wallet scope')
@@ -2551,24 +2635,14 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
             write(path, data)
             return capital_command(argparse.Namespace(input=path,capital_action=action,lane=lane,
                 principal=desk,capability=None,execution_id=None,grant_id=None,grant_generation=None))
-    def status(execution_id=None):
-        with TemporaryDirectory(dir=lane) as tmp:
-            path = Path(tmp)/'query.json'
-            query = dict(action='STATUS')
-            if execution_id:
-                query['execution_id'] = execution_id
-            write(path, query)
-            r = native('myrmeon-control','--config',str(lane/'control.json'),'--action','capital',
-                       '--principal',desk,'--request',str(path))
-        if execution_id:
-            return r
-        if r.get('status')=='UNBOUND':
-            return {}
-        if r.get('status')!='OK' or r['capital']['projection']!='DURABLE':
-            raise ValueError(r.get('reason','Account reconciliation pending'))
-        return r['capital']
     try:
-        state = status()
+        result = _desk_control(lane, dict(action="STATUS"))
+        if result.get("status") == "UNBOUND":
+            state = {}
+        elif result.get("status") == "OK" and result["capital"]["projection"] == "DURABLE":
+            state = result["capital"]
+        else:
+            raise ValueError(result.get("reason", "Account reconciliation pending"))
     except (ValueError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"Check My contracts → original service / recovery. No new service created. {exc}") from exc
     grant = state.get('grant')
@@ -2576,67 +2650,36 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         raise ValueError("A desk grant cannot authorize a legacy funding or activation request")
     if grant and (grant['grant_id']!=pool or grant['revoked']):
         raise ValueError('Original account grant is revoked or belongs to another owner')
-    previous = next((c for c in state.get('contracts',[]) if c['strategy_id']==strategy),None)
-    if single and not previous and scope['product']!='PERP' and intent.get("order",{}).get("side")=="SELL":
-        raise ValueError("No existing ticket inventory. Initial holdings stay with their original strategy")
-    if previous and (not single or previous['kind']!='SINGLE_EXECUTION'):
-        raise ValueError('Use a distinct strategy ID. A running strategy cannot be overwritten')
-    if previous:
-        old = status(previous['execution_id'])
-        expired_unsent = (old.get('state') == 'EXPIRED_BEFORE_DISPATCH' and not old.get('receipt')
-                          and old.get('execution_id') == previous['execution_id'])
-        if old.get('status') != 'OK' or not (expired_unsent or (old.get('state') == 'DECIDED' and old.get('receipt'))):
-            raise ValueError('Previous ticket has not reached a recorded decision. Check its receipt first')
-    if single and status(intent['execution_id']).get('status') not in ('NOT_FOUND','UNBOUND'):
-        raise ValueError('Execution ID already submitted or unavailable. Check the original receipt')
+    if any(c["strategy_id"] == strategy for c in state.get("contracts", [])):
+        raise ValueError("Use a distinct strategy ID. A running strategy cannot be overwritten")
     book = next((b for b in state.get('allocations',[]) if b['strategy_id']==strategy),None)
-    if book and (book['allocation_id']!=key or (decimal_cash(book['principal'])!=decimal_cash(amount)
-            and not (single and is_ticket_owner(svc) and decimal_cash(amount)<decimal_cash(book['principal'])))):
+    if book and (book['allocation_id'] != key or decimal_cash(book['principal']) != decimal_cash(amount)):
         raise ValueError('This book already has a different principal. No top-up was made')
     if book and book.get("task_id") != "desktop":
         raise ValueError("Existing book belongs to another task")
     funding = desktop_funding_plan(svc, intent, strategy, state, reuse=bool(book))
-    generation = previous['generation']+1 if previous else 1
     expiry_ms = expires//1_000_000
     grant_number = grant['grant_generation'] if grant else 1
     renew = funding["action"] == "AUTHORIZE"
-    if not renew and (svc['domain']['instrument'] if new_claim or new_symbol else scope['instrument']) not in grant.get('instruments',[]):
+    if not renew and (svc['domain']['instrument'] if new_symbol else symbol) not in grant.get('instruments',[]):
         raise ValueError('Instrument outside the existing reviewed account window')
     if not renew and grant['expires_at_ms'] < expiry_ms:
-        if not (single and is_ticket_owner(svc)):
-            raise ValueError('Contract exceeds the confirmed account window. Choose an earlier expiry')
-        # A later ticket may only shorten its own deadline, never extend the active grant.
-        expiry_ms=grant['expires_at_ms']
+        raise ValueError('Contract exceeds the confirmed account window. Choose an earlier expiry')
     context = dict(grant_id=pool,grant_generation=grant_number)
-    payload = dict(**context,command_id=ref,allocation_id=key,contract_id=ref,generation=generation,
-                   kind=intent['kind'],expires_at_ms=expiry_ms,strategy_request=request)
-    if single:
-        payload['execution_id']=intent['execution_id']
-        if strategy.startswith("desk-tickets") and "max_order" in intent:
-            payload["personal_ticket_cap_v1"]=intent["max_order"]
+    payload = dict(**context,command_id=ref,allocation_id=key,contract_id=ref,generation=1,
+                   kind="CONTINUOUS",expires_at_ms=expiry_ms,strategy_request=request)
     if "wind_down" in intent:
         payload["wind_down"]=intent["wind_down"]
     if new_symbol:
         payload["personal_symbol_v1"]=dict(base=symbol[:-len(svc["quote"])],quote=svc["quote"],
-            primary_owner="desk-tickets" if is_ticket_owner(svc) else static_operator_grant(svc)["strategy_id"],
+            primary_owner=static_operator_grant(svc)["strategy_id"],
             owner=strategy,fee_upper_bps=svc["fee_bps"])
-    if new_claim:
-        if intent['order']['side']=='SELL' and not previous:
-            raise ValueError("No personal inventory in this account")
-        payload['personal_market_v1']=ticket_claim(intent)
-    floor=ticket_floor_repair(svc,intent)
-    if floor is not None:
-        payload["personal_ticket_floor_v1"]=floor
     exact = capital_contract(payload,mode)
-    preview = dict(contract=ref, strategy=strategy, generation=generation, grant=grant_number,
-                   allocate=not book, renew=renew, funding=funding, previous=previous and previous['contract_id'])
+    preview = dict(contract=ref, strategy=strategy, generation=1, grant=grant_number,
+                   allocate=not book, renew=renew, funding=funding)
     preview["activation_sha256"] = sha256(json.dumps(exact,sort_keys=True).encode()).hexdigest()
-    if expiry_ms!=expires//1_000_000:
-        preview["effective_expiry_ms"]=expiry_ms
     if new_symbol:
         preview.update(instrument=symbol,symbol_binding=payload["personal_symbol_v1"])
-    if new_claim:
-        preview.update(instrument=scope["instrument"],market_binding=payload["personal_market_v1"])
     if len(routes)>1:
         preview.update(instrument=scope['instrument'],instruments=sorted(routes))
     if not submit:
@@ -2650,8 +2693,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         raise ValueError("Already attempted. Check original receipt "+ref) from exc
     digest = sha256(json.dumps([review,preview],sort_keys=True).encode()).hexdigest()
     book_record(folder,"review",dict(review=digest,book=preview))
-    def checked(action,doc,expected="DURABLE"):
-        stage = "activate" if action=="submit-single-contract" else action
+    def checked(stage,doc,expected="DURABLE"):
         if stage=="grant":
             command = dict(doc["lanes"][0]["request"],action="AUTHORIZE",grant_id=pool)
             command["expires_at_ms"] = authorization_expiry_ns(command.pop("expires_at"))//1_000_000
@@ -2661,7 +2703,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
             command = dict(doc,action="ALLOCATE")
         book_record(folder,stage,command)
         try:
-            result = call(action,doc)
+            result = call(stage,doc)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise BookSubmissionError(stage,ref,"Check original receipt") from exc
         if stage=="grant" and result.get("status")=="OK":
@@ -2678,7 +2720,7 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
         member=dict(lane=str(lane),account_id=svc['domain']['account'],credential_revision=svc['venue']['credential_revision'],
                     asset=asset,principal=desk,**dict(scope,instrument=svc['domain']['instrument']),request=dict(command_id='grant-'+ref,grant_generation=grant_number,
                     instruments=funding["instruments"],principal_limit=funding["principal_limit"],
-                    expires_at=intent["expires_at"],max_reinvest_bps=funding["max_reinvest_bps"],
+                    expires_at=intent["expires_at"],
                     task_limits={funding["task_id"]:funding["task"]}))
         if scope['product']=='PERP':
             member['request']['account_liability']='FULL_USD_M_WALLET'
@@ -2690,38 +2732,8 @@ def personal_book(lane, svc, intent, request, expires, review, *, submit=False):
     pre=checked('preflight',payload,'PREFLIGHTED')
     if pre.get("command_id")!=ref or pre["activation_arguments"]!=exact or pre["expires_at_ms"]<=time.time_ns()//1_000_000:
         raise BookSubmissionError("preflight",ref,"Preflight expired or changed")
-    activated=checked('submit-single-contract' if single else 'activate',pre['activation_arguments'])
-    return dict(status='CONTRACT_COMMITTED',strategy=strategy,contract=ref,receipt=activated['receipt'],
-                execution_id=intent.get('execution_id'))
-
-
-def desktop_binding(root, account, *, deadline=None):
-    """The approved digest selects the owner, even before a Supervisor was launched."""
-    matches = []
-    parent = root / "live" / ("owner-" + account["account_id"])
-    legacy = root.parent / "live" / parent.name
-    for folder in (parent, legacy):
-        if folder.resolve() != folder:
-            raise ValueError("Unexpected account workspace path")
-        for path in folder.glob("*/service*.json"):
-            if path.name not in ("service.json", "service.before-fee-fix.json"):
-                continue
-            if path.resolve() != path or not path.is_file():
-                raise ValueError("Unexpected account configuration path")
-            limits = {} if deadline is None else {"timeout": _recovery_budget(deadline,45)}
-            check = native("myrmeon-control", "credentials", "inspect-binding", request=dict(
-                account_id=account["account_id"], expected_revision=account["revision"], service_config=str(path)), **limits)
-            if check["state"] != "OTHER":
-                matches.append((path, check))
-    if len(matches) != 1:
-        raise ValueError("无法唯一核实当前授权，未更改账户。 / Cannot identify the approved configuration. Account unchanged.")
-    path, check = matches[0]
-    if check["state"] in ("EXPIRED_UNUSED","EXPIRED_REJECTED"):
-        return None, dict(service_config=str(path), previous_sha256=check["previous_sha256"])
-    if (path.parent.parent == parent and path.name == "service.json"
-            and re.fullmatch("[0-9a-f]{24}",path.parent.name) and (path.parent/"launch.json").is_file()):
-        return path.parent, None
-    raise ValueError("原授权仍有效或已有交易责任，保留原账户。 / Active approval or prior economic history. Original owner retained.")
+    activated = checked("activate", pre["activation_arguments"])
+    return dict(status="CONTRACT_COMMITTED", strategy=strategy, contract=ref, receipt=activated["receipt"])
 
 
 def ticket_risk_summary(service,zh):
@@ -2729,21 +2741,197 @@ def ticket_risk_summary(service,zh):
     names=[("min_order_notional","最低金额","Minimum"),("max_order_notional","单笔上限","Order cap"),
            ("max_in_flight_notional","在途上限","In flight"),("max_position_notional","持仓上限","Position cap"),
            ("max_open_orders","活动单上限","Open orders"),("price_band_bps","价格带 bps","Band bps")]
-    return "\n"+ " · ".join(f"{cn if zh else en} {lim[key]}" for key,cn,en in names if key in lim)
+    def display(value):
+        if value in (PERSONAL_UNBOUNDED, PERSONAL_OPEN_UNBOUNDED):
+            return "未另设限额" if zh else "No additional limit"
+        return value
+    return "\n"+ " · ".join(f"{cn if zh else en} {display(lim[key])}" for key,cn,en in names if key in lim)
+
+
+def desk_contract_binding(lane, intent):
+    # Personal owners have no static worker.json.
+    return personal_fingerprint(lane, ["desk-contract/1", intent, True])
+
+
+def _desk_control(lane, request):
+    with TemporaryDirectory(dir=lane) as temp:
+        path = Path(temp)/"command.json"
+        write(path, request)
+        return native("myrmeon-control", "--config", str(lane/"control.json"), "--action", "capital",
+                      "--principal", "private-operator", "--request", str(path))
+
+
+def _desk_contract(args, lane, svc, intent, request, expires):
+    """Activate under a funded allocation. Only Funding can change principal."""
+    scope = {k:svc["domain"][k] for k in ("venue","product","instrument")}
+    if scope["product"] == "PREDICTION_CLAIM":
+        scope["instrument"] = request["execution_scope"]["instrument"]
+    instrument = scope["instrument"]
+    strategy = _desk_id(request["manifest"]["strategy_id"])
+    if request["execution_scope"] != scope or strategy == "desk-tickets":
+        raise ValueError("Strategy and account market differ")
+    _cash_terms(intent)
+    binding = desk_contract_binding(lane, intent)
+    status = _desk_control(lane, dict(action="STATUS"))
+    owner = _desk_binding(svc, status)
+    if args.confirm:
+        rules = request["program"]["rules"]
+        action = rules[0]["action"] if rules else {}
+        if action.get("kind") == "CUSTOM_STRATEGY" and action.get("language") in ("PYTHON", "RUST_PROCESS"):
+            args.callback_profile(action, lane=lane)
+    flow = getattr(args, "initial_flow", None)
+    if flow:
+        result = flow(args, lane, svc, intent, request, expires, status, owner, binding)
+        if result is not None:
+            return result
+    if status.get("status") == "UNBOUND":
+        raise ValueError(f"请先在资金页为策略 {strategy} 授权本金，再预览合同。 / Authorize principal for {strategy} in Funding first, then review the contract.")
+    grant = _confirmed_desk_grant(status, owner)
+    _desk_check_terms(svc, _desk_source(svc), grant)
+    capital = status["capital"]
+    balance = capital["source_balance"]
+    tasks = [k for k, ids in grant["principal_source"]["strategies_by_task"].items() if strategy in ids]
+    expiry = expires // 1_000_000
+    if (capital.get("grant_expired") is not False or len(tasks) != 1 or instrument not in grant["instruments"]
+            or expiry > grant["expires_at_ms"]
+            or expiry <= time.time_ns() // 1_000_000):
+        raise ValueError("策略、市场或期限超出本金授权。 / Strategy, instrument or expiry outside the principal grant.")
+    task = tasks[0]
+    transfer = intent.get("position_transfer")
+    if transfer is not None:
+        transfer = _position_transfer_terms(transfer)
+    books = [b for b in capital["allocations"] if b["strategy_id"] == strategy]
+    previous = [c for c in capital["contracts"] if c["strategy_id"] == strategy]
+    if (capital["pending"] is not None or decimal_cash(capital["pending_return_principal"])
+            or balance["funding_evidence_ready"] is not True or balance["book"] != "desk-tickets"
+            or balance["asset"] != svc["quote"] or len(books)>1 or len(previous)>1
+            or previous and (not books or previous[0].get("grant_id") != grant["grant_id"]
+                             or type(previous[0].get("grant_generation")) is not int
+                             or not 0 < previous[0]["grant_generation"] <= grant["grant_generation"]
+                             or desk_contract_bound(books[0], previous[0], time.time_ns()//1_000_000))
+            or any(w["strategy_id"] == strategy for w in status["workers"])):
+        raise ValueError("账户未就绪或策略已有合同，请核对原记录。 / Account pending or strategy in use. Check the original receipt.")
+    if not books:
+        if flow:
+            return flow(args, lane, svc, intent, request, expires, status, owner, binding, task)
+        raise ValueError(f"请先在资金页为策略 {strategy} 分账。 / Fund {strategy} in Funding before activation.")
+    book = books[0]
+    takeover = decimal_cash(book.get("deployed_capital") or "0") > 0
+    if (book["task_id"] != task or book.get("instrument",instrument) != instrument
+            or book["financial_revision"] != balance["financial_revision"]
+            or book.get("financial_view_unavailable_reason") or decimal_cash(book["revolving"]["deficit"])
+            or decimal_cash(book["trading_limit"]) <= 0 and not takeover):
+        raise ValueError("分账归属、余额或结算不符。 / Check allocation, balance and reconciliation.")
+    cap = intent["max_order"]
+    generation = previous[0]["generation"]+1 if previous else 1
+    allocation = book["allocation_id"]
+    ref = "desk-"+_desk_digest([binding, owner, grant["grant_id"], grant["grant_generation"],
+                                allocation, generation, balance["financial_revision"]])[:32]
+    payload = dict(grant_id=grant["grant_id"], grant_generation=grant["grant_generation"],
+                   command_id=ref, allocation_id=allocation, contract_id=ref, generation=generation,
+                   kind="CONTINUOUS", expires_at_ms=expiry, strategy_request=request)
+    if "wind_down" in intent:
+        payload["wind_down"] = intent["wind_down"]
+    if transfer is not None:
+        payload["position_transfer"] = transfer
+    exact = capital_contract(payload, svc["mode"], desk_limits=dict(max_order=cap))
+    contract = exact["contract"]
+    funding = dict(action="DESK_REUSE", task_id=task, allocation_id=allocation,
+                   grant_id=grant["grant_id"], asset=svc["quote"], manual_free=balance["free"],
+                   financial_revision=balance["financial_revision"], grant_sha256=_desk_digest(grant),
+                   managed=book["managed_principal"], loss=book["revolving"]["principal_loss"],
+                   surplus=book["surplus"], free=book["free_cash"], book_sha256=_desk_digest(book))
+    preview = dict(contract=ref, strategy=strategy, generation=generation, grant=grant["grant_generation"],
+                   allocate=False, renew=False, funding=funding, instrument=instrument,
+                   activation_sha256=sha256(json.dumps(exact,sort_keys=True).encode()).hexdigest())
+    stage = "activate"
+    preview["attempt"] = _desk_attempt(lane, ref, stage)
+    zh = args.language == "zh"
+    command = dict(exact, action="ACTIVATE_CONTRACT")
+    if args.confirm:
+        pre = args.reviewed_book.get("preflight", {})
+    else:
+        pre = _desk_control(lane, dict(action="PREFLIGHT", command=command))
+    if (pre.get("status")!="PREFLIGHTED" or pre["command_id"]!=ref
+            or pre["command_digest"]!=_desk_digest(command)
+            or pre["financial_revision"]!=balance["financial_revision"]
+            or not re.fullmatch("[0-9a-f]{64}",pre["review_sha256"])
+            or not time.time_ns()//1_000_000 < pre["expires_at_ms"] <= expiry):
+        raise ValueError("合同预检未通过或已过期。 / Contract preflight unavailable, changed or expired. "+str(pre.get("reason","")))
+    preview["preflight"] = pre
+    dispatch = dict(action="CONFIRM_CONTRACT", command=command, review_sha256=pre["review_sha256"])
+    title = ("确认后允许该策略交易，复用原账本，不补亏、不扣款。" if zh else
+             "Authorize this strategy to trade using its existing book. No top-up or new debit.")
+    detail = (f"在管本金 {funding['managed']} · 本金损失 {funding['loss']} · 账内盈余 {funding['surplus']} · 空闲现金 {funding['free']}" if zh else
+              f"Managed principal {funding['managed']} · Loss {funding['loss']} · Surplus {funding['surplus']} · Free cash {funding['free']}")
+    digest = sha256(json.dumps([binding,preview],sort_keys=True).encode()).hexdigest()
+    result = dict(lane=str(lane), review_sha256=digest, book=preview, strategy=strategy, desk_activation=True)
+    if not args.confirm:
+        lines = [title, f"{svc['domain']['account']} · {scope['venue']} · {scope['product']} · {instrument}",
+                 f"{strategy} · {request['manifest']['strategy_version']}",
+                 ("本次从 Manual 划拨 0 " if zh else "Transfer from Manual: 0 ")+svc["quote"],
+                 (f"单笔上限 {cap}" if zh else f"Order cap {cap}")+" "+svc["quote"],
+                 detail, ("可使用账内现有及后续可用盈余，受资金及风险限额约束。" if zh else
+                          "Current and future available surplus can be traded within funding and risk limits."),
+                 ("合同截止 " if zh else "Contract expiry ")+intent["expires_at"],
+                 ticket_risk_summary(svc,zh).strip(),
+                 "Manifest SHA-256 "+contract["manifest_digest"], "Program SHA-256 "+contract["program_digest"],
+                 "Config SHA-256 "+contract["config_digest"]]
+        if "fee_upper_bps" in intent:
+            lines.append(("合同费率上限 " if zh else "Contract fee limit ") + str(intent["fee_upper_bps"]) + " bps")
+        deadline = datetime.fromtimestamp(pre["expires_at_ms"]/1000,timezone.utc).astimezone()
+        lines.append(("预检确认截止 " if zh else "Confirm before ")+deadline.isoformat(timespec="milliseconds"))
+        if "market" in intent:
+            lines.append(f"{intent['outcome']} · {intent['asset_id']} · tick {intent['tick_size']}")
+        if "wind_down" in intent:
+            lines.append(("退场 " if zh else "Wind-down ")+json.dumps(intent["wind_down"], sort_keys=True))
+        if transfer is not None:
+            lines.append(("持仓划拨（无新增现金） " if zh else "Position transfer (no new cash): ")
+                         + json.dumps(transfer["sources"], ensure_ascii=False, sort_keys=True)
+                         + " -> " + strategy)
+        return dict(result,status="REVIEW_REQUIRED",summary="\n".join(lines+[digest]))
+    if args.confirm!=digest or args.reviewed_book!=preview or binding!=desk_contract_binding(lane,intent):
+        raise ValueError("Reviewed desk or contract changed. Refresh before submission.")
+    folder = _book_folder(lane,ref,preview["attempt"])
+    try:
+        folder.mkdir()
+    except FileExistsError as exc:
+        raise ValueError("Already attempted. Check original receipt "+ref) from exc
+    book_record(folder,"review",dict(review=digest,book=preview))
+    book_record(folder,"preflight",dispatch["command"])
+    book_record(folder,"preflight-reply",pre)
+    book_record(folder,stage,dispatch["command"])
+    args.begin_submission()
+    try:
+        reply = _desk_control(lane,dispatch)
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        raise BookSubmissionError(stage,ref,"Check original receipt") from exc
+    book_record(folder,stage+"-reply",reply)
+    if reply.get("status")!="DURABLE" or (reply.get("receipt") or {}).get("command_id")!=dispatch["command"]["command_id"]:
+        raise BookSubmissionError(stage,ref,reply.get("reason","Check original receipt"))
+    return dict(result, status="CONTRACT_COMMITTED", contract=ref, receipt=reply["receipt"])
 
 
 def additional_contract(args, lane, intent, account, expires):
     """Reuse only the identified launched account binding."""
+    if intent["kind"] != "CONTINUOUS":
+        raise ValueError(SINGLE_ACCOUNT_REQUIRED)
     svc = document(lane/"service.json")
-    risk = svc.get("execution_risk")
-    if isinstance(risk, dict) and risk.get("manual_operator") == "personal-order-v1":
-        raise ValueError("在此合同入口，个人账策略拨款和激活尚未开放，仍可按原单核账。 / "
-                         "This contract workflow cannot fund or activate strategies on a personal account. "
-                         "You can still reconcile existing orders.")
-    try:
-        original_grant = static_operator_grant(svc)
-    except ValueError as exc:
-        raise ValueError(f"Original account identity could not be confirmed. {exc}") from exc
+    require_current_service(svc)
+    desk = any(row.get("strategy") == "desk-tickets" for row in svc.get("allocations", []))
+    if desk:
+        if not getattr(args,"personal_desktop",False) or not args.start:
+            raise ValueError("Desktop continuous contract required")
+        if not manual_authority(svc):
+            raise ValueError(REINITIALIZE_REQUIRED)
+        _desk_source(svc)
+    else:
+        if svc["domain"]["product"] != "PERP":
+            raise ValueError("Static cash openings cannot add grants. Use a fresh private account and Funding.")
+        try:
+            static_operator_grant(svc)
+        except ValueError as exc:
+            raise ValueError(f"Original account identity could not be confirmed. {exc}") from exc
     if (svc["mode"]!="LIVE" or svc["domain"]["account"]!=account["account_id"]
             or svc["venue"]["credential_revision"]!=account["revision"]
             or document(lane/"control.json")["principal"]!="private-operator"):
@@ -2754,71 +2942,62 @@ def additional_contract(args, lane, intent, account, expires):
         raise ValueError("Additional markets must be declared on the original service")
     if intent.get("execution",{}).get("inventory"):
         raise ValueError("Additional contracts cannot import inventory")
-    effective=intent
-    if intent["kind"]=="SINGLE_EXECUTION":
-        fields=("min_order_notional","max_open_orders","max_in_flight_notional","price_band_bps")
-        fixed={k:svc["limits"][k] for k in fields if svc["limits"][k] is not None}
-        floor=ticket_floor_repair(svc,intent)
-        if floor is not None:
-            if not getattr(args,"personal_desktop",False):
-                raise ValueError("Personal desktop confirmation required")
-            fixed["min_order_notional"]=floor
-        if any(fixed.get(k)!=v for k,v in intent.get("ticket_settings",{}).items()):
-            raise ValueError("原账户已确认其他限额。 / Reviewed account limits differ. Existing orders and limits unchanged."
-                             +ticket_risk_summary(svc,args.language=="zh"))
-        if is_ticket_owner(svc) or floor is not None:
-            effective=dict(intent,ticket_settings=fixed)
-    spec,request = connection_plan(effective,account,expires,reuse=svc['domain']['instrument'])
+    fee = svc["fee_bps"]
+    registered = None
+    if svc["domain"]["product"] == "PREDICTION_CLAIM":
+        claim = next((row for row in svc["venue"]["claims"] if row["asset_id"] == intent.get("asset_id")), None)
+        if claim is None and desk:
+            strategy = intent["strategy"]
+            selected = strategy.get("request", strategy)["execution_scope"]["instrument"]
+            reply = _desk_control(lane, dict(action="STATUS", claim_instrument=selected))
+            _desk_binding(svc, reply)
+            registered = claim = reply.get("registered_claim")
+        if not claim or claim["asset_id"] != intent.get("asset_id"):
+            raise ValueError("The selected outcome is not registered on this account")
+        fee = claim["fee_upper_bps"]
+    if "fee_upper_bps" in intent:
+        cap = intent["fee_upper_bps"]
+        if type(cap) is not int or not 0 <= cap <= 10000:
+            raise ValueError("Expected a fee ceiling in integer basis points")
+        if fee > cap:
+            raise ValueError("市场费率超出合同上限。 / Market fee exceeds the contract limit.")
+    spec, request = connection_plan(dict(intent, fee_upper_bps=fee), account, expires, reuse=True)
     proposed = spec["service"]
     route = request["execution_scope"]["instrument"]
-    new_symbol=(svc["domain"]["venue"]=="binance" and route not in desk_routes(svc)
+    routes = desk_routes(svc)
+    new_symbol=(svc["domain"]["venue"]=="binance" and route not in routes
                 and getattr(args,"personal_desktop",False) and proposed["domain"]["product"]==svc["domain"]["product"]
                 and route==proposed["base"]+svc["quote"])
-    if new_symbol and is_ticket_owner(svc) and intent["kind"]=="SINGLE_EXECUTION":
-        spec,request=connection_plan(effective,account,expires,reuse=route)
-    if (svc["domain"]["product"]=="PERP" and intent["kind"]=="SINGLE_EXECUTION"
-            and intent["order"]["order_type"]=="MARKET" and not intent["order"].get("reduce_only")
-            and not any(p.get("instrument")== (svc["domain"]["instrument"] if new_symbol else route) and p.get("strategy")==request["manifest"]["strategy_id"]
-                        and p.get("opening_risk")=="VISIBLE_BOOK_ESTIMATE"
-                        for p in svc["domain"].get("perp_execution_policies",[]))):
-        raise ValueError("该标的未授权市价开仓估值，请用带限价的 IOC 或 FOK。 / Market entry estimate not authorized for this symbol.")
-    # Native admission also applies the digest-bound ticket cap.
-    if (is_ticket_owner(svc) and intent["kind"]=="SINGLE_EXECUTION"
-            and decimal_cash(intent["max_order"])<=decimal_cash(svc["limits"]["max_order_notional"])):
-        proposed["limits"]["max_order_notional"]=svc["limits"]["max_order_notional"]
-    claims=proposed["venue"].get("claims",[])
-    static_routes=desk_routes(svc)
-    new_claim=(len(claims)==1 and route not in static_routes and is_ticket_owner(svc)
-               and getattr(args,"personal_desktop",False) and intent["kind"]=="SINGLE_EXECUTION"
-               and svc["domain"]["venue"]=="polymarket" and svc["domain"]["product"]=="PREDICTION_CLAIM")
-    if new_claim:
-        # Recompose under the original personal book. A new strategy ID would
-        # require a second allocation and make the first ticket retain the cash.
-        spec,request=connection_plan(effective,account,expires,reuse=route)
-        if request["execution_scope"]["instrument"]!=route or proposed["base"]!=route:
-            raise ValueError("Outcome identity changed during ticket preparation")
-    elif not new_symbol and static_routes.get(route)!=proposed["base"]:
+    claims = proposed["venue"].get("claims", [])
+    if registered and route == proposed["domain"]["instrument"]:
+        routes[route] = route
+    if not new_symbol and routes.get(route) != proposed["base"]:
         raise ValueError("该账户未绑定此交易路径。 / No compatible account route")
-    if claims:
-        for claim in ([] if new_claim else claims):
-            original=next((c for c in svc["venue"]["claims"] if c["asset_id"]==claim["asset_id"]),None)
-            if not original or ticket_claim(original)["market"]!=ticket_claim(claim)["market"] or decimal_cash(original["tick_size"])!=decimal_cash(claim["tick_size"]):
-                raise ValueError("市场或价格步长已变化。 / Reviewed market or tick differs")
-            if original["fee_upper_bps"]!=claim["fee_upper_bps"]:
-                raise ValueError("该市场费率上限不符。 / Market fee ceiling differs")
-        if intent["kind"]=="SINGLE_EXECUTION" and "total_pusd" in intent["order"]:
-            units=int(decimal_cash(intent["order"]["total_pusd"])*1000000)
-            principal=units*10000//(10000+(claims[0]["fee_upper_bps"] if new_claim else svc["fee_bps"]))
-            if principal<=0 or principal<decimal_cash(proposed["limits"]["min_order_notional"])*1000000:
-                raise ValueError("Funded principal below local minimum after reserve")
+    for claim in claims:
+        original = registered or next((c for c in svc["venue"]["claims"] if c["asset_id"] == claim["asset_id"]), None)
+        if (not original or claim_market(original) != claim_market(claim)
+                or decimal_cash(original["tick_size"]) != decimal_cash(claim["tick_size"])):
+            raise ValueError("市场或价格步长已变化。 / Reviewed market or tick differs")
+
+    if desk:
+        limits = svc["limits"]
+        cap = decimal_cash(intent["max_order"])
+        if (route != (proposed["domain"]["instrument"] if registered else svc["domain"]["instrument"])
+                or proposed["quote"] != svc["quote"]
+                or proposed["domain"]["product"] != svc["domain"]["product"]
+                or (not claims and proposed["fee_bps"] != svc["fee_bps"])
+                or not decimal_cash(limits.get("min_order_notional","0")) <= cap <= min(
+                    decimal_cash(limits["max_order_notional"]), decimal_cash(limits["max_in_flight_notional"]))
+                or decimal_cash(limits.get("max_position_notional","0")) != decimal_cash(proposed["limits"].get("max_position_notional","0"))):
+            raise ValueError("市场、费率或限额与账户不一致。 / Account market, fees or limits differ."
+                             +ticket_risk_summary(svc,args.language=="zh"))
+        return _desk_contract(args,lane,svc,intent,request,expires)
     if (svc.get("perp")!=proposed.get("perp") or (not claims and svc["fee_bps"]!=proposed["fee_bps"])
             or svc["quote"]!=proposed["quote"]
             or any(decimal_cash(svc["limits"].get(key,"0"))!=decimal_cash(proposed["limits"].get(key,"0"))
                    for key in ("max_order_notional","max_in_flight_notional","max_position_notional"))):
         raise ValueError("市场、费率或限额与原账户不一致。 / Market, fees or limits differ from the running service. Keep the original risk settings"
                          +ticket_risk_summary(svc,args.language=="zh")+f" · {svc['fee_bps']} bps")
-    if intent.get('execution_id')==(original_grant.get('single_execution') or {}).get('id') and intent.get('execution_id'):
-        raise ValueError("This execution ID already belongs to the original order")
     if svc["domain"]["venue"]=="binance" and not new_symbol:
         parsed={"reader_bindings":[]}
         for name in ["reader",*account_readers(document(lane/"supervisor.json"))]:
@@ -2838,21 +3017,13 @@ def additional_contract(args, lane, intent, account, expires):
     if not args.confirm:
         summary = dict(inspection,instrument=route,capital_cap=intent["capital"],strategy_grants=[dict(strategy_id=preview["strategy"],
                        strategy_version=request["manifest"]["strategy_version"],
-                       expires_at_ns=preview.get("effective_expiry_ms",expires//1_000_000)*1_000_000,
-                       single_execution_id=intent.get("execution_id"))])
+                       expires_at_ns=expires//1_000_000*1_000_000)])
         display = live_review_text(dict(lane=summary),request,args.language=="zh")
         display += ticket_risk_summary(svc,args.language=="zh")
         if new_symbol:
             display += ("\n新增标的与归属 " if args.language=="zh" else "\nNew symbol and owner ") + route+" · "+preview["strategy"]
-        if new_claim:
-            display += ("\n本单结果代币与费率上限 " if args.language=="zh" else "\nTicket outcome token and fee ceiling ") + str(claims[0]["asset_id"]) + " · " + str(claims[0]["fee_upper_bps"]) + " bps"
-        if intent["kind"]=="SINGLE_EXECUTION":
-            display += ("\n本单上限 " if args.language=="zh" else "\nTicket cap ")+intent["max_order"]
-        if intent["kind"]=="SINGLE_EXECUTION" and floor is not None:
-            prior=svc["limits"]["min_order_notional"]
-            display += (f"\n仅本单调整本机最低金额 {prior} → {floor}。不改变账户上限、其他合同或交易所要求。" if args.language=="zh" else
-                        f"\nThis ticket only: change local minimum {prior} → {floor}. Account ceilings, other contracts and venue rules remain unchanged.")
-        display += ("\n费率上限 " if args.language=="zh" else "\nFee ceiling ") + str(intent["fee_upper_bps"])+" bps"
+        if "fee_upper_bps" in intent:
+            display += ("\n合同费率上限 " if args.language=="zh" else "\nContract fee limit ") + str(intent["fee_upper_bps"])+" bps"
         if claims:
             display += fee_scope_summary(svc,args.language=="zh")
         display += desktop_funding_summary(preview["funding"], args.language=="zh")
@@ -3227,12 +3398,19 @@ def _resume_personal_locked(lane, deadline):
         )
 
 
-def personal_control(lane, operation, request_id, *, timeout=45, **fields):
+def personal_control(lane, operation, request_id, *, timeout=45, language="en", **fields):
     with TemporaryDirectory(dir=lane) as tmp:
         path = Path(tmp) / "personal.json"
         write(path, dict(operation=operation, request_id=request_id, **fields))
         result = native("myrmeon-control", "--config", str(lane/"control.json"),
                         "--action", "personal-order", "--request", str(path), timeout=timeout)
+    if operation == "PREVIEW" and result.get("status") == "REJECTED" and result.get("request_id", request_id) == request_id:
+        reason = result.get("reason")
+        if reason == "MARKET_FEE_EXCEEDS_ACCOUNT_POLICY":
+            raise ValueError("订单未提交 · 该市场的费率参数超出本机账户配置上限。" if language == "zh" else
+                             "Order not submitted · This market’s fee rate exceeds the local account limit.")
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", reason):
+            raise ValueError(("订单未提交 · " if language == "zh" else "Order not submitted · ") + reason)
     if operation == "PREPARE_MARKET":
         if (result.get("request_id") != request_id
                 or result.get("status") not in ("MARKET_CHECKING", "MARKET_JOURNAL", "MARKET_SUBSCRIBED")):
@@ -3292,43 +3470,67 @@ def personal_fingerprint(lane, value):
     return h.hexdigest()
 
 
-def personal_account(args, lane, intent, account, expiry, replacement=None):
-    """Separate account approval. This path never submits an order."""
-    prior=None
-    if replacement:
-        account=dict(account,_unused_binding=replacement)
-        prior=document(Path(replacement["service_config"]))
-    lane=lane.with_name(sha256(("wallet-v3:"+lane.name+":"+(replacement or {}).get("previous_sha256","")).encode()).hexdigest()[:24])
+def trading_permission(root, account, *, enabled=None):
+    from myrmeon_mcp_ledger import atomic_write_text, file_lock
+    owner = account["account_id"]
+    path = root / "live" / f"{owner}.permission.json"
+    binding = {key:account.get(key) for key in ("account_id","venue","product","environment","revision")}
+    if enabled is None:
+        return path.is_file() and document(path) == binding
+    path.parent.mkdir(exist_ok=True)
+    with file_lock(path.parent/f"{owner}.lock", wait=False) as acquired:
+        if not acquired:
+            raise ValueError("ACCOUNT_BUSY")
+        current = live_account(binding, owner, account["revision"])
+        if current.get("live_enabled") or current.get("service_config") or current.get("approved_lane_sha256"):
+            raise ValueError("Account already registered. Refresh account status.")
+        if enabled:
+            atomic_write_text(path, json.dumps(binding))
+        else:
+            path.unlink(missing_ok=True)
+    return enabled
+
+
+def open_account(args, lane, intent, account, expiry, *, authorized=False):
+    """Approve only the observed opening and account policy, with no execution grant."""
+    if intent["kind"] == "CONTINUOUS":
+        if intent.get("additional_markets") or intent.get("execution",{}).get("inventory"):
+            raise ValueError("A personal contract requires a single market without imported inventory")
+        request, _ = validated_live_request(intent["strategy"], operator=getattr(args, "personal_desktop", False))
+    if intent["kind"] == "CONTINUOUS" and "market" in intent:
+        intent = polymarket_fee_basis(intent)
+    spec = _manual_market(intent, account)
+    svc = spec["service"]
+    if intent["kind"] == "CONTINUOUS" and request["execution_scope"] != {
+            key: svc["domain"][key] for key in ("venue", "product", "instrument")}:
+        raise ValueError("Strategy and opening market differ")
+    spec["principal"] = "private-operator"
+    svc["execution_authorizations"] = []
+    svc.setdefault("execution_risk", {}).update(manual_operator=spec["principal"], account_watch=True)
+    if "additional_markets" in intent:
+        prepare_desk_routes(spec, intent)
+    if svc["domain"]["product"] == "PERP":
+        personal_margin_policy(svc["domain"])
+    if "auto_restart" in spec:
+        policy = spec["auto_restart"]
+        policy["components"] = [k for k in policy["components"] if k != "worker"]
+        if not policy["components"]:
+            del spec["auto_restart"]
+    # Drafts with the same observed wallet and reviewed policy share an opening.
+    # The order/strategy and deadline still pin the individual review below.
+    lane = lane.with_name(_desk_digest(spec)[:24])
     if not lane.exists():
         if args.confirm:
-            raise ValueError("Account preview missing")
-        spec, _ = connection_plan(intent, account, expiry, personal=True)
-        svc = spec["service"]
-        spec.pop("worker_request", None)
-        spec.pop("live_grant", None)
-        spec["principal"] = "private-operator"
-        svc["execution_authorizations"] = []
-        svc.setdefault("execution_risk", {}).update(manual_operator="personal-order-v1", account_watch=True)
-        original = reviewed_wallet_input(args.config_root,Path(replacement["service_config"]).parent) if replacement else None
-        personal_wallet(svc,prior,intent=intent,original=original)
-        if "additional_markets" in intent:
-            prepare_desk_routes(spec, intent)
-        if svc["domain"]["product"] == "PERP":
-            personal_margin_policy(svc["domain"])
-        if "auto_restart" in spec:
-            policy = spec["auto_restart"]
-            policy["components"] = [k for k in policy["components"] if k != "worker"]
-            if not policy["components"]:
-                del spec["auto_restart"]
+            raise ValueError("Account opening changed or preview missing. Review again.")
         lane.parent.mkdir(exist_ok=True)
         with TemporaryDirectory(dir=lane.parent) as scratch:
             path = Path(scratch)/"spec.json"
             write(path, spec)
             prepare(argparse.Namespace(lane=lane, account=account["account_id"], spec=path,
                     pg_config=args.pg_config or args.config_root/"pg.json", strategy_request=None,
-                    manual_operator=True, personal_account=True))
+                    manual_operator=True))
     service = document(lane/"service.json")
-    if ((lane/"launch.json").exists() or service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1"
+    if ((lane/"launch.json").exists() or not manual_authority(service)
             or service["domain"]["account"] != account["account_id"]
             or service["venue"]["credential_revision"] != account["revision"]):
         raise ValueError("Account configuration changed or already started. Inspect its registration.")
@@ -3336,26 +3538,19 @@ def personal_account(args, lane, intent, account, expiry, replacement=None):
     pin = ["personal-account/1", inspection["lane_sha256"], args.start, intent]
     review = personal_fingerprint(lane, pin)
     zh = args.language == "zh"
-    display = ("仅启用个人账户，不提交订单。启用后请重新预览订单。" if zh else
-               "Enable the personal account only. No order submission. Preview the order again after activation.")
+    display = ("仅启用交易账户，不提交订单。启用后请重新预览订单。" if zh else
+               "Enable the trading account only. No order submission. Preview the order again after activation.")
+    if intent["kind"] == "CONTINUOUS":
+        display = ("仅启用交易账户，不分配本金、不启动策略。请在资金页授权本金，再预览合同。" if zh else
+                   "Enable the account only. No allocation or trading. Authorize principal in Funding, then review the contract.")
     display += "\n" + wallet_summary(service,("domain","capital","limits","fee_bps","allocations","inventory","perp"),zh)
     display += "\n" + ("风控来源 " if zh else "Risk sources ") + json.dumps(service["account_policy"]["sources"],sort_keys=True)
-    if prior:
-        unknown = [k for k,v in service["account_policy"]["sources"].items() if v=="UNKNOWN"]
-        if unknown:
-            display += "\n" + ("来源不明，保留原值 " if zh else "Unknown source, preserved ") + ", ".join(unknown)
-        display += "\n" + ("迁移原账户，原限额 " if zh else "Migrate account, prior limits ") + wallet_summary(prior,("capital","limits"),zh)
     result = dict(lane=str(lane), review_sha256=review, strategy="personal-account", summary=display)
-    if not args.confirm and not args.window:
-        return dict(result,status="REVIEW_REQUIRED")
-    if args.confirm != review and not (args.window and local_live_confirm(display,zh)):
-        raise ValueError("Account review digest mismatch")
-    if replacement:
-        product=service["domain"]["product"]
-        fresh={"pUSD":initial_collateral(account)} if product=="PREDICTION_CLAIM" else binance_opening(account,product=="PERP")
-        nonzero=lambda rows:{k:decimal_cash(v) for k,v in rows.items() if decimal_cash(v)}
-        if nonzero(fresh)!=nonzero(service["balances"]):
-            raise ValueError("Opening balances changed. Preview the account again.")
+    if not authorized:
+        if not args.confirm and not args.window:
+            return dict(result,status="REVIEW_REQUIRED")
+        if args.confirm != review and (args.confirm or not args.window or not local_live_confirm(display,zh)):
+            raise ValueError("Account review digest mismatch")
     if account["verification"] != "LIVE_ACCOUNT_READ_VERIFIED":
         if lane_command(argparse.Namespace(command="live-verify",lane=lane)).get("verification") != "LIVE_ACCOUNT_READ_VERIFIED":
             raise ValueError("Account verification incomplete")
@@ -3364,7 +3559,7 @@ def personal_account(args, lane, intent, account, expiry, replacement=None):
     if hasattr(args,"begin_submission"):
         args.begin_submission()
     ack = lane_command(argparse.Namespace(command="live-authorize",lane=lane,
-                       reviewed_sha256=inspection["lane_sha256"],initial_or_same=True,replace_unused=replacement))
+                       reviewed_sha256=inspection["lane_sha256"],initial_or_same=True))
     if ack.get("approved_lane_sha256") != inspection["lane_sha256"]:
         raise ValueError("Account approval not confirmed")
     if not args.start:
@@ -3403,9 +3598,11 @@ def personal_market_review(args, lane, terms, intent, digest, expiry):
     if hasattr(args, "begin_market_preparation"):
         args.begin_market_preparation()
     token = terms["request_id"]
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30
+    status = "MARKET_PENDING"
+    delay = .25
     while True:
-        remaining = min(deadline - time.monotonic(), (expiry - time.time_ns()) / 1e9)
+        remaining = min(3, deadline - time.monotonic(), (expiry - time.time_ns()) / 1e9)
         if remaining <= 0:
             break
         try:
@@ -3417,51 +3614,110 @@ def personal_market_review(args, lane, terms, intent, digest, expiry):
             if control_query_fault(exc).code != "CONTROL_QUERY_TIMEOUT":
                 raise
             break
-        if reply["status"] == "MARKET_SUBSCRIBED":
-            return dict(result, status="MARKET_SUBSCRIBED", request_id=token)
-        time.sleep(max(0, min(.25, deadline - time.monotonic())))
-    return dict(result, status="MARKET_PENDING", request_id=token)
+        status = reply["status"]
+        if status == "MARKET_SUBSCRIBED":
+            break
+        time.sleep(max(0, min(delay, deadline - time.monotonic(), (expiry - time.time_ns()) / 1e9)))
+        delay = min(1, delay * 2)
+    return dict(result, status=status, request_id=token)
 
 
-def personal_connect(args, root, lane, intent, account, expiry):
-    check_personal_payment_cap(intent)
-    personal_wait_policy(intent)
+def registered_lane(root, account):
+    lane, service = _registered_service(root, account)
+    if lane is not None:
+        require_current_service(service)
+    return lane
+
+
+def _registered_service(root, account):
+    configured = account.get("service_config")
+    if configured is None:
+        if account.get("live_enabled") or account.get("approved_lane_sha256"):
+            raise ValueError(REINITIALIZE_REQUIRED)
+        return None, None
+    if not isinstance(configured, str) or not configured:
+        raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
+    path = Path(configured)
+    try:
+        if not path.is_absolute() or path.name != "service.json" or path.resolve(strict=True) != path:
+            raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
+        if (path.parent.parent != root / "live" / ("owner-" + account["account_id"])
+                or not re.fullmatch("[0-9a-f]{24}", path.parent.name)):
+            raise ValueError("ACCOUNT_SERVICE_RECORD_PATH_DIFFERS")
+    except OSError as error:
+        raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE") from error
+    registered = account.get("registered_revision")
+    if type(registered) is not int or registered != account.get("revision"):
+        raise ValueError("ACCOUNT_SERVICE_RECORD_REVISION_DIFFERS")
+    service = document(path)
+    domain = service.get("domain", {})
+    if any(domain.get(k) != account.get(k) for k in ("venue", "product")):
+        raise ValueError("ACCOUNT_SERVICE_RECORD_BINDING_DIFFERS")
+    digest = _desk_digest(service)
+    if (digest != account.get("registered_lane_sha256") or digest != account.get("approved_lane_sha256")
+            or not domain.get("risk_domain") or domain["risk_domain"] != account.get("registered_risk_domain")
+            or domain.get("account") != account["account_id"]
+            or service.get("venue", {}).get("credential_revision") != registered):
+        raise ValueError("ACCOUNT_SERVICE_RECORD_BINDING_DIFFERS")
+    return path.parent, service
+
+
+def local_database_issue(root, account):
+    try:
+        lane, service = _registered_service(root, account)
+        if lane is not None and service.get("mode") == "LIVE" and account.get("live_enabled") is True:
+            _recovery_database(lane, deadline=time.monotonic() + .2, local_only=True)
+    except RecoveryFault as error:
+        if error.code in {"RECOVERY_DB_UNREACHABLE", "RECOVERY_DB_CONFIG_MISMATCH",
+                          "RECOVERY_DB_CONFIG_INVALID", "RECOVERY_CONFIG_UNREADABLE"}:
+            return error.code
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError):
+        pass
+    return None
+
+
+def desktop_contract(args, root, proposal, intent, account, expiry):
+    """Both contract kinds enter under the same owner lock, before execution planning."""
+    single = intent["kind"] == "SINGLE_EXECUTION"
+    if single:
+        check_personal_payment_cap(intent)
+        personal_wait_policy(intent)
     if not account["live_enabled"]:
         if account.get("service_config") or account.get("approved_lane_sha256"):
             raise ValueError("Review the disabled account registration before activation")
-        return personal_account(args,lane,intent,account,expiry)
-    proposal_lane=lane
-    config = account.get("service_config")
-    if not config or document(Path(config)).get("execution_risk",{}).get("manual_operator")!="personal-order-v1":
-        bound,replacement=desktop_binding(root,account)
-        if replacement:
-            return personal_account(args,root/"live"/("owner-"+account["account_id"])/lane.name,intent,account,expiry,replacement)
-        config=str(bound/"service.json")
-    path = Path(config)
-    lane = path.parent
-    if (path.name != "service.json" or path.resolve(strict=True) != path
-            or lane.parent != root/"live"/("owner-"+account["account_id"])
-            or not re.fullmatch("[0-9a-f]{24}", lane.name)):
-        raise ValueError("Open the registered personal account workspace")
-    service = document(path)
-    if "account_policy" not in service and service.get("execution_risk",{}).get("manual_operator")=="personal-order-v1":
-        if not (lane/"launch.json").exists() or (lane/"supervisor-report.json").exists() and document(lane/"supervisor-report.json").get("state")=="EXITED":
-            _, replacement=desktop_binding(root,account)
-            if replacement:
-                return personal_account(args,proposal_lane,intent,account,expiry,replacement)
-    if service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1":
-        bound, replacement = desktop_binding(root, account)
-        if not args.start or replacement or bound != lane:
-            raise ValueError("Existing account service binding changed")
-        if "wait_policy" in intent:
-            raise ValueError("Legacy contracts do not support a personal waiting policy")
-        return additional_contract(args, bound, intent, account, expiry)
-    if (service["domain"]["account"] != account["account_id"] or service["venue"]["credential_revision"] != account["revision"]
-            or service.get("execution_risk",{}).get("manual_operator") != "personal-order-v1"):
-        raise ValueError("Registered account requires migration or credential review")
+        authorized = (getattr(args,"personal_desktop",False) and args.start and not args.confirm
+                      and not args.window and args.account == account["account_id"] and trading_permission(root, account))
+        if not authorized:
+            return open_account(args, proposal, intent, account, expiry)
+        opened = open_account(args, proposal, intent, account, expiry, authorized=True)
+        if opened.get("status") != "PERSONAL_ACCOUNT_ENABLED":
+            raise ValueError("Check the account startup status before continuing.")
+        account = live_account({k:account[k] for k in ("venue","product")}, args.account, account["revision"])
+
+    lane = registered_lane(root, account)
+    if getattr(args, "reviewed_strategy", None) == "personal-account" and not args.reviewed_book:
+        raise ValueError("Review purpose changed. Start a new review")
     if not args.start:
-        raise ValueError("Use --start for an explicit personal order review")
-    spec,_ = connection_plan(intent,account,expiry,reuse=True,personal=True)
+        raise ValueError("Review the original registered account workspace")
+    if not single:
+        return additional_contract(args, lane, intent, account, expiry)
+    svc = document(lane/"service.json")
+    if not manual_authority(svc):
+        try:
+            static_operator_grant(svc)
+        except ValueError as exc:
+            raise ValueError(REINITIALIZE_REQUIRED) from exc
+        raise ValueError(SINGLE_ACCOUNT_REQUIRED)
+    if _desk_digest(svc) != account["approved_lane_sha256"]:
+        raise ValueError("Registered account changed")
+    if account["venue"] == "binance":
+        intent = with_fee_basis(intent, svc["fee_bps"])
+    return single_execution(args, lane, svc, intent, account, expiry)
+
+
+def single_execution(args, lane, service, intent, account, expiry):
+    """Consume one immutable execution ID through the existing durable request journal."""
+    spec, _ = connection_plan(intent, account, expiry, reuse=True)
     scope = spec["service"]["domain"]
     if any(scope[k] != service["domain"][k] for k in ("venue","product","account")):
         raise ValueError("Personal account scope mismatch")
@@ -3469,12 +3725,12 @@ def personal_connect(args, root, lane, intent, account, expiry):
         state = native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise control_query_fault(exc) from exc
-    if state.get("stopped") or not state.get("economic_restore_complete") or state.get("send_control")!="AUTHORIZED":
+    if state.get("stopped") or state.get("gateway_stopped") or not state.get("economic_restore_complete") or state.get("send_control")!="AUTHORIZED":
         raise ValueError("账户尚未就绪，未提交。请核对交易账户栏的状态，仅在显示「连接 / 恢复账户」时使用该操作。"
                          " Account not ready. No order submitted. Check the trading account bar and use Connect / restore account only when available.")
     terms = personal_terms(intent,scope,expiry,state["auth_generation"])
     token = terms["request_id"]
-    response = personal_control(lane,"PREVIEW",token,terms=terms)
+    response = personal_control(lane,"PREVIEW",token,language=args.language,terms=terms)
     digest = response.get("review_sha256")
     if not isinstance(digest,str) or not re.fullmatch("[0-9a-f]{64}",digest):
         raise ValueError("Missing service review digest")
@@ -3514,7 +3770,8 @@ def personal_connect(args, root, lane, intent, account, expiry):
     if not ((verdict == "READY" and response.get("allowed") is True)
             or (waiting and verdict == "WAITABLE" and response.get("allowed") is False
                 and response.get("reason"))):
-        raise ValueError(display + "\n" + str(response.get("reason") or verdict or "UNKNOWN"))
+        reason = str(response.get("reason") or verdict or "UNKNOWN")
+        raise ValueError(("订单未提交 · " if zh else "Order not submitted · ") + reason)
     display += "\n" + verdict
     display += "\n" + json.dumps({k:response[k] for k in ("request","reason","budget","reserve","fee","summary") if k in response},ensure_ascii=True)
     result = dict(lane=str(lane),review_sha256=review,strategy="personal-order",summary=display,
@@ -3531,6 +3788,44 @@ def personal_connect(args, root, lane, intent, account, expiry):
     pending = any(receipt.get(field)=="AWAITING_JOURNAL" for field in ("state","request","status"))
     return dict(result,status="AWAITING_JOURNAL" if pending else "PERSONAL_ORDER_RECEIVED",receipt=receipt)
 
+
+
+def polymarket_fee_basis(intent):
+    sys.path.insert(0, str(PROGRAM / "mcp"))
+    from myrmeon_mcp_polymarket import GAMMA, market_fee_bps, read_public
+    mid = intent["market"]["id"]
+    if not isinstance(mid, str) or not re.fullmatch(r"[0-9]{1,24}", mid):
+        raise ValueError("Expected a numeric market ID")
+    row, _ = read_public(GAMMA, "/markets/" + mid, {})
+    fee = market_fee_bps(row)
+    if row.get("id") != mid or row.get("conditionId") != intent["market"].get("conditionId") or fee is None:
+        raise ValueError("Market fee schedule unavailable")
+    return with_fee_basis(intent, fee)
+
+
+def binance_fee_basis(account, intent):
+    execution = intent["execution"]
+    symbol = execution["instrument"]
+    if (execution["venue"] != "binance" or execution["product"] != account["product"]
+            or symbol != execution["base"] + execution["quote"]
+            or not re.fullmatch("[A-Z0-9]{2,40}", symbol)):
+        raise ValueError("Expected exact Binance product and base/quote symbol")
+    row = native("myrmeon-control", "credentials", "fees", account["account_id"], str(account["revision"]), symbol)
+    expected = dict(account_id=account["account_id"], credential_revision=account["revision"],
+                    venue="binance", product=account["product"], symbol=symbol)
+    if (not isinstance(row, dict) or row.get("ok") is not True or type(row.get("credential_revision")) is not int
+            or any(row.get(k) != v for k, v in expected.items())):
+        raise ValueError("Unexpected Binance fee response")
+    return with_fee_basis(intent, row.get("fee_upper_bps"))
+
+
+def with_fee_basis(intent, fee):
+    cap = intent.get("fee_upper_bps", fee)
+    if any(type(value) is not int or not 0 <= value <= 10000 for value in (fee, cap)):
+        raise ValueError("Expected a fee in integer basis points")
+    if fee > cap:
+        raise ValueError("市场费率超出合同上限。 / Market fee exceeds the contract limit.")
+    return dict(intent, fee_upper_bps=fee)
 
 
 def connect_live(args):
@@ -3581,14 +3876,29 @@ def connect_live(args):
     if "execution" in intent and getattr(args,"manual_operator",False):
         common = {"kind","execution","max_position_notional","fee_upper_bps","capital","max_order","expires_at"}
     variants = {"SINGLE_EXECUTION": {"execution_id", "order"}, "CONTINUOUS": {"strategy"}}
-    if getattr(args, "personal_desktop", False) and "wait_policy" in intent:
+    if getattr(args, "manual_operator", False) and "wait_policy" in intent:
         variants["SINGLE_EXECUTION"].add("wait_policy")
     if getattr(args, "manual_operator", False) and "ticket_settings" in intent:
         variants["SINGLE_EXECUTION"].add("ticket_settings")
     if getattr(args, "manual_operator", False) and "wind_down" in intent:
         variants["CONTINUOUS"].add("wind_down")
+    if _cash_strategy(intent):
+        common.remove("capital")
+        if not getattr(args,"manual_operator",False):
+            raise ValueError("Review cash strategies on the private desktop with an existing allocation")
+        if getattr(args,"personal_desktop",False):
+            _cash_terms(intent)
+            if "position_transfer" in intent:
+                _position_transfer_terms(intent["position_transfer"])
+                variants["CONTINUOUS"].add("position_transfer")
+        else:
+            # A sealed operator has no private Funding access. Its initial static grant
+            # must carry an independently reviewed opening budget, never inferred.
+            common.add("opening_budget")
     if getattr(args,"manual_operator",False) and "additional_markets" in intent:
         common.add("additional_markets")
+    if "fee_upper_bps" not in intent and (intent["kind"] == "CONTINUOUS" or getattr(args, "manual_operator", False)):
+        common.remove("fee_upper_bps")
     if intent["kind"] not in variants or set(intent) != common | variants[intent["kind"]]:
         raise ValueError("Supply one exact SINGLE_EXECUTION or CONTINUOUS request")
     if intent["kind"] == "CONTINUOUS" and getattr(args,"manual_operator",False):
@@ -3609,35 +3919,34 @@ def connect_live(args):
     # Separate abandoned proposals without ever replacing a live owner.
     proposal = sha256(json.dumps(intent, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]
     lane = base / ("owner-" + owner) / proposal
+    if not account["live_enabled"] and market["venue"] == "binance":
+        intent = binance_fee_basis(account, intent)
+    if market["venue"] == "polymarket" and intent["kind"] == "SINGLE_EXECUTION" and "fee_upper_bps" not in intent:
+        intent = polymarket_fee_basis(intent)
     sys.path.insert(0, str(PROGRAM / "mcp"))
     from myrmeon_mcp_ledger import file_lock
     with file_lock(base / f"{owner}.lock", wait=False) as acquired:
         if not acquired:
             raise ValueError("ACCOUNT_BUSY: 账户正在处理另一项操作。 / Another account operation is in progress.")
-        if getattr(args,"personal_desktop",False) and intent["kind"]=="SINGLE_EXECUTION":
-            return personal_connect(args,root,lane,intent,account,expiry)
-        if account['live_enabled'] and getattr(args,'manual_operator',False) and args.start and not (lane/'launch.json').exists():
-            if getattr(args, "personal_desktop", False):
-                bound, replacement = desktop_binding(root, account)
-                if replacement:
-                    account = dict(account, _unused_binding=replacement)
-                else:
-                    return additional_contract(args,bound,intent,account,expiry)
-            else:
-                owners = [p.parent for p in lane.parent.glob("*/launch.json") if re.fullmatch("[0-9a-f]{24}", p.parent.name)]
-                if len(owners)!=1 or owners[0].resolve()!=owners[0]:
-                    raise ValueError("Cannot identify the original operator account owner")
-                return additional_contract(args,owners[0],intent,account,expiry)
+        if intent["kind"] == "SINGLE_EXECUTION" or (
+                getattr(args, "personal_desktop", False) and market["product"] in ("SPOT", "PREDICTION_CLAIM")):
+            return desktop_contract(args, root, lane, intent, account, expiry)
+        if account["live_enabled"] and getattr(args, "manual_operator", False) and args.start and not (lane/"launch.json").exists():
+            return additional_contract(args, registered_lane(root, account), intent, account, expiry)
+        if "fee_upper_bps" not in intent:
+            svc = document(registered_lane(root, account) / "service.json")
+            intent = dict(intent, fee_upper_bps=svc["fee_bps"])
         return connect_locked(args, root, lane, intent, account, expiry)
 
 
 def connect_locked(args, root, lane, intent, account, expiry):
+    if intent["kind"] != "CONTINUOUS":
+        raise ValueError(SINGLE_ACCOUNT_REQUIRED)
     record = lane / "connection.json"
-    replacement = account.get("_unused_binding")
     if not lane.exists():
         if args.confirm:
             raise ValueError("No pending review for this account")
-        if account["live_enabled"] and not replacement:
+        if account["live_enabled"]:
             raise ValueError("Use the existing approved account owner. No new lane created")
         configured_pg = os.getenv("MYRMEON_PG_CONFIG")
         pg = args.pg_config or (Path(configured_pg) if configured_pg else root / "pg.json")
@@ -3649,73 +3958,22 @@ def connect_locked(args, root, lane, intent, account, expiry):
             manual_settings(spec, request, intent.get("wind_down"))
             if "additional_markets" in intent:
                 prepare_desk_routes(spec,intent)
-            elif (getattr(args, "personal_desktop", False) and intent["kind"] == "CONTINUOUS"
-                  and spec["service"]["domain"]["product"] == "PERP"):
+            elif getattr(args, "personal_desktop", False) and spec["service"]["domain"]["product"] == "PERP":
                 svc = spec["service"]
                 svc["domain"].update(margin_policy="FIXED_USDM_BOOKS_V1", spot_instruments=[])
                 svc["execution_risk"]["account_watch"] = True
-        pooled = (getattr(args,"personal_desktop",False) and args.start
-                  and intent["kind"]=="SINGLE_EXECUTION" and not spec["service"].get("inventory"))
-        if pooled:
-            svc=spec["service"]
-            if svc["domain"]["product"]!="PERP" and intent["order"]["side"]=="SELL":
-                raise ValueError("No assigned inventory for this sale")
-            # The static manifest pins the reviewed terms but receives no allocation,
-            # no Worker and no arm command. Only the journaled ticket book can trade.
-            apply_personal_limits(svc,intent)
-            svc["allocations"]=[]
-            if svc["domain"]["product"]=="PERP":
-                personal_margin_policy(svc["domain"])
-                svc["execution_risk"]["account_watch"]=True
-                if any("desk-tickets" in r["strategies"] for r in svc["domain"]["spot_instruments"]):
-                    raise ValueError("Duplicate primary ticket owner")
         lane.parent.mkdir(exist_ok=True)
         with TemporaryDirectory(dir=lane.parent) as scratch:
             path = Path(scratch) / "spec.json"
             write(path, spec)
             write(path.parent / spec["worker_request"], request)
             prepare(argparse.Namespace(lane=lane, account=account["account_id"], spec=path, pg_config=pg,
-                                       strategy_request=None, single_execution_id=intent.get("execution_id"),
-                                       manual_operator=getattr(args,"manual_operator",False)))
-        if pooled:
-            supervisor = document(lane/"supervisor.json")
-            del supervisor["components"]["worker"]
-            policy = supervisor.get("auto_restart")
-            if policy:
-                policy["components"]=[name for name in policy["components"] if name!="worker"]
-                if not policy["components"]:
-                    del supervisor["auto_restart"]
-            from myrmeon_mcp_ledger import atomic_write_text
-            atomic_write_text(lane/"supervisor.json",json.dumps(supervisor))
+                                       strategy_request=None, manual_operator=getattr(args,"manual_operator",False)))
         write(record, {"review": connection_id(lane, intent, False)})
-    if replacement and (args.confirm or args.window):
-        # The preview is not a reservation. Recheck open orders and the full
-        # opening balances before replacing a never-used approval.
-        prior = document(lane / "service.json")
-        if account["venue"] == "polymarket":
-            balances = {"pUSD": initial_collateral(account)}
-        else:
-            balances = binance_opening(account, account["product"] == "PERP")
-        nonzero = lambda rows: {k:decimal_cash(v) for k,v in rows.items() if decimal_cash(v)}
-        if nonzero(prior["balances"]) != nonzero(balances):
-            raise ValueError("Opening balances changed. Review a new contract")
     if not record.is_file() or document(record)["review"] != connection_id(lane, intent, False):
         raise ValueError("Existing owner or request differs. Preserve the lane and reconcile it before changing contracts")
     binding = connection_id(lane, intent, args.start)
-    review = owner_review_id(binding, replacement)
-    service = document(lane / "service.json")
-    first = None
-    if is_ticket_owner(service):
-        if not getattr(args, "personal_desktop", False) or not args.start:
-            raise ValueError("Personal ticket requires the original desktop")
-        _,ticket=connection_plan(intent,account,expiry,reuse=service["domain"]["instrument"])
-        first=dict(contract="desk-"+review[:32],strategy=ticket["manifest"]["strategy_id"],
-                   generation=1,grant=1,allocate=True,renew=True,previous=None,
-                   funding=desktop_funding_plan(service,intent,ticket["manifest"]["strategy_id"],{}))
-        if len(desk_routes(service))>1:
-            first.update(instrument=service["domain"]["instrument"],instruments=sorted(desk_routes(service)))
-        first["request_sha256"]=sha256(json.dumps(ticket,sort_keys=True).encode()).hexdigest()
-        review=sha256(json.dumps([review,first],sort_keys=True).encode()).hexdigest()
+    review = binding
     if args.confirm and args.confirm != review:
         raise ValueError("Review digest mismatch")
     service = document(lane / "service.json")
@@ -3728,21 +3986,15 @@ def connect_locked(args, root, lane, intent, account, expiry):
     summary = lane_command(argparse.Namespace(command="live-inspect", lane=lane))
     inspected = summary["lane"]
     grant, = inspected["strategy_grants"]
-    if (grant["expires_at_ns"] != expiry or grant.get("single_execution_id") != intent.get("execution_id")
-            or inspected["account_id"] != account["account_id"]):
+    if grant["expires_at_ns"] != expiry or inspected["account_id"] != account["account_id"]:
         raise ValueError("Execution scope mismatch")
     zh = args.language == "zh"
     display = live_review_text(summary, worker, zh) + ticket_risk_summary(service,zh)
-    if is_ticket_owner(service):
-        display += ("\n本单上限 " if zh else "\nTicket cap ")+intent["max_order"]
-    if replacement:
-        display += ("\n旧授权已过期，未启用或仅有拒单和停机记录。确认后新授权取代旧配置，不重发旧单。" if zh else
-                    "\nReplace the expired, unused or rejected-only approval with this contract on confirmation. No old order will be retried.")
     if "additional_markets" in intent:
         display += ("\n登记行情标的（不自动下单）" if zh else "\nRegister feeds only ") + json.dumps(sorted(desk_routes(service)),ensure_ascii=True)
         if service["domain"]["product"]=="PERP":
             display += margin_review(service,zh)
-    if private and intent["kind"] == "CONTINUOUS":
+    if private:
         if ("additional_markets" not in intent and service["domain"]["product"] == "PERP"
                 and service["domain"].get("margin_policy") == "FIXED_USDM_BOOKS_V1"):
             display += margin_review(service,zh)
@@ -3790,14 +4042,6 @@ def connect_locked(args, root, lane, intent, account, expiry):
               "start": args.start, "expires_at": intent["expires_at"], "principal": document(lane / "control.json")["principal"],
               "strategy": grant["strategy_id"], "program_digest": grant["program_digest"],
               "limits": service["limits"], "fee_upper_bps": intent["fee_upper_bps"]}
-    if first:
-        result.update(book=first,strategy=first["strategy"])
-        result["summary"] += desktop_funding_summary(first["funding"],zh)
-        result["summary"] += ("\n普通订单共用持仓分账 " if zh else "\nShared manual ticket book ") + first["strategy"]
-        if service["domain"]["product"]=="PERP" and "additional_markets" not in intent:
-            result["summary"] += margin_review(service,zh)
-    if replacement:
-        result["replacement"] = replacement
     if (lane / "launch.json").exists():
         return dict(result, status="CHECK_EXISTING_LAUNCH", retry="Inspect status and order evidence. Never create a replacement ID.")
     pending = lane / "pending-review.json"
@@ -3811,7 +4055,7 @@ def connect_locked(args, root, lane, intent, account, expiry):
         pending.unlink(missing_ok=True)
         return dict(result, status="CANCELLED")
     callback_root = None
-    if private and intent["kind"] == "CONTINUOUS" and hasattr(args, "callback_profile"):
+    if private and hasattr(args, "callback_profile"):
         action = worker["program"]["rules"][0]["action"]
         if action.get("kind") == "CUSTOM_STRATEGY" and action.get("language") in ("PYTHON", "RUST_PROCESS"):
             callback_root = args.callback_profile(action)
@@ -3825,7 +4069,7 @@ def connect_locked(args, root, lane, intent, account, expiry):
     if hasattr(args,"begin_submission"):
         args.begin_submission()
     approved = lane_command(argparse.Namespace(command="live-authorize", lane=lane,
-                            reviewed_sha256=inspected["lane_sha256"], initial_or_same=True, replace_unused=replacement))
+                            reviewed_sha256=inspected["lane_sha256"], initial_or_same=True))
     if approved.get("approved_lane_sha256") != inspected["lane_sha256"]:
         raise ValueError("Approval not confirmed. Inspect the existing authorization")
     if not args.start:
@@ -3834,12 +4078,7 @@ def connect_locked(args, root, lane, intent, account, expiry):
         raise ValueError("Authorized but changed or expired. Not started")
     if callback_root:
         return launch_reviewed(lane, result, grant, callback_root=callback_root)
-    started=launch_reviewed(lane, result, grant)
-    if first and started["status"]=="SERVICE_AUTHORIZED":
-        expected=dict(first)
-        del expected["request_sha256"]
-        return {**started, **personal_book(lane,service,intent,ticket,expiry,owner_review_id(binding,replacement),submit=expected)}
-    return started
+    return launch_reviewed(lane, result, grant)
 
 
 def resume_owner(lane, *, deadline=None):
@@ -3857,28 +4096,17 @@ def _owner_recovery_lock(lane):
         yield
 
 
-def _resume_owner_locked(lane, *, personal=False, deadline=None):
-    ctl = str(lane/"control.json")
-    timeout = _recovery_budget(deadline,3)
-    try:
-        native("myrmeon-control","--config",ctl,"--action","status",timeout=timeout)
-        return
-    except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
-        raise control_query_fault(exc) from exc
-    except ValueError as exc:
-        # A native control client may report a socket timeout on stderr.
-        # Neither a timed-out status request nor an invalid reply proves exit.
-        fault = control_query_fault(exc)
-        if fault.code == "CONTROL_QUERY_TIMEOUT":
-            raise fault from exc
+def verified_owner_exit(lane):
+    """Read-only exit evidence. Recovery checks it again under the owner lock."""
     report = document(lane/"supervisor-report.json")
-    if not report.get("launch_id") or not (lane/"launch.json").is_file():
+    if (not isinstance(report.get("launch_id"), str) or not report["launch_id"]
+            or not isinstance(report.get("components"), dict) or not (lane/"launch.json").is_file()):
         raise ValueError("Missing original supervisor evidence")
     # Never start a competing supervisor when an old owner may be recovering.
     for row in [report,*report.get("components",{}).values()]:
-        pid = row.get("pid")
-        if not pid:
-            continue
+        pid = row.get("pid") if isinstance(row, dict) else None
+        if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+            raise ValueError("Missing previous process identity")
         if os.name=="nt":
             import ctypes
             kernel = ctypes.WinDLL("kernel32",use_last_error=True)
@@ -3901,6 +4129,24 @@ def _resume_owner_locked(lane, *, personal=False, deadline=None):
             except ProcessLookupError:
                 continue
             raise ValueError("Previous process still present")
+    return report
+
+
+def _resume_owner_locked(lane, *, personal=False, deadline=None):
+    ctl = str(lane/"control.json")
+    timeout = _recovery_budget(deadline,3)
+    try:
+        native("myrmeon-control","--config",ctl,"--action","status",timeout=timeout)
+        return
+    except (subprocess.TimeoutExpired, TimeoutError, json.JSONDecodeError) as exc:
+        raise control_query_fault(exc) from exc
+    except ValueError as exc:
+        # A native control client may report a socket timeout on stderr.
+        # Neither a timed-out status request nor an invalid reply proves exit.
+        fault = control_query_fault(exc)
+        if fault.code == "CONTROL_QUERY_TIMEOUT":
+            raise fault from exc
+    report = verified_owner_exit(lane)
     cfg=document(lane/"supervisor.json")
     original = document(lane/"service.json")
     expected = inspect_components(lane, original, timeout=_recovery_budget(deadline,45))
@@ -3912,7 +4158,7 @@ def _resume_owner_locked(lane, *, personal=False, deadline=None):
     if service != original:
         raise ValueError("Original service changed during recovery")
     risk = service.get("execution_risk",{})
-    account_only = "worker" not in expected or bool(sole_execution_grant(service).get("single_execution")) or (
+    account_only = "worker" not in expected or (
         risk.get("manual_operator") and service.get("recovery") and
         (service["domain"]["product"] != "PERP" or service["domain"].get("spot_instruments")
          or service["domain"].get("margin_policy") == "FIXED_USDM_BOOKS_V1"))
@@ -3924,6 +4170,8 @@ def _resume_owner_locked(lane, *, personal=False, deadline=None):
             policy["components"]=[n for n in policy["components"] if n!="worker"]
             if not policy["components"]:
                 del cfg["auto_restart"]
+        if service["mode"] == "LIVE" and risk.get("manual_operator") and "reader" in expected:
+            cfg.setdefault("auto_restart", {"components": ["reader"]})
     validate_supervisor(lane, cfg, expected)
     previous_launch = report["launch_id"]
     launch_id = None
@@ -3965,7 +4213,7 @@ def _resume_owner_locked(lane, *, personal=False, deadline=None):
                         if not isinstance(row, dict) or row.get("status") != "READY"]
             # Native startup stops at a blocked Service before any Reader starts.
             # Only explicit personal recovery may continue from that exact prefix.
-            prefix = (personal and risk.get("manual_operator") == "personal-order-v1"
+            prefix = (personal and manual_authority(service)
                       and set(rows) == {"journal", "service"} and "worker" not in expected)
             if (state == "BLOCKED" and (set(rows) == expected or prefix) and blocking == ["service"]
                     and isinstance(rows["service"], dict) and rows["service"].get("status") == "BLOCKED"
@@ -4063,21 +4311,7 @@ def launch_reviewed(lane, result, grant, *, callback_root=None):
             if phase != "READY" or proc.poll() is not None or time.time_ns() >= grant["expires_at_ns"]:
                 time.sleep(0.25)
                 continue
-            if result.get("book") or "single_execution_id" not in grant:
-                return dict(result, status="SERVICE_AUTHORIZED", pid=proc.pid)
-            request = {"execution_id": grant["single_execution_id"],
-                       **{key: grant[key] for key in ("program_digest", "manifest_digest", "expires_at_ns")}}
-            with TemporaryDirectory(dir=lane) as tmp:
-                path = Path(tmp) / "single.json"
-                write(path, request)
-                try:
-                    reply = native("myrmeon-control", "--config", config, "--action", "arm-single-execution",
-                                   "--request", str(path), "--command-id", request["execution_id"])
-                except (ValueError, subprocess.SubprocessError, OSError):
-                    return dict(result, status="SUBMISSION_UNKNOWN", execution_id=request["execution_id"])
-            if reply.get("status") != "OK" or reply.get("execution_id") != request["execution_id"]:
-                return dict(result, status="CHECK_SINGLE_RECEIPT", execution_id=request["execution_id"])
-            return dict(result, status=reply["state"], execution_id=request["execution_id"], pid=proc.pid)
+            return dict(result, status="SERVICE_AUTHORIZED", pid=proc.pid)
         time.sleep(0.25)
     return dict(result, status="CHECK_SERVICE_STATUS", pid=proc.pid)
 
@@ -4191,7 +4425,7 @@ def main():
         lane.add_argument("--" + key, required=True, type=Path)
     lane.add_argument("--account", help="Select the configured account if multiple Live accounts match")
     lane.add_argument("--strategy-request", help="Composed strategy file, or - to read JSON on stdin")
-    lane.add_argument("--single-execution-id", help="Pin one explicitly submitted execution. Paper requires a fixed Spot target and separate scoped installation")
+    lane.add_argument("--single-execution-id", help="PAPER or LIVE_CONTROLLED only. Real orders use live-connect or the desktop")
     lane.add_argument("--price-band-bps", type=int, help="Price-band width in basis points (0–10000)")
     lane.add_argument("--rate-capacity", type=int, help="Maximum burst tokens for this Gateway writer")
     lane.add_argument("--rate-refill-per-second", type=int, help="Token refill per second for this Gateway writer")

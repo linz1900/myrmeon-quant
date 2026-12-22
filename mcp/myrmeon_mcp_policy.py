@@ -387,7 +387,7 @@ RESEARCH_TOOLS = frozenset({
     "discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
     "list_datasets", "get_dataset_quality", "read_market_history", "get_market_snapshot",
     "list_market_captures", "read_market_capture", "read_recent_market",
-    "get_strategy_language", "compose_strategy", "get_component_plan",
+    "get_strategy_language", "compose_strategy", "generate_contract", "get_component_plan",
     "list_backtest_versions", "list_backtest_runs", "prepare_backtest_data",
     "read_backtest_result", "register_research_experiment", "list_research_experiments",
     "read_research_experiment", "record_prediction_books", "list_prediction_segments",
@@ -420,8 +420,8 @@ for _capability, _tools in CAPABILITY_TOOLS.items():
 #: Ordinary AI MCP never lists these old operator/scoped capabilities.
 RETIRED_TOOLS = frozenset({
     "submit_single_contract", "risk_select", "risk_status", "capital_status",
-    "capital_allocate", "capital_split", "capital_top_up", "capital_set_profit_policy",
-    "capital_settle_profit", "capital_preflight_contract", "capital_activate_contract",
+    "capital_allocate", "capital_split", "capital_top_up",
+    "capital_preflight_contract", "capital_activate_contract",
     "request_recovery",
 })
 

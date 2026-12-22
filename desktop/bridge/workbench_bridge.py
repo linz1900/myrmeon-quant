@@ -1616,6 +1616,7 @@ def settings_proxy_set(params):
     values = read_user_settings()
     values["exchange_proxy"] = value
     write_user_settings(values)
+    os.environ["MYRMEON_EXCHANGE_PROXY"] = value
     propagated = False
     try:
         import winreg
@@ -1647,7 +1648,7 @@ def settings_snapshot(_params):
         "principal": _env("MYRMEON_MCP_PRINCIPAL"),
         "grants": grants,
         "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
-        "version": {"mcp": "2.3.1", "api": "workbench-api/1"},
+        "version": {"mcp": "2.4.0", "api": "workbench-api/1"},
     }
 
 
@@ -1827,15 +1828,13 @@ def settings_probe(_params):
     """Public market reachability only. Never change process-wide proxy settings."""
     from http.client import HTTPSConnection
     from urllib.parse import urlsplit
-    from urllib.request import proxy_bypass
 
     host = "api.binance.com"
     proxy, _ = effective_proxy()
     if not proxy_valid(proxy):
         return {"reachable": False, "route": "none", "error": "PROXY_INVALID"}
-    bypassed = proxy != "direct" and proxy_bypass(host)
-    route = "direct" if bypassed else proxy
-    result = {"route": route, "bypassed": bypassed}
+    route = proxy
+    result = {"route": route, "bypassed": False}
     connection = None
     try:
         if route == "direct":
@@ -2184,8 +2183,13 @@ def accounts_refresh(params):
     except BridgeFault as fault:
         # The native side already stored the failure beside the last success.
         return {"ok": False, "account": account, "error": fault.code, "detail": fault.detail}
-    if receipt.get("account_id") != account or receipt.get("identity_comparison") != "MATCH":
+    if receipt.get("account_id") != account:
         return {"ok": False, "account": account, "error": "ACCOUNT_IDENTITY_UNVERIFIED"}
+    if receipt.get("identity_comparison") != "MATCH":
+        code = receipt.get("last_error")
+        if code not in ("ACCOUNT_NETWORK_UNAVAILABLE", "ACCOUNT_IDENTITY_MISMATCH"):
+            code = "ACCOUNT_IDENTITY_UNVERIFIED"
+        return {"ok": False, "account": account, "error": code}
     return {"ok": True, "account": account, "receipt": safe(receipt)}
 
 
@@ -2244,12 +2248,12 @@ def manual_strategy_import(params):
 
 def manual_live_review(params):
     from operator_live import handle
-    return handle(ROOT, "review", params)
+    return handle(ROOT, "review", params, bridge=sys.modules[__name__])
 
 
 def manual_live_confirm(params):
     from operator_live import handle
-    return handle(ROOT, "confirm", params)
+    return handle(ROOT, "confirm", params, bridge=sys.modules[__name__])
 
 
 def personal_accounts(_params):
@@ -2374,6 +2378,9 @@ def handle(line):
 
 
 def main():
+    proxy, source = effective_proxy()
+    if source == "desktop":
+        os.environ["MYRMEON_EXCHANGE_PROXY"] = proxy
     try:
         print(json.dumps({"ok": True, "event": "ready", "schema": SCHEMA}), flush=True)
         for line in sys.stdin:

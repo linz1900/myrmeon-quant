@@ -6,11 +6,11 @@ use myrmeon_core::ids::{AccountId, Product, VenueId};
 use myrmeon_core::time::{LogicalTime, MonoTime, TimelineId};
 use myrmeon_core::{Digest, EconError, Json};
 
-// Frozen synthetic team230/1 example, independent of the external workspace.
+// Synthetic native ticket with an explicit no-wait policy.
 fn request() -> Json {
     Json::parse(
         r#"{
-  "schema": "myrmeon-order-request/1",
+  "schema": "myrmeon-order-request/2",
   "request_id": "fixture-gtc-001",
   "account_scope": "fixture-wallet",
   "book": "personal",
@@ -18,7 +18,7 @@ fn request() -> Json {
   "authorization_generation": 1,
   "policy_version": 1,
   "deadline_ns": "60000000000",
-  "wait_policy": "UNTIL_DEADLINE",
+  "wait_policy": "NO_WAIT",
   "order": {
     "venue": "polymarket",
     "product": "PREDICTION_CLAIM",
@@ -57,13 +57,40 @@ fn fixture() -> (EconomicCore, LogicalTime, MonoTime) {
 }
 
 #[test]
+fn registered_claim_fee_survives_recovery_and_respects_ticket_ceiling() {
+    use myrmeon_core::{Cash, Price, ids::InstrumentId};
+    let (mut core, t, m) = fixture();
+    let book = common::strategy("desk-tickets");
+    let cash = Cash::parse("20").unwrap();
+    core.install_balance(&asset("pUSD"), cash).unwrap();
+    core.allocate(&book, &asset("pUSD"), cash).unwrap();
+    let id = InstrumentId::new("pm.additional").unwrap();
+    let spec = Json::object().set("market", Json::object()).set("asset_id", Json::str("512"))
+        .set("tick_size", Json::str("0.001")).set("fee_upper_bps", Json::int(500));
+    core.register_personal_market(&id, &spec, &t, &m).unwrap();
+    for cap in [200, 500] {
+        let mut restored = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+        let order = request().get("order").unwrap().clone().set("instrument", Json::str(id.as_str()))
+            .set("market_spec", spec.clone()).set("fee_upper_bps", Json::int(cap));
+        let terms = request().set("order", order);
+        restored.submit_personal_request(&terms, &confirmation(&terms), &t, &m).unwrap();
+        let approved = restored.admit_personal_request(terms.str_field("request_id").unwrap(),
+            &book, 1, Price::parse("0.5").unwrap(), &Default::default(), &t, &m).unwrap();
+        assert_eq!(approved.is_some(), cap == 500);
+        if let Some(order) = approved {
+            assert_eq!(order.reserved_cash, Cash::parse("5.25").unwrap());
+        }
+    }
+}
+
+#[test]
 fn t05_bound_terms_deduplicate_without_a_strategy_or_reservation() {
     let (mut core, t, m) = fixture();
     let r = request();
     let c = confirmation(&r);
     assert_eq!(
         c.str_field("terms_sha256").unwrap(),
-        "e8c0606ce3cbab132a9f48b2b1453178718db7bd2f9a1710e12a9039e73fef13"
+        "a24f15ccb02229b98cdee896985fe737aea04e6567fa923555e89b6eff2721b5"
     );
     let status = core.submit_personal_request(&r, &c, &t, &m).unwrap();
     assert_eq!(status.str_field("request").unwrap(), "WAITING");
@@ -277,6 +304,12 @@ fn personal_admission_is_once_and_partial_cancel_replays_after_unknown() {
     f.core.apply_report(&report, &t, &m).unwrap();
     replay.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
+    let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    for model in [&f.core, &replay, &restored] {
+        let rows = model.account_activity_page(None, 25).unwrap().0;
+        assert_eq!(rows.iter().filter(|row| row.1 == id).count(), 1);
+        assert!(rows.iter().all(|row| row.2.is_none()));
+    }
     let book = replay.ledger().strategy(&owner).unwrap();
     assert_eq!(book.assets.balance(&quote).reserved, Cash::ZERO);
     assert_eq!(book.assets.balance(&quote).free, cash("5.999"));
@@ -286,6 +319,10 @@ fn personal_admission_is_once_and_partial_cancel_replays_after_unknown() {
 
 
 fn spot_ticket(funds: &str) -> (common::Fixture, Json) {
+    spot_ticket_with_limits(funds, true, "0")
+}
+
+fn spot_ticket_with_limits(funds: &str, band: bool, position_cap: &str) -> (common::Fixture, Json) {
     use myrmeon_core::Cash;
     let mut cfg = config(Product::Spot, "ETHUSDT");
     cfg.descriptor.mode = myrmeon_core::Mode::Live;
@@ -293,6 +330,10 @@ fn spot_ticket(funds: &str) -> (common::Fixture, Json) {
     cfg.descriptor.account = AccountId::new("fixture-wallet").unwrap();
     cfg.base = asset("ETH");
     cfg.descriptor.settlement_assets = vec![cfg.base.clone(), cfg.quote.clone()];
+    if !band {
+        cfg.limits.price_band_bps = None;
+    }
+    cfg.limits.max_position_notional = Cash::parse(position_cap).unwrap();
     let timeline = TimelineId::new("spot-test").unwrap();
     let mut core = EconomicCore::new(cfg, timeline.clone()).unwrap();
     let strategy = common::strategy("desk-tickets");
@@ -317,6 +358,22 @@ fn spot_quantity_market_buy_needs_a_real_payment_cap() {
         assert!(f.core.validate_personal_terms(&bad).is_err(), "{cap}");
         assert!(f.core.submit_personal_request(&bad, &confirmation(&bad), &f.logical, &f.mono).is_err());
         assert_eq!(f.core.pending_event_count(), 0);
+    }
+}
+
+#[test]
+fn direct_ticket_cannot_exceed_either_reviewed_value_or_account_limit() {
+    use myrmeon_core::Price;
+    for (reference, payment_cap) in [("2500.01", "50"), ("2000", "100001")] {
+        let (mut f, terms) = spot_ticket("120000");
+        let order = terms.get("order").unwrap().clone().set("max_order", Json::str(payment_cap));
+        let terms = terms.set("order", order);
+        let id = terms.str_field("request_id").unwrap();
+        f.core.submit_personal_request(&terms, &confirmation(&terms), &f.logical, &f.mono).unwrap();
+        assert!(f.core.admit_personal_request(id, &f.strategy, 1, Price::parse(reference).unwrap(),
+            &Default::default(), &f.logical, &f.mono).unwrap().is_none());
+        assert_eq!(f.core.personal_request(id).unwrap().str_field("reason"), Ok("RISK_LIMIT"));
+        assert!(f.core.personal_order_ref(id).is_none());
     }
 }
 
@@ -363,6 +420,31 @@ fn spot_quantity_market_buy_reserves_cap_plus_fee_then_releases_only_remainder()
         assert_eq!(balance(&f.core).free, cash("30.03"));
         replay.replay_events(&f.core.drain_events()).unwrap();
         assert_eq!(f.core.semantic_digest(), replay.semantic_digest());
+    }
+}
+
+#[test]
+fn binance_fixed_limit_only_needs_a_quote_for_market_based_rules() {
+    use myrmeon_core::{Cash, Price};
+    for (band, cap, allowed) in [(false, "0", true), (true, "0", false), (false, "200", false)] {
+        let (mut f, terms) = spot_ticket_with_limits("100.1", band, cap);
+        let market = terms.get("order").unwrap();
+        assert!(!f.core.personal_limit_independent(market).unwrap());
+        let order = market.clone().set("order_type", Json::str("LIMIT"))
+            .set("time_in_force", Json::str("GTC")).set("quantity", Json::str("1"))
+            .set("price", Json::str("100")).set("max_order", Json::str("120"));
+        assert_eq!(f.core.personal_limit_independent(&order).unwrap(), allowed);
+        let terms = terms.set("order", order);
+        let id = terms.str_field("request_id").unwrap();
+        f.core.submit_personal_request(&terms, &confirmation(&terms), &f.logical, &f.mono).unwrap();
+        let approved = f.core.admit_personal_request(id, &f.strategy, 1, Price::ZERO,
+            &Default::default(), &f.logical, &f.mono).unwrap();
+        assert_eq!(approved.is_some(), allowed);
+        if let Some(order) = approved {
+            assert_eq!(order.reserved_cash, Cash::parse("100.1").unwrap());
+        } else {
+            assert_eq!(f.core.personal_request(id).unwrap().str_field("reason"), Ok("MARKET_REFERENCE_REQUIRED"));
+        }
     }
 }
 
@@ -508,11 +590,14 @@ fn partial_spot_cancel_unknown_keeps_reserve_until_late_fill_and_settlement() {
 #[test]
 fn t08_wait_consent_is_versioned_and_bound_to_the_reviewed_resting_order() {
     let (mut core, t, m) = fixture();
-    let legacy = request();
-    assert!(core.validate_personal_terms(&legacy).is_ok());
+    let now = request();
+    let wait = now.clone().set("wait_policy", Json::str("UNTIL_DEADLINE"));
+    let legacy = wait.clone().set("schema", Json::str("myrmeon-order-request/1"));
+    assert!(core.validate_personal_terms(&legacy).is_err());
     assert!(!EconomicCore::personal_wait_allowed(&legacy));
-    let wait = legacy.clone().set("schema", Json::str("myrmeon-order-request/2"));
-    let now = wait.clone().set("wait_policy", Json::str("NO_WAIT"));
+    let before = core.to_state_json();
+    assert!(core.submit_personal_request(&legacy, &confirmation(&legacy), &t, &m).is_err());
+    assert_eq!(core.to_state_json(), before);
     assert!(EconomicCore::personal_wait_allowed(&wait));
     assert!(!EconomicCore::personal_wait_allowed(&now));
     assert!(core.validate_personal_terms(&now).is_ok());
@@ -530,12 +615,11 @@ fn t08_wait_consent_is_versioned_and_bound_to_the_reviewed_resting_order() {
         assert!(core.validate_personal_terms(&invalid).is_err());
         assert!(!EconomicCore::personal_wait_allowed(&invalid));
     }
-    let (f, legacy_market) = spot_ticket("100");
-    assert!(f.core.validate_personal_terms(&legacy_market).is_ok());
-    assert!(!EconomicCore::personal_wait_allowed(&legacy_market));
-    let market = legacy_market.set("schema", Json::str("myrmeon-order-request/2"));
+    let (f, now) = spot_ticket("100");
+    assert!(f.core.validate_personal_terms(&now).is_ok());
+    assert!(!EconomicCore::personal_wait_allowed(&now));
+    let market = now.set("wait_policy", Json::str("UNTIL_DEADLINE"));
     assert!(f.core.validate_personal_terms(&market).is_err());
-    assert!(f.core.validate_personal_terms(&market.clone().set("wait_policy", Json::str("NO_WAIT"))).is_ok());
     for tif in ["IOC", "FOK", "GTC"] {
         let order = market.get("order").unwrap().clone().set("order_type", Json::str("LIMIT"))
             .set("price", Json::str("2000")).set("time_in_force", Json::str(tif));
@@ -548,8 +632,6 @@ fn t08_wait_consent_is_versioned_and_bound_to_the_reviewed_resting_order() {
 #[test]
 fn t08_journal_ack_cannot_restart_an_immediate_send_window() {
     let (mut f, market) = spot_ticket("100");
-    let market = market.set("schema", Json::str("myrmeon-order-request/2"))
-        .set("wait_policy", Json::str("NO_WAIT"));
     let id = market.str_field("request_id").unwrap();
     let before = f.core.ledger().to_state_json();
     f.core.submit_personal_request(&market, &confirmation(&market), &f.logical, &f.mono).unwrap();
@@ -564,4 +646,60 @@ fn t08_journal_ack_cannot_restart_an_immediate_send_window() {
     assert_eq!(receipt.str_field("request"), Ok("REJECTED"));
     assert_eq!(receipt.str_field("write"), Ok("PROVEN_NOT_SENT"));
     assert_eq!(f.core.ledger().to_state_json(), before);
+}
+
+#[test]
+fn obsolete_wait_consent_is_rejected_on_replay_and_snapshot_restore() {
+    let (mut source, t, m) = fixture();
+    let terms = request();
+    source.submit_personal_request(&terms, &confirmation(&terms), &t, &m).unwrap();
+    let mut event = source.drain_events().remove(0);
+    let (mut replay, _, _) = fixture();
+    let before = replay.to_state_json();
+    let old = terms.set("schema", Json::str("myrmeon-order-request/1"))
+        .set("wait_policy", Json::str("UNTIL_DEADLINE"));
+    event.payload = event.payload
+        .set("terms_sha256", Json::str(Digest::of_json(&old).hex()))
+        .set("terms", old);
+    event.payload_digest = Digest::of_json(&event.payload);
+    event.event_id = event.compute_event_id();
+    assert!(replay.replay_event(&event).unwrap_err().to_string().contains("REINITIALIZE_REQUIRED"));
+    assert_eq!(replay.to_state_json(), before);
+    let body = source.semantic_snapshot().set("personal_requests_v1", Json::array(vec![event.payload]));
+    let digest = Digest::of_json(&body);
+    let err = EconomicCore::from_state_json(&body.set("digest", Json::str(digest.hex()))).err().unwrap();
+    assert!(err.to_string().contains("REINITIALIZE_REQUIRED"), "{err}");
+}
+
+#[test]
+fn activity_preserves_submission_order_through_snapshot_and_replay() {
+    let (mut core, t, m) = fixture();
+    let mut replay = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+    let ids: Vec<_> = (0..129).map(|i| format!("req-{i}")).collect();
+    for id in &ids {
+        let terms = request().set("request_id", Json::str(id.as_str()));
+        core.submit_personal_request(&terms, &confirmation(&terms), &t, &m).unwrap();
+    }
+    for id in ids.iter().step_by(3) {
+        core.withdraw_personal_request(id, &t, &m).unwrap();
+    }
+    for event in core.drain_events() {
+        replay.replay_event(&event).unwrap();
+        replay.replay_event(&event).unwrap();
+    }
+    let restored = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+    let expected: Vec<_> = ids.iter().rev().map(String::as_str).collect();
+    for model in [&core, &restored, &replay] {
+        let mut actual = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, next) = model.account_activity_page(cursor.as_deref(), 25).unwrap();
+            assert!(page.len() <= 25);
+            actual.extend(page.into_iter().map(|(_, id, _)| id));
+            cursor = next;
+            if cursor.is_none() { break; }
+        }
+        assert_eq!(actual, expected);
+        assert!(model.account_activity_page(Some("invalid"), 25).is_err());
+    }
 }

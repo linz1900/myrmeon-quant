@@ -44,8 +44,6 @@ Every managed request binds `grant_id` and `grant_generation` on the configured 
 | `capital_allocate` | Create a permanent principal allocation · 分配本金 | `allocation_id`, `task_id`, `strategy_id`, `amount`, `allow_additional_principal` | `capital_manage` |
 | `capital_split` | Create separate strategy allocations from eligible capital · 拆分本金 | `source_allocation_id`, `allocations` | `capital_manage` |
 | `capital_top_up` | Increase eligible allocation principal · 追加本金 | `allocation_id`, `amount` | `capital_manage` |
-| `capital_set_profit_policy` | Set the allocation's profit policy · 设置资金簿利润政策 | `allocation_id`, `reinvest_bps`, optional `period_ms` | `capital_manage` |
-| `capital_settle_profit` | Settle eligible realized profit under its policy · 按政策结算已实现利润 | `allocation_id` | `capital_manage` |
 | `capital_preflight_contract` | Check and bind an exact candidate with an existing allocation · 合同预审 | `allocation_id`, `contract_id`, `generation`, `expires_at_ms`, `kind`, `strategy_request`, `execution_id` for single execution | `capital_use` |
 | `capital_activate_contract` | Simulation only · 仅模拟 · Activate the exact continuous contract returned by preflight · 启用持续合同 | `contract` | `capital_use` |
 | `submit_single_contract` | Simulation only · 仅模拟 · Submit the exact single contract returned by preflight · 提交一次合同 | `contract`. Standalone prepared contracts use `execution_id`, `manifest_digest` and `program_digest` in their original form. | `capital_use` for managed, `execute_once` for standalone |

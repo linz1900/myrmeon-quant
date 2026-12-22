@@ -334,8 +334,9 @@ impl OrderTerms {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct TradingRules {
+    pub precision: Option<std::result::Result<super::precision::Limits, String>>,
     pub grid: crate::market_adapter::SymbolRules,
     pub order_types: Vec<String>,
     pub time_in_force: Option<Vec<String>>,
@@ -355,6 +356,9 @@ pub(super) struct TradingRules {
 
 impl TradingRules {
     pub fn validate(&self, order: &NativeOrder) -> Result<()> {
+        if let Some(Err(reason)) = &self.precision {
+            return Err(EconError::InvalidInput(reason.clone()));
+        }
         let terms = &order.terms;
         let approved = &terms.approved;
         if let Some(kind) = terms.list_kind() {
@@ -448,6 +452,17 @@ impl TradingRules {
             return Err(EconError::Unsupported(
                 "venue maker or RPI commission is outside fee accounting",
             ));
+        }
+        if let Some(Ok(limits)) = &self.precision {
+            limits.validate(order)?;
+            if terms.priced {
+                if let Some(minimum) = self.grid.min_notional.as_deref().map(Cash::parse).transpose()? {
+                    if order.price.mul_qty_floor(order.qty)? < minimum {
+                        return Err(invalid("approved order outside exchange grid"));
+                    }
+                }
+            }
+            return Ok(());
         }
         if terms.priced && self.grid.order_violation(order.price, order.qty)?.is_some() {
             return Err(invalid("approved order outside exchange grid"));

@@ -12,6 +12,7 @@ import time
 from unittest.mock import patch
 
 from check_desk_funding import EXE, Peer, Retirement, database, read, supervised, wait_for
+from check_personal_contract import FixtureProcess
 from check_strategy_paper import ROOT
 
 
@@ -86,12 +87,14 @@ def exercise(out, env, db, peer, control, policies):
                        ("domain:" + svc["domain"]["domain_id"],))
         return sorted(row[0] for row in cursor.fetchall())
 
+    ceiling = 2000
+
     def balances(expected):
         view = wait_for(lambda: rpc("view"), lambda v: v["stage"] == "READY"
                         and "RECONCILE_REQUIRED" not in v["blocked_reasons"])
         total = sum(expected.values())
         assert view["manual_free"] == str(10000 - total) and view["managed_principal"] == str(total)
-        assert view["grant"]["remaining"] == str(3000 - total) and view["in_transit"] == "0"
+        assert view["grant"]["remaining"] == str(ceiling - total) and view["in_transit"] == "0"
         assert {b["strategy_id"]: b["free"] for b in view["books"]} == {k: str(v) for k, v in expected.items()}
         assert not peer.submitted
         return view
@@ -99,6 +102,7 @@ def exercise(out, env, db, peer, control, policies):
     commands = []
 
     def apply(action, expected, **terms):
+        nonlocal ceiling
         info = rpc("preview", input=dict(action=action, **terms))
         identity = info["review_id"]
         assert info["action"] == action and identity not in commands and journal() == sorted(commands)
@@ -113,6 +117,12 @@ def exercise(out, env, db, peer, control, policies):
                     denied="FUNDING_REVIEW_MISMATCH")
             assert "grant" not in rpc("view") and journal() == []
             print("PASS wrong account, delegated context, sealed profile, extra amount and wrong digest refused")
+        if action == "renew":
+            changes = info["changes"]
+            assert changes["previous_max_principal"] == str(ceiling)
+            assert changes["max_principal"] == terms["max_principal"] and changes["committed"] == "800"
+            assert balances(expected)["grant"]["remaining"] == str(ceiling - 800)
+            ceiling = int(terms["max_principal"])
         result = rpc("confirm", **ref)
         assert result["stage"] in ("DURABLE", "PENDING"), (action, result["stage"], result.get("message"))
         # Simulate loss of the local result, retaining the attempt and the original
@@ -133,8 +143,8 @@ def exercise(out, env, db, peer, control, policies):
     initial = rpc("view")
     assert "authorize" in initial["allowed_actions"] and not initial["books"] and "grant" not in initial
     assert journal() == []
-    apply("authorize", {}, grant_id="desk-test", max_principal="3000", task_id="trend", task_limit="2000",
-          strategy_ids=["A", "B", "C"], max_reinvest_bps="3000", allow_additional_principal=True,
+    apply("authorize", {}, grant_id="desk-test", max_principal="2000", task_id="trend", task_limit="2000",
+          strategy_ids=["A", "B", "C"], allow_additional_principal=True,
           allow_rotation=True, expires_at_ms=str(time.time_ns() // 1_000_000 + 1_800_000))
     allocate = dict(allocation_id="a", strategy_id="A", task_id="trend", amount="800", allow_additional_principal=True)
     for bad in (dict(amount="2000.00000001"), dict(strategy_id="D"), dict(task_id="other")):
@@ -143,27 +153,36 @@ def exercise(out, env, db, peer, control, policies):
     assert journal() == commands
     balances({})
     print("PASS over-limit, unapproved strategy and foreign task refused without a posting")
-    apply("allocate", {"A": 800}, **allocate)
+    prior = apply("allocate", {"A": 800}, **allocate)
+    assert "renew" in prior["allowed_actions"]
+    expiry = int(prior["grant"]["expires_at_ms"])
+    after = apply("renew", {"A": 800}, max_principal="3000", expires_at_ms=str(expiry))
+    assert after["grant"]["expires_at_ms"] == prior["grant"]["expires_at_ms"]
+    after = apply("renew", {"A": 800}, max_principal="2000", expires_at_ms=str(expiry+1000))
+    assert int(after["grant"]["expires_at_ms"]) == expiry + 1000
+    after = apply("renew", {"A": 800}, max_principal="2000", expires_at_ms=str(expiry-1000),
+                  task_limits={"trend":"1500"})
+    assert int(after["grant"]["expires_at_ms"]) == expiry - 1000
+    print("PASS budget increase, decrease, shorter term and explicit task ceiling changed no balances")
     apply("add", {"A": 1000}, allocation_id="a", amount="200")
     apply("return", {"A": 800}, allocation_id="a", amount="200")
-    split = [dict(strategy_id=s, allocation_id=s.lower(), amount=n, allow_additional_principal=True)
+    split = [dict(strategy_id=s, allocation_id=s.lower(), amount=n, allow_additional_principal=(s == "C"))
              for s, n in (("B", "300"), ("C", "500"))]
     books = {"A": 0, "B": 300, "C": 500}
     apply("split", books, allocation_id="a", allocations=split)
+    books = {"A": 0, "B": 250, "C": 550}
+    apply("split", books, allocation_id="b", allocations=[dict(split[1], amount="50")])
+    print("PASS transfer to an existing book under the same task without a new draw")
     if policies:
-        view = apply("profit_policy", books, allocation_id="b", reinvest_bps="3000")
-        assert next(b for b in view["books"] if b["strategy_id"] == "B")["reinvest_bps"] == 3000
-        request(env, "funding_preview", dict(scope, input=dict(action="settle", allocation_id="b")),
-                denied="FUNDING_ACTION_DENIED")
         risk = dict(allocation_id="c", strategy_id="C", metric="daily_loss", reason="controlled spot review")
-        for limit in ("100", "90"):
+        for limit in ("100", "90", "110"):
             view = apply("risk_set", books, value=limit, **risk)
             assert next(b for b in view["books"] if b["strategy_id"] == "C")["risk"]["daily_loss"] == limit
-        request(env, "funding_preview", dict(scope, input=dict(action="risk_set", value="110", **risk)),
-                denied="RISK_RELAXATION_REFUSED")
-        print("PASS zero-profit settlement and risk relaxation refused")
-    apply("return", {"A": 0, "B": 0, "C": 500}, allocation_id="b", amount="300")
-    apply("return", {"A": 0, "B": 0, "C": 0}, allocation_id="c", amount="500")
+        view = apply("risk_disable", books, **risk)
+        assert "daily_loss" not in next(b for b in view["books"] if b["strategy_id"] == "C")["risk"]
+        print("PASS owner tightened, raised and disabled the selected threshold")
+    apply("return", {"A": 0, "B": 0, "C": 550}, allocation_id="b", amount="250")
+    apply("return", {"A": 0, "B": 0, "C": 0}, allocation_id="c", amount="550")
     assert not peer.submitted
     print("PASS original 10000 restored, zero orders")
 
@@ -172,8 +191,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path, help="Controlled debug binaries")
     parser.add_argument("pg_bin", type=Path, help="PostgreSQL bin directory containing initdb and pg_ctl")
-    parser.add_argument("--policies", action="store_true", help="Include profit policy and strategy loss limits")
-    parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
+    parser.add_argument("--policies", action="store_true", help="Include strategy loss limits")
+    parser.set_defaults(personal=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
     args = parser.parse_args()
     if not __debug__:
@@ -182,7 +201,7 @@ def main():
     retirement = Retirement("flat")
     retirement.peer = Peer
     clean = {k: v for k, v in os.environ.items() if not k.startswith("MYRMEON_")}
-    with patch.dict(os.environ, clean, clear=True), tempfile.TemporaryDirectory() as folder:
+    with patch.dict(os.environ, clean, clear=True), tempfile.TemporaryDirectory() as folder, patch.object(subprocess, "Popen", FixtureProcess):
         root = Path(folder).resolve()
         with database(root, args.pg_bin.resolve(strict=True)) as db:
             with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, _, _, _, control, env):

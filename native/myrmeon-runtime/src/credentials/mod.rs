@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
 
 mod storage;
-mod unused;
 mod observations;
 mod capital;
 pub(crate) mod capital_access;
@@ -532,7 +531,7 @@ fn authorize_live(store: &Store, request: &Json, lane: &crate::service::ServiceC
     let expected = revision(request, "expected_revision")?;
     let digest = lane.live_config_digest.ok_or_else(|| error("LIVE_CONFIG_REQUIRED"))?;
     if account != lane.account || !id(account) || expected <= 0
-        || (lane.execution_authorizations.is_empty() && !lane.personal_order_owner())
+        || (lane.execution_authorizations.is_empty() && !lane.has_manual_book())
     {
         return Err(error("LIVE_CONFIG_ACCOUNT_AND_EXECUTION_GRANTS_REQUIRED"));
     }
@@ -543,14 +542,10 @@ fn authorize_live(store: &Store, request: &Json, lane: &crate::service::ServiceC
     };
     let path = std::path::absolute(string(request, "service_config")?)
         .map_err(|_| error("LIVE_SERVICE_PATH_REQUIRED"))?;
-    // Read the same source that was parsed, before admitting either a new
-    // approval or an unused-owner replacement. Old files are recovery evidence.
+    // The approved source must still be the document we parsed.
     let original = SecretJson(jsonutil::load(&path)?);
     if Digest::of_json(&original.0) != digest {
         return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
-    }
-    if original.0.get("capital_management").is_some() {
-        return Err(error("LEGACY_SERVICE_REVIEW_REQUIRED"));
     }
     // The desktop reviews a temporary sibling copy. Only register its
     // durable source after independently checking the same approved bytes.
@@ -568,12 +563,8 @@ fn authorize_live(store: &Store, request: &Json, lane: &crate::service::ServiceC
         path
     };
     let path = path.to_str().ok_or_else(|| error("LIVE_SERVICE_PATH_REQUIRED"))?;
-    if let Some(proof) = request.get("replace_unused") {
-        if !initial { return Err(error("INITIAL_APPROVAL_REQUIRED")); }
-        return unused::replace(store,account,expected,lane,proof,digest,path);
-    }
     commit_approval(store, account, expected, &lane.venue_name, lane.product, digest,
-        initial, None, Some((path, &lane.risk_domain)))
+        initial, Some((path, &lane.risk_domain)))
 }
 
 #[cfg(any(feature = "interval", test))]
@@ -583,11 +574,11 @@ fn authorize_revision(store: &Store, account: &str, expected: i64, venue: &str, 
 
 #[cfg(any(feature = "interval", test))]
 fn approve_lane(store: &Store, account: &str, expected: i64, venue: &str, product: Product, digest: Digest, initial: bool) -> Result<Json> {
-    commit_approval(store, account, expected, venue, product, digest, initial, None, None)
+    commit_approval(store, account, expected, venue, product, digest, initial, None)
 }
 
 fn commit_approval(store: &Store, account: &str, expected: i64, venue: &str, product: Product,
-                   digest: Digest, initial: bool, previous: Option<(&str,Option<&str>)>,
+                   digest: Digest, initial: bool,
                    registry: Option<(&str, &str)>) -> Result<Json> {
     let _edit = store.edit_lock()?;
     let _lock = store.account_lock(account)?;
@@ -599,29 +590,11 @@ fn commit_approval(store: &Store, account: &str, expected: i64, venue: &str, pro
     let bind = row.get("binding").ok_or_else(|| error("INVALID_CREDENTIAL_CATALOGUE"))?;
     if string(bind,"venue")? != venue || string(bind,"product")? != product.as_str()
         || string(bind,"environment")? != "LIVE" { return Err(error("LIVE_CREDENTIAL_SCOPE_MISMATCH")); }
-    let mut retired=None;
-    if let Some((prior,path)) = previous {
-        if unused::unused(row,expected,prior).is_err() {
-            let source=SecretJson(jsonutil::load(std::path::Path::new(path.ok_or_else(||error("LIVE_OWNER_CHANGED_OR_RECOVERY_REQUIRED"))?))?);
-            unused::rejected_only(row,expected,prior,&source.0)?;
-            let old=object(row)?;
-            retired=Some(Json::object().set("owner",old.insert("owner".into(),Json::Null).unwrap_or(Json::Null))
-                .set("origin",old.insert("live_origin".into(),Json::Null).unwrap_or(Json::Null))
-                .set("digest",Json::str(prior)).set("at_ns",Json::int(jsonutil::now_ns())));
-        }
-    }
     let Some(Json::Array(slots)) = object(row)?.get_mut("slots") else { return Err(error("INVALID_CREDENTIAL_CATALOGUE")); };
     let slot = slots.iter_mut().find(|slot| slot.int_field("revision") == Ok(expected)).ok_or_else(|| error("STALE_CREDENTIAL_REVISION"))?;
     if slot.get("last_verified_at_ns").and_then(Json::as_i64).is_none() { return Err(error("LIVE_ACCOUNT_READ_VERIFICATION_REQUIRED")); }
     // An onboarding race must never replace the existing economic owner.
-    if let Some(record)=retired {
-        object(slot)?.insert("retired_rejected_approval".into(),record);
-        object(slot)?.insert("used".into(),Json::Bool(false));
-    } else if let Some((prior,_))=previous {
-        object(slot)?.insert("retired_unused_approval".into(), Json::object()
-            .set("previous_sha256", Json::str(prior)).set("replacement_sha256",Json::str(digest.hex()))
-            .set("at_ns",Json::int(jsonutil::now_ns())));
-    } else if slot.get("approved_lane_sha256").is_some() {
+    if slot.get("approved_lane_sha256").is_some() {
         if slot.str_field("approved_lane_sha256")? != digest.hex() {
             return Err(error("LIVE_LANE_ALREADY_BOUND"));
         }
@@ -679,33 +652,70 @@ fn observed_identity(snapshot: &Json) -> Option<&str> {
     snapshot.get("identity")?.get("data")?.as_str()
 }
 
-/// Read-only account observation. This path never rewrites a credential binding:
-/// an identity mismatch is recorded as such, and the original account keeps its
-/// previous observation.
-pub fn observe_account(account: &str, config: Option<&std::path::Path>) -> Result<Json> {
-    let store = Store::local()?;
-    let catalogue = store.read()?;
+fn live_material<'a>(catalogue: &'a Catalog, account: &str) -> Result<(&'a Json, &'a Json, i64)> {
     if !id(account) {
         return Err(error("INVALID_CREDENTIAL_REFERENCE"));
     }
-    let row = catalogue.rows()?.get(account).cloned().ok_or_else(|| error("CREDENTIAL_ACCOUNT_UNAVAILABLE"))?;
-    let binding = row.get("binding").cloned().ok_or_else(|| error("INVALID_CREDENTIAL_CATALOGUE"))?;
-    if string(&binding, "environment")? != "LIVE" || string(&row, "state")? != CONFIGURED {
+    let row = catalogue.rows()?.get(account).ok_or_else(|| error("CREDENTIAL_ACCOUNT_UNAVAILABLE"))?;
+    let binding = row.get("binding").ok_or_else(|| error("INVALID_CREDENTIAL_CATALOGUE"))?;
+    if string(binding, "environment")? != "LIVE" || string(row, "state")? != CONFIGURED {
         return Err(error("CONFIGURED_LIVE_ACCOUNT_REQUIRED"));
     }
-    let revision = revision(&row, "revision")?;
-    let material = slot_list(&row)?.iter().find(|slot| slot.int_field("revision") == Ok(revision))
-        .and_then(|slot| slot.get("material")).cloned()
+    let revision = revision(row, "revision")?;
+    let material = slot_list(row)?.iter().find(|slot| slot.int_field("revision") == Ok(revision))
+        .and_then(|slot| slot.get("material"))
         .ok_or_else(|| error("CREDENTIAL_ACCOUNT_UNAVAILABLE"))?;
-    check_material(&binding, &material)?;
-    let scope = string(&binding, "account_scope")?.to_string();
-    drop(catalogue);
+    check_material(binding, material)?;
+    Ok((binding, material, revision))
+}
+
+pub fn read_fees(account: &str, expected: i64, symbol: &str) -> Result<Json> {
+    fees_in(&Store::local()?, account, expected, symbol, crate::binance::read_live_fees)
+}
+
+fn fees_in(store: &Store, account: &str, expected: i64, symbol: &str,
+    lookup: impl FnOnce(Product, &str, &str, &str, &str) -> Result<i64>) -> Result<Json> {
+    myrmeon_core::ids::InstrumentId::new(symbol)?;
+    let catalogue = store.read()?;
+    let (binding, material, revision) = live_material(&catalogue, account)?;
+    if revision != expected || expected <= 0 || string(binding, "venue")? != "binance" {
+        return Err(error("BINANCE_FEE_BINDING_MISMATCH"));
+    }
+    let product = Product::parse(string(binding, "product")?)?;
+    let bps = lookup(product, string(material, "api_key")?, string(material, "hmac_secret")?,
+        string(binding, "account_scope")?, symbol).map_err(|err| match &err {
+            EconError::InvalidInput(msg) if msg.starts_with("Binance account read refused: GET ") => err,
+            EconError::InvalidInput(msg) if matches!(msg.as_str(), "BINANCE_IDENTITY_MISMATCH" | "BINANCE_COMMISSION_SYMBOL_MISMATCH" | "BINANCE_FEE_IDENTITY_UNAVAILABLE" | "BINANCE_FEE_QUERY_UNAVAILABLE" | "BINANCE_FEE_FORMAT") => err,
+            _ => error("BINANCE_FEE_UNAVAILABLE"),
+        })?;
+    let latest = store.read()?;
+    if live_material(&latest, account)? != (binding, material, revision) {
+        return Err(error("BINANCE_FEE_BINDING_MISMATCH"));
+    }
+    Ok(Json::object()
+        .set("ok", Json::Bool(true))
+        .set("account_id", Json::str(account))
+        .set("credential_revision", Json::int(revision))
+        .set("venue", Json::str("binance"))
+        .set("product", Json::str(product.as_str()))
+        .set("symbol", Json::str(symbol))
+        .set("fee_upper_bps", Json::int(bps)))
+}
+
+pub fn observe_account(account: &str, config: Option<&std::path::Path>) -> Result<Json> {
+    let store = Store::local()?;
+    let (binding, material, revision) = {
+        let catalogue = store.read()?;
+        let (binding, material, revision) = live_material(&catalogue, account)?;
+        (binding.clone(), SecretJson(material.clone()), revision)
+    };
+    let scope = string(&binding, "account_scope")?;
     let timing = match config {
         Some(path) if string(&binding, "venue")? == "binance" =>
             binance_read_timing(path, account, &binding, Some(revision))?,
         _ => Default::default(),
     };
-    match live_account_snapshot_with_timing(&binding, &material, timing) {
+    match live_account_snapshot_with_timing(&binding, &material.0, timing) {
         Ok(snapshot) => {
             let identity = snapshot.get("identity").cloned().unwrap_or(Json::Null);
             let observed_at = observations::now_ns();
@@ -715,9 +725,13 @@ pub fn observe_account(account: &str, config: Option<&std::path::Path>) -> Resul
                 None => "UNOBSERVED",
             };
 
-            observations::record(&store.path, account, &identity, revision, comparison,
-                                 Some(&snapshot), None)?;
-            Ok(Json::object()
+            let saved = observations::record(&store.path, account, &identity, revision, comparison,
+                                             Some(&snapshot), None)?;
+            let mut receipt = Json::object();
+            if let Some(reason) = saved.get("accounts").and_then(|rows| rows.get(account)).and_then(|row| row.get("last_error")) {
+                receipt = receipt.set("last_error", reason.clone());
+            }
+            Ok(receipt
                 .set("account_id", Json::str(account))
                 .set("credential_revision", Json::int(revision))
                 .set("venue", Json::str(string(&binding, "venue")?))
@@ -1046,20 +1060,12 @@ pub(crate) fn check_live_approval(lane: &crate::service::ServiceConfig) -> Resul
     check_approval(&Store::local()?, lane)
 }
 
-fn inspect_live(store: &Store, config: &crate::service::ServiceConfig, original: &Json) -> Result<Json> {
-    use crate::service::OpeningBook;
+fn inspect_live(config: &crate::service::ServiceConfig, original: &Json) -> Result<Json> {
     let digest = config.live_config_digest.ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?;
     if digest != Digest::of_json(original) {
         return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
     }
-    if original.get("capital_management").is_some() {
-        check_approval(store, config)?;
-    }
-    let source = match &config.opening_book {
-        Some(OpeningBook::Unallocated) => Json::str("UNALLOCATED"),
-        Some(OpeningBook::DeskTickets) => Json::str("desk-tickets"),
-        _ => Json::Null,
-    };
+    let source = if config.has_manual_book() { Json::str("desk-tickets") } else { Json::Null };
     Ok(Json::object().set("mode",Json::str("LIVE")).set("endpoint",Json::str(&config.venue_addr))
         .set("account_id",Json::str(&config.account)).set("lane_sha256",Json::str(digest.hex()))
         .set("product",Json::str(config.product.as_str())).set("instrument",Json::str(&config.instrument))
@@ -1087,25 +1093,21 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 return Err(error("CREDENTIAL_COMMAND_TOO_LARGE"));
             }
             let request = parse(&bytes)?;
-            if action=="inspect-binding" {
-                fields(&request.0,&["account_id","expected_revision","service_config"])?;
-                return unused::inspect(&store,string(&request.0,"account_id")?,
-                    revision(&request.0,"expected_revision")?,string(&request.0,"service_config")?);
+            if action == "inspect-binding" || request.0.get("replace_unused").is_some() {
+                return Err(error("REINITIALIZE_REQUIRED"));
             }
             let doc_for_grant = if matches!(action, "inspect-live" | "authorize-live") {
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
                 let doc = jsonutil::load(path)?;
                 #[cfg(feature="interval")]
                 if doc.get("series_authority").is_some() {
+                    crate::service::ServiceConfig::require_current_opening(&doc)?;
                     let summary = crate::interval_rollover::authority::inspect(&doc)
                         .map_err(|e| EconError::InvalidInput(e.to_string()))?;
                     if summary.str_field("mode")? != "LIVE" { return Err(error("LIVE_CONFIG_REQUIRED")); }
                     if action=="inspect-live" {
                         fields(&request.0,&["service_config"])?;
                         return Ok(summary);
-                    }
-                    if doc.get("capital_management").is_some() {
-                        return Err(error("LEGACY_SERVICE_REVIEW_REQUIRED"));
                     }
                     // A single-contract confirmation cannot approve a family.
                     fields(&request.0,&["account_id","expected_revision","service_config","confirm_series_sha256"])?;
@@ -1125,7 +1127,7 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
             if action == "inspect-live" {
                 fields(&request.0, &["service_config"])?;
                 let config = crate::service::ServiceConfig::load(std::path::Path::new(string(&request.0,"service_config")?))?;
-                inspect_live(&store, &config, &doc_for_grant)
+                inspect_live(&config, &doc_for_grant)
             } else if action == "verify" {
                 verify_live(&store, &request.0, |bind, material| {
                     let timing = match request.0.get("service_config") {
@@ -1139,9 +1141,7 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 })
             }
             else if action == "authorize-live" {
-                if request.0.get("replace_unused").is_some() {
-                    fields(&request.0, &["account_id","expected_revision","service_config","initial_or_same","replace_unused"])?;
-                } else if request.0.get("initial_or_same").is_some() {
+                if request.0.get("initial_or_same").is_some() {
                     fields(&request.0, &["account_id", "expected_revision", "service_config", "initial_or_same"])?;
                 } else {
                     fields(&request.0, &["account_id", "expected_revision", "service_config"])?;
@@ -1193,11 +1193,10 @@ impl Reference {
 
     fn live_owner(lane: &crate::service::ServiceConfig) -> Digest {
         // This is a recovery owner within an immutable verified account
-        // binding. A personal account does not belong to its first symbol.
-        // Leave existing strategy and legacy owner digests byte-for-byte intact.
-        if lane.personal_order_owner() {
+        // binding. The account does not belong to its first symbol.
+        if lane.has_manual_book() {
             return Digest::of_json(&Json::array(vec![
-                Json::str("personal-recovery/1"),
+                Json::str("private-operator"),
                 Json::str(&lane.venue_name),
                 Json::str(lane.product.as_str()),
                 Json::str(&lane.domain_id),

@@ -40,6 +40,7 @@ RELEASE-NOTES.md
 CAPABILITIES.md
 docs/MIGRATION.md
 docs/live-account-upgrades.md
+docs/postgres-service.md
 docs/command-reference.md
 docs/cpu-affinity.md
 docs/credentials.md
@@ -80,6 +81,10 @@ mcp/myrmeon_mcp_polymarket.py
 mcp/myrmeon_mcp_proc.py
 mcp/myrmeon_mcp_product.py
 mcp/myrmeon_proposals.py
+docs/contract-generator.md
+docs/contract-generator_CN.md
+docs/custom-worker-template.md
+docs/custom-worker-template_CN.md
 mcp/myrmeon_mcp_workbench.py
 mcp/myrmeon_mcp_experiments.py
 mcp/myrmeon_mcp_segments.py
@@ -184,6 +189,7 @@ tools/research/polymarket/stream.py
 
 desktop/bridge/operator_live.py => desktop/bridge/operator_live.py
 desktop/bridge/funding_bridge.py => desktop/bridge/funding_bridge.py
+desktop/bridge/contract_funding.py => desktop/bridge/contract_funding.py
 desktop/bridge/funding_actions.py => desktop/bridge/funding_actions.py
 desktop/bridge/funding_paper.py => desktop/bridge/funding_paper.py
 desktop/bridge/funding_risk.py => desktop/bridge/funding_risk.py
@@ -194,6 +200,7 @@ docs/manual-live.md => docs/manual-live.md
 docs/manual-live-contract.schema.json => docs/manual-live-contract.schema.json
 examples/manual-live/polymarket-single.synthetic.json => examples/manual-live/polymarket-single.synthetic.json
 examples/manual-live/binance-spot-exit.synthetic.json => examples/manual-live/binance-spot-exit.synthetic.json
+examples/manual-live/binance-spot-first.synthetic.json => examples/manual-live/binance-spot-first.synthetic.json
 examples/manual-live/binance-perp-exit.synthetic.json => examples/manual-live/binance-perp-exit.synthetic.json
 examples/manual-live/README.md => examples/manual-live/README.md
 docs/wind-down-design.md => docs/wind-down-design.md

@@ -301,24 +301,32 @@ fn funds_json(sim: &Sim, orders: &[(&str, LogicalOrderId)]) -> Json {
 /// adapter read is scripted (via `CutRead`) and the writer barrier is the
 /// explicit verification hook.
 fn v09_fixture(with_no: bool) -> Sim {
+    priced_fixture(with_no, true)
+}
+
+fn priced_fixture(with_no: bool, band: bool) -> Sim {
     let mut sim = Sim::fixture(
         false,
         Some((Cash::parse("6").unwrap(), Cash::parse("3").unwrap())),
         true,
     );
     let rt = &mut sim.rt;
+    if !band {
+        rt.config.limits.price_band_bps = None;
+    }
     rt.config.allocations[0].0 = OWNER.into();
     rt.config.inventory[0].0 = OWNER.into();
     rt.config.execution_authorizations.clear();
     rt.config.execution_risk = Some(
         Json::object()
-            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("manual_operator", Json::str("private-operator"))
             .set("account_watch", Json::Bool(true))
             .set("refresh_ms", Json::int(5000))
             .set("valid_ms", Json::int(20000)),
     );
     rt.config.recovery = Some(Json::object());
     rt.config.capital_fixture = Some((Digest::of(b"v09-round3"), sim._scratch.0.clone()));
+    rt.config.opening_book = rt.config.desktop_opening();
     if with_no {
         rt.config
             .spot_instruments
@@ -333,7 +341,7 @@ fn v09_fixture(with_no: bool) -> Sim {
             Cash::parse("2").unwrap(),
         ));
     }
-    assert!(rt.config.personal_order_owner());
+    assert!(rt.config.has_manual_book());
     assert!(rt.config.managed_personal_resource_scope());
     let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
     rt.domains = domains;
@@ -501,39 +509,7 @@ fn claim_order(
     side: Side,
     qty: &str,
 ) -> ApprovedOrderRef {
-    let mut proposal = proposal_for_lane(&sim.rt.config, slot, "0.5", qty);
-    proposal.trigger_key.mode = sim.rt.config.mode;
-    proposal.decision_key.trigger_digest = proposal.trigger_key.digest();
-    proposal.auth_generation = sim.rt.core().auth_generation();
-    let price = Price::parse("0.5").unwrap();
-    proposal.actions = vec![Action::PlaceNative {
-        venue: VenueId::new(&sim.rt.config.venue_name).unwrap(),
-        instrument: InstrumentId::new(instrument).unwrap(),
-        product: Product::PredictionClaim,
-        side,
-        price,
-        qty: Qty::parse(qty).unwrap(),
-        total_pusd: None,
-        reduce_only: false,
-        native_order: NativeOrder {
-            order_type: "GTC".into(),
-            ..Default::default()
-        },
-    }];
-    let mono = sim.rt.authority.now();
-    let logical = sim.rt.visible_time(&mono, None);
-    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
-    let receipt = sim
-        .rt
-        .core_mut()
-        .admit_at_trigger_deadline(&proposal, &logical, &mono, Some(price), deadline)
-        .unwrap();
-    assert_eq!(
-        receipt.disposition,
-        Disposition::Accepted,
-        "claim order admission failed: {receipt:?}"
-    );
-    let order = receipt.order_refs[0].clone();
+    let order = manual_fixture_order(&mut sim.rt, slot, instrument, side, qty);
     flush_core_events(&mut sim.rt);
     settle_journal(sim);
     order
@@ -1290,6 +1266,57 @@ fn t08_ambiguous_personal_write_blocks_siblings_before_and_after_service_observa
 }
 
 #[test]
+fn fixed_limit_without_reader_obeys_price_band_and_submits_once() {
+    for band in [true, false] {
+        let mut sim = priced_fixture(false, band);
+        let barrier = BoundaryBarrier::armed();
+        let probe = Arc::new(ProbeVenue::default());
+        let rx = install_probe_gateway(&mut sim, barrier.clone(), probe.clone(), 1);
+        install_watch(&mut sim, observation(
+            Cash::parse("6").unwrap(), Cash::parse("5").unwrap(), Cash::parse("10000").unwrap(),
+        ));
+        let rt = &mut sim.rt;
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let id = "t08-no-wait";
+        let terms = Json::parse(r#"{
+            "schema":"myrmeon-order-request/2","request_id":"t08-no-wait",
+            "account_scope":"synthetic","book":"personal","origin":"PERSONAL",
+            "authorization_generation":1,"policy_version":1,"wait_policy":"NO_WAIT",
+            "order":{"venue":"polymarket","product":"PREDICTION_CLAIM",
+            "instrument":"synthetic-outcome","side":"BUY","order_type":"GTC",
+            "quantity_kind":"SHARES","quantity":"2","price":"0.5","fee_upper_bps":1000}
+        }"#).unwrap().set("deadline_ns", Json::str((logical.ticks_ns + 1_000_000_000).to_string()));
+        barrier.release();
+        rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, None, None));
+        let request = |op: &str| Json::object()
+            .set("principal", Json::str("private-operator"))
+            .set("request", Json::object().set("operation", Json::str(op))
+                .set("request_id", Json::str(id)).set("terms", terms.clone())
+                .set("review_sha256", Json::str(Digest::of_json(&terms).hex())));
+        let review = personal::dispatch(rt, &request("PREVIEW")).unwrap();
+        if band {
+            assert_eq!(review.str_field("reason"), Ok("EXECUTION_BOOK_SOURCE_PENDING"));
+            assert!(personal::dispatch(rt, &request("SUBMIT")).is_err());
+            assert_eq!(probe.first_bytes(), 0);
+            continue;
+        }
+        assert_eq!(review.str_field("verdict"), Ok("READY"), "{review:?}");
+        personal::dispatch(rt, &request("SUBMIT")).unwrap();
+        sim.ack();
+        personal::advance(&mut sim.rt);
+        sim.ack();
+        personal_gateway::release_confirmed(&mut sim.rt);
+        let facts = collect_facts(&rx, Duration::from_secs(3), |facts| !facts.is_empty());
+        assert_eq!(facts[0].kind, TransportKind::WriterStarted);
+        personal::dispatch(&mut sim.rt, &request("SUBMIT")).unwrap();
+        personal::advance(&mut sim.rt);
+        personal_gateway::release_confirmed(&mut sim.rt);
+        assert_eq!(probe.first_bytes(), 1);
+    }
+}
+
+#[test]
 fn t08_no_wait_personal_handoff_rechecks_before_first_write() {
     for case in ["clear", "stop", "absent", "deadline"] {
         let mut sim = v09_fixture(false);
@@ -1414,11 +1441,12 @@ fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
         rt.config.allocations[0].0 = OWNER.into();
         rt.config.execution_authorizations.clear();
         rt.config.execution_risk = Some(Json::object()
-            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("manual_operator", Json::str("private-operator"))
             .set("account_watch", Json::Bool(true))
             .set("refresh_ms", Json::int(5000)).set("valid_ms", Json::int(10000)));
         rt.config.recovery = Some(Json::object());
         rt.config.capital_fixture = Some((Digest::of(b"t26"), sim._scratch.0.clone()));
+        rt.config.opening_book = rt.config.desktop_opening();
         let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
         rt.domains = domains;
         rt.risk_domain = lanes.pop().unwrap();
@@ -1439,7 +1467,7 @@ fn t26_personal_usdm_wallet_scope_is_required_until_first_byte() {
         let mono = rt.authority.now();
         let logical = rt.visible_time(&mono, None);
         let id = "usdm-scope";
-        let request = Json::parse(r#"{"schema":"myrmeon-order-request/1","request_id":"usdm-scope","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"UNTIL_DEADLINE","order":{"venue":"binance","product":"PERP","instrument":"BTCUSDT","side":"BUY","order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"1","price":"100","fee_upper_bps":1000}}"#).unwrap()
+        let request = Json::parse(r#"{"schema":"myrmeon-order-request/2","request_id":"usdm-scope","account_scope":"synthetic","book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,"wait_policy":"UNTIL_DEADLINE","order":{"venue":"binance","product":"PERP","instrument":"BTCUSDT","side":"BUY","order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"1","price":"100","fee_upper_bps":1000}}"#).unwrap()
             .set("deadline_ns", Json::str((logical.ticks_ns+30_000_000_000).to_string()));
         let reducing = case.starts_with("reduce-");
         let request = if reducing {

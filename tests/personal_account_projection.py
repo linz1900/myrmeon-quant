@@ -35,12 +35,13 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("service", "control", "reader", "journal", "supervisor"):
         save(lane / (name + ".json"), {"fixture": name})
     save(lane / "service.json", {
-        "domain": {"venue": "binance", "product": "SPOT", "account": "fixture", "instrument": "BTCUSDT"},
+        "mode": "LIVE", "account_schema": "myrmeon-account/2", "execution_authorizations": [],
+        "domain": {"venue": "binance", "product": "SPOT", "account": "fixture", "instrument": "BTCUSDT", "risk_domain": "fixture-risk"},
         "venue": {"credential_revision": 3}, "base": "BTC", "quote": "USDT", "fee_bps": 10,
         "capital": {"cap": "100"}, "limits": {"max_order_notional": "20", "max_in_flight_notional": "40",
             "max_position_notional": "80", "min_order_notional": "1", "max_open_orders": 2, "price_band_bps": 250},
-        "account_policy": {"sources": {"max_order_notional": "EXPLICIT", "price_band_bps": "EXPLICIT"}},
-        "execution_risk": {"manual_operator": "personal-order-v1"},
+        "account_policy": {"schema":"personal-policy/1", "sources": {"max_order_notional": "EXPLICIT", "price_band_bps": "EXPLICIT"}},
+        "execution_risk": {"manual_operator": "private-operator"},
     })
     save(lane / "live-review.json", {"lane": {"lane_sha256": "a" * 64}})
     contracts = root / "manual-contracts"
@@ -57,13 +58,21 @@ with tempfile.TemporaryDirectory() as tmp:
                   "account_runtime": {"sync_ready": True},
                   "account_watch": {"last_match_ns": 100, "trusted": True}}}}
 
+    unopened = dict(account, live_enabled=False)
+    approved = runtime._desk_digest(runtime.document(lane/"service.json"))
+    account = {**account, "service_config": str(lane / "service.json"),
+                   "approved_lane_sha256": approved, "registered_lane_sha256": approved,
+                   "registered_revision": account["revision"], "registered_risk_domain": "fixture-risk"}
+
     class CLI:
         document = staticmethod(runtime.document)
+        _desk_digest = staticmethod(runtime._desk_digest)
         personal_fingerprint = staticmethod(fingerprint)
-        def __init__(self): self.binding_error = False; self.current = status; self.account = account
-        def desktop_binding(self, _root, _account):
-            if self.binding_error: raise ValueError("ambiguous")
-            return lane, None
+        def __init__(self): self.current = status; self.account = account
+        manual_authority = staticmethod(runtime.manual_authority)
+        trading_permission = staticmethod(runtime.trading_permission)
+        registered_lane = staticmethod(runtime.registered_lane)
+        local_database_issue = staticmethod(runtime.local_database_issue)
         def _missing_recovery_evidence(self, _lane, _epoch=None, _writer_instance_id=None):
             return ["VENUE_TAPE"]
         def native(self, name, *args, **kwargs):
@@ -90,43 +99,33 @@ with tempfile.TemporaryDirectory() as tmp:
     cli.current = status
     assert row["ticket_defaults"]["max_order"] == "20"
     assert row["ticket_defaults"]["price_band_bps"] == 250
-    assert row["recovery_receipt"] is None
-    cli.account = {**account, "service_config": str(lane / "service.json"),
-                   "registered_revision": account["revision"], "registered_risk_domain": "fixture-risk"}
-    original_binding = cli.desktop_binding
-    cli.desktop_binding = lambda *_args: (_ for _ in ()).throw(AssertionError("history scan used"))
-    direct = op.accounts()["accounts"][0]
-    assert direct["service_status"] == "available" and direct["recovery_receipt"] is None
-    cli.desktop_binding = original_binding
-    cli.account = account
-
+    assert "recovery_receipt" not in row
     cli.current = None
     row = op.accounts()["accounts"][0]
     assert row["service_status"] == "control_unavailable" and row["allowed_actions"] == ["retry"]
-    assert row["recovery_receipt"] is None
+    assert "recovery_receipt" not in row
     cli.current = "timeout"
     row = op.accounts()["accounts"][0]
     assert row["service_status"] == "control_unavailable" and row["allowed_actions"] == ["retry"]
-    assert row["detail"] == "CONTROL_QUERY_TIMEOUT" and row["recovery_receipt"] is None
+    assert row["detail"] == "CONTROL_QUERY_TIMEOUT" and "recovery_receipt" not in row
     cli.current = {**status, "stopped": True, "gateway_stopped": True, "send_control": "PARENT_STOP",
                    "stop_reason": "maintenance-upgrade-test"}
     row = op.accounts()["accounts"][0]
     assert row["service_status"] == "maintenance_stopped" and row["allowed_actions"] == ["resume"]
-    assert row["recovery_receipt"] is None
+    assert "recovery_receipt" not in row
     cli.current = {**status, "stopped": True, "gateway_stopped": True, "send_control": "PARENT_STOP",
                    "stop_reason": "user-emergency"}
     row = op.accounts()["accounts"][0]
     assert row["service_status"] == "emergency_stopped" and row["allowed_actions"] == []
-    assert row["recovery_receipt"] is None
+    assert "recovery_receipt" not in row
     cli.current = {**status, "economic_restore_complete": False, "restore_reason": "VENUE_TAPE_NOT_CONFIGURED"}
     row = op.accounts()["accounts"][0]
     assert row["service_status"] == "needs_review" and row["allowed_actions"] == []
     assert row["missing_evidence"] == ["VENUE_TAPE"]
-    cli.binding_error = True
+    cli.account = {**account, "service_config": None}
     assert op.accounts()["accounts"][0]["service_status"] == "needs_repair"
-    cli.account = {**account, "live_enabled": False}
+    cli.account = unopened
     assert op.accounts()["accounts"][0]["service_status"] == "not_enabled"
-    cli.binding_error = False
     cli.account = account
 
     cli.current = status

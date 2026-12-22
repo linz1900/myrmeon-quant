@@ -185,7 +185,7 @@ def run(args, payout):
                        base=instrument, quote="pUSD", fee_bps=0,
                        limits=dict(max_order_notional="100", min_order_notional="0.01", max_in_flight_notional="100",
                                    max_open_orders=8, price_band_bps=10000),
-                       capital=dict(policy="FIXED_CAPITAL", cap="20", reinvest_realized_approved=False),
+                       capital=dict(policy="FIXED_CAPITAL", cap="20"),
                        client_namespace=domain, order_deadline_ns=5_000_000_000, risk_contract_version="risk/1",
                        balances={instrument:"5", "pUSD":"20", "POL":"2"},
                        allocations=[dict(strategy=who, asset=asset, amount=amount) for who in ["alice", "bob"]

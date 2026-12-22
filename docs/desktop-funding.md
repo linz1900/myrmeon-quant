@@ -2,14 +2,26 @@
 
 [简体中文](desktop-funding_CN.md)
 
+## Database and returns
+
+If local PostgreSQL is unresponsive, check the original database before retrying. A settings mismatch requires checking which database holds the journal. Reinitialization is a separate [handoff](adr/0013-polymarket-handoff.md). A credential check alone cannot populate a missing service snapshot.
+
+The total uses signed realized net profit from the selected account’s unique strategy books. Manual trades, transfers and unrealized gains are excluded. Missing, duplicate or stale data suppress the total. A strategy’s return uses its initial principal. A dash denotes an unknown result.
+
 This guide describes the current desktop source. It makes no claim about a release, an installed build or end-to-end testing with a live account.
+
+## Diagnosing a read-only Live account
+
+Check service connectivity and synchronization first. If disconnected, verify the original Journal database and the actual exchange proxy listener. Saved proxy settings apply to new processes. Running programs can retain the old value. Avoid interrupting an active trading service to reload settings. Windows can start the existing PostgreSQL cluster separately at boot. Avoid duplicate registration with an existing database service. Starting the database grants no trading authority.
+
+For personal Polymarket accounts, Funds & risk shows the original service’s pUSD balance, locked funds, external holds, open orders, pending settlement and covered outcome tokens. Check the snapshot time. A dash means unknown. Wallet availability is shown before external holds and local reservations. Older services can remain read-only. For verified accounts use Allocatable now. See POLY-01.
 
 ## Paper receipts and strategy stops
 
 Paper returns the account view and receipt in one read. Pending operations use their original ID and the same verified request context. Each read obtains capital and runtime status once, without caching across requests. Preview and confirmation retain separate checks. Live APIs are unchanged. An unreadable prior review leaves account data visible with funding actions disabled.
 
 After a strategy stop, the desktop reloads the installation or current version and shows the acknowledgement inline. Stopping a strategy leaves existing orders, positions and the lane intact. Verify the stop acknowledgement and worker exit separately.
-“How to restart” displays guidance only. The running service cannot directly restart the same strategy version after its worker exits. Starting the lane or resubmitting the identical plan does not resume it. Completed one-time contracts are not replayed. See [PAPER-01](../defect.md#paper-01).
+“How to restart” displays guidance only. The running service cannot directly restart the same strategy version after its worker exits. Starting the lane or resubmitting the identical plan does not resume it. Completed one-time contracts are not replayed. See PAPER-01.
 
 ## Open orders, positions and settlement
 
@@ -32,32 +44,19 @@ The funding host retains up to two idle bridge processes. Each request resolves 
 - **From an account** open **Strategy center → Live trading**, select the account and choose **Funds & risk**. Check the environment badge, account ID and settlement asset before every confirmation.
 - **For simulation** open **Strategy center → Paper Trading**, select the paper lane and choose **Paper funds & risk**. Check the lane ID even if it resembles a live account ID.
 
-| Badge | Available scope |
-| --- | --- |
-| **Live** | The private operator of an eligible personal Binance spot account can authorize and move principal between the original manual book and strategy books within that account. These changes affect real available balances. Allocation does not place an order, start a strategy or withdraw assets from the exchange. |
-| **Controlled live** | A bound loopback rehearsal account may also offer plan checks, protection settings, profit policy and settlement. A plan check before allocation leaves formal contract preflight outstanding. These permissions do not carry over to Live. |
-| **Paper** | Depending on lane permissions, check a contract, activate a continuous contract, run once or request economic recovery with an existing matching approval and a reason. Check the process, STOP, send permission and fills separately. A decision can produce no order. |
+## Start a cash strategy
 
-**Live eligibility.** The original personal service must be registered to the current verified credential revision, use the native Binance spot connection and charge fees in the quote asset. The page checks the original manual settlement book, service and gateway status, account synchronization and current risk evidence. Existing strategy processes or contracts prevent this principal-only workflow. Delegated agent access, perpetual markets and prediction markets do not qualify. Live grants fix maximum reinvestment at **0%**. This page offers no live contract activation, profit settlement or protection changes.
+In a Binance Spot or Polymarket contract, check the transfer from Manual before confirming. A new account budget covers this strategy and amount through contract expiry. An existing budget must already cover the strategy. A funded strategy shows a zero transfer even after a loss. If a reply is missing, check progress from the same review or reopen the same draft. A confirmed transfer stays in the book if activation fails. Check strategy status separately.
 
-If only **Account checks** appear, follow the displayed next step. Check the account and its original binding in **Settings**, verify service connectivity and the last sync, then choose **Refresh**. A synced balance or an order status alone cannot establish funding permission. A dash means the value is unavailable. Do not count it as zero or as spendable cash.
+## Manage a shared budget or transfer funds separately
 
-## Authorize first, then allocate
+1. In Funds & risk, check Manual availability, external holds, the committed budget and currency. A dash indicates missing evidence.
+2. Review the budget, expiry, strategy list, top-up and rotation permissions. Use the default group for a single group. Connecting an account grants no authority.
+3. Choose the strategy and transfer an amount from Manual. Review the program, order limit, risk and expiry separately. A continuous cash strategy uses its funded book without entering principal again.
+4. Use Budget and expiry to change the amount, date or both. Compare the old and proposed values. A new generation retires the previous generation’s trading rights. Confirm a fresh contract to continue. Live revocation is terminal.
+5. Check realized net PnL and optionally set an alert as a percentage of deployed principal. To return money to Manual or move it within a group, enter the amount, review the source, breakdown and recipients, then check the receipt. No exchange withdrawal occurs.
 
-1. In **Account overview**, compare **Manual free**, **Managed principal** and **Allocatable now**. Expand **Limits and grant** to check existing terms. If an active grant covers the selected strategy, proceed to allocation. A strategy outside the grant cannot use it.
-2. For a first grant, choose **Set up strategy funding**. With a valid preselection, check the strategy and default task `main`, then enter the revolving principal limit. Otherwise supply the task and strategy ID as well. Under **Advanced options**, the task limit defaults to the principal limit, validity defaults to 30 days from preview, and top-ups and rotation start off. Only explicitly listed strategies are included. Review any extra IDs before proceeding.
-3. Choose **Review impact**. Verify the account, asset, market, task, strategy list, limits, expiry and permissions. Use **Edit** to correct the terms or **Cancel** before confirmation. Confirming this grant moves no principal. Verify the recorded receipt and refresh the grant.
-4. Choose **Allocate principal**, select the approved task and an eligible strategy without a book, and enter the amount in the displayed asset. Use a positive decimal with up to eight fractional digits. Check the book’s top-up permission. Review the fee, deadline and changes to manual funds, managed principal and remaining limits. Confirm once. Verify the receipt and the new book before taking another action.
-
-Grant headroom alone cannot fund an allocation. The current manual balance and task limits also apply. If the amount or scope changes, review the revised terms before confirming.
-
-## Manage and return principal
-
-- **Add principal** uses an existing book. Both task and book must permit top-ups. Enter the amount explicitly. Losses continue to consume capacity.
-- **More → Split** moves eligible principal to two distinct new strategies under the same task. Check both amounts, both top-up permissions and the source balance. Losses and the historical profit high-water mark stay with the source.
-- **Return principal** sends eligible idle principal back to the original manual book. Select the source, check **Returnable principal**, enter the amount and review the before-and-after balances. Other cash and retained profit are excluded. If the action is missing, check open orders, positions, fees, settlement, contract status and pending transfers in **Activity** and the book details. Refresh after reconciliation.
-- To change strategies, first verify the recorded return and updated manual and task balances. Use **Allocate to another strategy** when offered. A previously funded task needs both further-funding and rotation permission for a new strategy. Verify the new target and amount in a separate review.
-- Under **Limits and grant**, **Renew** extends the expiry while preserving the approved terms. **Revoke grant** stops further use of that grant. It does not return principal. For an expired or revoked grant, **Exit book** may appear after outstanding orders and contract obligations clear. Review the specific book and amount within the short deadline. This separate return does not renew the grant or restore spending permission.
+[Cash book rules and examples](cash-books.md) explain when to resolve orders and positions first. Live cash funding is for the verified owner of eligible Spot and prediction accounts. USD-M collateral, controlled fixtures and Paper have separate authority scopes.
 
 ## Check an uncertain outcome
 
@@ -71,3 +70,37 @@ Keep the operation ID. Use **Check original operation** in the dialog. After clo
 | Recorded | Verify the resulting book and balance. A recorded submission does not establish a running process or a fill. Check orders and fills in **Activity**. |
 
 If the original result remains unavailable, retain the environment, account ID, operation ID and displayed time for the operator to reconcile. For an urgent stop, **Go to emergency stop** opens the management controls. Checking a receipt does not change STOP or resume trading.
+
+## 2026-12-21 · Owner risk controls · Unreleased candidate
+
+In Funds & risk, expand Account protection and choose the account or Manual. For a strategy, open its Strategy protection section. Select Adjust threshold or Disable metric. Check the scope, metric and values, enter a reason of up to 512 UTF-8 bytes, review and confirm. Daily loss uses the settlement asset and drawdown uses a percentage. Select Request resumption separately to recheck readings and responsibilities before clearing a trigger. Check unknown outcomes by original ID.
+
+The desktop requires a connected, verified owner service and current account evidence. Pending operations, reconciliation conflicts, missing valuations or a missing daily basis can still block actions. There is no new basis attestation form. Global STOP remains independent. [ADR-0011](adr/0011-owner-loss-controls.md)
+
+## 2026-12-21 · Dynamic cancellations and profit evidence · Unreleased
+
+[ADR-0012](adr/0012-desk-cancellation.md) The owner can cancel an identified cash strategy order under its current contract, including after expiry, revocation or renewal of the same Grant. Cancellation reuses the service deadline, contract, allocation, grant generation, order revision and journal receipt. Automatic wind-down still requires a lease and approved exit terms. Group exit readiness checks the lease too.
+
+A cancel request preserves reservations and confers no trading authority. Fills can arrive until the venue confirms cancellation. STOP, identity conflicts and pending ownership changes still apply. Replacement contracts, cancellation across restart and disposal of positions filled after expiry remain open.
+
+Revolving books defer the buy fee for open units. When POL costs lack a conversion, settlement is pending or attribution is uncertain, net profit and return are unavailable and alerts pause. Reporting leaves principal, fee liabilities, settlement and transfer eligibility unchanged.
+
+## Archive an unused Polymarket service · unreleased
+
+In local account setup choose Polymarket, then the option to archive a never-traded service. Check the account and revision and type the exact confirmation shown. Cancel if any responsibility is uncertain. The local ID and verified wallet remain. Check that live sending is off before preparing a fresh service directory and empty journal. Use the newly observed balance only once. Do not run the old service or restore its catalogue over the new one. [ADR-0013](adr/0013-polymarket-handoff.md)
+
+## 2026-12-22 · Position transfer (implementation milestone)
+
+`TRANSFER_POSITION` moves only explicitly selected free inventory between books of the same desk
+account. Sources may be the Manual book or a revolving allocation; the destination is a strategy
+allocation whose principal may be zero. The original fill reference, acquisition time, FIFO cost
+and unamortized buy fee travel with each slice, and the full command is one journaled event.
+Restore verifies per-fill surviving quantity and fee totals across every book. `capital_contract`
+accepts an optional `position_transfer.sources` declaration and MCP `generate_contract` /
+`normalize_contract` preserve it.
+
+The desktop previews grant renewal when needed, transfer and activation together. Available transferred holdings allow activation without new cash. Each step has a receipt. A failed activation does not reverse or repeat a confirmed transfer.
+
+A live renewal can replace an expired rejection for the same account, binding, grant and generation. The reviewed request carries the prior proof. Native control verifies it again. A closed renewal receipt reports that activation and order submission never started. An unverified renewal does not imply rejection by the exchange.
+
+The live desktop forwards reviewed position transfers through the existing principal command. A transfer refused locally before dispatch ends the request without starting a worker. A missing reply after dispatch requires an original-command lookup. A longer contract for an existing strategy can include a term extension in the reviewed transfer. Move inventory before starting a strategy that uses the source book.

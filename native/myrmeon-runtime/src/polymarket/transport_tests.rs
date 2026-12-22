@@ -23,9 +23,8 @@ use std::{
     time::Instant,
 };
 
-fn claim(resting: bool) -> OutcomeAsset {
-    market_outcomes(
-        &Json::object()
+fn market(resting: bool) -> Json {
+    Json::object()
             .set("version", Json::str(if resting { "v1" } else { "v2" }))
             .set("id", Json::str("101"))
             .set("conditionId", Json::str(format!("0x{:064x}", 512)))
@@ -35,10 +34,35 @@ fn claim(resting: bool) -> OutcomeAsset {
             )
             .set("negRisk", Json::Bool(false))
             .set("outcomes", Json::str(r#"["Yes","No"]"#))
-            .set("clobTokenIds", Json::str(r#"["17","18"]"#)),
-    )
-    .unwrap()
-    .remove(0)
+            .set("clobTokenIds", Json::str(r#"["17","18"]"#))
+}
+
+fn claim(resting: bool) -> OutcomeAsset {
+    market_outcomes(&market(resting)).unwrap().remove(0)
+}
+
+#[test]
+fn tick_precision_is_local_and_recovers_without_repricing() {
+    let mut rules = MarketRules::default();
+    let a = claim(true).instrument;
+    let b = InstrumentId::new("unaffected").unwrap();
+    let tick = Price::parse("0.01").unwrap();
+    let parse = |s| super::super::amounts::tick_rule("tick_size", s);
+    assert!(tick_field(&Json::object(), "tick_size").unwrap_err().to_string().contains("tick_size=<missing>"));
+    assert_eq!(parse("1e-8").unwrap().raw(), 1);
+    for raw in ["1e-9", "1e-10", "1e-12"] {
+        rules.observe(&a, 2, parse(raw));
+        let error = rules.current(&a, tick).unwrap_err().to_string();
+        assert!(error.contains(raw) && error.contains("tick_size") && error.contains("0.00000001"));
+        assert_eq!(rules.current(&b, tick).unwrap(), tick);
+    }
+    rules.observe(&a, 3, parse("0.0100000000"));
+    rules.observe(&a, 2, parse("1e-9"));
+    assert_eq!(rules.current(&a, tick).unwrap(), tick);
+    let target = |amount| OrderTarget::BuyCollateral(Cash::parse(amount).unwrap());
+    let price = Price::parse("0.5").unwrap();
+    rules.validate(&a, tick, target("92233720368.54"), price).unwrap();
+    assert!(rules.validate(&a, tick, target("92233720368.55"), price).is_err());
 }
 
 fn text(value: impl std::fmt::LowerHex) -> Json {
@@ -101,6 +125,7 @@ struct VenueState {
     cancels: u32,
     matched: bool,
     finalized: bool,
+    venue_time_s: u64,
 }
 
 #[test]
@@ -143,11 +168,27 @@ fn controlled_order(kind: OrderKind, initial: K) {
 }
 
 fn controlled_side(kind: OrderKind, initial: K, side: Side) {
+    controlled_fill(kind, initial, side, true);
+}
+
+#[test]
+fn controlled_thirty_minute_sell_expires_after_partial_fill() {
+    controlled_fill(OrderKind::Gtd, K::Unknown, Side::Sell, true);
+}
+
+#[test]
+fn controlled_thirty_minute_sell_expires_without_fill() {
+    controlled_fill(OrderKind::Gtd, K::Unknown, Side::Sell, false);
+}
+
+fn controlled_fill(kind: OrderKind, initial: K, side: Side, partial_fill: bool) {
     let sell = side == Side::Sell;
+    let timed_sell = sell && kind == OrderKind::Gtd;
     let reject = initial == K::Rejected;
     let foreign = !kind.rests() && initial == K::Unknown;
     use myrmeon_core::oms::OrderState;
-    let expiration = (kind == OrderKind::Gtd).then(|| (now_ms().unwrap() / 1000 + 600) as i64);
+    let reviewed_at_s = now_ms().unwrap() / 1000;
+    let expiration = (kind == OrderKind::Gtd).then_some((reviewed_at_s + 1800) as i64);
     let terms = OrderTerms::new(kind, expiration, kind.rests()).unwrap();
     let fok = kind == OrderKind::Fok;
     let total = Cash::parse(if fok { "2.02" } else { "5.05" }).unwrap();
@@ -161,9 +202,14 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
         post_only: kind.rests().then_some(true),
         ..Default::default()
     };
-    let price = Price::parse("0.50").unwrap();
-    let tick = Price::parse("0.01").unwrap();
-    let qty = Qty::parse("10").unwrap();
+    let (price_str, tick_str, size_str) = if timed_sell {
+        ("0.012", "0.001", "15")
+    } else {
+        ("0.5", "0.01", "10")
+    };
+    let price = Price::parse(price_str).unwrap();
+    let tick = Price::parse(tick_str).unwrap();
+    let qty = Qty::parse(size_str).unwrap();
     let state = Arc::new(Mutex::new(VenueState::default()));
     let tx = B256::repeat_byte(0x5a);
     let block = B256::repeat_byte(0x76);
@@ -214,7 +260,7 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
         .unwrap();
     if sell {
         let token = AssetId::new(base.instrument.as_str()).unwrap();
-        let inventory = Cash::parse("10").unwrap();
+        let inventory = Cash::parse(size_str).unwrap();
         core.install_balance(&token, inventory).unwrap();
         core.allocate_inventory(&strategy, &token, inventory, Cash::parse("4").unwrap())
             .unwrap();
@@ -277,7 +323,7 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
         let order = core.order(&approval.logical_order_id).unwrap();
         assert!(order.buy_budget.is_none());
         let expected = if sell {
-            (Cash::ZERO, Cash::parse("10").unwrap())
+            (Cash::ZERO, Cash::parse(size_str).unwrap())
         } else {
             (total, Cash::ZERO)
         };
@@ -341,11 +387,11 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
                     assert_eq!(wire.str_field("tokenId"), Ok(claim.asset_id.as_str()));
                     assert_eq!(
                         wire.str_field("makerAmount"),
-                        Ok(if sell { "10000000" } else if fok { "2000000" } else { "5000000" })
+                        Ok(if timed_sell { "15000000" } else if sell { "10000000" } else if fok { "2000000" } else { "5000000" })
                     );
                     assert_eq!(
                         wire.str_field("takerAmount"),
-                        Ok(if sell { "5000000" } else if fok { "4000000" } else { "10000000" })
+                        Ok(if timed_sell { "180000" } else if sell { "5000000" } else if fok { "4000000" } else { "10000000" })
                     );
                     assert_eq!(
                         wire.str_field("expiration"),
@@ -439,8 +485,8 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
                         .set("side", Json::str(side.as_str()))
                         .set("order_type", Json::str(kind.as_str()))
                         .set("expiration", Json::str(terms.expiration_s.to_string()))
-                        .set("original_size", Json::str("10"))
-                        .set("price", Json::str("0.5"))
+                        .set("original_size", Json::str(size_str))
+                        .set("price", Json::str(price_str))
                         .set(
                             "size_matched",
                             Json::str(if state.matched { "4" } else { "0" }),
@@ -449,6 +495,8 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
                             "status",
                             Json::str(if !kind.rests() {
                                 "MATCHED"
+                            } else if timed_sell && state.venue_time_s >= terms.expiration_s {
+                                "EXPIRED"
                             } else if state.cancels == 0 {
                                 "LIVE"
                             } else {
@@ -501,8 +549,8 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
                         U256::from(u8::from(sell)),
                         U256::from(if kind.rests() { 17 } else { 512 }),
                         U256::from(if sell { 4_000_000 } else { 2_000_000 }),
-                        U256::from(if sell { 2_000_000 } else { 4_000_000 }),
-                        U256::from(10_000),
+                        U256::from(if timed_sell { 48_000 } else if sell { 2_000_000 } else { 4_000_000 }),
+                        U256::from(if timed_sell { 0 } else { 10_000 }),
                         B256::ZERO,
                         state.metadata,
                     )
@@ -560,7 +608,7 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
             timeline: timeline.clone(),
             claims: BTreeMap::from([(base.instrument.clone(), (base.clone(), tick))]),
             claim_fees: Default::default(),
-            ticket_fees: Default::default(),
+            rules: Default::default(),
             fee_bps: Bps(100),
             order_identities: dir.clone(),
             sink: Arc::new({
@@ -581,6 +629,13 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
     // the Core: this is the Journal the recovery sees after such a crash.
     let pre_report_core = core.clone();
     let transport = new_transport();
+    if kind == OrderKind::Gtc && side == Side::Buy {
+        let change = |raw, at| crate::polymarket::feed::tick_event(market(true), raw, at);
+        transport.observe_ticks(&[change("1e-9", 1)]);
+        let refused = transport.send_order(&request, &mut |_| panic!("unexpected write")).unwrap_err();
+        assert!(refused.to_string().contains("new_tick_size=1e-9"), "{refused}");
+        transport.observe_ticks(&[change("0.010000000", 2)]);
+    }
     transport.send_order(&request, &mut write).unwrap();
     let original = transport.client.clone();
     let first = receive(&observed);
@@ -788,12 +843,63 @@ fn controlled_side(kind: OrderKind, initial: K, side: Side) {
         state.finalized = false;
     }
     assert!(transport.send_order(&request, &mut write).is_err());
+    transport.observe_ticks(&[crate::polymarket::feed::tick_event(market(true), "1e-10", 3)]);
     transport.resume_observations(&core).unwrap();
     let ack = receive(&observed);
     assert_eq!(
         (ack.kind, ack.venue_order_id.as_str()),
         (K::Accepted, hash.as_str())
     );
+    if timed_sell {
+        let logical = &place.cut_ref.logical_time;
+        core.apply_report(&ack, logical, &mono).unwrap();
+        let order_id = &approval.logical_order_id;
+        let token = AssetId::new(base.instrument.as_str()).unwrap();
+        let fill = partial_fill.then(|| {
+            let mut venue = state.lock().unwrap();
+            venue.matched = true;
+            venue.finalized = true;
+            drop(venue);
+            let fill = receive(&observed);
+            assert_eq!(fill.kind, K::PartiallyFilled);
+            assert_eq!(fill.qty, Qty::parse("4").unwrap());
+            assert_eq!(fill.gross_quote, Some(Cash::parse("0.048").unwrap()));
+            core.apply_report(&fill, logical, &mono).unwrap();
+            fill
+        });
+        let remaining = Cash::parse(if partial_fill { "11" } else { "15" }).unwrap();
+        state.lock().unwrap().venue_time_s = reviewed_at_s + 1799;
+        assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
+        assert_eq!(core.order(order_id).unwrap().reserved_qty, remaining);
+        assert_eq!(core.ledger().strategy(&strategy).unwrap().assets.balance(&token).free, Cash::ZERO);
+        state.lock().unwrap().venue_time_s = reviewed_at_s + 1800;
+        let end = receive(&observed);
+        assert_eq!(end.kind, K::Expired);
+        assert_eq!(end.venue_order_id, hash);
+        assert_eq!(end.qty, fill.as_ref().map_or(Qty::ZERO, |f| f.qty));
+        core.apply_report(&end, logical, &mono).unwrap();
+        if let Some(fill) = fill {
+            core.apply_report(&fill, logical, &mono).unwrap();
+        }
+        core.apply_report(&end, logical, &mono).unwrap();
+        let settled = core.order(order_id).unwrap();
+        assert_eq!(settled.state, OrderState::Expired);
+        assert_eq!(settled.fills.len(), usize::from(partial_fill));
+        assert_eq!(settled.reserved_qty, Cash::ZERO);
+        assert_eq!(settled.released, remaining);
+        assert_eq!(core.ledger().strategy(&strategy).unwrap().assets.balance(&token).free, remaining);
+        let venue = state.lock().unwrap();
+        assert_eq!((venue.posts, venue.cancels), (1, 0));
+        drop(venue);
+        drop(transport);
+        clob_stop.send(()).unwrap();
+        rpc_stop.send(()).unwrap();
+        clob_thread.join().unwrap();
+        rpc_thread.join().unwrap();
+        std::fs::remove_file(original.identity_path(metadata)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        return;
+    }
     state.lock().unwrap().matched = true;
     assert!(observed.recv_timeout(Duration::from_millis(120)).is_err());
     state.lock().unwrap().finalized = true;
@@ -1004,4 +1110,18 @@ fn receive(reports: &mpsc::Receiver<VenueAdapterEvent>) -> VenueReport {
         }
         e => panic!("unexpected observer event {e:?}"),
     }
+}
+
+#[test]
+fn finalized_fill_identity_is_independent_of_fifo_position() {
+    let row = |height: &str, index: &str, id: &'static str| {
+        let block = Json::object().set("height", Json::str(height));
+        let log = Json::object().set("log_index", Json::str(index));
+        (chain_position(&block, &log).unwrap(), id)
+    };
+    let rows = vec![row("100", "0", "137:aa:0"), row("99", "10", "137:ff:10"),
+        row("99", "2", "137:ff:2"), row("99", "12", "137:bb:12")];
+    let expected = ["137:ff:2", "137:ff:10", "137:bb:12", "137:aa:0"];
+    assert_eq!(chain_order(rows.clone()).collect::<Vec<_>>(), expected);
+    assert_eq!(chain_order(rows.into_iter().rev().collect()).collect::<Vec<_>>(), expected);
 }

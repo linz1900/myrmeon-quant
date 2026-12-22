@@ -29,6 +29,8 @@ class MarketApprovalTests(TestCase):
                           strategy="personal-market" if self.market else "personal-order")
             if self.market:
                 result["market_only"] = True
+            else:
+                result["personal"] = {"terms": {"request_id": "order-1"}, "digest": "a"*64}
             if not args.confirm:
                 return dict(result, status="REVIEW_REQUIRED")
             if self.mode == "ORDER":

@@ -2,6 +2,10 @@
 
 ## Install and connect from an Agent
 
+Before a first installation or upgrade, read this guide from the target package. Confirm the intended workflow, workspace and existing installation. For upgrades, check [migration](docs/MIGRATION.md) before changing files. Preserve the original Journal and account history.
+
+For connected Paper or Live, ask how the operator wants to run PostgreSQL 16. Offer [managed startup and recovery](docs/postgres-service.md) through Windows Services, Linux systemd or macOS launchd on the database host, or Docker Compose for a new deployment. Manual startup and an approved externally managed server remain options. Explain the proposed changes and get explicit approval before installing or changing a service, starting it, or changing boot or recovery settings. Leave existing settings intact if the operator declines. The desktop package targets Windows x64.
+
 When asked to install, look for an existing Myrmeon installation before downloading. Use the existing operator-selected installation prefix and workspace. The default prefix is `%LOCALAPPDATA%\Myrmeon\installation`. If the requested version is already active and its fixed `start-mcp.ps1` exists, reuse it. Otherwise, download the Windows ZIP and its SHA-256 file from [GitHub Releases](https://github.com/linz1900/myrmeon-quant/releases), verify the hash, then extract a temporary copy to run `scripts/install_release.ps1 -PackagePath $myrZip -Prefix $myrPrefix`. Use the returned `install_dir` as `$myrProgram` for Python and workspace setup, and `mcp_launcher` for connecting. Reuse the same prefix when upgrading or rolling back.
 
 Reuse a compatible Python environment and initialize the workspace as described below. When the operator asks to install and enable local research, pass `-Initialize -EnableLocalResearch` once. If the workspace already exists, pass only `-EnableLocalResearch`. The request to enable research is the operator's confirmation. Register only the clients the operator requested. A second client can reuse the same launcher, Python and workspace. If a client already has a conflicting `myrmeon` entry, review it and preserve its user-defined permissions. With the absolute paths from installation:
@@ -98,7 +102,19 @@ $myrPython = & "$myrProgram/scripts/Prepare-MyrmeonPython.ps1" -VenvPath $myrVen
 
 After workspace setup, launch `scripts/Start-Myrmeon-Desktop.ps1` with your chosen ConfigRoot, DataRoot and Python once. The installed `desktop/Myrmeon.exe` uses the saved desktop settings when opened directly. Open Accounts to configure a supported account. Use a dedicated loopback PostgreSQL 16 database for the Journal. Place its connection object in `<ConfigRoot>/pg.json` with host, port, database, user and password. Keep it private. The research storage configuration alone does not configure the Journal. The desktop does not install, create or start PostgreSQL for you; this source version has no trusted product-owned cluster record. Start your configured database yourself, then retry the account action. Do not point it at a fresh empty database to make a connection error disappear.
 
-Settings → Accounts and the Live trading account strip show the same current account, venue/product, service state and the one allowed account action. A single account is selected automatically; with several accounts choose the account alias. Old activation receipts are history and do not offer another restore action. The first time an account is used for a personal ticket, confirm activation; it submits no order. The kept draft is then reviewed again against the enabled account, and only its own confirmation submits the order. Later ordinary tickets reuse the saved account limits and real fee ceiling instead of asking you to re-enter them. Use **Live trading → Order**, **Import contract** or **Agent proposals**. Activity reads the selected account's original requests and orders, and supports withdraw before admission or cancel on the exact working order. The desktop owns the review and confirmation. The optional sealed profile is described in [Manual Live](docs/manual-live.md). Existing sealed profiles and active account owners stay in their original locations. Keep the old package for recovery and never start a second writer against the same account.
+In **Settings → Trading accounts**, select an account and click **Authorize trading** once. No market, limit or expiration is required. The permission is saved for that account and credential revision. You can revoke it here before first use. The first order or strategy review uses its own market terms to start the account service. The button never submits an order, grants exchange permissions or transfers money. Strategies use their confirmed Grant, Task and funded balance.
+
+### Check readiness without placing an order
+
+| Symptom | What to check |
+| --- | --- |
+| Private account data is missing | With permission, verify the selected account and its read access. Enter credentials only in the private window. |
+| Balances appear but trading is inactive | Check local activation and saved limits for this account. |
+| The venue denies access | Check the venue's trading permissions and product eligibility for the selected market. Local activation cannot change them. |
+| The Journal is unavailable | Check the configured endpoint, database login and original history using the [Journal guide](docs/postgres-service.md). |
+| The desktop works but the Agent is denied | Check the MCP principal, workspace and granted scopes. Research access alone does not permit private reads or trading. |
+
+Settings → Trading accounts and the Live trading account strip show the same current account, venue/product, service state and the one allowed account action. A single account is selected automatically; with several accounts choose the account alias. Old activation receipts are history and do not offer another restore action. The first time an account is used for a personal ticket, confirm activation; it submits no order. The kept draft is then reviewed again against the enabled account, and only its own confirmation submits the order. Later ordinary tickets reuse the saved account limits and real fee ceiling instead of asking you to re-enter them. Use **Live trading → Order**, **Import contract** or **Agent proposals**. Activity reads the selected account's original requests and orders, and supports withdraw before admission or cancel on the exact working order. The desktop owns the review and confirmation. The optional sealed profile is described in [Manual Live](docs/manual-live.md). Existing sealed profiles and active account owners stay in their original locations. Keep the old package for recovery and never start a second writer against the same account.
 
 ## Initialize or adopt operator configuration
 
@@ -128,7 +144,8 @@ The operator can register history and simulation targets in the external catalog
 Choose the case that applies to your lane:
 
 - **You only use offline Backtest or MCP discovery.** Continue to the workbench and MCP setup. PostgreSQL is optional for those tasks.
-- **You have a PostgreSQL 16 server.** Reuse the approved server with a newly assigned empty database dedicated to this edition. Select the actual `psql.exe`, host, port and login role. Keep earlier lane databases with the installation that owns them. [Migration](docs/MIGRATION.md)
+- **You are upgrading an existing lane.** Keep the original database and follow [migration](docs/MIGRATION.md).
+- **You have a PostgreSQL 16 server for a new lane.** Reuse the approved server with a newly assigned empty database dedicated to this edition. Select the actual `psql.exe`, host, port and login role. Keep earlier lane databases with the installation that owns them. [Migration](docs/MIGRATION.md)
 - **You need a PostgreSQL server for connected lanes.** Use [Requirements](REQUIREMENTS.md) to obtain PostgreSQL 16 and the client tools. Then provision a dedicated database. The native Journal client connects without PostgreSQL TLS. Use loopback or an approved private link with independent transport protection.
 
 ### Example for a new database

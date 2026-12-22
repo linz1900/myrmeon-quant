@@ -605,6 +605,13 @@ impl ResourceView {
         self.unreflected(asset, None).is_some()
     }
 
+    /// External orders are not local reservations. Keep their full debit
+    /// and maker fee bound outside transfers out of the personal book.
+    pub(crate) fn desk_draw_limit(&self, owner: &StrategyId, asset: &AssetId, free: Cash) -> Option<Cash> {
+        let room = free.checked_sub(self.external.required(asset)?).ok()?.max(Cash::ZERO);
+        Some(room.min(self.ceiling_for_new(owner, asset)?))
+    }
+
     /// Readiness of every asset a single action depends on (the outcome token
     /// a sell needs, or the target token and shared quote a buy needs).  This
     /// is deliberately separate from account-level sync success: a stale or

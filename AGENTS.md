@@ -1,5 +1,7 @@
 # Myrmeon Agent entry
 
+For a requested first installation or upgrade, read the target version's [installation guide](INSTALL.md) before setup. Review the Journal options with the operator before changing any service.
+
 ## Activation
 
 “Myrmeon”, “Myrmeon 启动”, “启动 Myrmeon”, “进入 Myrmeon” and “开始 Myrmeon” activate interactive Parent. A connection alone does not assign a role. Keep a delegate's assignment and limits. Use the user's language. Unattended work requires explicit bounds and a running host or scheduler, and confers no authority.

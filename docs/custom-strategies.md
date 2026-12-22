@@ -188,7 +188,7 @@ Unsupported constructs fail the export. More complex code can use the callback r
 Compose with python_worker=true at the top level, an explicit order_deadline_ns,
 the first unconditional PYTHON action and supported native actions. For a
 compatible generic IOC program also set native_ioc=true. Keep the full
-source_sha256. Use Import contract and select the matching source file in
+source_sha256. Use Import Strategy and select the matching source file in
 the desktop. The desktop stages the file by digest. On confirmation it pins
 the packaged helpers and direct interpreter in a callback profile. Sealed
 profiles use their configured interpreter. Worker checks the file and starts

@@ -109,6 +109,10 @@ fn observe_exits(managed: &mut BTreeMap<String, Managed>, faults: &crate::faults
 }
 
 fn start_component(name: &str, spec: &ComponentSpec, placement: Option<&Json>) -> Result<ChildHandle> {
+    launch_component(name, spec, placement, 0)
+}
+
+fn launch_component(name: &str, spec: &ComponentSpec, placement: Option<&Json>, attempt: u32) -> Result<ChildHandle> {
     let args = vec![
         if spec.interval {
             if jsonutil::load(&spec.config)?.str_field("mode")? == "LIVE" {
@@ -120,7 +124,10 @@ fn start_component(name: &str, spec: &ComponentSpec, placement: Option<&Json>) -
         spec.config.display().to_string(),
     ];
     let launch_plan = placement.cloned().map(|plan| plan.set("launch_id", Json::str(myrmeon_platform::ipc::new_session_token())));
-    let env = [(cpu_affinity::PLAN_ENV.into(), launch_plan.as_ref().map(Json::canonical_string).unwrap_or_default())];
+    let mut env = vec![(cpu_affinity::PLAN_ENV.into(), launch_plan.as_ref().map(Json::canonical_string).unwrap_or_default())];
+    if name == "reader" {
+        env.push((crate::reader::RESTART_ATTEMPT.into(), attempt.to_string()));
+    }
     let mut handle = ChildHandle::spawn(
         name,
         &spec.program,
@@ -394,8 +401,7 @@ fn check_live_plan(path: &Path, config: &SupervisorConfig) -> Result<()> {
         // Validate historical names and paths, but launch only this Supervisor's siblings.
         check_live_components(&original, &lane, prior_bin, false)?;
         if original.components.contains_key("worker") && lane.account_only_recovery() {
-            let epoch = jsonutil::load(&lane.status_file.with_extension("epoch"))?;
-            if epoch.as_i64().is_none_or(|value| value <= 0) {
+            if lane.read_epoch()? == 0 {
                 return Err(EconError::Unsupported("missing prior account epoch"));
             }
             omit_worker = true;
@@ -507,8 +513,7 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
         || (cfg!(feature = "capital-controlled-fixtures") && config.mode == Mode::LiveControlled);
     if personal_mode && !config.components.contains_key("worker")
         && service_doc.str_field("mode") == Ok(config.mode.as_str())
-        && service_doc.get("execution_risk").is_some_and(|v| v.str_field("manual_operator") == Ok("personal-order-v1"))
-        && crate::service::ServiceConfig::load(&service.config)?.personal_order_owner()
+        && crate::service::ServiceConfig::load(&service.config)?.has_manual_book()
     {
         for &name in &names {
             if name != "reader" && !name.starts_with("reader_") { continue; }

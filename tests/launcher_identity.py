@@ -15,6 +15,26 @@ BASE = ["journal", "reader", "service"]
 
 
 class Launcher(unittest.TestCase):
+    def test_shutdown_report_retry_preserves_original_request(self):
+        args = SimpleNamespace(command="shutdown", lane=self.lane)
+        initial = {"launch_id":"fixture", "state":"RUNNING"}
+        def reply(path):
+            request = cli.json.loads((self.lane / "supervisor-shutdown.json").read_text(encoding="utf-8-sig"))
+            return dict(initial, state="EXITED", shutdown_command_id=request["command_id"])
+        sequence = iter([initial, PermissionError(), None])
+        def read(path):
+            item = next(sequence)
+            if isinstance(item, Exception):
+                raise item
+            return item or reply(path)
+        with patch.object(cli, "document", side_effect=read), patch.object(cli.time,"sleep"), \
+                patch.object(cli, "write", wraps=cli.write) as write:
+            self.assertEqual(cli.lane_command(args)["state"], "EXITED")
+            self.assertEqual(write.call_count, 1)
+        with patch.object(cli, "document", side_effect=[initial, dict(initial,launch_id="other")]):
+            with self.assertRaisesRegex(ValueError, "Supervisor changed"):
+                cli.lane_command(args)
+
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
@@ -40,14 +60,19 @@ class Launcher(unittest.TestCase):
         self.assertFalse(list(self.lane.iterdir()))
 
     def test_projections(self):
-        service = dict(execution_authorizations=[], execution_risk=dict(manual_operator="personal-order-v1"))
-        view = dict(required_components=BASE, manual_operator="personal-order-v1",
+        service = dict(account_schema="myrmeon-account/2",domain=dict(venue="binance",product="SPOT"),execution_authorizations=[], account_policy=dict(schema="personal-policy/1"), execution_risk=dict(manual_operator="private-operator"))
+        view = dict(required_components=BASE, manual_operator="private-operator",
                     funding_source="desk-tickets", strategy_grants=[])
-        for original in (service, dict(service, capital_management=False)):
-            self.assertEqual(cli.review_components(original, view), set(BASE))
+        self.assertEqual(cli.review_components(service, view), set(BASE))
+        for original in ({k:v for k,v in service.items() if k != "account_schema"},
+                         dict(service, account_schema="myrmeon-account/1"), dict(service, capital_management=False),
+                         dict(service, execution_risk=dict(manual_operator="personal-order-v1"))):
+            with self.assertRaisesRegex(ValueError,"REINITIALIZE_REQUIRED"):
+                cli.review_components(original, view)
         historical = dict(execution_authorizations=[], capital_management=True)
         unallocated = dict(view, funding_source="UNALLOCATED", manual_operator=None)
-        self.assertEqual(cli.review_components(historical, unallocated), set(BASE))
+        with self.assertRaisesRegex(ValueError,"REINITIALIZE_REQUIRED"):
+            cli.review_components(historical, unallocated)
         for invalid in (dict(strategy_grants=[], capital_management=False), dict(view, funding_source=None),
                         dict(view, required_components=BASE+["worker"]), dict(view, manual_operator=None)):
             with self.assertRaises(ValueError):
@@ -55,7 +80,7 @@ class Launcher(unittest.TestCase):
         for invalid in (service, dict(service, capital_management=True), dict(execution_authorizations=[])):
             with self.assertRaises(ValueError):
                 cli.review_components(invalid, unallocated)
-        static = dict(execution_authorizations=[dict(strategy_id="A")])
+        static = dict(account_schema="myrmeon-account/2",execution_authorizations=[dict(strategy_id="A")])
         projection = dict(view, strategy_grants=[dict(strategy_id="A")], required_components=BASE+["worker"],
                           funding_source=None, manual_operator=None)
         self.assertEqual(cli.review_components(static, projection), set(BASE+["worker"]))

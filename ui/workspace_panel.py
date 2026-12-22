@@ -130,8 +130,8 @@ class Workspace:
             raise ReadUnavailable("当前控制范围没有提供这项读取。")
         return reply
 
-    def status(self) -> dict[str, Any]:
-        return self._read("status")
+    def status(self, *, historical_performance: bool = False) -> dict[str, Any]:
+        return self._read("status", historical_performance=historical_performance)
 
     def strategy_directory(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         reply = self._read("strategy-status")

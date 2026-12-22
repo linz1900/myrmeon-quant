@@ -6,14 +6,9 @@
     "product": "SPOT",
     "instrument": "ETHUSDT",
     "base": "ETH",
-    "quote": "USDT",
-    "inventory": {
-      "qty": "0.02",
-      "cost": "36"
-    }
+    "quote": "USDT"
   },
   "limits": {
-    "capital": "100",
     "max_order": "50",
     "max_position_notional": "90",
     "fee_upper_bps": 20

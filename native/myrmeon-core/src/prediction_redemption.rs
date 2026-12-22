@@ -116,14 +116,13 @@ impl EconomicCore {
         }
         let id = self.redemption_id(fact)?;
         let digest = Digest::of_json(fact);
-        if let Some(installed) = self.applied_redemptions.get(&id) {
+        if let Some((installed, _)) = self.applied_redemptions.get(&id) {
             if *installed == digest {
                 return Ok(false);
             }
             return Err(EconError::DuplicateConflict { key: id.hex() });
         }
-        let attribution = self.install_redemption(fact, None)?;
-        self.applied_redemptions.insert(id, digest);
+        let attribution = self.install_redemption(id, digest, fact, None)?;
         self.financial_revision += 1;
         self.next_sequence();
         let event = self.issue_event(
@@ -182,19 +181,61 @@ impl EconomicCore {
         if self.applied_redemptions.contains_key(&id) {
             return Err(EconError::DuplicateConflict { key: id.hex() });
         }
-        self.install_redemption(fact, Some(expected))?;
-        self.applied_redemptions.insert(id, Digest::of_json(fact));
+        self.install_redemption(id, Digest::of_json(fact), fact, Some(expected))?;
         self.financial_revision += 1;
         Ok(true)
     }
 
-    fn install_redemption(&mut self, fact: &Json, expected: Option<&Json>) -> Result<Json> {
+    /// Check the same native fee split as the original posting, independently
+    /// of the book under verification. A reservation marker is not a second fee.
+    pub(super) fn native_redemption_fees(&self) -> Result<BTreeMap<(StrategyId, AssetId), Cash>> {
+        let mut fees = BTreeMap::new();
+        for (id, (digest, source)) in &self.applied_redemptions {
+            let Some(fact) = source else { continue };
+            if self.config.descriptor.product != Product::PredictionClaim
+                || self.redemption_id(fact)? != *id || Digest::of_json(fact) != *digest
+            {
+                return Err(EconError::Conflict { what: "redemption fee evidence mismatch" });
+            }
+            for leg in array(fact, "legs")? {
+                let asset = AssetId::new(leg.str_field("fee_asset")?)?;
+                if asset == self.config.quote { continue; }
+                for (owner, _, _, fee) in split_leg(leg, None)? {
+                    if fee.is_positive() {
+                        let sum = fees.entry((owner, asset.clone())).or_insert(Cash::ZERO);
+                        *sum = sum.checked_add(fee)?;
+                    }
+                }
+            }
+        }
+        Ok(fees)
+    }
+
+    // The cash ledger records the actual collateral. Only a positive share
+    // of a non-quote payout lacks a realized value in the report currency.
+    pub(super) fn unvalued_redemption(&self, owner: &StrategyId) -> Result<bool> {
+        for (_, fact) in self.applied_redemptions.values() {
+            let Some(fact) = fact else { continue };
+            for leg in array(fact, "legs")? {
+                if leg.str_field("collateral_asset")? != self.config.quote.as_str()
+                    && split_leg(leg, None)?.iter().any(|(id, _, paid, _)| id == owner && paid.is_positive())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn install_redemption(&mut self, id: Digest, digest: Digest, fact: &Json, expected: Option<&Json>) -> Result<Json> {
         if self.config.descriptor.product != Product::PredictionClaim {
             return Err(EconError::Unsupported("redemption outside a prediction domain"));
         }
         let mut staged = BTreeMap::new();
         let mut used = BTreeSet::new();
         let mut attributions = Vec::new();
+        let mut entry_fees = BTreeMap::new();
+        let mut retain_fact = false;
         let legs = array(fact, "legs")?;
         let reservation = fact.get("reservation").map(|_| fact.str_field("reservation").and_then(Digest::parse_hex)).transpose()?;
         let pending = reservation.map(|id| {
@@ -218,62 +259,98 @@ impl EconomicCore {
             if !used.insert(base.clone()) || base == &collateral || base == &fee_asset {
                 return Err(EconError::InvalidInput("ambiguous redemption asset".into()));
             }
-            let shares = Cash::parse(leg.str_field("burned_shares")?)?;
-            let received = Cash::parse(leg.str_field("received")?)?;
-            let fee = Cash::parse(leg.str_field("fee")?)?;
-            if !shares.is_positive() || received.is_negative() || fee.is_negative() {
-                return Err(EconError::InvalidInput("invalid redemption amounts".into()));
-            }
-            let owners = owners(leg)?;
-            if let Some(planned) = pending {
-                let matching = planned.iter().find(|row| row.str_field("instrument").ok() == Some(instrument.as_str()))
-                    .ok_or(EconError::NotFound { what: "reserved redemption instrument" })?;
-                if owners != self::owners(matching)? {
-                    return Err(EconError::Conflict { what: "finalized burn disagrees with reserved ownership" });
+            let planned = pending.map(|rows| {
+                rows.iter().find(|row| row.str_field("instrument").ok() == Some(instrument.as_str()))
+                    .ok_or(EconError::NotFound { what: "reserved redemption instrument" })
+            }).transpose()?;
+            for (strategy, amount, paid, charged) in split_leg(leg, planned)? {
+                // POL gas is a separate native debit, never a pUSD valuation.
+                // Unfunded fees retain the ordinary settlement_due risk block.
+                let external_fee = fee_asset != self.config.quote && charged.is_positive();
+                if self.desk_source_active() && self.capital.allocation_for_strategy(&strategy).is_some()
+                    && (collateral != self.config.quote && paid.is_positive()
+                        || external_fee && fee_asset.as_str() != "POL")
+                {
+                    return Err(EconError::Conflict { what: "desk redemption lacks settlement currency attribution" });
                 }
-            }
-            let owned = owners.values().try_fold(Cash::ZERO, |sum, qty| sum.checked_add(*qty))?;
-            if owned != shares {
-                return Err(EconError::Conflict { what: "redemption burn does not match resolved ownership" });
-            }
-            let mut assigned = Cash::ZERO;
-            let mut previous_paid = Cash::ZERO;
-            let mut previous_fee = Cash::ZERO;
-            for (strategy, amount) in owners {
-                assigned = assigned.checked_add(amount)?;
-                // Cumulative integer ratios assign rounding residue deterministically and conserve
-                // the actual transfer, including payments below one unit per share.
-                let paid = scale_ratio(received, assigned.raw(), shares.raw(), false)?;
-                let charged = scale_ratio(fee, assigned.raw(), shares.raw(), false)?;
+                retain_fact |= external_fee || collateral != self.config.quote && paid.is_positive();
                 let book = stage(&mut staged, self, &strategy)?;
                 if reservation.is_some() {
                     book.assets.release(base, amount)?;
                 }
-                let result = book.settle_redemption(
-                    base, &self.config.quote, &collateral, amount, paid.checked_sub(previous_paid)?,
-                    &fee_asset, charged.checked_sub(previous_fee)?,
+                let (result, entry_fee) = book.settle_redemption(
+                    base, &self.config.quote, &collateral, amount, paid, &fee_asset, charged,
                 )?;
+                let fees = entry_fees.entry(strategy.clone()).or_insert(Cash::ZERO);
+                *fees = fees.checked_add(entry_fee)?;
                 attributions.push(result.set("strategy", Json::str(strategy.as_str()))
                     .set("instrument", Json::str(instrument.as_str())));
-                previous_paid = paid;
-                previous_fee = charged;
             }
         }
         let attributions = Json::array(attributions);
         if expected.is_some_and(|value| value != &attributions) {
             return Err(EconError::Conflict { what: "redemption replay disagrees with recorded financial attribution" });
         }
+        // One final transaction is one realization per owner. Stage all
+        // counters before replacing any book, including on Journal replay.
+        let mut revolving = Vec::new();
+        if self.desk_source_active() {
+            for (strategy, book) in &staged {
+                if let Some(a) = self.capital.allocation_for_strategy(strategy) {
+                    let previous = self.ledger.strategy(strategy).expect("staged strategy exists");
+                    let delta = book.realized_pnl.checked_sub(previous.realized_pnl)?
+                        .checked_sub(entry_fees[strategy])?;
+                    revolving.push(self.stage_revolving_realization(a, delta, book.lots.is_empty())?);
+                }
+            }
+        }
+        for (id, counters) in revolving {
+            self.capital.allocations.get_mut(&id).expect("staged book").revolving = Some(counters);
+        }
         for (strategy, book) in staged {
             *self.ledger.strategy_mut(&strategy).expect("staged strategy exists") = book;
         }
         // A derived view cannot undo or interrupt an authoritative payout.
         if self.rebuild_position_inventory().is_err(){if let Some(i)=self.position_inventory.as_mut(){i.invalid=true;}}
+        self.applied_redemptions.insert(id, (digest, retain_fact.then(|| Box::new(fact.clone()))));
         if let Some(id) = reservation {
             self.pending_redemptions.remove(&id);
-            self.applied_redemptions.insert(Self::settled_plan_id(id), Digest::of_json(fact));
+            self.applied_redemptions.insert(Self::settled_plan_id(id), (digest, None));
         }
         Ok(attributions)
     }
+}
+
+// Cumulative ratios in strategy order conserve both transfers down to the last atom.
+fn split_leg(leg: &Json, planned: Option<&Json>) -> Result<Vec<(StrategyId, Cash, Cash, Cash)>> {
+    let shares = Cash::parse(leg.str_field("burned_shares")?)?;
+    let received = Cash::parse(leg.str_field("received")?)?;
+    let fee = Cash::parse(leg.str_field("fee")?)?;
+    if !shares.is_positive() || received.is_negative() || fee.is_negative() {
+        return Err(EconError::InvalidInput("invalid redemption amounts".into()));
+    }
+    let positions = owners(leg)?;
+    if let Some(plan) = planned {
+        if positions != owners(plan)? {
+            return Err(EconError::Conflict { what: "finalized burn disagrees with reserved ownership" });
+        }
+    }
+    let mut assigned = Cash::ZERO;
+    let mut previous_paid = Cash::ZERO;
+    let mut previous_fee = Cash::ZERO;
+    let mut rows = Vec::with_capacity(positions.len());
+    for (strategy, amount) in positions {
+        assigned = assigned.checked_add(amount)?;
+        let paid = scale_ratio(received, assigned.raw(), shares.raw(), false)?;
+        let charged = scale_ratio(fee, assigned.raw(), shares.raw(), false)?;
+        rows.push((strategy, amount, paid.checked_sub(previous_paid)?, charged.checked_sub(previous_fee)?));
+        previous_paid = paid;
+        previous_fee = charged;
+    }
+    if assigned != shares {
+        return Err(EconError::Conflict { what: "redemption burn does not match resolved ownership" });
+    }
+    Ok(rows)
 }
 
 fn owners(leg: &Json) -> Result<BTreeMap<StrategyId, Cash>> {

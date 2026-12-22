@@ -4,6 +4,7 @@ mod watch;
 pub(crate) use account::CapitalWalletEvidenceError;
 mod order_list;
 mod orders;
+mod precision;
 mod recovery;
 mod reports;
 pub(crate) use recovery::collect_recovery_evidence;
@@ -155,6 +156,12 @@ impl NativeConfig {
 /// Trading Service, allocation, recovery owner, or Gateway write permission.
 pub(crate) fn verify_live_identity(product: Product, key: &str, secret: &str, timing: NetworkTiming) -> Result<String> {
     with_account_read(product, key, secret, timing, |query| account::account_identity(product, query)).map(|(scope, _, _)| scope)
+}
+
+pub(crate) fn read_live_fees(product: Product, key: &str, secret: &str, scope: &str, symbol: &str) -> Result<i64> {
+    with_account_read(product, key, secret, NetworkTiming::default(), |query| {
+        account::verified_fee_bps(product, scope, symbol, query)
+    }).map(|(bps, _, _)| bps)
 }
 
 pub(crate) fn read_live_account(product: Product, key: &str, secret: &str, timing: NetworkTiming) -> Result<Json> {
@@ -515,7 +522,6 @@ struct Client {
     key: Zeroizing<String>,
     secret: Zeroizing<String>,
     recv_window: i64,
-    rules: BTreeMap<InstrumentId, TradingRules>,
     monitor_capacity: usize,
     active_monitors: AtomicUsize,
     stopping: AtomicBool,
@@ -930,7 +936,6 @@ impl BinanceTransport {
                 .map_err(|_| invalid("official Binance portfolio TLS initialization failed"))?)
         } else { None };
         let mut client = Client {
-                rules: BTreeMap::new(),
                 credential,
                 http,
                 portfolio_http,
@@ -951,7 +956,6 @@ impl BinanceTransport {
                     if !recovering { return Err(reason); }
                     // Delisting or changed account terms can remove trading eligibility.
                     // Keep signed order/trade queries available for outstanding liabilities.
-                    client.rules.clear();
                     if let Some(key) = &mut client.credential { key.can_write = false; }
                     eprintln!("Binance recovery is read-only: {reason}");
                 }
@@ -969,29 +973,31 @@ impl BinanceTransport {
             config.product.as_str(),
             myrmeon_platform::ipc::new_session_token()
         );
+        let scheduler = crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))?;
+        if client.scope.live && client.credential.as_ref().is_some_and(|c| c.can_write) {
+            precision::schedule(&scheduler, &client);
+        }
         Ok(Arc::new(Self {
             staged_symbol: Default::default(),
             client,
             primary_symbol: config.instrument.clone(),
             capability,
-            scheduler: crate::reconciliation::Scheduler::new().map_err(|_| invalid("reconciliation pool"))?,
+            scheduler,
         }))
     }
 
     fn load_trading_rules(client: &mut Client, config: &ServiceConfig) -> Result<()> {
-        client.rules=Self::checked_rules(client,config)?;
+        let rules = Self::checked_rules(client,config)?;
+        let registry = client.scope.extra.get_mut().map_err(|_| invalid("symbol registry unavailable"))?;
+        registry.extend(rules.into_iter().map(|(id, rules)| (id, (rules.grid.base_asset.clone(), Some(Arc::new(rules))))));
         Ok(())
     }
 
     fn checked_rules(client:&Client,config:&ServiceConfig)->Result<BTreeMap<InstrumentId,TradingRules>> {
         let mut rules=BTreeMap::new();
         client.verify_position_mode()?;
-        let public = ureq::Agent::new_with_config(ureq::config::Config::builder().proxy(crate::exchange_network::http_proxy().map_err(|_| invalid("invalid exchange proxy"))?).max_redirects(0).timeout_global(Some(client.http.timeout)).build());
-        let (url, protocol) = if config.product == Product::Spot {
-            ("https://api.binance.com/api/v3/exchangeInfo", crate::market_adapter::WireProtocol::BinanceSpot)
-        } else {
-            ("https://fapi.binance.com/fapi/v1/exchangeInfo", crate::market_adapter::WireProtocol::BinanceUsdMPerp)
-        };
+        let public = precision::public_agent(client)?;
+        let (url, protocol) = precision::endpoint(config.product);
         // Restrict Spot metadata to this account's instruments; derivatives exchangeInfo is market-wide.
         let mut futures = None;
         for (symbol,base) in std::iter::once((&config.instrument,&config.base)).chain(config.spot_instruments.iter().map(|(s,(base,_))|(s,base))) {
@@ -1004,8 +1010,9 @@ impl BinanceTransport {
                 futures.as_ref().expect("just initialized")
             };
             let rule = crate::market_adapter::parse_symbol_rules(protocol,doc,symbol)?;
-            if rule.status != "TRADING" || &rule.base_asset != base || rule.quote_asset != config.quote
-                || rule.price_tick.is_none() || rule.qty_step.is_none() { return Err(invalid("exchange instrument or grid differs from approved lane")); }
+            if rule.status != "TRADING" || &rule.base_asset != base || rule.quote_asset != config.quote {
+                return Err(invalid("exchange instrument differs from approved lane"));
+            }
             let row = doc.get("symbols").and_then(Json::as_array)
                 .and_then(|rows| rows.iter().find(|row| row.str_field("symbol") == Ok(symbol.as_str())))
                 .ok_or_else(|| invalid("missing Binance exchange symbol"))?;
@@ -1025,7 +1032,8 @@ impl BinanceTransport {
                     symbols.iter().any(|item| item.as_str() == Some(symbol.as_str()))
                 }))
             });
-            rules.insert(InstrumentId::new(symbol)?, TradingRules {
+            let mut checked = TradingRules {
+                precision: None,
                 grid: rule,
                 order_types: options(row, "orderTypes")?.ok_or_else(|| invalid("missing Binance symbol order types"))?,
                 time_in_force: options(row, "timeInForce")?,
@@ -1041,7 +1049,10 @@ impl BinanceTransport {
                 quote_qty_market_allowed: spot && row.config_bool("quoteOrderQtyMarketAllowed")?.unwrap_or(false),
                 spot_sor,
                 spot_peg: spot && row.config_bool("pegInstructionsAllowed")?.unwrap_or(false),
-            });
+            };
+            checked.update_precision(row);
+            if let Some(Err(reason)) = &checked.precision { eprintln!("{reason}"); }
+            rules.insert(InstrumentId::new(symbol)?, checked);
         }
         account::risk_settings(client,config,&mut rules)?;
         Ok(rules)
@@ -1228,14 +1239,12 @@ impl VenueTransport for BinanceTransport {
         }
         let order = NativeOrder::parse(message, &self.client.scope)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        if let Some(rule) = self.client.rules.get(&order.instrument) {
+        let rule = self.client.scope.extra.read().map_err(|_|io::ErrorKind::PermissionDenied)?
+            .get(&order.instrument).and_then(|(_, rule)| rule.clone());
+        if let Some(rule) = rule {
             rule.validate(&order).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        }
-        if !self.client.scope.instruments.contains(&order.instrument) {
-            let rule=self.client.scope.extra.read().map_err(|_|io::ErrorKind::PermissionDenied)?
-                .get(&order.instrument).and_then(|(_,rule)|rule.clone());
-            if let Some(rule)=rule {rule.validate(&order).map_err(io::Error::other)?;}
-            else if self.client.scope.live { return Err(io::ErrorKind::PermissionDenied.into()); }
+        } else if self.client.scope.live {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         let spec = RequestSpec::place(self.client.scope.product, &order).map_err(io::Error::other)?;
         // An accepted terminal cumulative may still need individual trades when its OMS

@@ -18,8 +18,6 @@ const EXPIRY: &str = "ORDER_VALIDITY_EXPIRED";
 const VISIBLE: &str = "VENUE_REPORT_VISIBLE";
 pub(super) const MODEL: &str = "SIMULATED_ARRIVAL_IOC";
 
-use myrmeon_core::simulation::prediction_taker_fee;
-
 fn time(ns: Option<i64>) -> Json {
     ns.map(Json::int).unwrap_or(Json::Null)
 }
@@ -450,11 +448,11 @@ impl ReplayExecution {
         }
         let fees = FeeSchedule { taker_bps: self.config.fee_bps };
         let outcome = match (order.product, order.buy_budget) {
-            (Product::PredictionClaim, Some(budget)) => self.book.quote_budget_inner(
+            (Product::PredictionClaim, Some(budget)) => self.book.quote_prediction_budget(
                 order.price, match self.config.prediction_tick {
                     Some(tick) => budget.on_prediction_grid(order.price, tick)?,
                     None => budget,
-                }, &fees, Some(prediction_taker_fee),
+                }, &fees,
             )?,
             _ => self.book.quote_funded(order.side, order.price, order.qty, order.buy_budget, &fees)?,
         };
@@ -491,11 +489,7 @@ impl ReplayExecution {
                 native_trade_id: Some(format!("replay-t{}", self.venue_fills + 1)),
                 price: fill.price,
                 qty: fill.qty,
-                fee: if order.product == Product::PredictionClaim {
-                    prediction_taker_fee(fill.qty, fill.price, self.config.fee_bps)?
-                } else {
-                    fill.fee_in(&self.config.spot_fees, self.config.fee_bps)?
-                },
+                fee: fees.fill_fee(order.product, &self.config.spot_fees, &fill)?,
                 gross_quote: if order.product == Product::PredictionClaim || order.buy_budget.is_some() {
                     Some(fill.principal)
                 } else {

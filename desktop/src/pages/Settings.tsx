@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { accountSetupStart, accountsObservations, accountsRefresh, accountsStatus, operatorContract, type AccountObservation, type AccountStatus } from "../api";
+import { accountIssue, balanceCurrent, observationIssue, observationMatches } from "../accountObservation";
+import { accountSetupStart, accountsObservations, accountsRefresh, accountsStatus, operatorContract, type AccountStatus, type PersonalAccountStatus } from "../api";
 import { REFRESH_OPTIONS, useAutoQuery, useRefreshSettings, useRefreshVisible } from "../refresh";
 import { t, type Language } from "../i18n";
-import { accountMarket, accountStatusLabel, accountStatusTone, faultMessage, missingEvidenceLabel, usePersonalAccountSelection, usePersonalAccounts } from "../personalAccounts";
+import { accountStatusLabel, accountStatusTone, databaseNotice, missingEvidenceLabel, usePersonalAccountSelection, usePersonalAccounts } from "../personalAccounts";
 import antLogo from "../assets/brand/ant-256.png";
 import wordmark from "../assets/brand/myrmeon-quant-wordmark.svg";
 import wordmarkDark from "../assets/brand/myrmeon-quant-wordmark-dark.svg";
@@ -60,10 +61,10 @@ function call<T>(method: string, args?: Record<string, unknown>): Promise<T> {
 
 const GB = 1024 ** 3;
 
-function marketLabel(product: string | null): string {
-  if (product === "SPOT") return "Spot · 现货";
-  if (product === "PERP") return "USD-M · U 本位合约";
-  if (product === "PREDICTION_CLAIM") return "预测市场";
+function marketLabel(product: string | null, language: Language): string {
+  if (product === "SPOT") return language === "zh" ? "现货" : "Spot";
+  if (product === "PERP") return language === "zh" ? "U 本位合约" : "USD-M futures";
+  if (product === "PREDICTION_CLAIM" || product === "PREDICTION") return language === "zh" ? "预测市场" : "Prediction markets";
   return product ?? "—";
 }
 
@@ -103,15 +104,6 @@ function bytes(value: number | null | undefined): string {
   return "0 B";
 }
 
-function observationMatches(account: AccountStatus, observation?: AccountObservation) {
-  return observation?.identity_comparison === "MATCH" && account.revision != null
-    && observation.credential_revision === account.revision;
-}
-
-function balanceCurrent(account: AccountStatus, observation: AccountObservation) {
-  return account.venue === "polymarket" ? observation.collateral?.current === true : observation.balances.current;
-}
-
 export function SettingsPage({ language, onTheme }: { language: Language; onTheme: (theme: string) => void }) {
   const [section, setSection] = useState<Section>("general");
   const [proxyDraft, setProxyDraft] = useState("");
@@ -139,6 +131,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
   });
   const personal = usePersonalAccounts(section === "accounts");
   const personalByAccount = new Map((personal.data?.accounts ?? []).map((row) => [row.account_id, row]));
+  const serviceLabel = (service: Parameters<typeof accountStatusLabel>[0]) => !service && !personal.isPending
+    ? (language === "zh" ? "状态未知" : "Unknown") : accountStatusLabel(service, language);
   const [selectedAccount, chooseAccount] = usePersonalAccountSelection(section === "accounts" ? accountStatus.data?.accounts : undefined);
   const preferences = useQuery({ queryKey: ["settings", "prefs"], queryFn: () => call<{ preferences: { theme?: string } }>("settings_preferences") });
   const resourcesAuto = useAutoQuery(section === "compute");
@@ -157,7 +151,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     if (snapshot.data) setProxyDraft(snapshot.data.proxy.value);
   }, [snapshot.data]);
 
-  useEffect(() => { setRecoveryNotice(""); }, [selectedAccount]);
+  useEffect(() => { setRecoveryNotice(""); }, [selectedAccount, section]);
 
   const theme = preferences.data?.preferences.theme ?? "dark";
   const savePreference = useMutation({
@@ -173,19 +167,32 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["accounts"] });
       queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
-      setNotice(t(language, "setupOpened"));
+      if (!adding) setNotice(t(language, "setupOpened"));
     },
   });
   const refresh = useMutation({
     mutationFn: (account: string) => accountsRefresh(account),
-    onSuccess: (result) => {
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["accounts"] });
       queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
-      setNotice(result.ok ? t(language, "saved") : `${result.error ?? ""} ${result.detail ?? ""}`.trim());
+    },
+  });
+  const authorization = useMutation({
+    mutationFn: (live: PersonalAccountStatus) => operatorContract({
+      operation: "ACCOUNT_TRADING",
+      id: live.account_id,
+      revision: String(live.credential_revision),
+      enabled: live.trading_authorized ? "false" : "true",
+    }),
+    onSettled: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["personal-accounts"] }),
+        queryClient.invalidateQueries({ queryKey: ["accounts"] }),
+      ]);
     },
   });
   const resume = useMutation({
-    mutationFn: (account: string) => operatorContract({ id: account, operation: "RESUME_OWNER" }),
+    mutationFn: (account: string) => operatorContract({ id: account, operation: "RESUME_ACCOUNT" }),
     onSuccess: () => {
       setRecoveryNotice(language === "zh" ? "已确认原账户服务状态。" : "Original account service state confirmed.");
     },
@@ -193,7 +200,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
       queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
       queryClient.invalidateQueries({ queryKey: ["accounts"] });
     },
-    onError: (error) => setRecoveryNotice(faultMessage(error)),
+    onError: (error) => setRecoveryNotice(databaseNotice((error as { code?: string })?.code, language) ?? (language === "zh" ? "无法恢复本机交易服务，请核对服务状态后重试。" : "Check the local trading service before trying to resume it again.")),
   });
   const saveProxy = useMutation({
     mutationFn: (value: string) => call("settings_proxy_set", { value }),
@@ -293,7 +300,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
           {section === "access" ? <AiPermissionsPanel language={language} /> : null}
 
           {section === "accounts" ? (
-            <article>
+            <article className="account-settings">
               {adding ? null : (
                 <div className="page-head">
                   <div>
@@ -382,46 +389,48 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                           onClick={() => setup.mutate({ venue: addForm.venue, product: addForm.product, account: addForm.account || undefined })}>
                     {setup.isPending ? t(language, "loading") : `${t(language, "next")} →`}
                   </button>
-                  {setup.error ? <p className="error">{errorText(setup.error)}</p> : null}
+                  {setup.error ? <p className="error">{accountIssue(setup.error, language)[1]}</p> : null}
                   {setup.data ? <p className="ok-text small">{t(language, "setupOpened")}</p> : null}
                   <p className="muted small add-footer">{t(language, "addFooter")}</p>
                 </section>
               ) : (
                 <>
                   {accountStatus.isPending ? <p className="muted">{t(language, "loading")}</p> : null}
-                  {accountStatus.error ? <p className="error">{errorText(accountStatus.error)}</p> : null}
+                  {accountStatus.error ? <p className="error">{accountIssue(accountStatus.error, language)[1]}</p> : null}
+                  {(personal.isError || accountObs.isError) && <p role="alert" className="error">{language === "zh" ? "无法加载最新账户状态，请检查本机服务并重试。" : "Unable to load current account status. Check the local service and try again."}</p>}
                   {accountStatus.data && accountStatus.data.accounts.length === 0 && !adding ? (
                     <p className="muted">{t(language, "noAccounts")}</p>
                   ) : null}
                   {accountStatus.data?.accounts.length ? (
-                    <div className="table-wrap">
+                    <div className="table-wrap account-list">
                       <table>
                         <thead>
                           <tr>
                             <th scope="col">{t(language, "accountColumn")}</th>
                             <th scope="col">{t(language, "marketColumn")}</th>
                             <th scope="col">{t(language, "connectionColumn")}</th>
-                            <th scope="col">{language === "zh" ? "交易服务" : "Trading service"}</th>
-                            <th scope="col" />
+                            <th scope="col">{language === "zh" ? "本机交易服务" : "Local trading"}</th>
                           </tr>
                         </thead>
                         <tbody>
                           {(accountStatus.data.accounts ?? []).map((account: AccountStatus) => {
                             const observation = accountObs.data?.accounts[account.account_id];
-                            const state = !observation ? ["muted", t(language, "neverRead")]
-                              : !observationMatches(account, observation) ? ["bad", language==="zh"?"身份待核对":"Verify identity"]
-                              : observation.last_error ? ["bad", t(language, "readFailed")]
+                            const service = personal.isError ? undefined : personalByAccount.get(account.account_id);
+                            const issue = observation && observationIssue(account, observation, language);
+                            const state = accountObs.isError ? ["bad", t(language, "readFailed")]
+                              : accountObs.isPending ? ["muted", t(language, "loading")]
+                              : !observation ? ["muted", t(language, "neverRead")]
+                              : issue ? ["bad", issue[0]]
                               : balanceCurrent(account, observation) && (account.product === "SPOT" || observation.positions?.complete === true)
                                 ? ["ok", t(language, "connected")]
                                 : ["muted", language==="zh"?"读数不完整":"Incomplete reading"];
                             return (
                               <tr key={account.account_id} className={selectedAccount === account.account_id ? "selected" : ""}
                                   onClick={() => chooseAccount(account.account_id)}>
-                                <td><strong>{account.account_id}</strong></td>
-                                <td>{account.venue === "binance" ? "Binance" : "Polymarket"} · {marketLabel(account.product)}</td>
-                                <td><span className={`dot ${state[0]}`} /> {state[1]}</td>
-                                <td><span className={`dot ${accountStatusTone(personalByAccount.get(account.account_id))}`} /> {accountStatusLabel(personalByAccount.get(account.account_id), language)}</td>
-                                <td><button className="ghost" onClick={(event) => { event.stopPropagation(); chooseAccount(account.account_id); }}>›</button></td>
+                                <td><button className="account-name" aria-pressed={selectedAccount === account.account_id} onClick={(event) => { event.stopPropagation(); chooseAccount(account.account_id); }}>{account.account_id}</button></td>
+                                <td>{account.venue === "binance" ? "Binance" : "Polymarket"} · {marketLabel(account.product, language)}</td>
+                                <td data-label={t(language, "connectionColumn")}><span className={`dot ${state[0]}`} /> {state[1]}</td>
+                                <td data-label={language === "zh" ? "本机交易服务" : "Local trading"}><span className={`dot ${accountStatusTone(service)}`} /> {serviceLabel(service)}</td>
                               </tr>
                             );
                           })}
@@ -433,19 +442,23 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     const account = (accountStatus.data?.accounts ?? []).find((row) => row.account_id === selectedAccount);
                     if (!account) return null;
                     const latest = accountObs.data?.accounts[account.account_id];
-                    const observation = observationMatches(account, latest) ? latest : undefined;
+                    const observation = !accountObs.isError && observationMatches(account, latest) ? latest : undefined;
                     const verifiedAt = latest?.credential_revision === account.revision
                       ? latest?.last_matched_at_ns ?? account.last_verified_at_ns : account.last_verified_at_ns;
                     const futures = account.product === "PERP";
                     const incomplete = observation?.positions?.complete !== true;
                     const summary = observation && balanceCurrent(account, observation) ? observation.summary : null;
-                    const live = personalByAccount.get(account.account_id);
+                    const live = personal.isError ? undefined : personalByAccount.get(account.account_id);
+                    const failure = refresh.variables === account.account_id && !refresh.isPending
+                      ? refresh.error ?? (refresh.data?.ok === false ? refresh.data.error || "unknown" : null) : null;
+                    const issue = (latest && observationIssue(account, latest, language))
+                      ?? (failure ? accountIssue(failure, language) : null);
                     return (
                       <section className="account-detail">
                         <div className="page-head">
                           <div>
                             <h3>{account.account_id}</h3>
-                            <p className="muted small">{account.venue === "binance" ? "Binance" : "Polymarket"} · {marketLabel(account.product)}</p>
+                            <p className="muted small">{account.venue === "binance" ? "Binance" : "Polymarket"} · {marketLabel(account.product, language)}</p>
                           </div>
                           <div className="toolbar">
                             <button className="ghost" disabled={refresh.isPending}
@@ -464,12 +477,25 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                         <div className="secure-note" role="status">
                           <span className="secure-icon" aria-hidden>●</span>
                           <div>
-                            <strong>{accountStatusLabel(live, language)}</strong>
-                            <p className="muted small">
-                              {accountMarket(live ?? { venue: account.venue, product: account.product })}
-                              {live?.last_sync_at_ns ? ` · ${language === "zh" ? "最近同步 " : "Last sync "}${utcText(live.last_sync_at_ns)}` : ""}
-                            </p>
-                            {live?.service_status === "needs_repair" && (
+                            <strong>{language === "zh" ? "本机交易服务" : "Local trading"} · {serviceLabel(live)}</strong>
+                            {typeof live?.trading_authorized === "boolean" && (
+                              <p className="muted small">
+                                <button className={live.trading_authorized ? "ghost" : "primary"}
+                                  disabled={authorization.isPending} onClick={() => authorization.mutate(live)}>
+                                  {live.trading_authorized
+                                    ? (language === "zh" ? "撤销授权" : "Revoke authorization")
+                                    : (language === "zh" ? "授权交易" : "Authorize trading")}
+                                </button>
+                                {" "}{language === "zh" ? "仅更改本机授权，不会下单或更改交易所权限。"
+                                  : "This only changes local authorization. It won’t place orders or change exchange permissions."}
+                              </p>
+                            )}
+                            {authorization.isError && authorization.variables.account_id === account.account_id &&
+                              <p role="alert" className="error">{language === "zh" ? "未能确认授权变更，请核对账户状态后重试。"
+                                : "Couldn’t confirm the change. Check the account status and try again."}</p>}
+                            {live?.last_sync_at_ns && <p className="muted small">{language === "zh" ? "最近同步 " : "Last sync "}{utcText(live.last_sync_at_ns)}</p>}
+                            {live?.database_issue && <p role="alert">{databaseNotice(live.database_issue, language)}</p>}
+                            {live?.service_status === "needs_repair" && live.detail !== "REINITIALIZE_REQUIRED" && (
                               <p className="muted small">{language === "zh"
                                 ? "检测到历史绑定，但不能唯一核对当前账户；未重建账户、未重置余额，请联系维护者核对原记录。"
                                 : "An earlier binding exists, but the current account cannot be uniquely verified. No account was rebuilt and balances were not reset."}</p>
@@ -499,25 +525,17 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                                       onClick={() => { setRecoveryNotice(""); resume.mutate(live.account_id); }}>
                                 {resume.isPending
                                   ? (language === "zh" ? "正在恢复…" : "Connecting…")
-                                  : (language === "zh" ? "连接 / 恢复账户" : "Connect / restore account")}
+                                  : (language === "zh" ? "恢复本机服务" : "Resume local service")}
                               </button>
                             )}
                             {recoveryNotice && <p role={resume.isError ? "alert" : "status"} className={resume.isError ? "error" : "ok-text"}>{recoveryNotice}</p>}
                           </div>
                         </div>
-                        {latest && !observation && <p role="alert" className="warn-block">
-                          {language==="zh"?"账户身份或凭证版本未核实，已隐藏资产读数。":"Account identity or credential revision unverified. Asset readings hidden."}
-                          {latest.last_error ? " · "+latest.last_error : ""}
+                        {setup.variables?.account === account.account_id && setup.error && <p role="alert" className="error">{accountIssue(setup.error, language)[1]}</p>}
+                        {issue && <p role="alert" className="warn-block">
+                          {issue[1]} {latest && !observation ? (language === "zh" ? "资产数据已隐藏。" : "Balances and positions are hidden.")
+                            : summary ? t(language, "retainedWarning") : ""}
                         </p>}
-                        {latest?.last_attempt_at_ns && <p className="muted small">
-                          {language==="zh"?"上次读取尝试":"Last read attempt"} · {utcText(latest.last_attempt_at_ns)}
-                        </p>}
-                        {observation && !balanceCurrent(account, observation) && <p role="alert" className="warn-block">
-                          {language==="zh"?"当前余额缺失或已过期，无法显示当前资产汇总。":"Balance missing or stale. Current summary unavailable."}
-                        </p>}
-                        {observation?.last_error ? (
-                          <p className="warn-block">{t(language, "retainedWarning")} · {observation.last_error}</p>
-                        ) : null}
                         {summary ? (
                           <div className="metrics">
                             {!incomplete && summary.portfolio != null ? (
@@ -532,7 +550,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             </div>
                           </div>
                         ) : (
-                          <p className="muted small">{latest ? (language==="zh"?"当前余额汇总不可用":"Current balance summary unavailable") : t(language, "neverReadHint")}</p>
+                          !issue && !accountObs.isError && !accountObs.isPending && <p className="muted small">{latest ? (language==="zh"?"余额缺失或已过期，请刷新账户。":"Balances are missing or out of date. Refresh the account.") : t(language, "neverReadHint")}</p>
                         )}
                         {observation?.collateral ? (
                           <>
@@ -542,7 +560,6 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             </div>
                             {incomplete && <p className="warn-block" role="status">
                               {language==="zh"?"持仓缺页或读数已过期，无法计算总资产。":"Positions incomplete or stale. Portfolio total unavailable."}
-                              {observation.positions?.error && " · "+observation.positions.error}
                               {observation.positions?.status === "PARTIAL" && observation.positions.observed_at_ns
                                 ? (language==="zh" ? " · 部分读取 " : " · Partial read ") + utcText(observation.positions.observed_at_ns) : ""}
                               {language==="zh" ? " · 上次完整读取 " : " · Last complete read "}
@@ -604,7 +621,6 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                         ) : null}
                         {futures && observation && incomplete && <p role="status" className="warn-block">
                           {language==="zh"?"合约持仓缺失或已过期，请重新读取。":"Futures positions missing or stale. Refresh the account."}
-                          {observation.positions?.error && " · "+observation.positions.error}
                         </p>}
                         {futures && observation?.positions && <div className="table-wrap">
                           <h4>{observation.positions.complete ? t(language, "currentPositions")
@@ -623,7 +639,8 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                         <details className="account-details">
                           <summary>{t(language, "accountDetails")}</summary>
                           {rows([
-                            [t(language, "credentialState"), account.state === "CONFIGURED" ? t(language, "configuredShort") : String(account.state)],
+                            [t(language, "credentialState"), account.state === "CONFIGURED" ? t(language, "configuredShort") : (language === "zh" ? "未就绪" : "Not ready")],
+                            [language === "zh" ? "上次读取尝试" : "Last read attempt", latest?.last_attempt_at_ns ? utcText(latest.last_attempt_at_ns) : t(language, "neverRead")],
                             [language==="zh"?"上次核实身份":"Last identity match", verifiedAt ? utcText(verifiedAt) : t(language, "neverRead")],
                             [t(language, "lockedByOrders"), summary?.locked != null ? `${summary.locked} ${summary.asset}` : "—"],
                             [futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "availableToTrade"), summary?.available != null ? `${summary.available} ${summary.asset}` : "—"],
@@ -635,7 +652,6 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                   })()}
                 </>
               )}
-              {refresh.error ? <p className="error">{errorText(refresh.error)}</p> : null}
               {adding ? null : <p className="muted small">{t(language, "accountsHint")}</p>}
             </article>
           ) : null}

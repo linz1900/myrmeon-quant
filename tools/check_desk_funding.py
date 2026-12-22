@@ -10,24 +10,60 @@ import time
 import uuid
 
 from check_owner_reuse import Peer
+from check_personal_contract import FixtureProcess
 from check_personal_resume import cold_recovery
 from check_supervised_execution import EXE, cli, database, read, save, supervised, write_feed
 from check_supervised_retirement import Retirement, wait_for
 
 
-def activation_command(out, bins, grant_id, expiry):
+def external_worker(out, bins, grant_id, expiry, source, binding):
+    import sys
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from check_strategy_paper import ROOT
+    with patch.object(sys, "path", [str(ROOT / "desktop/bridge"), str(ROOT / "mcp"), *sys.path]):
+        from operator_live import PersonalOperator
+        from myrmeon_mcp_product import inventory_composition
+    language = "PYTHON" if source.suffix == ".py" else "RUST_PROCESS"
+    digest = sha256(source.read_bytes()).hexdigest()
+    spec = inventory_composition(dict(inventory_target=dict(
+        strategy_id="A", strategy_version="v1", language=language, source_sha256=digest,
+        source_binding=binding, native_ioc=True, order_deadline_ns=2_000_000_000,
+        entry="107", exit="109", size="0.05")))
+    with patch.dict(cli["native"].__globals__, binary=lambda name: bins / (name + EXE)):
+        result = cli["native"]("myrmeon-replay", "--research", request=dict(spec, action="compose"))
+        assert result["ok"], result.get("validation")
+        request = result["request"]
+        payload = dict(strategy_request=request, command_id="activate-a", grant_id=grant_id, grant_generation=1,
+                       allocation_id="a", contract_id="flat-a", generation=1, kind="CONTINUOUS", expires_at_ms=expiry)
+        command = cli["capital_contract"](payload, "LIVE_CONTROLLED", desk_limits={"max_order": "8"})
+    profile = SimpleNamespace(root=out / "private", program=ROOT)
+    folder = profile.root / "strategies"
+    folder.mkdir(parents=True)
+    (folder / (digest + source.suffix)).write_bytes(source.read_bytes())
+    action = request["program"]["rules"][0]["action"]
+    for _ in range(2):
+        PersonalOperator.callback_profile(profile, action, lane=out)
+    return dict(command, action="ACTIVATE_CONTRACT")
+
+
+def activation_command(out, bins, grant_id, expiry, worker_file=None):
     # Compose a real native strategy whose entry condition stays false on the
     # synthetic feed. Use the controlled Reader's existing primary route.
-    worker = read(out / "worker.json")
-    scope = {key: worker[key] for key in ("venue", "product", "instrument")}
+    from check_strategy_paper import fixture
+    scope, binding, *_ = fixture(None, "SPOT", None)
+    scope["venue"] = "binance"
     assert scope == dict(venue="binance", product="SPOT", instrument="BTCUSDT")
-    spec = cli["compose"]("A", scope, worker["source_bindings"][0], Retirement("flat").rules("SPOT")[:1])
+    if worker_file:
+        return external_worker(out, bins, grant_id, expiry, worker_file, binding)
+    spec = cli["compose"]("A", scope, binding, Retirement("flat").rules("SPOT")[:1])
     with patch.dict(cli["native"].__globals__, binary=lambda name: bins / (name + EXE)):
         composed = cli["native"]("myrmeon-replay", "--research", request=dict(spec, action="compose"))
     assert composed["ok"], composed.get("validation")
     request = composed["request"]
     digests = {d["name"]: d["sha256"] for d in composed["validation"]["digests"]["values"]}
-    definition = dict(instrument=scope["instrument"], manifest=request["manifest"], program=request["program"])
+    definition = dict(instrument=scope["instrument"], manifest=request["manifest"], program=request["program"],
+                      desk_limits_v2=dict(max_order="8"))
     contract = dict(strategy_id="A", allocation_id="a", contract_id="flat-a", generation=1,
                     kind="CONTINUOUS", execution_id=None, expires_at_ms=expiry, definition=definition,
                     manifest_digest=digests["manifest"], program_digest=digests["program"],
@@ -36,7 +72,7 @@ def activation_command(out, bins, grant_id, expiry):
                 grant_generation=1, contract=contract)
 
 
-def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
+def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, worker_file=None):
     svc = read(out / "service.json")
     assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
     assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
@@ -106,11 +142,16 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
         assert receipt["status"] == "DURABLE" and receipt["receipt"]["command_id"] == command["command_id"]
         return receipt
 
-    def state():
+    def state(*, allow_pending_expiry=False):
         row = status()
         assert row["status"] == "OK" and not row["workers"], row.get("status")
-        assert row["capital"]["projection"] == "DURABLE" and not row["capital"]["contracts"]
-        return row["capital"]
+        capital = row["capital"]
+        assert not capital["contracts"]
+        if allow_pending_expiry and capital["projection"] == "AWAITING_JOURNAL":
+            assert capital["grant_expired"] and not capital["source_balance"]["funding_evidence_ready"]
+            return None
+        assert capital["projection"] == "DURABLE", capital["projection"]
+        return capital
 
     def inactive():
         return wait_for(state, lambda item: item["source_balance"]["exit_evidence_ready"], seconds=16)
@@ -138,7 +179,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
     expiry = now + (60000 if scenario == "expiry" else 600_000)
     first = cli["desk_authorization_plan"](svc, status(), command_id="first-grant",
         expires_at_ms=expiry, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
-            max_reinvest_bps=3000, instruments=["BTCUSDT"], tasks=dict(trend=dict(
+            instruments=["BTCUSDT"], tasks=dict(trend=dict(
                 max_principal="2000", allow_rotation=True, allow_additional_principal=can_add, strategies=strategies))))
     request = first["request"]
     scope = request["principal_source"]
@@ -160,7 +201,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
     empty = check(0)
     assert empty["grant"]["credential_binding"] == first["service_sha256"]
     assert empty["grant"]["task_limits"]["trend"]["allow_additional_principal"] is can_add
-    assert empty["grant"]["max_reinvest_bps"] == 3000
+    assert "max_reinvest_bps" not in empty["grant"]
     print("PASS native approval and exact duplicate, no cash moved", flush=True)
     def plan(**details):
         snapshot = status()
@@ -188,7 +229,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
         return exercise_split(out, peer, proc, control, bins, db, svc, call, status, check, plan, funded)
 
     if scenario == "activation":
-        command = activation_command(out, bins, grant_id, expiry - 60_000)
+        command = activation_command(out, bins, grant_id, expiry - 60_000, worker_file)
         contract = command["contract"]
         preflight = dict(action="PREFLIGHT", command=command)
         lookup = dict(action="STATUS", grant_id=grant_id, grant_generation=1, desktop_commands=[command])
@@ -248,7 +289,15 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
         launched = config.stat().st_mtime_ns
         assert live["capital"]["contracts"] == [dict(contract, grant_id=grant_id, grant_generation=1)]
         event, = activations()
-        assert event["payload"]["command"] == command and not peer.submitted
+        assert event["payload"]["command"] == command
+        if worker_file:
+            wait_for(status, lambda row: bool(peer.orders))
+            order, fills = next(iter(peer.orders.values()))
+            assert order["side"] == "BUY" and order["symbol"] == "BTCUSDT" and fills, order
+            assert len(peer.submitted) == 1
+            print("PASS", worker_file.name, "cash Worker to controlled Binance fill", flush=True)
+            return
+        assert not peer.submitted
         print("PASS separate confirmation, one durable activation and one ready native Worker, reply dropped", flush=True)
 
         def inspect(_):
@@ -281,7 +330,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
         next_request = cli["desk_authorization_plan"](svc, status(), command_id="renew-before-revoke",
             now_ms=now, expires_at_ms=now + 900_000)["request"]
         assert next_request["task_limits"] == empty["grant"]["task_limits"]
-        assert next_request["max_reinvest_bps"] == 3000
+        assert "max_reinvest_bps" not in next_request
         wider = dict(next_request["task_limits"]["trend"], allow_additional_principal=True)
         must_reject(grant_call, dict(next_request, task_limits=dict(trend=wider)))
         assert check(800)["grant"] == empty["grant"]
@@ -329,10 +378,15 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
     if scenario == "expiry":
         ordinary = plan(action="RETURN_PRINCIPAL", command_id="return-before-expiry", allocation_id="a", amount="800")
         wait_for(lambda: time.time_ns() // 1_000_000, lambda t: t >= expiry, seconds=65)
-        expired = inactive()
+        expired = wait_for(lambda: state(allow_pending_expiry=True),
+                           lambda item: item is not None and item["grant_expired"]
+                           and item["source_balance"]["exit_evidence_ready"], seconds=16)
         assert expired["grant"] == empty["grant"] and not expired["grant"]["revoked"]
         assert not expired["source_balance"]["funding_evidence_ready"]
-        assert call(ordinary)["status"] == "BLOCKED" and state() == expired
+        denial = call(ordinary)
+        assert denial["status"] == "BLOCKED", denial.get("reason", denial["status"])
+        after = state()
+        assert after == expired, [key for key in expired.keys() | after.keys() if expired.get(key) != after.get(key)]
         at = time.time_ns() // 1_000_000
         request = cli["desk_exit_plan"](svc, status(), command_id="exit-expiry", allocation_id="a",
                                        amount="800", now_ms=at, expires_at_ms=at+45000)["request"]
@@ -484,7 +538,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
             request = next_review["request"]
             for changed, extra in ((request, {}),
                                    (request, dict(replace_expired=dict(pending, command_id="not-the-original"))),
-                                   (dict(request, max_reinvest_bps=0), dict(replace_expired=pending))):
+                                   (dict(request, principal_limit="2999"), dict(replace_expired=pending))):
                 try:
                     grant_call(changed, **extra)
                 except subprocess.CalledProcessError:
@@ -507,7 +561,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
             assert updated["source_balance"] == balance_after(3)
             print("PASS interrupted expired renewal, explicit same-terms review at the original generation", flush=True)
             attempted = dict(action="EXIT_PRINCIPAL", command_id="exit-b", grant_id=grant_id, grant_generation=3,
-                             allocation_id="b", amount="2000", expires_at_ms=time.time_ns() // 1_000_000 + 45000,
+                             allocation_id="b", amount="2000", other_cash="0", expires_at_ms=time.time_ns() // 1_000_000 + 45000,
                              financial_revision=updated["source_balance"]["financial_revision"])
             assert not updated["source_balance"]["exit_evidence_ready"]
             must_reject(exit_call, attempted)
@@ -541,6 +595,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None):
             for wrong in (dict(exit_request, expires_at_ms=review_at), dict(exit_request, expires_at_ms=review_at + 180000),
                           dict(exit_request, grant_generation=2), dict(exit_request, financial_revision=attempted["financial_revision"]),
                           dict(exit_request, amount="2001"), dict(exit_request, amount="0"),
+                          dict(exit_request, other_cash="0.00000001"),
                           dict(exit_request, allocation_id="a"), dict(exit_request, destination="a")):
                 must_reject(exit_call, wrong)
             assert state() == revoked
@@ -596,9 +651,12 @@ if __name__ == "__main__":
                         default="lifecycle")
     parser.add_argument("--split-risk", choices=("statistics", "account"),
                         help="Seed the split fixture with statistics only or active account loss limits")
-    parser.set_defaults(personal=True, terminal=True, single_first=True, pool_fixture=True,
+    parser.set_defaults(personal=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
+    parser.add_argument("--worker-file", type=Path)
     args = parser.parse_args()
+    if args.worker_file and args.scenario != "activation":
+        parser.error("--worker-file requires --scenario activation")
     fixture = nullcontext()
     if args.split_risk:
         if args.scenario != "split":
@@ -608,9 +666,10 @@ if __name__ == "__main__":
     args.bin_dir = args.bin_dir.resolve()
     retirement = Retirement("flat")
     retirement.peer = Peer
-    with tempfile.TemporaryDirectory() as folder:
-        root = Path(folder)
+    with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, "Popen", FixtureProcess):
+        root = Path(folder) / "owner-fixture"
+        root.mkdir()
         with database(root, args.pg_bin) as db, fixture:
             with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
                 with patch.dict(os.environ, env):
-                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db, args.split_risk)
+                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db, args.split_risk, args.worker_file)

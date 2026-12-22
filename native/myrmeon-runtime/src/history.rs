@@ -652,9 +652,42 @@ pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -
     Ok(finish(response, data, next))
 }
 
+// The opening owner comes from the reviewed account. Only a static strategy
+// has a worker file. Dynamic contracts are identified by their Journal facts.
+pub(crate) fn live_identity(lane: &Path, config: &ServiceConfig) -> Result<(StrategyId, Option<String>)> {
+    if config.has_manual_book() {
+        return Ok((StrategyId::new("desk-tickets")?, None));
+    }
+    let worker = jsonutil::load(&lane_file(lane, &lane.join("worker.json"))?)?;
+    let mismatch = || unavailable("HISTORY_LIVE_WORKER_IDENTITY_MISMATCH");
+    let manifest = StrategyManifest::from_json(
+        worker.get("manifest").ok_or_else(mismatch)?,
+    )?;
+    let owner = manifest.strategy_id.clone();
+    let version = manifest.strategy_version.clone();
+    if version.is_empty()
+        || worker.str_field("strategy_id").ok() != Some(owner.as_str())
+        || worker.str_field("mode").ok() != Some(config.mode.as_str())
+        || worker.str_field("logical_run").ok() != Some(config.logical_run.as_str())
+    {
+        return Err(mismatch());
+    }
+    let manifest_digest = manifest.digest().hex();
+    if !config.execution_authorizations.is_empty()
+        && !config.execution_authorizations.iter().any(|authorization| {
+            authorization.strategy_id == owner
+                && authorization.strategy_version == version
+                && authorization.manifest_digest.hex() == manifest_digest
+        })
+    {
+        return Err(mismatch());
+    }
+    Ok((owner, Some(version)))
+}
+
 /// Read one verified Live lane from the durable prefix of its own Journal stream.
 ///
-/// Identity comes from the prepared lane itself (service.json + worker.json) and the
+/// Identity comes from the prepared lane and the
 /// Journal stream derived from risk_domain. No Paper registry, install hash, synthetic
 /// anchor or new persistence is involved. Events that cannot be proven to belong to
 /// this lane/worker are refused instead of guessed.
@@ -682,31 +715,8 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
     if !matches!(config.mode, Mode::Live | Mode::LiveControlled) {
         return Err(unavailable("HISTORY_LANE_NOT_LIVE"));
     }
-    let worker = jsonutil::load(&lane_file(&lane, &lane.join("worker.json"))?)?;
+    let (owner, version) = live_identity(&lane, &config)?;
     let mismatch = || unavailable("HISTORY_LIVE_WORKER_IDENTITY_MISMATCH");
-    let manifest = StrategyManifest::from_json(
-        worker.get("manifest").ok_or_else(mismatch)?,
-    )?;
-    let owner = manifest.strategy_id.clone();
-    let version = manifest.strategy_version.clone();
-    if version.is_empty()
-        || worker.str_field("strategy_id").ok() != Some(owner.as_str())
-        || worker.str_field("mode").ok() != Some(config.mode.as_str())
-        || worker.str_field("logical_run").ok() != Some(config.logical_run.as_str())
-    {
-        return Err(mismatch());
-    }
-    let manifest_digest = manifest.digest().hex();
-    if !config.execution_authorizations.is_empty()
-        && !config.execution_authorizations.iter().any(|authorization| {
-            authorization.strategy_id == owner
-                && authorization.strategy_version == version
-                && authorization.manifest_digest.hex() == manifest_digest
-        })
-    {
-        return Err(mismatch());
-    }
-
     let stream_id = RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain);
     let mut pg_config = JournalConfig::load(&lane_file(&lane, &lane.join("journal.json"))?)?.pg;
     pg_config.application_name = "myrmeon-live-history".into();
@@ -730,12 +740,12 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
     let head_event = events
         .last()
         .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
-    // A personal owner may install more strategies. Select the exact durable
+    // The account may install multiple strategies. Select the exact durable
     // activation interval, even when successive tickets use the same strategy.
     let mut selected = None;
     let mut end = events.len();
     let mut known = BTreeSet::from([owner.clone()]);
-    if contract.is_some() && (!config.personal_books() || !matches!(section, "orders" | "decisions")) {
+    if contract.is_some() && (!config.personal_books() || !matches!(section, "orders" | "fills" | "decisions")) {
         return Err(mismatch());
     }
     for (index, event) in events.iter().enumerate() {
@@ -753,7 +763,7 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
                 }
                 if contract == Some(row.str_field("contract_id")?) {
                     if selected.is_some() { return Err(mismatch()); }
-                    selected = Some((index, strategy, definition.str_field("strategy_version")?.to_owned()));
+                    selected = Some((index, strategy, Some(definition.str_field("strategy_version")?.to_owned())));
                 }
             }
         }
@@ -773,13 +783,20 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
     };
     let wants_decisions = section == "decisions";
     let decision_page = wants_decisions.then_some(offset..=offset + limit);
-    let (order_ids, decisions) = installed_orders_and_decisions(
-        &events[start..end],
-        &owner,
-        &version,
-        config.mode,
-        decision_page,
-    )?;
+    let (order_ids, decisions) = if let Some(version) = &version {
+        installed_orders_and_decisions(&events[start..end], &owner, version, config.mode, decision_page)?
+    } else {
+        if wants_decisions {
+            return Err(unavailable("HISTORY_SECTION_UNAVAILABLE"));
+        }
+        // Manual installations carry a request identity instead of a strategy
+        // decision. Full replay below verifies the request, owner and order.
+        let ids = events.iter().filter(|event| event.event_type == DomainEventType::OrderInstalled
+            && event.payload.str_field("personal_book") == Ok(owner.as_str()))
+            .map(|event| event.order_ref.ok_or_else(mismatch))
+            .collect::<Result<Vec<_>>>()?;
+        (ids, Vec::new())
+    };
 
     let response = Json::object()
         .set("status", Json::str("HISTORICAL"))
@@ -795,7 +812,7 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
         .set("account", Json::str(&config.account))
         .set("journal_stream", Json::str(&stream_id))
         .set("strategy_id", Json::str(owner.as_str()))
-        .set("strategy_version", Json::str(&version))
+        .set("strategy_version", version.map_or(Json::Null, Json::str))
         .set("durable_prefix", Json::int(head.durable_prefix as i64))
         .set("durable_digest", Json::str(head.durable_digest.hex()))
         .set(

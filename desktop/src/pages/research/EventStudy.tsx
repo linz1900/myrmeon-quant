@@ -8,13 +8,10 @@ type Layer = {
   gap_count:number; continuous:boolean; execution?:boolean;
 };
 type Mark = {name:string; seconds:number; price:number|null};
-type Bin = {start:number; end:number; n:number; lower?:number; upper?:number; mean?:number; median?:number};
-type Graph = {unsigned?:boolean; bins:Bin[]; metric:string; kind?:string; total:number; usable:number; unit:string};
 type Result = {
   run_id?:string; scenario?:number; experiment_id?:string; task_id?:string; report_sha256?:string;
   event_id:string; anchor:string; mode:string; status:string; population:number; layers:Layer[]; marks:Mark[];
-  sources?:string[]; aggregate:Graph|null; at_ns?:string; side?:string; same_sample?:number; invalid?:number;
-  execution:{reasons:Record<string,number>; timed:number; median_seconds:number|null};
+  at_ns?:string; side?:string; same_sample?:number; invalid?:number;
   omitted?: {name:string; reason:string}[];
   variants?:{delay:number; paired:number; same:number; delta:number|null; sample:number|null;
     price?:string; scenario:number; reason?:string}[];
@@ -32,8 +29,6 @@ const desc:Record<string,[string,string]>={
   OUTCOME:["所选方向盘口","Outcome book"], PROXY:["成交代理","Trade proxy"], BOOK:["盘口中价","Book midpoint"],
   ASK:["卖一","Ask"], BID:["买一","Bid"], MID:["中价","Mid"], PRICE:["价格","Price"], TRADE:["成交价","Trade price"],
   INDICATOR:["指标","Indicator"], PROBABILITY:["概率","Probability"], REFERENCE:["参考值","Reference"],
-  all:["全部","All"],entered:["已入场","Entered"], skipped:["未入场","Skipped"], won:["胜","Won"], lost:["负","Lost"],
-  unknown:["未定","Unresolved"],
 };
 const label=(k:string,zh:boolean)=>desc[k]?.[zh?0:1]??k;
 const tone=(name:string)=> "var(--"+name+")";
@@ -161,64 +156,7 @@ function Single({data,zh}:{data:Result;zh:boolean}){
     {main.length>0 && <span className="small muted"> {zh?"横轴为相对秒数，散点之间的行情未知。":"Relative seconds. No path is inferred between discrete points."}</span>}
   </div>;
 }
-function Cohort({graph:g,zh}:{graph:Graph;zh:boolean}){
-  const {ref,width}=useWidth();
-  const [focus,setFocus]=useState<number>();
-  const current=focus==null?undefined:g.bins[focus];
-  const axis=scale([0,...g.bins.flatMap(b=>b.n?[b.mean!,b.upper!,b.lower!]:[])],23,174);
-  const {y}=axis;
-  const col=(width-left-20)/g.bins.length;
-  const zero=left+col*6;
-  const unit=g.unit==="BPS"?"bp":"Δ";
-  const metric=g.kind?g.metric+" · "+label(g.kind,zh):label(g.metric,zh);
-  return <div ref={ref} className="ev-plots">
-    <div className="ev-key"><b>{metric} ({unit})</b>
-      <span style={{color:accent}}>● {zh?"中位数":"Median"}</span><span style={{color:blue}}>◆ {zh?"均值":"Mean"}</span>
-      <span>{zh?"竖线为 25%–75% 分位":"Bars show 25th–75th percentiles"}</span>
-      <span>{zh?"有基准 ":"Valid baseline "}{g.usable} / {g.total}</span></div>
-    {g.usable>0 ? <>
-      <svg role="img" aria-label={zh?"事件对齐分布":"Aligned event distribution"} width="100%" height="258" viewBox={`0 0 ${width} 258`} onPointerLeave={()=>setFocus(undefined)}>
-        <rect x={zero-col} y="20" width={col} height="158" fill={blue} opacity=".07"/>
-        <Grid axis={axis} width={width}/>
-        <line x1={left} x2={width-20} y1={y(0)} y2={y(0)} stroke={muted} strokeDasharray="3 4"/>
-        <line x1={zero} x2={zero} y1="18" y2="226" stroke={muted} strokeDasharray="5 4"/>
-        <text x={zero} textAnchor="middle" y="12">t = 0</text>
-        <text x={left-10} y="219" textAnchor="end">n</text>
-        {g.bins.map((b,i)=>{
-          const x=left+(i+.5)*col, h=b.n/g.total*19;
-          return <g key={b.start} onPointerEnter={()=>setFocus(i)}>
-            <rect x={x-col/2} y="20" width={col} height="208" fill={muted} opacity={i===focus ? .10 : 0}/>
-            {b.n>0 && <>
-              <path d={`M${x} ${y(b.lower!)} V${y(b.upper!)}`} stroke={muted} strokeWidth="2"/>
-              {[b.lower!,b.upper!].map((v,j)=><line key={j} x1={x-5} x2={x+5} y1={y(v)} y2={y(v)} stroke={muted}/>)}
-              <circle cx={x-3} cy={y(b.median!)} r={4.5} fill={accent}/>
-              <path d="M0 -4L4 0L0 4L-4 0Z" transform={`translate(${x+4},${y(b.mean!)})`} fill={blue}/>
-              <rect x={x-col*.31} width={col*.62} y={202-h} height={h} fill={blue} opacity=".4"/>
-            </>}
-            <text x={x} textAnchor="middle" y="218">{b.n}</text>
-            {i%(width>800?1:width>530?2:3)===0 && <text x={x-col*.5} y="242" textAnchor="middle">{time(b.start)}</text>}
-          </g>;
-        })}
-        <text x={width-14} y="242" textAnchor="end">{time(g.bins[g.bins.length-1].end)}</text>
-      </svg>
-      <p className="ev-read">{current?<>[{time(current.start)}, {time(current.end)}) · n = {current.n} · {zh?"均值":"Mean"} {fmt(current.mean,3)} · {zh?"中位数":"Median"} {fmt(current.median,3)} · P25 / P75 {fmt(current.lower,3)} / {fmt(current.upper,3)}</>:
-        zh?"移到任一区间查看统计值。下方柱高为覆盖率，数字为样本数。":"Hover a bin for details. Lower bars show coverage and counts."}</p>
-    </>:<p>{zh?"所选组在紧邻事件前的窗口没有合格基准。可调整时间间隔。":"No eligible pre-event baseline in this group. Try a different interval."}</p>}
-    <div className="muted small">
-      {zh?"每个事件每区间取最后一次观测，以零点前一格为基准。不跨缺口，不补值。":"Last observation per event per bin, relative to the bin just before zero. No carry or bridging gaps."}
-      {" "}{g.unit==="BPS"?(g.unsigned?(zh?"原始价格变化，单位为基点。":"Price changes in basis points, without a side adjustment."):(zh?"价格按买卖方向调整，单位为基点。":"Prices are side-adjusted in basis points.")):(zh?"指标使用原单位变化。":"Indicators use changes in original units.")}
-      {" "}{zh?"仅作描述，不推断因果。":"Descriptive only. No causal inference."}
-    </div>
-    <details><summary>{zh?"各时间区间":"Time bins"}</summary>
-      <div className="table-wrap"><table><thead><tr><th>[s, s)</th><th>n</th><th>%</th><th>{zh?"均值":"Mean"}</th><th>P25</th><th>P50</th><th>P75</th></tr></thead>
-        <tbody>{g.bins.map(b=><tr key={b.start}><td>[{b.start}, {b.end})</td><td>{b.n}</td>
-          <td>{g.total?fmt(100*b.n/g.total,1):"—"}</td><td>{fmt(b.mean)}</td><td>{fmt(b.lower)}</td>
-          <td>{fmt(b.median)}</td><td>{fmt(b.upper)}</td></tr>)}</tbody></table></div>
-    </details>
-  </div>;
-}
-
-function Comparison({data:d,zh,batch}:{data:Result;zh:boolean;batch:boolean}) {
+function Comparison({data:d,zh}:{data:Result;zh:boolean}) {
   if(!d.variants || d.variants.length<2)return null;
   const n=d.variants[0].paired;
   return <details className="ev-compare">
@@ -226,11 +164,11 @@ function Comparison({data:d,zh,batch}:{data:Result;zh:boolean;batch:boolean}) {
       {n>0 && <> · {zh?"所有延迟共用同一采样 ":"Same sample at every delay "}{d.same_sample} / {n}</>}</summary>
     <div className="table-wrap"><table><thead><tr>
       <th>{zh?"设定":"Target"}</th>
-      {!batch && <><th>{zh?"本笔采样":"Sample"}</th><th>{zh?"本笔估价":"Price"}</th><th>{zh?"状态":"Status"}</th></>}
+      <th>{zh?"本笔采样":"Sample"}</th><th>{zh?"本笔估价":"Price"}</th><th>{zh?"状态":"Status"}</th>
       <th>{zh?"与当前同一采样":"Same vs selected"}</th>
       <th>{zh?"含费单位成本差均值":"Mean unit cost Δ incl. fee"}</th>
     </tr></thead><tbody>{d.variants.map(v=><tr key={v.scenario} className={v.scenario===d.scenario?"ev-main":""}>
-      <td>{v.delay} s</td>{!batch && <><td>{v.sample==null?"—":time(v.sample)}</td><td>{v.price??"—"}</td><td>{v.reason??"—"}</td></>}
+      <td>{v.delay} s</td><td>{v.sample==null?"—":time(v.sample)}</td><td>{v.price??"—"}</td><td>{v.reason??"—"}</td>
       <td>{v.same} / {v.paired}</td><td>{fmt(v.delta,8)}</td>
     </tr>)}</tbody></table></div>
     <p className="muted small">{zh?"后两列使用同组、同费率与加价下共同可报价的信号，相对当前情景。报价不代表成交。":"Last two columns use common quotes versus the selected scenario at equal fees and markup. Quotes do not imply fills."}</p>
@@ -238,15 +176,10 @@ function Comparison({data:d,zh,batch}:{data:Result;zh:boolean;batch:boolean}) {
 }
 
 export function EventStudy({zh,run,scenario,taskId,report,event,experiment}:Props){
-  const [batch,setBatch]=useState(false);
-  const [group,setGroup]=useState("all");
   const [offset,setOffset]=useState(0);
-  const [series,setSeries]=useState("");
-  const [step,setStep]=useState(run?30000:1000);
   const [opened,setOpened]=useState(!taskId);
   const input={
     ...(run?{run_id:run,scenario,event_id:event}:taskId?{task_id:taskId,report_sha256:report,event_id:event}:{experiment_id:experiment,offset}),
-    step_ms:step,group:batch?group:"all",...(batch && series && {series}),
   };
   const query=useQuery({
     queryKey:["event-study",input], enabled:opened,
@@ -258,26 +191,16 @@ export function EventStudy({zh,run,scenario,taskId,report,event,experiment}:Prop
       return d;
     },retry:false,refetchOnWindowFocus:false,
   });
-  const d=query.data, g=d?.aggregate;
+  const d=query.data;
   const typed=!taskId&&!run;
-  if(!opened)return <button onClick={()=>setOpened(true)}>{zh?"查看事件研究":"Open event study"}</button>;
+  if(!opened)return <button onClick={()=>setOpened(true)}>{zh?"单笔复盘":"Review order"}</button>;
   return <section className="ev-study">
-    <div className="ev-tools">
-      <div className="ev-toggle">
-        <button aria-pressed={!batch} onClick={()=>setBatch(false)}>{zh?"单笔复盘":"Single event"}</button>
-        <button aria-pressed={batch} onClick={()=>setBatch(true)}>{zh?"批量事件研究":"Event study"}</button>
-      </div>
-      {batch && d?.anchor!=="EVENT" && <select aria-label={zh?"事件分组":"Event group"} value={group} onChange={e=>setGroup(e.target.value)}>
-        {(taskId?["all","entered","skipped","unknown"]:["all","entered","skipped","won","lost","unknown"]).map(k=>
-          <option key={k} value={k}>{label(k,zh)}</option>)}</select>}
-      {batch && (d?.sources?.length??0)>1 && <select aria-label={zh?"研究序列":"Study series"} value={series||g?.metric} onChange={e=>setSeries(e.target.value)}>
-        {d?.sources?.map(s=><option key={s} value={s}>{s}</option>)}</select>}
-      {(batch||!run) && <label>{zh?"间隔 ":"Interval "}<select aria-label={zh?"区间宽度":"Bin width"} value={step} onChange={e=>setStep(Number(e.target.value))}>
-        {[1,10,100,1000,5000,10000,30000,60000,300000,3600000].map(n=><option value={n} key={n}>{n<1000?n+" ms":n/1000+" s"}</option>)}
-      </select></label>}
-      {!batch&&typed&&d&&<div><button disabled={!offset} onClick={()=>setOffset(offset-1)}>‹</button> {offset+1} / {d.population} <button disabled={offset+1>=d.population} onClick={()=>setOffset(offset+1)}>›</button></div>}
-    </div>
-    {query.error?<p role="alert" className="error">{zh?"图表不可用，仍可查阅实验记录。":"Chart unavailable. The experiment record is still available."} {String(query.error)} <button onClick={()=>{if(series)setSeries("");else void query.refetch();}}>{zh?"重试":"Retry"}</button></p>:
+    {typed&&d&&d.population>1&&<div className="ev-tools">
+      <button disabled={!offset} onClick={()=>setOffset(offset-1)}>‹</button>
+      {offset+1} / {d.population}
+      <button disabled={offset+1>=d.population} onClick={()=>setOffset(offset+1)}>›</button>
+    </div>}
+    {query.error?<p role="alert" className="error">{zh?"图表不可用，仍可查阅实验记录。":"Chart unavailable. The experiment record is still available."} {String(query.error)} <button onClick={()=>void query.refetch()}>{zh?"重试":"Retry"}</button></p>:
       !d?<p role="status">{zh?"正在核验事件证据…":"Checking event evidence…"}</p>:<>
         {d.status!=="VERIFIED" && <p className="warn-text">{d.status==="DECLARED"?
           (zh?"外部声明的时间与观测，文件摘要已核对。":"Declared external observations. File digest checked.") :
@@ -287,16 +210,9 @@ export function EventStudy({zh,run,scenario,taskId,report,event,experiment}:Prop
           {zh?"以下序列仅在图中省略，原始研究资料已保留。":"Omitted from the chart only. Original evidence is retained."}{" "}
           {d.omitted.map(i=>i.name+" ("+i.reason+")").join(" · ")}
         </p>}
-        {typed && !batch && <p>{d.side || label(d.anchor,zh)} · {d.at_ns} ns</p>}
-        {batch ? <>
-          <div className="ev-key"><b>{label(d.anchor,zh)} · {g?.total??Object.values(d.execution.reasons).reduce((a,b)=>a+b,0)} / {d.population}</b>
-            {run && <span>{zh?"全情景分组，独立于逐笔分页及原因筛选":"Full scenario, independent of record page and reason filter"}</span>}
-            {d.execution.timed>0 && <span>{zh?(taskId?"到达中位数":"采样中位数"):(taskId?"Median arrival":"Median sample")} {fmt(d.execution.median_seconds)} s · n={d.execution.timed}</span>}
-          </div>
-          {g?<Cohort graph={g} zh={zh}/>:<p>{zh?"没有可对齐的序列。":"No aligned series."}</p>}
-          <div className="ev-key">{Object.entries(d.execution.reasons).map(([k,n])=><span key={k}>{k} · {n}</span>)}</div>
-        </>:<Single key={d.event_id} data={d} zh={zh}/>}
-        <Comparison data={d} zh={zh} batch={batch}/>
+        {typed && <p>{d.side || label(d.anchor,zh)} · {d.at_ns} ns</p>}
+        <Single key={d.event_id} data={d} zh={zh}/>
+        <Comparison data={d} zh={zh}/>
       </>}
   </section>;
 }

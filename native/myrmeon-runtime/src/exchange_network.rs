@@ -182,7 +182,8 @@ where
         .name("myrmeon-dns".into())
         .spawn(move || {
             let answer = lookup();
-            let _permit = permit;
+            // A caller that receives an answer may immediately start another lookup.
+            drop(permit);
             if answer_tx.send(answer).is_err() {
                 worker_pool
                     .metrics
@@ -536,7 +537,7 @@ fn bounded_dns_pool_caps_outstanding_lookups_and_fails_closed() {
         worker.join().unwrap().unwrap();
     }
     wait_until(|| pool.snapshot().outstanding == 0);
-    // A released slot is reusable, and no lookup thread outlives its reservation.
+    // A released slot is reusable once the OS lookup returns.
     let addrs = resolve_with(&pool, Instant::now() + Duration::from_secs(1), || {
         Ok(vec![SocketAddr::from(([127, 0, 0, 1], 9))])
     })

@@ -1177,6 +1177,9 @@ impl Watch {
         }
         let sample = self.inventory_sample.saturating_add(1);
         self.inventory_sample = sample;
+        // Balance-only cuts cannot identify a transfer's beneficiary after
+        // desk authorization. Let the normal inventory guard observe gaps.
+        let follow_cash = rt.config.personal_wallet_cash && rt.core().manual_cash_owner_is_unique();
         // Only assets that actually need evidence this round trigger the
         // historical order/fill scans: a steady-state matched observation skips
         // them entirely and a gap on one asset never walks unrelated history.
@@ -1193,7 +1196,7 @@ impl Watch {
                     guard.gap(asset.as_str()).is_some()
                         || guard.rechecking().any(|key| key == asset.as_str())
                 });
-                let wallet = rt.config.personal_wallet_cash && asset == &rt.core().config().quote
+                let wallet = follow_cash && asset == &rt.core().config().quote
                     && inputs.owned_claims.get(asset).copied().unwrap_or_default() != observed.total;
                 (mismatch || flagged || wallet).then(|| asset.clone())
             })
@@ -1224,7 +1227,7 @@ impl Watch {
             let prior = self.inventory_pending.remove(asset);
             // Only the unbounded personal cash bucket follows a verified net
             // movement. Never assign token differences or strategy money.
-            let wallet = rt.config.personal_wallet_cash && asset == &rt.core().config().quote
+            let wallet = follow_cash && asset == &rt.core().config().quote
                 && owned != venue_total && !had_gap && !rt.core().is_stopped()
                 && rt.economic_restore_complete && rt.core().pending_fill_count()==0
                 && rt.core().ledger().total(asset)? == owned
@@ -1661,7 +1664,7 @@ pub(super) fn inventory_gap_disposition(
     msg: &Json,
 ) -> Result<Json> {
     let denied = |reason: &'static str| EconError::Unsupported(reason);
-    if !rt.config.personal_order_owner()
+    if !rt.config.has_manual_book()
         || msg.str_field("principal")? != "private-operator"
     {
         return Err(denied("INVENTORY_DISPOSITION_AUTHORITY_REQUIRED"));
@@ -2295,7 +2298,7 @@ pub(super) fn inventory_terms_deny(rt: &Runtime, terms: &Json) -> Option<&'stati
     }
     // PREVIEW calls this function directly, so the account-level lease and
     // conflict checks admission already performs must be part of its verdict.
-    if rt.config.personal_order_owner() {
+    if rt.config.has_manual_book() {
         let owner = StrategyId::new("desk-tickets").ok()?;
         let reduction = rt.core().personal_reduction_available(&owner, terms, None).unwrap_or(false);
         if let Some(reason) = rt.protection.personal_restriction(rt, &owner, reduction) {
@@ -2778,7 +2781,7 @@ impl Protection {
     pub(super) fn personal_restriction(
         &self, rt: &Runtime, owner: &StrategyId, reduction: bool,
     ) -> Option<&'static str> {
-        if !rt.config.personal_order_owner() || owner.as_str() != "desk-tickets" {
+        if !rt.config.has_manual_book() || owner.as_str() != "desk-tickets" {
             return Some("PERSONAL_OWNER_REQUIRED");
         }
         if let Some(reason) = self.account_sync_reason(rt) {
@@ -2816,6 +2819,28 @@ impl Protection {
         else if self.fence.stale(rt.core().auth_generation(),rt.authority.now().ticks_ns) { "ACCOUNT_EVIDENCE_EXPIRED" }
         else { "AWAITING_ACCOUNT_RECHECK" }
     }
+    /// A matched watch can still have an asset-local gap or a wallet
+    /// surplus. Neither is evidence of cash owned by the personal book.
+    pub(super) fn desk_draw_limit(&self, rt: &Runtime, owner: &StrategyId) -> Option<Cash> {
+        let core = rt.core();
+        let quote = &core.config().quote;
+        let free = core.ledger().strategy(owner)?.assets.balance(quote).free;
+        if rt.config.product != Product::PredictionClaim {
+            return Some(free);
+        }
+        let watch = self.watch.as_ref()?;
+        let view = self.fence.resources.as_ref()?;
+        if !watch.managed_personal || view.stamp.epoch != rt.restore.epoch
+            || view.stamp.observed_wall_ns != watch.verified?.wall
+            || view.assets.get(quote)?.total != core.ledger().total(quote).ok()?
+            || self.cash_ack.is_some() || watch.cash_cut.is_some()
+            || resource_dependencies_deny(rt, std::slice::from_ref(quote)).is_some()
+        {
+            return None;
+        }
+        view.desk_draw_limit(owner, quote, free)
+    }
+
     pub(super) fn restart_matched(&self, rt:&Runtime)->bool {
         !self.uncertain(rt) && self.release.is_none() && self.watch.as_ref().is_some_and(|w|
             w.outcome=="MATCHED" && w.verified.is_some_and(|cut|w.verified_matches(cut,Cut::here(rt))))
@@ -2966,7 +2991,7 @@ impl Protection {
             .set("risk_domain", Json::str(&rt.config.risk_domain))
             .set("epoch", Json::int(rt.restore.epoch as i64))
             .set("auth_generation", Json::int(rt.core().auth_generation() as i64))
-            .set("personal_order_owner", Json::Bool(rt.config.personal_order_owner()))
+            .set("personal_order_owner", Json::Bool(rt.config.has_manual_book()))
             .set("sync_ready", Json::Bool(sync.is_none()))
             .set("sync_reason", sync.map(Json::str).unwrap_or(Json::Null))
             .set("policy", policy);

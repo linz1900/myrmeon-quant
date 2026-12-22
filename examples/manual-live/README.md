@@ -61,7 +61,24 @@ Polymarket 价格用每份 pUSD 的十进制字符串，例如 40¢ 写成 "0.40
 }
 ```
 
-Binance single orders can reuse the execution and limits sections of the [Spot](binance-spot-exit.synthetic.json) or [PERP](binance-perp-exit.synthetic.json) example. Replace strategy and wind_down with single_execution. Verify inventory and margin inputs independently. Never copy mock inventory. For other order types consult the current venue adapter before proposing.
+For a Binance single order, use the execution binding from the [Spot](binance-spot-exit.synthetic.json) or [PERP](binance-perp-exit.synthetic.json) example. Replace strategy and wind_down with single_execution. Both ticket types require a separately reviewed `capital` budget under limits. Verify inventory and margin inputs independently. Never copy mock inventory. For other order types consult the current venue adapter before proposing.
+
+## First allocation for a continuous cash strategy
+
+Use the [machine-readable first allocation example](binance-spot-first.synthetic.json) as the inner object of the single argument `{"contract": <object>}` to `propose_contract`. The mock account and expired deadline are deliberate. Never submit these values. The example reuses the [exit-only strategy](binance-spot-exit.synthetic.json) so the sole difference is the allocation. A new book has no ETH to sell. For an opening trade, compose and validate the intended entry and exit rules first.
+
+| Field in the example | How to prepare the proposal |
+| --- | --- |
+| `account` and `execution` | Select the user's existing account and verify venue, product, instrument and currency. Never include credentials. |
+| `initial_allocation` | Write the user's total once as a positive decimal string beside `strategy`. Here `"100.00"` means 100 USDT in Spot quote currency. Use pUSD for Polymarket. Omit it to reuse a funded book. Never infer it from trading limits. |
+| `limits` | The 50 USDT order ceiling, 90 USDT position ceiling and 20 bps fee ceiling serve different purposes. Omit `capital`, `opening_budget` and `reinvest_bps`. Single orders and USD-M still require `limits.capital` and exclude `initial_allocation`. |
+| `strategy` and `wind_down` | Preserve the exact validated request. Review exit behavior separately. Keep the allocation outside both objects. |
+| `validity.expires_at` | Supply the agreed deadline with timezone. A new funding task expires at the same time. |
+
+Delivery only puts the draft in Agent proposals. Report the proposal ID and pending confirmation when the receipt says `DELIVERED` and `execution_authorized=false`. Verify the desktop preview before the user confirms the total once.
+
+- With an existing book, reuse its available funds and ignore the suggestion. Available gains remain usable under account risk limits. No top-up or loss replacement occurs.
+- For a new book, an existing scoped grant keeps its limits. If no grant exists, the confirmation can create one task for this strategy alone, capped at the confirmed amount, with no rotation or top-up. Delivery and preview cannot fund a book.
 
 For continuous strategies see [the synthetic rule builder](../custom-strategy/contract.py)
 and the [operator contract guide](../../docs/manual-live.md). The account reference
@@ -75,14 +92,14 @@ default order size or valid venue market. Do not submit it to a real account.
 Paste it to inspect field recognition. The isolated regression substitutes a
 synthetic account and uses real native validators. To create an actual contract,
 use the user-selected market metadata, account scope, financial limits and
-expiry. A continuous contract replaces single_execution with strategy containing
+expiry. For a continuous cash strategy, omit limits.capital and replace single_execution with strategy containing
 the exact compose_strategy validation request. Keep that request unchanged after
 validation. The user's manual confirmation is performed in the private workbench.
 
 The [Spot](binance-spot-exit.synthetic.json) and
 [USD-M](binance-perp-exit.synthetic.json) samples are expired by design.
 They illustrate wind_down and the native EXIT_REQUESTED predicate. Spot
-uses declared inventory. One-way USD-M chooses the reduction side from the
+uses inventory already owned by the strategy book. One-way USD-M chooses the reduction side from the
 signed position. Both examples only reduce. A fresh flat perpetual account
 has nothing to close. A strategy that also opens positions needs its own
 reviewed entry rules and a newly composed request.

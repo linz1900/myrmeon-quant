@@ -1,4 +1,4 @@
-use myrmeon_core::error::Result;
+use myrmeon_core::error::{EconError, Result};
 use myrmeon_core::fixed::Cash;
 use myrmeon_core::ids::{AssetId, InstrumentId, Product};
 use myrmeon_core::json::Json;
@@ -63,6 +63,14 @@ impl Client {
 
 }
 
+fn spot_identity(snapshot: &Json) -> Result<String> {
+    let scope = snapshot.int_field("uid")?;
+    if scope <= 0 || snapshot.str_field("accountType")? != "SPOT" {
+        return Err(invalid("unsupported Binance Spot account"));
+    }
+    Ok(scope.to_string())
+}
+
 pub(super) fn account_identity(
     product: Product,
     mut query: impl FnMut(RequestSpec) -> Result<Json>,
@@ -70,10 +78,7 @@ pub(super) fn account_identity(
         match product {
             Product::Spot => {
                 let snapshot = query(get("/api/v3/account"))?;
-                let scope = snapshot.int_field("uid")?;
-                if scope <= 0 || snapshot.str_field("accountType")? != "SPOT" {
-                    return Err(invalid("unsupported Binance Spot account"));
-                }
+                let scope = spot_identity(&snapshot)?;
                 let rows = balance_rows(&snapshot, "balances")?;
                 balances(rows, &["free", "locked"])?;
                 if rows.iter().any(|row| {
@@ -82,7 +87,7 @@ pub(super) fn account_identity(
                 }) {
                     return Err(invalid("negative Spot balance snapshot"));
                 }
-                Ok(scope.to_string())
+                Ok(scope)
             }
             Product::Perpetual => {
                 let snapshot = query(get("/fapi/v3/balance"))?;
@@ -375,10 +380,71 @@ fn t16_margin_brackets_must_cover_the_authorized_range() {
     assert!(check(&[row(0, 100), expensive], "0").is_err());
 }
 
+fn symbol_query(path: &'static str, symbol: &str) -> RequestSpec {
+    RequestSpec { method: Method::GET, path, fields: vec![("symbol", symbol.to_owned())] }
+}
+
+fn spot_commission(fees: &Json, role: &str, side: &str) -> Result<Cash> {
+    let mut rate = Cash::ZERO;
+    for kind in ["standardCommission", "specialCommission", "taxCommission"] {
+        let schedule = fees.get(kind).ok_or_else(|| invalid("missing symbol commission"))?;
+        rate = rate.checked_add(cash(schedule, role)?)?.checked_add(cash(schedule, side)?)?;
+    }
+    Ok(rate)
+}
+
+pub(super) fn verified_fee_bps(product: Product, scope: &str, symbol: &str,
+    mut query: impl FnMut(RequestSpec) -> Result<Json>) -> Result<i64> {
+    use myrmeon_core::fixed::SCALE;
+    let stage = |err: EconError, name: &'static str| match &err {
+        EconError::InvalidInput(msg) if msg.starts_with("Binance account read refused: GET ") => err,
+        _ => invalid(name),
+    };
+    let observed = if product == Product::Spot {
+        query(get("/api/v3/account")).and_then(|row| spot_identity(&row))
+    } else {
+        account_identity(product, &mut query)
+    };
+    if observed.map_err(|e| stage(e, "BINANCE_FEE_IDENTITY_UNAVAILABLE"))? != scope {
+        return Err(invalid("BINANCE_IDENTITY_MISMATCH"));
+    }
+    let path = match product {
+        Product::Spot => "/api/v3/account/commission",
+        Product::Perpetual => "/fapi/v1/commissionRate",
+        Product::PredictionClaim => return Err(invalid("unsupported Binance product")),
+    };
+    let fees = query(symbol_query(path, symbol)).map_err(|e| stage(e, "BINANCE_FEE_QUERY_UNAVAILABLE"))?;
+    if fees.str_field("symbol")? != symbol {
+        return Err(invalid("BINANCE_COMMISSION_SYMBOL_MISMATCH"));
+    }
+    let mut ceiling = 0;
+    let mut include = |rate: Cash, taker: bool| -> Result<()> {
+        if (taker && rate.is_negative()) || rate.raw() > SCALE {
+            return Err(invalid("BINANCE_COMMISSION_OUT_OF_RANGE"));
+        }
+        ceiling = ceiling.max(rate.raw());
+        Ok(())
+    };
+    if product == Product::Spot {
+        for role in ["maker", "taker"] {
+            for side in ["buyer", "seller"] {
+                include(spot_commission(&fees, role, side).map_err(|_| invalid("BINANCE_FEE_FORMAT"))?, role == "taker")?;
+            }
+        }
+    } else {
+        include(cash(&fees, "makerCommissionRate")?, false)?;
+        include(cash(&fees, "takerCommissionRate")?, true)?;
+        if fees.get("rpiCommissionRate").is_some() {
+            include(cash(&fees, "rpiCommissionRate")?, false)?;
+        }
+    }
+    let unit = SCALE / 10_000;
+    Ok(((ceiling + unit - 1) / unit) as i64)
+}
+
 pub(super) fn risk_settings(client: &Client, config: &crate::service::ServiceConfig, rules_map:&mut std::collections::BTreeMap<InstrumentId,super::TradingRules>) -> Result<()> {
     use myrmeon_core::fixed::SCALE;
     let bound = i128::from(config.fee_bps.raw()) * (SCALE / 10_000);
-    let symbol_query = |path, symbol: &str| RequestSpec { method: Method::GET, path, fields: vec![("symbol",symbol.to_owned())] };
     for symbol in rules_map.keys().cloned().collect::<Vec<_>>().iter() {
         match config.product {
             Product::Spot => {
@@ -387,11 +453,7 @@ pub(super) fn risk_settings(client: &Client, config: &crate::service::ServiceCon
                 let mut maker_fee_supported = true;
                 for side in ["buyer", "seller"] {
                     for role in ["maker", "taker"] {
-                        let mut rate = Cash::ZERO;
-                        for kind in ["standardCommission", "specialCommission", "taxCommission"] {
-                            let schedule = fees.get(kind).ok_or_else(|| invalid("missing symbol commission"))?;
-                            rate = rate.checked_add(cash(schedule, role)?)?.checked_add(cash(schedule, side)?)?;
-                        }
+                        let rate = spot_commission(&fees, role, side)?;
                         let supported = !rate.is_negative() && rate.raw() <= bound;
                         if role == "maker" {
                             maker_fee_supported &= supported;

@@ -15,17 +15,23 @@ def native(name,*a,**kw):
     assert name=='myrmeon-control',name
     if a[:2]==('credentials','status'): return dict(accounts=[account])
     if a[0]=='validate-lane': return dict(scope='fixture',reader_bindings=[],market_sources=[])
-    if a[:2]==('credentials','inspect-live'): return dict(strategy_grants=[], manual_operator="personal-order-v1", funding_source="desk-tickets", required_components=["journal","reader","service"], lane_sha256="c"*64)
+    if a[:2]==('credentials','inspect-live'):
+        svc=c.document(Path(kw["request"]["service_config"]))
+        return dict(strategy_grants=[], manual_operator="private-operator", funding_source="desk-tickets",
+                    required_components=["journal","reader","service"], lane_sha256=c._desk_digest(svc))
     if a[:2]==('credentials','authorize-live'):
         svc=c.document(Path(kw["request"]["service_config"]))
         assert svc["execution_authorizations"]==[] and "capital_management" not in svc
         assert svc["limits"]["price_band_bps"] is None
         assert svc["account_policy"]["sources"]["price_band_bps"]=="DEFAULT"
-        assert svc["execution_risk"]["manual_operator"]=="personal-order-v1"
+        assert svc["execution_risk"]["manual_operator"]=="private-operator"
+        assert "personal-order-v1" not in json.dumps(svc)
         lane=Path(svc["ready_file"]).parent
         assert "worker" not in c.document(lane/"supervisor.json")["components"]
-        account.update(live_enabled=True,service_config=str(lane/"service.json"))
-        return dict(approved_lane_sha256="c"*64)
+        account.update(live_enabled=True,service_config=str(lane/"service.json"),registered_revision=1,
+                       registered_risk_domain=svc["domain"]["risk_domain"],registered_lane_sha256=c._desk_digest(svc),
+                       approved_lane_sha256=c._desk_digest(svc))
+        return dict(approved_lane_sha256=c._desk_digest(svc))
     if a[-1]=="status": return dict(auth_generation=1,economic_restore_complete=True,
                                     send_control="AUTHORIZED",stopped=False,gateway_stopped=False)
     assert a[3]=="personal-order"
@@ -64,13 +70,13 @@ with tempfile.TemporaryDirectory() as tmp:
     op.cli=lambda:c
     d=c.document(src/'examples/manual-live/polymarket-single.synthetic.json')
     d["single_execution"]["order"]=dict(order_type="GTC",side="BUY",price="0.50",quantity="10")
-    def wallet_for(cap, settings, prior=None):
+    def wallet_for(cap, settings):
         intent = dict(kind="SINGLE_EXECUTION", market=d["execution"]["market"], asset_id="512", outcome="Yes",
                       tick_size="0.01", fee_upper_bps=100, order=d["single_execution"]["order"],
                       max_order=cap, capital=cap, ticket_settings=settings)
-        spec, _ = c.connection_plan(intent, account, 1, personal=True)
+        spec, _ = c.connection_plan(intent, account, 1)
         svc = spec["service"]
-        c.personal_wallet(svc, prior, intent=intent)
+        c.personal_wallet(svc, intent=intent)
         return svc
     spot_market = dict(venue="binance", product="SPOT", base="ETH", quote="USDT", instrument="ETHUSDT")
     spot_domain = dict(spot_market, account="mock")
@@ -100,7 +106,7 @@ with tempfile.TemporaryDirectory() as tmp:
     single = wallet_for("6", {"max_open_orders": 1})
     assert single["account_policy"]["sources"]["max_open_orders"] == "EXPLICIT"
     assert single["limits"]["max_open_orders"] == 1
-    assert wallet_for("50", {}, single)["limits"]["max_open_orders"] == 1
+    assert wallet_for("50", {"max_open_orders":1})["limits"]["max_open_orders"] == 1
     print("PASS personal wallet independent of first ticket, explicit single slot retained")
     def review(): return op.review(d,"mock","zh")
     r=review()
@@ -155,7 +161,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if product=="PERP": market.update(initial_margin_bps=1000,maintenance_margin_bps=500)
         i=dict(kind="SINGLE_EXECUTION",execution_id="mock",execution=market,capital="100",max_order="50",
                max_position_notional="100",fee_upper_bps=20,order=dict(side="BUY",order_type="LIMIT",quantity="0.02",price="2000",time_in_force="GTC"))
-        spec,_=c.connection_plan(i,dict(account,venue="binance",product=product),1,reuse=True,personal=True)
+        spec,_=c.connection_plan(i,dict(account,venue="binance",product=product),1,reuse=True)
         assert c.personal_terms(i,spec["service"]["domain"],1,1)["order"]["quantity_kind"]=="BASE"
         print("M1 PASS "+product+" normalized no compiler")
 
@@ -189,36 +195,35 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls.count("SUBMIT")==1
     print("M3 PASS original service reattach, no resubmit")
 
-    from types import SimpleNamespace
-    service=c.document(lane/"service.json")
-    service["execution_risk"]["manual_operator"]="legacy"
-    (lane/"service.json").write_text(json.dumps(service))
-    with patch.object(c,'desktop_binding',return_value=(lane,None)),patch.object(c,'additional_contract',return_value="original") as old:
-        for registered in (account,dict(account,service_config=None)):
-            assert c.personal_connect(SimpleNamespace(start=True),lane.parent.parent.parent,lane,{},registered,1)=="original"
-        assert old.call_count==2
-    # A legacy marker alone is not evidence of an approved static grant.
-    with patch.object(c, "desktop_binding", return_value=(lane, None)):
-        try:
-            c.personal_connect(SimpleNamespace(start=True), lane.parents[2], lane, {}, account, 1)
-        except ValueError as exc:
-            assert "Original account identity" in str(exc)
-        else:
-            raise AssertionError("unapproved legacy owner accepted")
-    print('PASS preserve existing legacy owner with and without registered path')
-
-from copy import deepcopy
-for product in ("SPOT","PERP","PREDICTION_CLAIM"):
-    old=dict(domain=dict(product=product),capital=dict(cap="77"),limits=dict(
-        price_band_bps=350,max_order_notional="29",max_in_flight_notional="41",max_open_orders=12),
-        execution_risk=dict(manual_operator="personal-order-v1"))
-    for initial,expected,source in [(None,350,"UNKNOWN"),({},None,"DEFAULT"),
-                                     (dict(ticket_settings=dict(price_band_bps=350)),350,"EXPLICIT")]:
-        new=deepcopy(old)
-        new.update(allocations=[dict(strategy="desk-tickets",asset="quote")],balances=dict(quote="120"))
-        c.personal_wallet(new,old,original=initial)
-        assert new["limits"]==dict(old["limits"],price_band_bps=expected)
-        assert new["account_policy"]["sources"]["price_band_bps"]==source
-        assert new["account_policy"]["sources"]["max_open_orders"] == "UNKNOWN"
-        assert new["capital"]["cap"]=="77" and new["allocations"][0]["amount"]=="77"
-print("PASS three products, explicit/default/unknown, independent amount caps")
+    # Both confirmations can pass preview before one SUBMIT wins. The losing
+    # receipt has a real attempt marker but must never inherit the winner's ID.
+    d["single_execution"]["order"]["price"]="0.49"
+    def collision(name,*args,**kw):
+        if name=="myrmeon-control" and args[3:4]==("personal-order",):
+            data=c.document(Path(args[-1]))
+            if data["operation"]=="PREVIEW":
+                return dict(status="OK",request_id=data["request_id"],review_sha256="d"*64,**preview)
+            if data["operation"]=="SUBMIT":
+                raise ValueError("DuplicateConflict")
+        return native(name,*args,**kw)
+    with patch.object(c,"native",collision):
+        lost=review()
+        try: op.confirm(lost["id"],lost["review_sha256"])
+        except ValueError as exc: assert "DuplicateConflict" in str(exc)
+        else: raise AssertionError("Accepted a conflicting request")
+    row.update(request="WAITING",actions=["WITHDRAW"],orders=[])
+    for action in ("STATUS","WITHDRAW","CANCEL"):
+        params=dict(id=lost["id"],operation=action)
+        if action=="CANCEL":
+            row.update(request="ADMITTED",actions=["CANCEL"],
+                       orders=[dict(id="a"*64,revision="b"*64,cancelable=True)])
+            params.update(order="a"*64,order_revision="b"*64)
+        if action!="STATUS":
+            params["revision"]=status()["revision"]
+        count=len(calls)
+        try: op.manage(params)
+        except ValueError as exc: assert "receipt does not match" in str(exc)
+        else: raise AssertionError("Conflicting receipt controls a different order")
+        assert calls[count:]==["STATUS"]
+    assert status()["orders"][0]["cancelable"]
+    print("PASS conflicting attempt cannot observe, withdraw or cancel the winning request")

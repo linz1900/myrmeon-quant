@@ -195,7 +195,8 @@ class CapabilityTests(TestCase):
         self.assertEqual({name for name, caps in TOOL_CAPABILITIES.items() if "live_proposal" in caps},
                          {"propose_contract"})
         for retired in ("capital_allocate", "capital_status", "risk_select", "request_recovery",
-                        "submit_single_contract", "capital_activate_contract"):
+                        "submit_single_contract", "capital_activate_contract",
+                        "capital_set_profit_policy", "capital_settle_profit"):
             self.assertNotIn(retired, public)
         self.assertIn("submit_strategy_plan", CAPABILITY_TOOLS["paper"])
         self.assertIn("request_paper_activation", CAPABILITY_TOOLS["paper"])

@@ -16,7 +16,7 @@ def split_fixture(mode):
             assert value["mode"] == "LIVE_CONTROLLED"
             assert value["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
             risk = value["execution_risk"]
-            assert risk["manual_operator"] == "personal-order-v1"
+            assert risk["manual_operator"] == "private-operator"
             if mode == "statistics":
                 risk["statistics"] = True
             else:
@@ -99,11 +99,12 @@ def exercise_split(out, peer, proc, control, bins, db, svc, call, status, check,
                   desktop_commands=[command])
     b, c = command["allocations"]
     # Recompute the public digest so that native admission must check the terms itself.
-    for legs in ([b], [b, c, c], [b, b], [b, dict(c, strategy_id="D")],
+    for legs in ([], [b, c, c], [b, b], [b, dict(c, strategy_id="D")],
                  [b, dict(c, amount="500.00000001")], [b, dict(c, strategy_id="desk-tickets")]):
         invalid = dict(command, allocations=legs)
         changed = {k: v for k, v in reviewed.items() if k != "review_sha256"}
-        changed["request"] = invalid
+        total = sum(cli["decimal_cash"](row["amount"]) for row in legs)
+        changed.update(request=invalid, destinations=[None] * len(legs), principal_amount=format(total,"f"))
         reply = call(dict(posting, command=invalid, review_sha256=cli["_desk_digest"](changed)))
         assert reply["status"] == "BLOCKED", reply
         assert check(800) == before and not events()

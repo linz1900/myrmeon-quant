@@ -280,63 +280,65 @@ fn verified_wallet_funding_fee_and_transfer_preserve_ledger_on_duplicate_replay(
     println!("settled funding=-0.300; trade fee=-0.1 once; wallet free+locked=10022 USDT; margin=30 USDT; replicated state matches");
 }
 #[test]
-fn old_perp_journal_replays_historical_cash_then_posts_only_its_verified_cost_difference() {
-    let raw = Json::parse(include_str!("fixtures/v1-perp-cost-journal.json")).unwrap();
-    let mut core = EconomicCore::from_state_json(raw.get("opening").unwrap()).unwrap();
-    let events: Vec<_> = raw
-        .get("events")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| DomainEvent::from_json(e).unwrap())
-        .collect();
-    core.replay_events(&events).unwrap();
+fn old_wallet_journals_require_reinitialization_before_replay() {
+    for text in [
+        include_str!("fixtures/v1-perp-cost-journal.json"),
+        include_str!("fixtures/v1-terminal-regression.json"),
+    ] {
+        let archive = Json::parse(text).unwrap();
+        let err = EconomicCore::from_state_json(archive.get("opening").unwrap()).err().unwrap();
+        assert!(err.to_string().contains("REINITIALIZE_REQUIRED"), "{err}");
+        let rows = archive.get("events").unwrap().as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let err = DomainEvent::from_json(row).unwrap_err();
+            assert!(err.to_string().contains("REINITIALIZE_REQUIRED"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn perp_weighted_cost_survives_restart_without_cash_rounding_corrections() {
+    let mut f = perp_core();
     let quote = asset("USDT");
     let id = strategy("s1");
-    let instrument = core.config().descriptor.instrument.clone();
-    assert_eq!(core.ledger().total(&quote).unwrap(), c("9998.00000002"));
-    assert_eq!(
-        core.perp().position(&id, &instrument).unwrap().realized_pnl,
-        c("-2")
-    );
-    let before = core.to_state_json();
-    let logical = LogicalTime::new(core.timeline().clone(), 2000);
-    let mono = MonoTime::new("new-boot", 10);
-    core.set_stream_epoch(2);
-    core.reconcile(&ObservedVenueState::default(), &logical, &mono)
-        .unwrap();
-    let correction = core.drain_events();
-    assert_eq!(correction.len(), 1);
-    assert_eq!(
-        correction[0].payload.str_field("cash_adjustment").unwrap(),
-        "-0.00000002"
-    );
-    assert_eq!(correction[0].stream_epoch, 2);
-    assert_eq!(core.ledger().total(&quote).unwrap(), c("9998"));
-    core.reconcile(&ObservedVenueState::default(), &logical, &mono)
-        .unwrap();
-    assert!(core.drain_events().is_empty());
-    let mut replay = EconomicCore::from_state_json(&before).unwrap();
-    replay.replay_events(&correction).unwrap();
-    assert_eq!(replay.semantic_digest(), core.semantic_digest());
-    let mut old = EconomicCore::from_state_json(raw.get("open_snapshot").unwrap()).unwrap();
-    assert!(old.has_unresolved_settlement());
-    old.reconcile(&ObservedVenueState::default(), &logical, &mono)
-        .unwrap();
-    assert_eq!(
-        old.perp()
-            .position(&id, &instrument)
-            .unwrap()
-            .entry_notional_raw,
-        Some(302 * 100_000_000i128 * 100_000_000)
-    );
-    let mut flat = EconomicCore::from_state_json(raw.get("flat_snapshot").unwrap()).unwrap();
-    flat.reconcile(&ObservedVenueState::default(), &logical, &mono)
-        .unwrap();
-    assert_eq!(flat.ledger().total(&quote).unwrap(), c("9998"));
-    assert!(!flat.has_unresolved_settlement());
-    println!("original events={} legacy cash=9998.00000002; verified new-epoch adjustment=-0.00000002; final=9998; old opening details recover 302 cost",events.len());
+    f.core.allocate(&id, &quote, c("1000")).unwrap();
+    let opening = f.core.to_state_json();
+    let instrument = f.core.config().descriptor.instrument.clone();
+    let mut history = Vec::new();
+    for (slot, side, qty, price) in [
+        (1, Side::Buy, "1", "100"),
+        (2, Side::Buy, "2", "101"),
+        (3, Side::Sell, "3", "100"),
+    ] {
+        let proposal = make_proposal(&f, &id, slot, side, price, qty, Product::Perpetual, instrument.as_str());
+        let reference = f.core.admit(&proposal, &f.logical, &f.mono, None).unwrap().order_refs.remove(0);
+        let fill = fill_report(&f, &reference, VenueReportKind::Filled, qty, price, "0",
+            &format!("perp-{slot}"), instrument.as_str());
+        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        history.extend(f.core.drain_events());
+        f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+        if slot == 2 {
+            assert_eq!(f.core.perp().position(&id, &instrument).unwrap().entry_notional_raw,
+                Some(302 * 100_000_000i128 * 100_000_000));
+            let position = ["perp", "strategies", "0", "positions", "0"];
+            for (key, value) in [
+                ("entry_notional_raw", None),
+                ("realized_remainder_raw", None),
+                ("entry_notional_raw", Some(Json::str("3000000000000000000"))),
+                ("legacy_cash_adjustment", Some(Json::str("1"))),
+                ("legacy_display", Some(Json::str("100"))),
+            ] {
+                assert_snapshot_field_rejected(&f.core, &position, key, value);
+            }
+        }
+    }
+    assert_eq!(f.core.ledger().total(&quote).unwrap(), c("9998"));
+    assert_eq!(f.core.perp().position(&id, &instrument).unwrap().realized_pnl, c("-2"));
+    assert!(!f.core.has_unresolved_settlement());
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&history).unwrap();
+    assert_eq!(replay.semantic_digest(), f.core.semantic_digest());
 }
 #[test]
 fn decision_conflict_latches_only_its_authenticated_owner_and_replays_originals() {
@@ -647,37 +649,28 @@ fn compound_orphan_trade_numbers_are_independent_across_accounts_and_symbols() {
 }
 
 #[test]
-fn old_terminal_release_is_reinstated_in_new_epoch_then_actual_fill_settles_once() {
-    let archive = Json::parse(include_str!("fixtures/v1-terminal-regression.json")).unwrap();
-    let opening = archive.get("opening").unwrap();
-    let events: Vec<_> = archive
-        .get("events")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|j| DomainEvent::from_json(j).unwrap())
-        .collect();
-    let mut core = EconomicCore::from_state_json(opening).unwrap();
-    core.replay_events(&events).unwrap();
-    let client = "acct.run-1";
+fn terminal_reserve_survives_restart_until_actual_fill_settles_once() {
+    let mut f = spot_core();
+    let owner = strategy("s1");
     let quote = asset("USDT");
+    f.core.allocate(&owner, &quote, c("1000")).unwrap();
+    let opening = f.core.to_state_json();
+    let request = make_proposal(&f, &owner, 1, Side::Buy, "100", "2", Product::Spot, "BTCUSDT");
+    let accepted = f.core.admit(&request, &f.logical, &f.mono, None).unwrap().order_refs.remove(0);
+    let client = accepted.client_order_id.as_str();
+    let mut terminal = fill_report(&f, &accepted, VenueReportKind::Expired, "1", "100",
+        "0", "unused", "BTCUSDT");
+    terminal.native_trade_id = None;
+    f.core.apply_report(&terminal, &f.logical, &f.mono).unwrap();
+    let events = f.core.drain_events();
+    let mut core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
     let logical = LogicalTime::new(core.timeline().clone(), 2000);
     let mono = MonoTime::new("new-boot", 7);
-    assert_eq!(
-        core.order_by_client_id(client).unwrap().reserved_cash,
-        Cash::ZERO
-    );
     core.set_stream_epoch(2);
-    let unresolved = core
-        .reconcile(&ObservedVenueState::default(), &logical, &mono)
-        .unwrap();
+    let unresolved = core.reconcile(&ObservedVenueState::default(), &logical, &mono).unwrap();
     assert!(!unresolved.can_send);
-    assert_eq!(
-        core.order_by_client_id(client).unwrap().reserved_cash,
-        c("200.2")
-    );
     let order = core.order_by_client_id(client).unwrap();
+    assert_eq!(order.reserved_cash, c("200.2"));
     let tape = ObservedVenueState {
         trades: vec![VenueTrade {
             gross_quote: None,
@@ -698,11 +691,8 @@ fn old_terminal_release_is_reinstated_in_new_epoch_then_actual_fill_settles_once
     assert!(installed.can_send);
     assert_eq!(installed.installed_fills, ["late-detail"]);
     let tail = core.drain_events();
-    assert_eq!(
-        tail[0].payload.str_field("disposition").unwrap(),
-        "TERMINAL_RESERVE_CORRECTION"
-    );
-    let mut second = EconomicCore::from_state_json(opening).unwrap();
+    assert!(tail.iter().all(|event| event.payload.str_field("disposition") != Ok("TERMINAL_RESERVE_CORRECTION")));
+    let mut second = EconomicCore::from_state_json(&opening).unwrap();
     second.replay_events(&events).unwrap();
     second.replay_events(&tail).unwrap();
     assert_eq!(second.semantic_digest(), core.semantic_digest());
@@ -714,5 +704,4 @@ fn old_terminal_release_is_reinstated_in_new_epoch_then_actual_fill_settles_once
     assert!(second.drain_events().is_empty());
     assert_eq!(second.ledger().total(&quote).unwrap(), c("9899.9"));
     assert_eq!(second.metrics().fills, 1);
-    println!("historical incorrect release=200.2; new epoch restores reserve, late 1@100 +0.1 fee settles once; second restart equal");
 }

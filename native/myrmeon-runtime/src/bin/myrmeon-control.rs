@@ -27,6 +27,7 @@ fn run() -> Result<Json> {
             "--reason",
             "--principal",
             "--capability",
+            "--performance",
         ]
         .contains(&key.as_str())
         {
@@ -40,6 +41,11 @@ fn run() -> Result<Json> {
         }
     }
     let get = |key: &str| options.get(key).map(String::as_str);
+    if let Some(detail) = get("--performance") {
+        if get("--action") != Some("status") || detail != "historical" {
+            return Err(EconError::Unsupported("expected --action status --performance historical"));
+        }
+    }
     let agent = std::env::var_os("MYRMEON_AGENT_CONTROL").is_some();
     if get("--action") == Some("capital-scoped") {
         if options.len() != 3 {
@@ -85,7 +91,7 @@ fn run() -> Result<Json> {
         .unwrap_or_else(|| format!("control-{}", jsonutil::now_ns()));
     let scope = ScopeId::new(&config.scope)?;
     let message = match action {
-        "status" => return control_client::status(&config, &boot),
+        "status" => return control_client::status_report(&config, &boot, get("--performance").is_some()),
         "risk" => {
             let path=Path::new(get("--request").ok_or(EconError::Unsupported("missing risk --request"))?);
             if std::fs::metadata(path).map_err(|e|EconError::InvalidInput(e.to_string()))?.len()>8192{return Err(EconError::Unsupported("risk command too large"));}
@@ -321,6 +327,20 @@ fn main() {
             }
             return;
         }
+        if action == "fees" {
+            let arguments: Vec<_> = args.collect();
+            let invalid = || EconError::Unsupported("BINANCE_FEE_UNAVAILABLE");
+            let result = match arguments.as_slice() {
+                [account, revision, symbol] => revision.parse::<i64>().map_err(|_| invalid())
+                    .and_then(|revision| myrmeon_runtime::credentials::read_fees(account, revision, symbol)),
+                _ => Err(invalid()),
+            };
+            match result {
+                Ok(receipt) => println!("{}", receipt.canonical_string()),
+                Err(error) => { eprintln!("{error}"); std::process::exit(2); }
+            }
+            return;
+        }
         if action == "read" {
             let arguments: Vec<_> = args.collect();
             let result = match arguments.as_slice() {
@@ -423,7 +443,7 @@ fn main() {
         }
         return;
     }
-    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "history ABSOLUTE_LANE INSTALL_ID SECTION OFFSET LIMIT | validate-lane SERVICE [READER] | inspect-live-worker WORKER | credentials setup | credentials status | credentials read ACCOUNT [--config SERVICE] | capital grant|revoke|delegate | --config FILE --action ACTION | --action capital-scoped --capability FILE --request FILE") {
+    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "history ABSOLUTE_LANE INSTALL_ID SECTION OFFSET LIMIT | validate-lane SERVICE [READER] | inspect-live-worker WORKER | credentials setup | credentials status | credentials read ACCOUNT [--config SERVICE] | credentials fees ACCOUNT REVISION SYMBOL | capital grant|revoke|delegate | --config FILE --action ACTION | --action capital-scoped --capability FILE --request FILE") {
         return;
     }
     if std::env::args().len()==1 { eprintln!("usage: myrmeon-control --config FILE --action status|stop|recover|strategy-status|install-strategy|activate-strategy|restore-clean-strategy|strategy-view");std::process::exit(2);}

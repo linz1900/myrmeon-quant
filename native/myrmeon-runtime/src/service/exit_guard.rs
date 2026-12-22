@@ -199,6 +199,7 @@ pub(super) fn queue(
         .guards
         .queue
         .push_back((seq, order.clone(), ticket, lease));
+    risk_dispatch::request(rt, seq);
     Ok(())
 }
 
@@ -285,7 +286,8 @@ pub(super) fn release_with(rt: &mut Runtime, lookup: impl Fn(&Runtime,&StrategyI
         .guards
         .queue
         .front()
-        .is_some_and(|(seq, _, _, _)| *seq <= rt.journal.durable_prefix())
+        .is_some_and(|(seq, order, _, _)| risk_dispatch::covers(rt, *seq)
+            || rt.authority.now().ticks_ns >= order.deadline_mono_ns)
     {
         let (_, order, ticket, lease) = rt.protection.guards.queue.pop_front().unwrap();
         let id = order.logical_order_id;
@@ -305,7 +307,7 @@ pub(super) fn release_with(rt: &mut Runtime, lookup: impl Fn(&Runtime,&StrategyI
             && !rt.gateway.is_stopped()
             && rt.core().auth_generation() == order.auth_generation
             && now.ticks_ns < order.deadline_mono_ns
-            && !journal_admission_blocked(rt)
+            && risk_dispatch::available(rt)
             && rt
                 .core()
                 .order(&id)

@@ -52,13 +52,11 @@ pub fn send_with_stream(
     config: &ControlClientConfig,
     command: ControlCommand,
 ) -> Result<Json> {
-    let mut message = protocol::control_message(&command);
-    if let Json::Object(ref mut map) = message {
-        map.insert(
-            "control_token".into(),
-            Json::str(config.control_token.clone()),
-        );
-    }
+    send_control_frame(stream, config, protocol::control_message(&command))
+}
+
+fn send_control_frame(stream: &mut TcpStream, config: &ControlClientConfig, message: Json) -> Result<Json> {
+    let message = message.set("control_token", Json::str(&config.control_token));
     write_frame(stream, &message)
         .map_err(|e| EconError::InvalidInput(format!("control send: {e}")))?;
     read_frame(stream).map_err(|e| EconError::InvalidInput(format!("control reply: {e}")))
@@ -87,6 +85,10 @@ pub fn stop(config: &ControlClientConfig, boot: &str, reason: &str) -> Result<Js
 }
 
 pub fn status(config: &ControlClientConfig, boot: &str) -> Result<Json> {
+    status_report(config, boot, false)
+}
+
+pub fn status_report(config: &ControlClientConfig, boot: &str, historical: bool) -> Result<Json> {
     let command = ControlCommand::new(
         "control-client",
         format!("status-{}", crate::jsonutil::now_ns()),
@@ -96,7 +98,11 @@ pub fn status(config: &ControlClientConfig, boot: &str) -> Result<Json> {
         None,
         ControlAction::Status,
     )?;
-    send(config, boot, command)
+    let mut message = protocol::control_message(&command);
+    if historical {
+        message = message.set("performance", Json::str("historical"));
+    }
+    send_control_frame(&mut connect(config, boot)?, config, message)
 }
 
 pub fn capital(config: &ControlClientConfig, boot: &str, principal: &str, request: &Json) -> Result<Json> {

@@ -73,19 +73,22 @@ class OwnerLockTests(unittest.TestCase):
             names = {"journal","service","reader","reader_route1"}
             report = lane/"supervisor-report.json"
             cli.write(lane/"launch.json", {})
-            cli.write(lane/"service.json",dict(domain=dict(risk_domain="demo",spot_instruments=[{}]),
-                      execution_risk=dict(manual_operator="personal-order-v1")))
+            cli.write(lane/"service.json",dict(account_schema="myrmeon-account/2",domain=dict(venue="binance",product="SPOT",risk_domain="demo",spot_instruments=[{}]), account_policy=dict(schema="personal-policy/1"),
+                      execution_risk=dict(manual_operator="private-operator")))
             cli.write(lane/"supervisor.json",dict(work_dir=str(lane),report_path=str(report),
                 components={k:dict(config=str(lane/(k+".json")),program=str(cli.component_program(k))) for k in names}))
             cli.write(lane/"service-status.recovery.json",dict(current_epoch=2,writer_instance_id="fixture",
                       witness_differences=["VENUE_TAPE: missing"]))
+            prior = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
+            prior.wait(timeout=10)
+            previous = json.dumps(dict(pid=prior.pid, launch_id="previous", components={}))
             rows = dict(service=dict(status="BLOCKED",writer_instance_id="fixture"),journal=dict(status="READY"))
             def spawn(*args,**kwargs):
                 report.write_text(json.dumps(dict(pid=42,launch_id="current",state="BLOCKED",components=rows)))
                 return SimpleNamespace(pid=42,poll=lambda:None)
             def native(*args, **kwargs):
                 if args[1:3]==("credentials","inspect-live"):
-                    return dict(strategy_grants=[],manual_operator="personal-order-v1",funding_source="desk-tickets",
+                    return dict(strategy_grants=[],manual_operator="private-operator",funding_source="desk-tickets",
                                 required_components=["journal","service","reader"])
                 if cli.document(report)["launch_id"]=="previous":
                     raise ValueError("owner exited")
@@ -95,7 +98,7 @@ class OwnerLockTests(unittest.TestCase):
                     cli, "_recovery_database",return_value=dict(target={})), patch.object(
                     cli,"personal_control",return_value=dict(state="VENUE_RECONCILIATION_REQUIRED")) as control:
                 for extra in (None,"reader","unknown"):
-                    report.write_text(json.dumps(dict(launch_id="previous",components={})))
+                    report.write_text(previous)
                     if extra:
                         rows[extra] = dict(status="READY")
                     with self.assertRaises(cli.RecoveryFault) as error:
@@ -110,7 +113,7 @@ class OwnerLockTests(unittest.TestCase):
                 control.assert_called_once()
                 control.reset_mock()
                 control.return_value = dict(state="READY")
-                report.write_text(json.dumps(dict(launch_id="previous",components={})))
+                report.write_text(previous)
                 def readers_ready(_):
                     control.assert_called_once()
                     ready = {name:dict(status="READY") for name in names}
@@ -243,7 +246,7 @@ class OwnerLockTests(unittest.TestCase):
             args = SimpleNamespace(config_root=root, input=path, manual_operator=True,
                                    personal_desktop=True, account="demo")
             self.enterContext(patch.object(cli, "live_account", return_value={"account_id": "demo"}))
-            connect = self.enterContext(patch.object(cli, "personal_connect"))
+            connect = self.enterContext(patch.object(cli, "desktop_contract"))
             native = self.enterContext(patch.object(cli, "native"))
             with subprocess.Popen([sys.executable, "-B", __file__, str(root / "live/demo.lock")],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as owner:

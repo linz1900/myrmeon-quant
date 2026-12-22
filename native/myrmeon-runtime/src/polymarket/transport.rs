@@ -77,6 +77,44 @@ fn endpoint(j: &Json, k: &str) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+#[derive(Default)]
+struct MarketRules {
+    ticket_fees: BTreeMap<InstrumentId, Bps>,
+    ticks: BTreeMap<InstrumentId, (i64, Result<Price>)>,
+}
+
+impl MarketRules {
+    fn observe(&mut self, id: &InstrumentId, time: i64, tick: Result<Price>) {
+        if self.ticks.get(id).is_none_or(|(last, _)| time >= *last) {
+            self.ticks.insert(id.clone(), (time, tick));
+        }
+    }
+
+    fn current(&self, id: &InstrumentId, bound: Price) -> Result<Price> {
+        self.ticks.get(id).map_or(Ok(bound), |(_, tick)| tick.clone())
+    }
+
+    fn validate(&self, id: &InstrumentId, bound: Price, target: OrderTarget, price: Price) -> Result<()> {
+        let current = self.current(id, bound)?;
+        if current != bound && wire_amounts(target, price, current)? != wire_amounts(target, price, bound)? {
+            return Err(invalid("changed tick would alter approved order amounts"));
+        }
+        if let OrderTarget::BuyCollateral(_) = target {
+            let shares = wire_amounts(target, price, current)?.2;
+            if shares > u128::from(u64::MAX) / 100 {
+                return Err(invalid(&format!(
+                    "quantity_microshares={shares}: expected at most {} at 0.000001 precision", u64::MAX / 100
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tick_field(row: &Json, field: &str) -> Result<Price> {
+    super::amounts::tick_rule(field, row.str_field(field).unwrap_or("<missing>"))
+}
+
 struct Client {
     live: bool,
     credential: Option<Lease>,
@@ -90,7 +128,7 @@ struct Client {
     timeline: TimelineId,
     claims: BTreeMap<InstrumentId, (OutcomeAsset, Price)>,
     rolling_claims: std::sync::RwLock<BTreeMap<InstrumentId,(OutcomeAsset,Price)>>,
-    ticket_fees: std::sync::RwLock<BTreeMap<InstrumentId, Bps>>,
+    rules: std::sync::RwLock<MarketRules>,
     claim_fees: BTreeMap<InstrumentId, Bps>,
     fee_bps: Bps,
     order_identities: PathBuf,
@@ -143,6 +181,13 @@ struct RecoveryScan {
     last_page: bool,
     found: Option<(B256, B256)>,
 }
+
+impl RecoveryScan {
+    fn has_more(&self) -> bool {
+        self.pages.cursor.is_some() || !self.pending.is_empty()
+    }
+}
+
 /// One finalized-witness view shared by every own-order check in a single
 /// observation. Transaction receipts are fetched at most once per tx, so a
 /// receipt shared by several orders is not re-read for each order.
@@ -165,8 +210,21 @@ struct Tracked {
     terms: OrderTerms,
 }
 
+type ChainPosition = (u64, u64);
+
+fn chain_position(observation: &Json, fill: &Json) -> Result<ChainPosition> {
+    let height = observation.str_field("height")?.parse().map_err(|_| invalid("fill block height"))?;
+    let index = fill.str_field("log_index")?.parse().map_err(|_| invalid("fill log index"))?;
+    Ok((height, index))
+}
+
+fn chain_order<T>(mut rows: Vec<(ChainPosition, T)>) -> impl Iterator<Item = T> {
+    rows.sort_by_key(|(position, _)| *position);
+    rows.into_iter().map(|(_, row)| row)
+}
+
 struct RecoveredOrderEvidence {
-    trades: Vec<VenueTrade>,
+    trades: Vec<(ChainPosition, VenueTrade)>,
     terminal: Option<VenueTerminalWitness>,
     open: bool,
     venue_order_id: String,
@@ -174,7 +232,7 @@ struct RecoveredOrderEvidence {
 
 struct RecoveryOrderBundle {
     observation: crate::recovery::RecoveryOrderObservation,
-    trades: Vec<VenueTrade>,
+    trades: Vec<(ChainPosition, VenueTrade)>,
     terminal: Option<VenueTerminalWitness>,
 }
 
@@ -312,6 +370,32 @@ fn placement_result(order: B256, terms: OrderTerms, status: u16, body: &Json, re
     }
 }
 
+fn unresolved_reply(response: &Option<std::io::Result<crate::native_http::Response>>) -> String {
+    use std::io::ErrorKind;
+    let reason = match response {
+        None => "NO_RESPONSE_HANDLE",
+        Some(Err(e)) => match e.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => "TIMEOUT",
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => "DISCONNECTED",
+            ErrorKind::InvalidData => "INVALID_RESPONSE",
+            _ => "READ_ERROR",
+        },
+        Some(Ok(r)) => return format!("polymarket:unresolved:HTTP_{}_{}", r.status,
+            if r.reused { "REUSED" } else { "FRESH" }),
+    };
+    format!("polymarket:unresolved:{reason}")
+}
+
+#[test]
+fn unresolved_reply_does_not_log_raw_errors() {
+    let response = Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "private")));
+    assert_eq!(unresolved_reply(&response), "polymarket:unresolved:TIMEOUT");
+    let response = Some(Ok(crate::native_http::Response {
+        status: 400, reused: true, body: Json::str("private"), retry_after: None,
+    }));
+    assert_eq!(unresolved_reply(&response), "polymarket:unresolved:HTTP_400_REUSED");
+}
+
 fn rejection_bound(verified_id: bool, id: &str, reused: bool) -> bool {
     verified_id || (!reused && id.is_empty())
 }
@@ -384,6 +468,28 @@ fn order_target(
 }
 
 impl Transport {
+    pub(crate) fn observe_ticks(&self, events: &[myrmeon_core::market::NormalizedMarketEvent]) {
+        use myrmeon_core::market::MarketPayload;
+        for event in events {
+            let changed = event.continuity.reason == "POLYMARKET_TICK_SIZE_CHANGED";
+            if !changed && !matches!(event.payload, MarketPayload::Book { is_snapshot: true, .. }) {
+                continue;
+            }
+            let Some(raw) = event.rules_version.strip_prefix("pm.tick:") else { continue };
+            let id = &event.binding.instrument;
+            if event.binding.venue != self.client.venue
+                || event.binding.product != Product::PredictionClaim
+                || (!self.client.claims.contains_key(id) && self.rolling_claim(id).is_err()) {
+                continue;
+            }
+            let field = if changed { "new_tick_size" } else { "tick_size" };
+            let tick = super::amounts::tick_rule(field, raw);
+            if let Ok(mut rules) = self.client.rules.write() {
+                rules.observe(id, event.occurred_at_ns.unwrap_or(event.received_at_ns), tick);
+            }
+        }
+    }
+
     #[cfg(feature="interval")]
     pub(crate) fn verify_rolling_opening(&self, pair:&myrmeon_core::core::IntervalPair, rows:&Json)->Result<()> {
         let client=&self.client;
@@ -395,7 +501,7 @@ impl Transport {
             let claim=market_outcomes(field(row,"market")?)?.into_iter()
                 .find(|c|c.asset_id==pair.assets[i] && c.instrument==pair.instruments[i])
                 .ok_or_else(||invalid("rolling claim identity"))?;
-            self.verify_claim_terms(&claim,Price::parse(row.str_field("tick_size")?)?)?;
+            self.verify_claim_terms(&claim,tick_field(row, "tick_size")?)?;
             let path=client.wallet.balance_path(claim.route()?.allowance_asset,Some(&claim.asset_id));
             if client.clob_get(&path)?.str_field("balance")?!="0"
                 || polygon.position(client.wallet,&claim)?.to_string()!="0" {
@@ -421,7 +527,7 @@ impl Transport {
                 .ok_or_else(||invalid("rolling market binding"))?;
             claim.route()?;
             if claim.version==super::MarketVersion::PositionManager { super::positions::v2_condition(&claim)?; }
-            let tick=Price::parse(row.str_field("tick_size")?)?;
+            let tick=tick_field(row, "tick_size")?;
             if !tick.is_positive() || tick.raw()>=SCALE as i64 || row.int_field("fee_upper_bps")?!=self.client.fee_bps.0
                 || row.str_field("asset_id")?!=claim.asset_id || self.client.claims.contains_key(&claim.instrument) || extra.contains_key(&claim.instrument) {
                 return Err(invalid("invalid rolling claim terms"))
@@ -440,7 +546,7 @@ impl Transport {
         if claim.version == super::MarketVersion::PositionManager {
             super::positions::v2_condition(&claim)?;
         }
-        let tick = Price::parse(row.str_field("tick_size")?)?;
+        let tick = tick_field(row, "tick_size")?;
         let fee = Bps::new(row.int_field("fee_upper_bps")?)?;
         if !tick.is_positive() || tick.raw() >= SCALE as i64
             || self.client.claims.values().any(|(other,_)| other.asset_id == asset || other.instrument == *id) {
@@ -464,7 +570,7 @@ impl Transport {
         let (claim, tick, fee) = self.ticket_terms(id, row)?;
         let client = &self.client;
         if client.live { self.verify_terms_with_ceiling(&claim, tick, fee)?; }
-        if let Some(old) = client.ticket_fees.read().map_err(|_| invalid("ticket fee lock"))?.get(id) {
+        if let Some(old) = client.rules.read().map_err(|_| invalid("market rules lock"))?.ticket_fees.get(id) {
             if *old != fee { return Err(invalid("ticket fee binding changed")); }
             return Ok(());
         }
@@ -492,7 +598,8 @@ impl Transport {
     pub(crate) fn install_ticket_market(&self, id: &InstrumentId, row: &Json) -> Result<()> {
         let (claim, tick, fee) = self.ticket_terms(id, row)?;
         let mut claims = self.client.rolling_claims.write().map_err(|_| invalid("claim lock"))?;
-        let mut fees = self.client.ticket_fees.write().map_err(|_| invalid("ticket fee lock"))?;
+        let mut rules = self.client.rules.write().map_err(|_| invalid("market rules lock"))?;
+        let fees = &mut rules.ticket_fees;
         if fees.get(id).is_some_and(|old| *old != fee) {
             return Err(invalid("conflicting ticket fee evidence"));
         }
@@ -572,6 +679,7 @@ impl Transport {
             .collect::<BTreeSet<_>>();
         let mut claims = BTreeMap::new();
         let mut claim_fees = BTreeMap::new();
+        let mut rules = MarketRules::default();
         for row in array(cfg, "claims")? {
             let aid = row.str_field("asset_id")?;
             let claim = market_outcomes(field(row, "market")?)?
@@ -582,13 +690,14 @@ impl Transport {
             if claim.version == super::MarketVersion::PositionManager {
                 super::positions::v2_condition(&claim)?;
             }
-            let tick = Price::parse(row.str_field("tick_size")?)?;
+            let tick = tick_field(row, "tick_size").unwrap_or_else(|error| {
+                rules.observe(&claim.instrument, 0, Err(error));
+                Price::ZERO
+            });
             let fee = Bps::new(row.int_field("fee_upper_bps")?)?;
             claim_fees.insert(claim.instrument.clone(), fee);
             // The peer's explicit maximum is part of the trusted, local financial fixture.
-            if !tick.is_positive()
-                || tick.raw() >= SCALE as i64
-                || fee.0 > service.fee_bps.0
+            if fee.0 > service.fee_bps.0
                 || (fee != service.fee_bps && !service.personal_books())
                 || !want.contains(claim.instrument.as_str())
                 || claims
@@ -702,7 +811,7 @@ impl Transport {
                 timeline: TimelineId::new(&service.timeline)?,
                 claims,
                 rolling_claims:Default::default(),
-                ticket_fees:Default::default(),
+                rules: std::sync::RwLock::new(rules),
             claim_fees,
             fee_bps: service.fee_bps,
             order_identities: service.status_file.with_extension("polymarket-orders"),
@@ -965,7 +1074,7 @@ impl Transport {
         let cash = client.clob_get(&client.wallet.balance_path("COLLATERAL", None))?;
         if opening.remove("pUSD").unwrap_or(Cash::ZERO) != amount(&cash)? { return Err(invalid("opening collateral differs from CLOB")); }
         let polygon = Polygon { agent: &client.rpc, url: &client.rpc_url };
-        if (service.opening_book == Some(crate::service::OpeningBook::Unallocated) || client.wallet.kind != Kind::Eoa)
+        if (service.controlled_fixture() || client.wallet.kind != Kind::Eoa)
             && polygon.collateral(client.wallet)?.to_string() != cash.str_field("balance")? {
             return Err(invalid("opening collateral differs from the Polygon funding wallet"));
         }
@@ -974,7 +1083,7 @@ impl Transport {
             let route = claim.route()?;
             let position = client.clob_get(&client.wallet.balance_path(route.allowance_asset, Some(&claim.asset_id)))?;
             if amount(&position)? != opening.remove(symbol.as_str()).unwrap_or(Cash::ZERO) { return Err(invalid("opening outcome balance differs from CLOB")); }
-            if (service.opening_book == Some(crate::service::OpeningBook::Unallocated) || client.wallet.kind != Kind::Eoa)
+            if (service.controlled_fixture() || client.wallet.kind != Kind::Eoa)
                 && polygon.position(client.wallet, claim)?.to_string() != position.str_field("balance")? {
                 return Err(invalid("opening outcome balance differs from the Polygon funding wallet"));
             }
@@ -997,10 +1106,14 @@ impl Transport {
         if !market_outcomes(&raw)?.contains(claim) || !raw.bool_field("acceptingOrders")? || raw.bool_field("closed")? {
             return Err(invalid("approved claim differs from active Gamma market"));
         }
-        let tick_doc = crate::native_http::public_document(&client.rpc,
+        let observed = crate::native_http::public_document(&client.rpc,
             &format!("https://clob.polymarket.com/tick-size?token_id={}", claim.asset_id))
-            .map_err(|_| invalid("CLOB price grid unavailable"))?;
-        if Price::parse(tick_doc.str_field("minimum_tick_size")?)? != tick {
+            .map_err(|_| invalid("minimum_tick_size=<missing>: CLOB price grid unavailable, expected 0.00000001..0.5"))
+            .and_then(|doc| tick_field(&doc, "minimum_tick_size"));
+        if client.claims.contains_key(&claim.instrument) || self.rolling_claim(&claim.instrument).is_ok() {
+            client.rules.write().map_err(|_| invalid("market rules lock"))?
+                .observe(&claim.instrument, jsonutil::now_ns(), observed);
+        } else if observed? != tick {
             return Err(invalid("CLOB price grid changed"));
         }
         if raw.bool_field("feesEnabled")? {
@@ -1199,7 +1312,7 @@ impl Client {
                 t.order = order;
                 return Ok(());
             }
-            if scan.last_page && scan.pending.is_empty() {
+            if !scan.has_more() {
                 return Err(invalid("no finalized signed order for recovered liability"));
             }
         }
@@ -1240,31 +1353,31 @@ impl Client {
             }
         }
         let mut snapshot = WitnessCache::default();
-        let mut seen: BTreeMap<String, VenueReport> = BTreeMap::new();
+        let mut seen: BTreeMap<String, (ChainPosition, VenueReport)> = BTreeMap::new();
         for tx in txs {
             let (is_final, reports) = self.finalized(&t, tx, &mut snapshot)?;
             if !is_final {
                 return Err(invalid("recovery fill transaction is not finalized"));
             }
-            for report in reports {
+            for (position, report) in reports {
                 let id = report.native_trade_id.clone()
                     .ok_or_else(|| invalid("finalized fill has no native trade id"))?;
-                if seen.get(&id).is_some_and(|old| old != &report) {
+                if seen.get(&id).is_some_and(|(at, old)| *at != position || old != &report) {
                     return Err(invalid("conflicting finalized fill"));
                 }
-                seen.insert(id, report);
+                seen.insert(id, (position, report));
             }
         }
-        let total = seen.values().try_fold(Qty::ZERO, |sum, row| sum.checked_add(row.qty))?;
+        let total = seen.values().try_fold(Qty::ZERO, |sum, (_, row)| sum.checked_add(row.qty))?;
         if q != total {
             return Err(invalid("CLOB cumulative disagrees with finalized fills"));
         }
         let mut trades = Vec::with_capacity(seen.len());
-        for report in seen.values() {
+        for (position, report) in seen.values() {
             if report.kind != K::PartiallyFilled {
                 return Err(invalid("finalized recovery report is not a fill"));
             }
-            trades.push(VenueTrade {
+            trades.push((*position, VenueTrade {
                 gross_quote: Some(report.gross_quote.ok_or_else(|| invalid("fill without gross quote"))?),
                 instrument: Some(report.instrument.clone()),
                 fee_asset: Some(report.fee_asset.clone()),
@@ -1277,7 +1390,7 @@ impl Client {
                 price: report.price,
                 fee: report.fee,
                 at_ns: report.time.ticks_ns,
-            });
+            }));
         }
         if status == OrderStatus::Open {
             let local_fills: Vec<(String, Cash)> = local
@@ -1287,7 +1400,7 @@ impl Client {
                 .collect();
             let venue_fills: Vec<(String, Cash)> = trades
                 .iter()
-                .map(|trade| (trade.native_trade_id.clone(), Cash::from(trade.qty)))
+                .map(|(_, trade)| (trade.native_trade_id.clone(), Cash::from(trade.qty)))
                 .collect();
             verify_open_cumulative(q, local.filled_qty, &local_fills, &venue_fills)?;
             return Ok(RecoveredOrderEvidence {
@@ -1303,7 +1416,7 @@ impl Client {
         let full = if t.requested.is_positive() {
             q == t.requested
         } else {
-            let spent = seen.values().try_fold(Cash::ZERO, |sum, row| {
+            let spent = seen.values().try_fold(Cash::ZERO, |sum, (_, row)| {
                 sum.checked_add(row.gross_quote.ok_or_else(|| invalid("fill without gross quote"))?)
             })?;
             u128::try_from(spent.raw() / 100).ok() == Some(t.maker_units)
@@ -1354,7 +1467,7 @@ impl Client {
                 Ok(found) => {
                     let state = if found.open { RecoveryOrderState::Open } else { RecoveryOrderState::Terminal };
                     let native_trade_ids = found.trades.iter()
-                        .map(|trade| trade.native_trade_id.clone())
+                        .map(|(_, trade)| trade.native_trade_id.clone())
                         .collect();
                     bundles.push(RecoveryOrderBundle {
                         observation: RecoveryOrderObservation {
@@ -1395,7 +1508,7 @@ impl Client {
             if !bundle.observation.is_resolved() {
                 continue;
             }
-            for trade in &bundle.trades {
+            for (_, trade) in &bundle.trades {
                 if let Some(&previous) = trade_owner.get(&trade.native_trade_id) {
                     if previous != index {
                         conflicts.insert(previous, "conflicting recovered venue trades");
@@ -1427,16 +1540,16 @@ impl Client {
             }
         }
 
-        let mut trades: BTreeMap<String, VenueTrade> = BTreeMap::new();
+        let mut trades: BTreeMap<String, (ChainPosition, VenueTrade)> = BTreeMap::new();
         let mut terminals = Vec::new();
         let mut terminal_ids = BTreeSet::new();
         for bundle in &bundles {
             if !bundle.observation.is_resolved() {
                 continue;
             }
-            for trade in &bundle.trades {
+            for (position, trade) in &bundle.trades {
                 // Cross-order colliding ids were changed to CONFLICT above.
-                trades.entry(trade.native_trade_id.clone()).or_insert_with(|| trade.clone());
+                trades.entry(trade.native_trade_id.clone()).or_insert_with(|| (*position, trade.clone()));
             }
             if let Some(witness) = &bundle.terminal {
                 if terminal_ids.insert(witness.report.client_order_id.clone()) {
@@ -1450,7 +1563,7 @@ impl Client {
         // alone cannot prove complete history and stays `None` (fail closed).
         Ok(crate::recovery::NativeRecoveryReport {
             evidence: crate::recovery::NativeRecoveryEvidence {
-                trades: trades.into_values().collect(), terminals, close_activations: Vec::new(), account: None,
+                trades: chain_order(trades.into_values().collect()).collect(), terminals, close_activations: Vec::new(), account: None,
             },
             orders,
             issues: Vec::new(),
@@ -1589,7 +1702,7 @@ impl Client {
         cache.by_tx.insert(tx, Some(w.clone()));
         Ok(Some(w))
     }
-    fn finalized(&self, t: &Tracked, tx: B256, cache: &mut WitnessCache) -> Result<(bool, Vec<VenueReport>)> {
+    fn finalized(&self, t: &Tracked, tx: B256, cache: &mut WitnessCache) -> Result<(bool, Vec<(ChainPosition, VenueReport)>)> {
         let Some(w) = self.witness(tx, cache)? else {
             return Ok((false, Vec::new()));
         };
@@ -1636,7 +1749,7 @@ impl Client {
             report.fee = amount("fee_pusd_1e6")?;
             report.native_trade_id = Some(fill.str_field("native_trade_id")?.into());
             report.provenance = "polymarket:finalized-polygon-order:header-time".into();
-            out.push(report);
+            out.push((chain_position(&obs, fill)?, report));
         }
         Ok((true, out))
     }
@@ -2112,25 +2225,39 @@ impl Client {
         let start = *last_tx;
         let pending: Vec<_> = txs.iter().copied().filter(|tx| !confirmed.contains(tx)).collect();
         let pivot = pending.partition_point(|tx| start.is_some_and(|at| *tx <= at));
+        let mut batch = Vec::new();
+        let mut completed = Vec::new();
+        let mut read_error = None;
         for tx in pending[pivot..].iter().chain(&pending[..pivot]).copied().take(2) {
             *last_tx = Some(tx);
-            let (is_final, reports) = self.finalized(t, tx, &mut snapshot)?;
-            for r in reports {
-                let key = r.native_trade_id.clone().expect("finalized fill has id");
-                if let Some(old) = seen.get(&key) {
-                    if old != &r {
-                        return Err(invalid("conflicting finalized fill"));
-                    }
-                } else {
-                    if !(self.sink)(VenueAdapterEvent::Reports(vec![r.clone()])) {
-                        return Ok(true);
-                    }
-                    seen.insert(key, r);
+            match self.finalized(t, tx, &mut snapshot) {
+                Ok((true, reports)) => {
+                    batch.extend(reports);
+                    completed.push(tx);
+                }
+                Ok((false, _)) => {}
+                Err(error) => {
+                    read_error = Some(error);
+                    break;
                 }
             }
-            if is_final {
-                confirmed.insert(tx);
+        }
+        for r in chain_order(batch) {
+            let key = r.native_trade_id.clone().expect("finalized fill has id");
+            if let Some(old) = seen.get(&key) {
+                if old != &r {
+                    return Err(invalid("conflicting finalized fill"));
+                }
+            } else {
+                if !(self.sink)(VenueAdapterEvent::Reports(vec![r.clone()])) {
+                    return Ok(true);
+                }
+                seen.insert(key, r);
             }
+        }
+        confirmed.extend(completed);
+        if let Some(error) = read_error {
+            return Err(error);
         }
         match discover {
             Ok(true) => {}
@@ -2223,12 +2350,15 @@ impl Client {
                 return None;
             }
             if std::mem::take(&mut initial) {
-                let response = pending.take().and_then(|p| p.read().ok());
+                let read = pending.take().map(|p| p.read());
+                let response = read.as_ref().and_then(|r| r.as_ref().ok());
                 drop(reply.take());
                 let (kind, provenance) = response.as_ref().map_or((K::Unknown, None), |r|
                     placement_result(t.order, t.terms, r.status, &r.body, r.reused));
                 if let Ok(mut r) = client.report(&t, kind, jsonutil::now_ns()) {
-                    if let Some(reason) = provenance {
+                    if kind == K::Unknown {
+                        r.provenance = unresolved_reply(&read);
+                    } else if let Some(reason) = provenance {
                         r.provenance = reason;
                     }
                     (client.sink)(VenueAdapterEvent::Reports(vec![r]));
@@ -2275,7 +2405,7 @@ impl Client {
                         }
                     }
                     result => {
-                        if result.is_ok() && (recovery.pages.cursor.is_some() || !recovery.pending.is_empty()) {
+                        if result.is_ok() && recovery.has_more() {
                             return Some(Duration::ZERO);
                         }
                         if let Err(e) = result {
@@ -2445,7 +2575,7 @@ impl VenueTransport for Transport {
                 Some(row)=>row,
                 None=>{ extra=self.rolling_claim(&instrument)?; &extra }
             };
-            let quantity = Qty::parse(m.str_field("qty")?)?;
+            let quantity = Qty::from_raw(crate::instrument_precision::quantity("qty", m.str_field("qty")?)?);
             let side = Side::parse(m.str_field("side")?)?;
             let budget = BuyBudget::read(m)?;
             let native = NativeOrder::read(m)?;
@@ -2454,7 +2584,12 @@ impl VenueTransport for Transport {
             }
             let terms = order_terms(native.as_ref())?;
             let target = order_target(terms, side, quantity, budget)?;
-            let price = Price::parse(m.str_field("price")?)?;
+            let price = Price::from_raw(crate::instrument_precision::check("price", m.str_field("price")?)?);
+            let ticket_fee = {
+                let rules = self.client.rules.read().map_err(|_| invalid("market rules lock"))?;
+                rules.validate(&instrument, *tick, target, price)?;
+                rules.ticket_fees.get(&instrument).copied()
+            };
             let meta = Digest::parse_hex(m.str_field("logical_order_id")?)?;
             let metadata = B256::from(*meta.as_bytes());
             let attempt = Digest::parse_hex(m.str_field("attempt_id")?)?;
@@ -2470,8 +2605,7 @@ impl VenueTransport for Transport {
                         let fee = if self.client.claims.contains_key(&instrument) {
                             self.client.fee_bps
                         } else {
-                            self.client.ticket_fees.read().map_err(|_| invalid("ticket fee lock"))?
-                                .get(&instrument).copied().unwrap_or(self.client.fee_bps)
+                            ticket_fee.unwrap_or(self.client.fee_bps)
                         };
                         let reserve = principal.checked_add(principal.fee_ceil(fee)?)?;
                         u128::try_from(reserve.raw()).map_err(|_| invalid("invalid collateral reserve"))?.div_ceil(100)
@@ -2518,9 +2652,9 @@ impl VenueTransport for Transport {
                 maker_units,
                 terms,
             };
-            Ok((tracked, signed, when, native.is_some()))
+            Ok((tracked, signed, when, native.is_some(), *tick, target))
         };
-        let (t, msg, when, explicit_native) = prepare().map_err(io::Error::other)?;
+        let (t, msg, when, explicit_native, tick, target) = prepare().map_err(io::Error::other)?;
         let client = self.client.clone();
         let reply = self.scheduler.response_slot()?;
         // Explicit native intents must survive restart even if the reply is lost.
@@ -2532,6 +2666,10 @@ impl VenueTransport for Transport {
         }
         let mut wrote = false;
         let outcome = client.clob.submit(&msg, when / 1000, &mut |syscall| {
+            if !wrote {
+                client.rules.read().map_err(|_| io::Error::other("market rules lock"))?
+                    .validate(&t.claim.instrument, tick, target, t.price).map_err(io::Error::other)?;
+            }
             let n = first(syscall)?;
             wrote |= n > 0;
             Ok(n)

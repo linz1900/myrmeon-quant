@@ -1078,6 +1078,10 @@ fn install(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Result<Json
 }
 
 pub(super) fn spawn_worker(config_path: &Path, ticket: &str) -> std::io::Result<Child> {
+    spawn_worker_with_profile(config_path, ticket, None)
+}
+
+pub(super) fn spawn_worker_with_profile(config_path: &Path, ticket: &str, profile: Option<&Path>) -> std::io::Result<Child> {
     let dir = config_path.parent().ok_or_else(|| std::io::Error::other("missing worker config directory"))?;
     let binary = std::env::current_exe()?
         .with_file_name(format!(
@@ -1089,6 +1093,9 @@ pub(super) fn spawn_worker(config_path: &Path, ticket: &str) -> std::io::Result<
         .append(true)
         .open(dir.join("process.log"))?;
     let mut process = Command::new(binary);
+    if let Some(root) = profile {
+        process.env("MYRMEON_OPERATOR_ROOT", root);
+    }
     process
         .arg("--config")
         .arg(config_path)

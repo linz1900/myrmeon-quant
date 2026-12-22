@@ -1,5 +1,11 @@
 # ADR 0007 — Review desktop funding operations against the original service
 
+> [ADR-0011](0011-owner-loss-controls.md) supersedes the entry and direction restrictions below for owner loss control edits.
+
+> Historical decision. [Current cash book rules](../cash-books.md) supersede the funding, contract and profit terms below.
+
+[ADR 0010](0010-prediction-principal.md) extends the personal Live principal scope below and restricts active contract top-ups.
+
 **English** · [简体中文](0007-desktop-funding-reviews_CN.md)
 
 **Status** — Adopted in the working tree on 2026-12-20. This record covers the Funds & risk page. It grants no production trading authority and makes no claim about installation or publication.

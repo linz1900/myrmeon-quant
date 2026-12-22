@@ -6,7 +6,7 @@
 
 use crate::error::{EconError, Result};
 use crate::event::{Level, SpotFeePolicy, VenueReport, VenueReportKind};
-use crate::fixed::{Bps, Cash, Price, Qty, SCALE};
+use crate::fixed::{Bps, Cash, Price, Qty};
 use crate::ids::{
     AccountId, AssetId, ClientOrderId, InstrumentId, LogicalOrderId, Product, Side, StrategyId,
     VenueId,
@@ -14,44 +14,8 @@ use crate::ids::{
 use crate::ledger::{AssetLedger, DomainLedger};
 use crate::time::LogicalTime;
 
-/// Shared simulation model. Native fills always retain their reported fees.
-pub fn prediction_taker_fee(qty: Qty, price: Price, rate: Bps) -> Result<Cash> {
-    let price = i128::from(price.raw());
-    if !(0..=SCALE).contains(&price) {
-        return Err(EconError::InvalidInput("invalid prediction execution price".into()));
-    }
-    // shares * rate * price * (1 - price), rounded once to five decimal places.
-    let quantum = SCALE / 100_000;
-    let divisor = SCALE * SCALE * 10_000 * quantum;
-    let numerator = i128::from(qty.raw())
-        .checked_mul(price * (SCALE - price) * i128::from(rate.raw()))
-        .and_then(|value| value.checked_add(divisor / 2))
-        .ok_or_else(|| EconError::InvalidInput("prediction fee overflow".into()))?;
-    Ok(Cash::from_raw(numerator / divisor * quantum))
-}
-
-#[cfg(test)]
-#[test]
-fn prediction_taker_fee_rounds_once_and_is_symmetric() {
-    let qty = Qty::parse("5").unwrap();
-    let rate = Bps::new(500).unwrap();
-    for price in ["0.49", "0.51"] {
-        assert_eq!(prediction_taker_fee(qty, Price::parse(price).unwrap(), rate).unwrap(),
-            Cash::parse("0.06248").unwrap());
-    }
-    assert_eq!(prediction_taker_fee(qty, Price::parse("1").unwrap(), rate).unwrap(), Cash::ZERO);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FeeSchedule {
-    pub taker_bps: Bps,
-}
-
-impl Default for FeeSchedule {
-    fn default() -> Self {
-        FeeSchedule { taker_bps: Bps::ZERO }
-    }
-}
+mod fees;
+pub use fees::{prediction_taker_fee, simulated_fee_policy, FeeSchedule};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchFill {
@@ -59,25 +23,6 @@ pub struct MatchFill {
     pub qty: Qty,
     pub price: Price,
     pub fee: Cash,
-}
-
-impl MatchFill {
-    pub fn fee_in(&self, policy: &SpotFeePolicy, rate: Bps) -> Result<Cash> {
-        match policy {
-            SpotFeePolicy::Quote => Ok(self.fee),
-            SpotFeePolicy::Base => Cash::from(self.qty).fee_ceil(rate),
-            SpotFeePolicy::Third { .. } => Err(EconError::Unsupported("simulation requires an observed third-asset conversion")),
-        }
-    }
-}
-
-pub fn simulated_fee_policy(product: Product, config: &crate::Json) -> Result<SpotFeePolicy> {
-    match SpotFeePolicy::from_config(config)? {
-        SpotFeePolicy::Quote => Ok(SpotFeePolicy::Quote),
-        SpotFeePolicy::Base if product == Product::Spot => Ok(SpotFeePolicy::Base),
-        SpotFeePolicy::Base => Err(EconError::Unsupported("only Spot supports base-denominated simulated fees")),
-        SpotFeePolicy::Third { .. } => Err(EconError::Unsupported("synthetic matching needs a third-asset fee price, not just a spending bound")),
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +113,7 @@ pub fn match_ioc(
         // A positive fill needs representable consideration. Do not skip an
         // unconsumed level to buy or sell at a worse price.
         if notional.is_zero() { break; }
-        let fee = notional.fee_ceil(fees.taker_bps)?;
+        let fee = fees.notional_fee(notional)?;
         fills.push(MatchFill {
             principal: notional,
             qty: take,
@@ -278,7 +223,12 @@ impl SimulatedBook {
         self.quote_budget_inner(limit, b, fees, None)
     }
 
-    /// Replay uses the same ladder with prediction-specific fee rounding.
+    pub fn quote_prediction_budget(
+        &self, limit: Price, budget: crate::event::BuyBudget, fees: &FeeSchedule,
+    ) -> Result<MatchOutcome> {
+        self.quote_budget_inner(limit, budget, fees, Some(prediction_taker_fee))
+    }
+
     pub fn quote_budget_inner(&self, limit: Price, b: crate::event::BuyBudget, fees: &FeeSchedule,
         prediction_fee: Option<fn(Qty, Price, Bps) -> Result<Cash>>) -> Result<MatchOutcome> {
         if !limit.is_positive() {return Err(EconError::InvalidInput("positive buy limit required".into()));}
@@ -307,7 +257,7 @@ impl SimulatedBook {
                 let cost=crate::fixed::scale_ratio(Cash::from_raw(units),i128::from(level.price.raw()),crate::fixed::SCALE,false)?.raw();
                 let fee = match prediction_fee {
                     Some(calculate) => calculate(Qty::from_raw((units * 100) as u64), level.price, fees.taker_bps)?.raw() / 100,
-                    None => Cash::from_raw(cost).fee_ceil(fees.taker_bps)?.raw(),
+                    None => fees.notional_fee(Cash::from_raw(cost))?.raw(),
                 };
                 Ok((cost, fee))
             };
@@ -498,7 +448,7 @@ impl SimVenueState {
         let book=self.markets.entry(self.instrument.clone()).or_default();
         let mut outcome=match budget {
             Some(b) if side == Side::Buy && qty.is_zero() && product == Product::PredictionClaim =>
-                book.quote_budget_inner(limit, b, &self.fees, Some(prediction_taker_fee))?,
+                book.quote_prediction_budget(limit, b, &self.fees)?,
             Some(b) if side==Side::Buy && qty.is_zero()=>book.quote_budget(limit,b,&self.fees)?,
             Some(_)=>return Err(EconError::InvalidInput("invalid cash order terms".into())),
             None=>book.quote_ioc(side,limit,qty,&self.fees)?,
@@ -515,11 +465,7 @@ impl SimVenueState {
         let mut quote_balance = self.ledger.unallocated(&self.quote);
         let mut executable = 0;
         for fill in &mut outcome.fills {
-            fill.fee = if product == Product::PredictionClaim {
-                prediction_taker_fee(fill.qty, fill.price, self.fees.taker_bps)?
-            } else {
-                fill.fee_in(&self.fee_policy, self.fees.taker_bps)?
-            };
+            fill.fee = self.fees.fill_fee(product, &self.fee_policy, fill)?;
             match self.balances_after_fill(&self.base, side, fill, &fee_asset, base_balance, quote_balance) {
                 Ok((base, quote)) => {
                     base_balance = base;
@@ -833,6 +779,36 @@ mod tests {
         assert_eq!(outcome.fills[1].price, Price::parse("101").unwrap());
         // Fee is 0.1% ceiled per fill: 0.1 and 0.101.
         assert_eq!(outcome.fee_total().to_canonical(), "0.201");
+    }
+
+    #[test]
+    fn simulated_fee_basis_matches_product_and_budget() {
+        let mut book = SimulatedBook::default();
+        book.observe(&[], &[level("0.49", "5")]).unwrap();
+        let fees = FeeSchedule { taker_bps: Bps::new(500).unwrap() };
+        let price = Price::parse("0.49").unwrap();
+        let qty = Qty::parse("5").unwrap();
+        let shares = book.quote_funded(Side::Buy, price, qty, None, &fees).unwrap();
+        let fill = &shares.fills[0];
+        let quote = SpotFeePolicy::Quote;
+        for (product, policy, expected) in [
+            (Product::Spot, &quote, "0.1225"),
+            (Product::Spot, &SpotFeePolicy::Base, "0.25"),
+            (Product::Perpetual, &quote, "0.1225"),
+            (Product::PredictionClaim, &quote, "0.06248"),
+        ] {
+            assert_eq!(fees.fill_fee(product, policy, fill).unwrap(), Cash::parse(expected).unwrap());
+        }
+        let budget = crate::event::BuyBudget {
+            total: Cash::parse("2.51248").unwrap(),
+            max_principal: Cash::parse("2.45").unwrap(),
+        };
+        let cash = book.quote_prediction_budget(price, budget, &fees).unwrap();
+        assert_eq!(cash.status, MatchStatus::Filled);
+        assert_eq!(cash.filled_qty().unwrap(), qty);
+        let fee = fees.fill_fee(Product::PredictionClaim, &quote, fill).unwrap();
+        assert_eq!(cash.fee_total(), fee);
+        assert_eq!(cash.fills[0].principal.checked_add(fee).unwrap(), budget.total);
     }
 
     #[test]

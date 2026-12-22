@@ -65,6 +65,7 @@ pub struct Feed {
     sequence: u64,
     cursor: super::nex::Cursor,
     have_baseline: bool,
+    reconnect_attempt: u32,
     rules: String,
     pending: VecDeque<NormalizedMarketEvent>,
     raw: RawInput,
@@ -128,6 +129,7 @@ impl Feed {
             sequence: c.start_sequence.saturating_sub(1),
             cursor: Default::default(),
             have_baseline: false,
+            reconnect_attempt: 0,
             rules: Digest::of_json(market).hex(),
             pending: VecDeque::new(),
             raw: archive.input(),
@@ -146,7 +148,10 @@ impl Feed {
         self.generation = self.generation.checked_add(1)
             .ok_or(EconError::Overflow("Polymarket source counter"))?;
         *socket = None;
-        *reconnects_left -= 1;
+        if *reconnects_left != u32::MAX {
+            *reconnects_left -= 1;
+        }
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
         self.cursor = Default::default();
         self.have_baseline = false;
         self.pending.clear();
@@ -380,7 +385,11 @@ impl Feed {
                     Err(reason) => return self.gap(reason, t, recv, avail, id),
                     Ok(true) => {}
                 }
+                if let Some(tick) = row.get("tick_size") {
+                    self.rules = format!("pm.tick:{}", tick.as_str().unwrap_or("<missing>"));
+                }
                 self.have_baseline = true;
+                self.reconnect_attempt = 0;
                 MarketPayload::Book {
                     image: None,
                     is_snapshot: true,
@@ -407,7 +416,8 @@ impl Feed {
                 ask: Some(Price::parse(row.str_field("best_ask")?)?),
             },
             "tick_size_change" => {
-                self.rules = Digest::of_json(row).hex();
+                let tick = row.str_field("new_tick_size").unwrap_or("<missing>");
+                self.rules = format!("pm.tick:{tick}");
                 return self.gap("POLYMARKET_TICK_SIZE_CHANGED", t, recv, avail, id);
             }
             _ => return self.gap("POLYMARKET_UNRECOGNIZED_MARKET_MESSAGE", t, recv, avail, id),
@@ -457,7 +467,19 @@ impl Feed {
         self.push(payload.channel(), payload, id, t, recv, avail, None)
     }
 
-    fn next_input(&mut self, assets: Option<&[String]>) -> Result<Option<(String, i64, i64)>> {
+    fn next_input(&mut self, assets: Option<&[String]>) -> Result<Option<Frame>> {
+        match self.read_input(assets) {
+            Err(error @ EconError::InvalidInput(_)) if self.pair.is_none() && self.restart_book_stream()? => {
+                let at = crate::jsonutil::now_ns();
+                self.gap(&format!("POLYMARKET_WS_DISCONNECTED: {error}"), at, at, at,
+                         format!("disconnect:{}", self.generation))?;
+                Ok(Some((String::new(), at, at)))
+            }
+            result => result,
+        }
+    }
+
+    fn read_input(&mut self, assets: Option<&[String]>) -> Result<Option<Frame>> {
         match &mut self.source {
             Source::Recorded(reader) => {
                 let mut line = String::new();
@@ -481,8 +503,14 @@ impl Feed {
                 url,
                 socket,
                 last_ping,
-                reconnects_left,
+                ..
             } => {
+                if socket.is_none() && self.reconnect_attempt > 0 {
+                    let delay = crate::market_adapter::ws_reconnect_delay(self.reconnect_attempt, 250);
+                    std::thread::sleep(self.capture_end.map_or(delay, |end| {
+                        delay.min(end.saturating_duration_since(Instant::now()))
+                    }));
+                }
                 let timeout = |end: Instant| {
                     end.saturating_duration_since(Instant::now()).min(Duration::from_secs(5))
                 };
@@ -536,15 +564,15 @@ impl Feed {
                             .map_err(|e| invalid(&e.to_string()))?;
                         *last_ping = Instant::now();
                     }
-                    if let Some(pair) = &self.pair {
-                        if pair.done() { return Ok(None); }
-                        if inbound.elapsed() >= Duration::from_secs(16) {
-                            return Err(invalid("managed subscription lost heartbeat"));
-                        }
+                    if self.pair.as_ref().is_some_and(PairInput::done) {
+                        return Ok(None);
+                    }
+                    if inbound.elapsed() >= Duration::from_secs(16) {
+                        return Err(invalid("subscription lost heartbeat"));
                     }
                     let msg = ws.read();
                     let received = crate::jsonutil::now_ns();
-                    if msg.is_ok() && self.pair.is_some() { inbound = Instant::now(); }
+                    if msg.is_ok() { inbound = Instant::now(); }
                     match msg {
                         Ok(Message::Text(s)) => {
                             return Ok(Some((s.to_string(), received, received)))
@@ -560,28 +588,11 @@ impl Feed {
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                             ) => {}
                         Ok(Message::Binary(_)) => {
-                            return Err(invalid("unexpected binary WS message"))
+                            return Err(EconError::Unsupported("unexpected binary WS message"))
                         }
                         Ok(Message::Frame(_)) => {}
                         other => {
-                            let reason = format!("POLYMARKET_WS_DISCONNECTED: {other:?}");
-                            *socket = None;
-                            if *reconnects_left == 0 {
-                                return Err(invalid(&reason));
-                            }
-                            *reconnects_left -= 1;
-                            self.generation = self
-                                .generation
-                                .checked_add(1)
-                                .ok_or(EconError::Overflow("Polymarket source counter"))?;
-                            self.gap(
-                                &reason,
-                                received,
-                                received,
-                                received,
-                                format!("disconnect:{}", self.generation),
-                            )?;
-                            return Ok(Some((String::new(), received, received)));
+                            return Err(invalid(&format!("socket closed: {other:?}")));
                         }
                     }
                 }
@@ -720,4 +731,86 @@ impl Feed {
     }
     #[cfg(feature="interval")]
     pub(crate) fn drain_frame(&mut self)->impl Iterator<Item=NormalizedMarketEvent>+'_ { self.pending.drain(..) }
+}
+
+#[cfg(all(test, feature = "polymarket-native"))]
+pub(super) fn tick_event(market: Json, tick: &str, timestamp: i64) -> NormalizedMarketEvent {
+    let claim = market_outcomes(&market).unwrap().remove(0);
+    let mut config = crate::reader::test_config(std::path::Path::new(""), "polymarket", claim.instrument.as_str());
+    config.polymarket_market = Some(market);
+    config.wire_public_ws = Some("ws://127.0.0.1:1".to_owned());
+    let archive = RawArchive::spawn_with_sink(|_| Ok(())).unwrap();
+    let mut feed = Feed::new(&config, &archive).unwrap();
+    let row = Json::object()
+        .set("event_type", Json::str("tick_size_change"))
+        .set("market", Json::str(claim.condition))
+        .set("asset_id", Json::str(claim.asset_id))
+        .set("timestamp", Json::int(timestamp))
+        .set("new_tick_size", Json::str(tick));
+    feed.decode(&row, timestamp * 1_000_000, timestamp * 1_000_000).unwrap();
+    let event = feed.pending.pop_front().unwrap();
+    drop(feed);
+    archive.finish();
+    event
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::path::Path;
+
+    #[test]
+    fn connection_refused_then_rebuild_from_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let market = Json::object()
+            .set("id", Json::str("109"))
+            .set("conditionId", Json::str(format!("0x{:064x}", 512)))
+            .set("version", Json::str("v2"))
+            .set("outcomes", Json::str(r#"["Yes","No"]"#))
+            .set("positionIds", Json::array(vec![Json::str("512"), Json::str("513")]));
+        let asset = market_outcomes(&market).unwrap().remove(0);
+        let mut config = crate::reader::test_config(Path::new(""), "polymarket", asset.instrument.as_str());
+        config.polymarket_market = Some(market);
+        config.wire_public_ws = Some(format!("ws://{address}"));
+        config.max_reconnects = 1;
+        config.capture_duration_ms = Some(15000);
+        drop(listener);
+        let archive = RawArchive::spawn_with_sink(|_| Ok(())).unwrap();
+        let mut feed = Feed::new(&config, &archive).unwrap();
+        let gap = feed.next_event().unwrap().unwrap();
+        assert_eq!(gap.continuity.status, QualityStatus::Gap);
+        assert_eq!(gap.source_generation, 2);
+        let listener = TcpListener::bind(address).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            assert!(socket.read().unwrap().to_text().unwrap().contains("512"));
+            let message = |kind: &str| Json::object()
+                .set("event_type", Json::str(kind))
+                .set("timestamp", Json::str("1234"))
+                .set("market", Json::str(&asset.condition))
+                .set("asset_id", Json::str("512"));
+            let level = Json::object().set("price", Json::str("0.2")).set("size", Json::str("4"));
+            let change = level.clone().set("asset_id", Json::str("512")).set("side", Json::str("BUY"));
+            for frame in [
+                message("price_change").set("price_changes", Json::array(vec![change])),
+                message("book").set("bids", Json::array(vec![level.clone()]))
+                    .set("asks", Json::array(vec![level.set("price", Json::str("0.3"))])),
+            ] {
+                socket.send(Message::Text(frame.canonical_string().into())).unwrap();
+            }
+            socket.close(None).unwrap();
+        });
+        let delta = feed.next_event().unwrap().unwrap();
+        assert_eq!(delta.continuity.reason, "POLYMARKET_BOOK_SNAPSHOT_REQUIRED");
+        let snapshot = feed.next_event().unwrap().unwrap();
+        assert!(matches!(snapshot.payload, MarketPayload::Book { is_snapshot: true, .. }));
+        assert_eq!(snapshot.source_generation, 2);
+        assert_eq!(feed.reconnect_attempt, 0);
+        assert!(feed.next_event().is_err());
+        server.join().unwrap();
+        drop(feed);
+        archive.finish();
+    }
 }

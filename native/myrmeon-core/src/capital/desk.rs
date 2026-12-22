@@ -1,13 +1,14 @@
 //! Explicit, versioned source authority and the lifetime counters of a revolving book.
 //! No defaults are inferred from a strategy name, balance, or older grant.
 use super::*;
-use crate::ids::{AccountId, AssetId, Mode};
+use crate::ids::{AccountId, AssetId, Mode, Product};
 
 pub(crate) const DESK: &str = "desk-tickets";
 const SCHEMA: &str = "myrmeon-desk-principal/1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeskPrincipal {
+    product: Product,
     pub(crate) account: AccountId,
     pub(crate) quote: AssetId,
     pub(crate) mode: Mode,
@@ -43,13 +44,16 @@ impl DeskPrincipal {
             }
         }
         let scope = Self {
+            product: Product::parse(row.str_field("product")?)?,
             account: AccountId::new(row.str_field("account")?)?,
             quote: AssetId::new(row.str_field("settlement_asset")?)?,
             mode: Mode::parse(row.str_field("mode")?)?,
             by_task,
             rotation_tasks,
         };
-        if scope.to_json() != *row {
+        if !matches!(scope.product, Product::Spot | Product::PredictionClaim)
+            || scope.product == Product::PredictionClaim && scope.quote.as_str() != "pUSD"
+            || scope.to_json() != *row {
             return Err(invalid());
         }
         Ok(scope)
@@ -59,8 +63,8 @@ impl DeskPrincipal {
         Json::object()
             .set("schema", Json::str(SCHEMA))
             .set("book", Json::str(DESK))
-            .set("venue", Json::str("binance"))
-            .set("product", Json::str("SPOT"))
+            .set("venue", Json::str(self.venue()))
+            .set("product", Json::str(self.product.as_str()))
             .set("mode", Json::str(self.mode.as_str()))
             .set("account", Json::str(self.account.as_str()))
             .set("settlement_asset", Json::str(self.quote.as_str()))
@@ -85,8 +89,22 @@ impl DeskPrincipal {
             )
     }
 
-    pub fn matches_account(&self, mode: Mode, account: &str, quote: &str) -> bool {
-        self.mode == mode && self.account.as_str() == account && self.quote.as_str() == quote
+    pub(super) fn includes_previous(&self, previous: &Self) -> bool {
+        let mut expected = previous.clone();
+        expected.by_task.clone_from(&self.by_task);
+        *self == expected && previous.by_task.len() == self.by_task.len()
+            && previous.by_task.iter().all(|(task, ids)| {
+                self.by_task.get(task).is_some_and(|next| ids.is_subset(next))
+            })
+    }
+
+    fn venue(&self) -> &'static str {
+        if self.product == Product::PredictionClaim { "polymarket" } else { "binance" }
+    }
+
+    pub fn matches_account(&self, mode: Mode, venue: &str, product: Product, account: &str, quote: &str) -> bool {
+        self.mode == mode && self.venue() == venue && self.product == product
+            && self.account.as_str() == account && self.quote.as_str() == quote
     }
 
     pub(crate) fn allows(&self, task: &str, owner: &StrategyId) -> bool {
@@ -96,33 +114,40 @@ impl DeskPrincipal {
     }
 }
 
-/// Q is still allocation.principal. Confirmed loss stays inside Q forever.
-/// Historical profit awards and high water remain on the allocation.
+/// Lifetime counters. An impaired principal unit can never be returned as
+/// principal again, even when later trades earn back the lost cash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevolvingBook {
     pub returned: Cash,
     pub loss: Cash,
-    pub used_reinvestment: Cash,
-    pub returned_reinvestment: Cash,
-    pub protected_recovery: Cash,
     pub other_returned: Cash,
+    pub other_in: Cash,
+    pub other_out: Cash,
     pub net: Cash,
     pub deficit: Cash,
     pub closed_contract_generation: u64,
 }
 
 impl RevolvingBook {
+    fn other_flow(&self) -> Result<Cash> {
+        self.other_in.checked_sub(self.other_out)?.checked_sub(self.other_returned)
+    }
+
+    pub(crate) fn loss_and_deficit(&self, principal: Cash) -> Result<(Cash, Cash)> {
+        let shortfall = self.other_flow()?.checked_add(self.net)?.min(Cash::ZERO).checked_neg()?;
+        // Existing non-principal value absorbs a loss first. A real negative
+        // balance beyond principal remains a liability, not a second charge.
+        let loss = self.loss.max(shortfall.min(principal));
+        Ok((loss, shortfall.checked_sub(principal)?.max(Cash::ZERO)))
+    }
+
     pub(crate) fn to_json(&self) -> Json {
         Json::object()
             .set("returned_principal", cash_json(self.returned))
             .set("principal_loss", cash_json(self.loss))
-            .set("used_reinvestment", cash_json(self.used_reinvestment))
-            .set(
-                "returned_reinvestment",
-                cash_json(self.returned_reinvestment),
-            )
-            .set("protected_recovery", cash_json(self.protected_recovery))
             .set("other_returned", cash_json(self.other_returned))
+            .set("other_in", cash_json(self.other_in))
+            .set("other_out", cash_json(self.other_out))
             .set("net", cash_json(self.net))
             .set("deficit", cash_json(self.deficit))
             .set(
@@ -135,10 +160,9 @@ impl RevolvingBook {
         let value = Self {
             returned: cash(row, "returned_principal")?,
             loss: cash(row, "principal_loss")?,
-            used_reinvestment: cash(row, "used_reinvestment")?,
-            returned_reinvestment: cash(row, "returned_reinvestment")?,
-            protected_recovery: cash(row, "protected_recovery")?,
             other_returned: cash(row, "other_returned")?,
+            other_in: cash(row, "other_in")?,
+            other_out: cash(row, "other_out")?,
             net: cash(row, "net")?,
             deficit: cash(row, "deficit")?,
             closed_contract_generation: row.uint_field("closed_contract_generation")?,
@@ -147,15 +171,13 @@ impl RevolvingBook {
             || [
                 value.returned,
                 value.loss,
-                value.used_reinvestment,
-                value.returned_reinvestment,
-                value.protected_recovery,
                 value.other_returned,
+                value.other_in,
+                value.other_out,
                 value.deficit,
             ]
             .iter()
             .any(|v| v.is_negative())
-            || value.returned_reinvestment > value.other_returned
         {
             return Err(EconError::InvalidInput(
                 "invalid revolving capital counters".into(),
@@ -166,13 +188,12 @@ impl RevolvingBook {
 }
 
 impl CapitalAllocation {
-    /// Cumulative internal inflow for loss protection with retained profit in equity.
+    /// Signed cash transferred in, independent of performance and grant usage.
     pub fn net_inflow(&self) -> Result<Cash> {
-        self.principal.checked_sub(
-            self.revolving
-                .as_ref()
-                .map_or(Cash::ZERO, |r| r.other_returned),
-        )
+        match &self.revolving {
+            Some(r) => self.principal.checked_add(r.other_flow()?),
+            None => Ok(self.principal),
+        }
     }
 
     pub fn managed_principal(&self) -> Result<Cash> {
@@ -180,39 +201,120 @@ impl CapitalAllocation {
             .checked_sub(self.revolving.as_ref().map_or(Cash::ZERO, |r| r.loss))
     }
 
-    pub fn available_reinvestment(&self) -> Result<Cash> {
+    /// Non-principal value, including cash received from a peer. It does not
+    /// change this book's realized trading result.
+    pub fn surplus(&self) -> Result<Cash> {
         let Some(r) = &self.revolving else {
-            return Ok(self.reinvested_profit);
+            return Ok(Cash::ZERO);
         };
-        self.reinvested_profit
-            .checked_sub(r.used_reinvestment)?
-            .checked_sub(r.returned_reinvestment)
+        Ok(r.net.checked_add(r.other_flow()?)?.checked_add(r.loss)?.max(Cash::ZERO))
     }
 
-    /// Derive the delta from one already deduplicated, native FIFO settlement.
-    /// Never reconstruct the loss path from a flat end balance.
+    /// Classify an amount only after the caller has proved clear inventory,
+    /// orders, fees and cash. Use this for both the preview and the posting.
+    pub fn return_parts(&self, total: Cash) -> Result<(Cash, Cash)> {
+        let other = self.surplus()?.min(total);
+        let principal = total.checked_sub(other)?;
+        if !total.is_positive()
+            || self.revolving.as_ref().is_none_or(|r| !r.deficit.is_zero())
+            || principal > self.managed_principal()?
+        {
+            return Err(EconError::Conflict { what: "transfer exceeds reconciled book cash" });
+        }
+        Ok((principal, other))
+    }
+
+    /// Consume the already deduplicated FIFO result exactly once.
     pub(crate) fn after_realization(&self, delta: Cash) -> Result<Option<RevolvingBook>> {
         let Some(mut r) = self.revolving.clone() else {
             return Ok(None);
         };
-        let before = r.net;
-        r.net = before.checked_add(delta)?;
-        let protected_delta = r
-            .net
-            .min(self.profit_high_water)
-            .checked_sub(before.min(self.profit_high_water))?;
-        if protected_delta.is_negative() {
-            let loss = Cash::ZERO.checked_sub(protected_delta)?;
-            let spent = loss.min(self.available_reinvestment()?);
-            let principal = loss.checked_sub(spent)?.min(self.managed_principal()?);
-            r.used_reinvestment = r.used_reinvestment.checked_add(spent)?;
-            r.loss = r.loss.checked_add(principal)?;
-            r.deficit = r
-                .deficit
-                .checked_add(loss.checked_sub(spent)?.checked_sub(principal)?)?;
-        } else {
-            r.protected_recovery = r.protected_recovery.checked_add(protected_delta)?;
-        }
+        r.net = r.net.checked_add(delta)?;
+        (r.loss, r.deficit) = r.loss_and_deficit(self.principal)?;
         Ok(Some(r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cash(value: &str) -> Cash {
+        Cash::parse(value).unwrap()
+    }
+
+    fn book(principal: &str) -> CapitalAllocation {
+        CapitalAllocation {
+            strategy: StrategyId::new("A").unwrap(),
+            allocation_id: "A".into(),
+            task_id: "task".into(),
+            principal: cash(principal),
+            principal_sources: CapitalPrincipalSources { initial: cash(principal), ..Default::default() },
+            allow_additional_principal: true,
+            revolving: Some(RevolvingBook::default()),
+            bound_instrument: None,
+            unattributed_cost_cut: 0,
+        }
+    }
+
+    fn realize(a: &mut CapitalAllocation, delta: &str) {
+        a.revolving = a.after_realization(cash(delta)).unwrap();
+        *a = CapitalAllocation::from_json(&a.to_json()).unwrap();
+    }
+
+    #[test]
+    fn realized_order_matters_even_at_the_same_final_balance() {
+        let mut earned_first = book("300");
+        realize(&mut earned_first, "50");
+        realize(&mut earned_first, "-50");
+        assert_eq!(earned_first.return_parts(cash("300")).unwrap(), (cash("300"), Cash::ZERO));
+
+        let mut lost_first = book("300");
+        realize(&mut lost_first, "-50");
+        realize(&mut lost_first, "50");
+        assert_eq!(lost_first.return_parts(cash("300")).unwrap(), (cash("250"), cash("50")));
+        assert_eq!(lost_first.return_parts(cash("35")).unwrap(), (Cash::ZERO, cash("35")));
+        assert_eq!(lost_first.return_parts(cash("60")).unwrap(), (cash("10"), cash("50")));
+        assert!(lost_first.return_parts(cash("300.00000001")).is_err());
+        assert!(lost_first.return_parts(Cash::ZERO).is_err());
+        assert_eq!(lost_first.net_inflow().unwrap(), earned_first.net_inflow().unwrap());
+        realize(&mut lost_first, "-60");
+        assert_eq!(lost_first.revolving.unwrap().loss, cash("60"));
+    }
+
+    #[test]
+    fn peer_funding_is_neither_trading_income_nor_returnable_principal() {
+        let mut a = book("300");
+        realize(&mut a, "50");
+        let mut b = book("0");
+        a.revolving.as_mut().unwrap().other_out = cash("50");
+        b.revolving.as_mut().unwrap().other_in = cash("50");
+        assert_eq!(a.surplus().unwrap(), Cash::ZERO);
+        assert_eq!(b.revolving.as_ref().unwrap().net, Cash::ZERO);
+        assert_eq!(b.return_parts(cash("50")).unwrap(), (Cash::ZERO, cash("50")));
+        realize(&mut b, "-10");
+        assert_eq!(b.revolving.as_ref().unwrap().loss, Cash::ZERO);
+        b.revolving.as_mut().unwrap().other_returned = cash("40");
+        assert_eq!(b.net_inflow().unwrap(), cash("10"));
+        assert_eq!(b.surplus().unwrap(), Cash::ZERO);
+        a.principal = Cash::ZERO;
+        a.revolving.as_mut().unwrap().returned = cash("300");
+        assert_eq!(a.net_inflow().unwrap(), cash("-50"));
+        assert_eq!(a.revolving.unwrap().net, cash("50"));
+    }
+
+    #[test]
+    fn real_liability_can_clear_but_cannot_release_consumed_limit() {
+        let mut a = book("10");
+        realize(&mut a, "-12");
+        assert_eq!(a.revolving.as_ref().unwrap().deficit, cash("2"));
+        assert!(a.return_parts(cash("1")).is_err());
+        realize(&mut a, "3");
+        assert_eq!(a.revolving.as_ref().unwrap().deficit, Cash::ZERO);
+        assert_eq!(a.return_parts(cash("1")).unwrap(), (Cash::ZERO, cash("1")));
+        a.principal = cash("20");
+        a.principal_sources.added = cash("10");
+        realize(&mut a, "1");
+        assert_eq!(a.return_parts(cash("12")).unwrap(), (cash("10"), cash("2")));
     }
 }

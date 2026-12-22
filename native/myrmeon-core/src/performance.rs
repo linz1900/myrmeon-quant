@@ -3,7 +3,6 @@
 use super::*;
 use crate::ids::NativeFillKey;
 use crate::ledger::StrategyBook;
-use crate::perp::PerpPosition;
 use std::collections::BTreeMap;
 
 fn amount(value: Option<Cash>) -> Json {
@@ -82,41 +81,33 @@ fn asset_amounts<'a>(amounts: impl Iterator<Item = (&'a AssetId, Cash)>) -> Json
 }
 
 impl EconomicCore {
-    pub(super) fn capital_realized(&self, owner: &StrategyId) -> Result<Cash> {
-        let report = self.realized_performance(owner)?;
-        if report.str_field("realized_pnl_status")? != "VALUED" {
-            return Err(EconError::Conflict { what: "realized profit lacks settled and valued evidence" });
-        }
-        // At flat, all native trade fees are realized. A non-quote redemption fee
-        // has no trusted quote valuation in the fill history and must not be ignored.
-        let book = self.ledger.strategy(owner).expect("performance verified the book");
-        let fees = report.get("realized_fees_by_asset").and_then(Json::as_array)
-            .ok_or(EconError::Conflict { what: "realized native fees are incomplete" })?;
-        for (asset, amount) in &book.non_quote_fees {
-            let attributed = fees.iter().find(|row| row.str_field("asset").ok() == Some(asset.as_str()))
-                .map(|row| Cash::parse(row.str_field("amount")?)).transpose()?.unwrap_or_default();
-            if *amount != attributed {
-                return Err(EconError::Conflict { what: "non-quote settlement fee has no verified realized valuation" });
-            }
-        }
-        Cash::parse(report.str_field("net_realized_pnl")?)
-    }
-
     /// Historical snapshots contain each order's fills and the identity and
     /// remaining quantity of each FIFO lot. This join uses the installed native
     /// fill identity, so simultaneous fills or late reports cannot reorder costs.
     fn spot_realized(&self, owner: &StrategyId, book: &StrategyBook) -> Result<Realized> {
-        let remaining: BTreeMap<_, _> = book
-            .lots
-            .iter()
-            .filter_map(|lot| lot.fill_ref.map(|id| (id, lot.qty)))
-            .collect();
+        if self.capital.transfer_flows.contains_key(owner) {
+            return self.spot_realized_with_transfers(owner, book);
+        }
+        let mut remaining = BTreeMap::<_, Cash>::new();
+        for lot in &book.lots {
+            if let Some(id) = lot.fill_ref {
+                let total = remaining.entry(id).or_default();
+                *total = total.checked_add(lot.qty)?;
+            }
+        }
         let mut result = Realized::new(book.realized_pnl);
+        // Claim fill fees are quote-only. The remainder is the quote fee
+        // already deducted at redemption, independent of still-open buy lots.
+        let redeemed = self.config.descriptor.product == Product::PredictionClaim && !self.applied_redemptions.is_empty();
+        let mut redemption_fee = book.fees_paid;
         for order in self
             .orders
             .values()
             .filter(|order| &order.strategy == owner)
         {
+            if redeemed {
+                redemption_fee = redemption_fee.checked_sub(order.fees)?;
+            }
             let base = self
                 .instrument_base(&order.instrument)
                 .ok_or(EconError::NotFound {
@@ -177,32 +168,77 @@ impl EconomicCore {
                 result.fee(order.side, &fill.fee_asset, native, quote_value)?;
             }
         }
+        if redeemed && redemption_fee.is_positive() {
+            result.gross = result.gross.checked_add(redemption_fee)?;
+            result.fee(Side::Sell, &self.config.quote, redemption_fee, Some(redemption_fee))?;
+        }
+        // Gas has no evidenced conversion into the quote asset.
+        if redeemed && !book.non_quote_fees.is_empty() {
+            result.issues.push("UNVALUED_REALIZED_FEE_ASSET");
+            for (asset, fee) in &book.non_quote_fees {
+                result.fee(Side::Sell, asset, *fee, None)?;
+            }
+        }
         Ok(result)
     }
 
-    /// Legacy snapshots retain side and quantity but no cross-order installation
-    /// sequence. One-way openings can be proved from those records. A mixed open
-    /// position needs its ordered journal to recover its remaining fee basis.
-    pub(super) fn open_perp_fees(
-        &self,
-        owner: &StrategyId,
-        position: &PerpPosition,
-        detached: Option<&OrderEntry>,
-    ) -> Option<Cash> {
-        if let Some(fees) = position.remaining_entry_fees() {
-            return Some(fees);
-        }
-        let mut count = 0;
-        for order in self.orders.values().chain(detached).filter(|o| {
-            &o.strategy == owner && o.instrument == position.instrument && !o.fills.is_empty()
-                && o.perp_position_side().ok() == Some(position.position_side)
-        }) {
-            if (order.side == Side::Buy) != position.is_long() {
-                return None;
+    /// A book that received or sent position fragments no longer owns the
+    /// original buy fill of every lot. Attribute the quote buy fees from the
+    /// same conserved quantities: original closed fee basis plus the fee
+    /// shares that travelled in, less those that travelled out and less the
+    /// fee still unamortized on open lots.
+    fn spot_realized_with_transfers(&self, owner: &StrategyId, book: &StrategyBook) -> Result<Realized> {
+        let mut result = Realized::new(book.realized_pnl);
+        let quote = &self.config.quote;
+        let redeemed = self.config.descriptor.product == Product::PredictionClaim
+            && !self.applied_redemptions.is_empty();
+        let mut redemption_fee = book.fees_paid;
+        for order in self.orders.values().filter(|order| &order.strategy == owner) {
+            if redeemed {
+                redemption_fee = redemption_fee.checked_sub(order.fees)?;
             }
-            count += order.fills.len() as u64;
+            for fill in order.fills.iter().filter(|fill| !fill.fee.is_zero()) {
+                if &fill.fee_asset != quote {
+                    if !result.issues.contains(&"UNVALUED_REALIZED_FEE_ASSET") {
+                        result.issues.push("UNVALUED_REALIZED_FEE_ASSET");
+                    }
+                    result.fee(order.side, &fill.fee_asset, fill.fee, None)?;
+                    continue;
+                }
+                if order.side == Side::Sell {
+                    // FIFO settlements already deducted the selling fee.
+                    result.gross = result.gross.checked_add(fill.fee)?;
+                    result.fee(Side::Sell, quote, fill.fee, Some(fill.fee))?;
+                }
+            }
         }
-        (count == position.fill_count).then_some(position.fees_paid)
+        let buy_fees = self
+            .orders
+            .indexed_buy_fees(owner)
+            .ok_or(EconError::Conflict {
+                what: "realized buy fee basis unavailable",
+            })?;
+        let flows = self.capital.position_transfer_flows(owner)?;
+        let open_now = book
+            .lots
+            .iter()
+            .try_fold(Cash::ZERO, |sum, lot| sum.checked_add(lot.open_entry_fee()?))?;
+        let closed_buy = buy_fees
+            .checked_add(flows.fee_in)?
+            .checked_sub(flows.fee_out)?
+            .checked_sub(open_now)?;
+        result.fee(Side::Buy, quote, closed_buy, Some(closed_buy))?;
+        if redeemed && redemption_fee.is_positive() {
+            result.gross = result.gross.checked_add(redemption_fee)?;
+            result.fee(Side::Sell, quote, redemption_fee, Some(redemption_fee))?;
+        }
+        if redeemed && !book.non_quote_fees.is_empty() {
+            result.issues.push("UNVALUED_REALIZED_FEE_ASSET");
+            for (asset, fee) in &book.non_quote_fees {
+                result.fee(Side::Sell, asset, *fee, None)?;
+            }
+        }
+        Ok(result)
     }
 
     fn perp_realized(&self, owner: &StrategyId) -> Result<Realized> {
@@ -221,20 +257,8 @@ impl EconomicCore {
                 } else {
                     Side::Sell
                 };
-                match self.open_perp_fees(owner, position, None) {
-                    Some(open) => {
-                        let deferred = open.checked_neg()?;
-                        result.fee(side, &self.config.quote, deferred, Some(deferred))?;
-                    }
-                    None => {
-                        result.native_complete = false;
-                        result.issues.push("HISTORICAL_PERP_FEE_ALLOCATION_UNKNOWN");
-                        match side {
-                            Side::Buy => result.buy_fees = None,
-                            Side::Sell => result.sell_fees = None,
-                        }
-                    }
-                }
+                let deferred = position.open_entry_fees.checked_neg()?;
+                result.fee(side, &self.config.quote, deferred, Some(deferred))?;
             }
         }
         Ok(result)
@@ -292,9 +316,16 @@ impl EconomicCore {
             .zip(pnl.sell_fees)
             .map(|(buy, sell)| buy.checked_add(sell))
             .transpose()?;
-        let net = fees
+        let gross = if self.unvalued_redemption(owner)? {
+            pnl.issues.push("UNVALUED_REDEMPTION_COLLATERAL");
+            None
+        } else {
+            complete.then_some(pnl.gross)
+        };
+        let net = gross
+            .zip(fees)
             .zip(funding)
-            .map(|(fees, funding)| pnl.gross.checked_sub(fees)?.checked_add(funding))
+            .map(|((gross, fees), funding)| gross.checked_sub(fees)?.checked_add(funding))
             .transpose()?;
         let mut row = Json::object();
         if pending_count > 0 {
@@ -303,7 +334,19 @@ impl EconomicCore {
                 asset_amounts(pending_fees.iter().map(|(asset, &n)| (asset, n))),
             );
         }
+        // Display only. Subtract the surviving FIFO lots from actual buy
+        // consideration. Neither gross PnL nor entry costs are recomputed from prices.
+        // Non-quote fees and externally sourced inventory lack this common basis.
+        let basis = if !self.is_perp() && pnl.issues.is_empty() && book.non_quote_fees.is_empty()
+            && book.lots.iter().all(|lot| lot.fill_ref.is_some())
+        {
+            book.lifetime_bought.checked_sub(book.deployed_cost(Cash::ZERO, true)?).ok()
+                .filter(|v| v.is_positive())
+                .filter(|v| self.config.descriptor.product == Product::PredictionClaim
+                    || gross.is_some_and(|g| v.checked_add(g).ok() == Some(book.lifetime_sold)))
+        } else { None };
         Ok(row
+            .set("closed_entry_cost", amount(basis))
             .set("strategy", Json::str(owner.as_str()))
             .set("quote_asset", Json::str(self.config.quote.as_str()))
             .set("pnl_schema", Json::str("myrmeon-realized-performance/1"))
@@ -319,7 +362,7 @@ impl EconomicCore {
                     "FIFO_DELIVERED_QUANTITY"
                 }),
             )
-            .set("gross_realized_pnl", amount(complete.then_some(pnl.gross)))
+            .set("gross_realized_pnl", amount(gross))
             .set("realized_buy_fees", amount(pnl.buy_fees))
             .set("realized_sell_fees", amount(pnl.sell_fees))
             .set("realized_fees", amount(fees))

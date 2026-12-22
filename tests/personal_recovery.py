@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
     port = listener.getsockname()[1]
     target = dict(host="127.0.0.1", port=port, user="fixture", password="not-a-real-secret", database="fixture")
     save(lane / "journal.json", {"pg": target})
-    save(lane / "service.json", {"recovery": {"pg": target}, "execution_risk": {"manual_operator": "personal-order-v1"}})
+    save(lane / "service.json", {"account_schema":"myrmeon-account/2","domain":{"venue":"binance","product":"SPOT"}, "account_policy":{"schema":"personal-policy/1"}, "recovery": {"pg": target}, "execution_risk": {"manual_operator": "private-operator"}})
     save(home / "config/pg.json", target)
     assert cli._recovery_database(lane)["target"] == {k: v for k, v in target.items() if k != "password"}
 
@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory() as tmp:
     listener.listen(1)
     target["port"] = listener.getsockname()[1]
     save(lane / "journal.json", {"pg": target})
-    save(lane / "service.json", {"recovery": {"pg": target}, "execution_risk": {"manual_operator": "personal-order-v1"}})
+    save(lane / "service.json", {"account_schema":"myrmeon-account/2","domain":{"venue":"binance","product":"SPOT"}, "account_policy":{"schema":"personal-policy/1"}, "recovery": {"pg": target}, "execution_risk": {"manual_operator": "private-operator"}})
     save(home / "config/pg.json", target)
     save(lane / "launch.json", {"review": "fixture"})
     save(lane / "supervisor.json", {"product_lane": True, "work_dir": str(lane), "report_path": str(report),
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
     self_pid = 4242
     def unavailable(*_args, **_kwargs):
         if _args[1:3] == ("credentials", "inspect-live"):
-            return dict(strategy_grants=[], manual_operator="personal-order-v1", funding_source="desk-tickets", required_components=["journal","reader","service"], lane_sha256="c"*64)
+            return dict(strategy_grants=[], manual_operator="private-operator", funding_source="desk-tickets", required_components=["journal","reader","service"], lane_sha256="c"*64)
         raise ValueError("fixture owner not running")
 
     with patch.object(cli, "native", unavailable), patch.object(cli, "binary", lambda name: name), \

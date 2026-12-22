@@ -44,7 +44,6 @@ fn grant(limit: &str, additional: bool, turnover_limit: Option<&str>) -> Json {
                 .set("main-task", task.clone())
                 .set("second-task", task),
         )
-        .set("max_reinvest_bps", Json::int(10_000))
 }
 
 fn spec(mut row: Json, book: &str, amount: &str) -> Json {
@@ -93,14 +92,9 @@ fn activate(id: &str, book: &str, generation: i64, execution: Option<&str>) -> J
     command(id, "ACTIVATE_CONTRACT").set("contract", contract)
 }
 
-fn settle(id: &str, book: &str) -> Json {
-    command(id, "SETTLE_PROFIT").set("allocation_id", Json::str(book))
-}
-
-fn policy(id: &str, book: &str, bps: i64) -> Json {
-    command(id, "SET_PROFIT_POLICY")
-        .set("allocation_id", Json::str(book))
-        .set("reinvest_bps", Json::int(bps))
+fn flat_profit(f: &Fixture, owner: &str) -> String {
+    let view = f.core.capital_book_view(&strategy(owner), &BTreeMap::new()).unwrap();
+    view.str_field("net_realized_profit").unwrap().to_owned()
 }
 
 fn submit(f: &mut Fixture, mut row: Json) -> myrmeon_core::Result<CapitalSubmission> {
@@ -505,95 +499,43 @@ fn principal_uses_actual_unallocated_cash_and_respects_stable_task_limits() {
             .unwrap(),
         Cash::ZERO
     );
-    let bad = settle("untrusted-pnl", "A").set("net_realized", Json::str("9999"));
-    assert!(CapitalCommand::from_json(&bad).is_err());
+    for action in ["SET_PROFIT_POLICY", "SETTLE_PROFIT"] {
+        let old = command("obsolete", action).set("allocation_id", Json::str("A"));
+        assert!(CapitalCommand::from_json(&old).is_err());
+        assert!(CapitalCommand::from_json(&old.set("net_realized", Json::str("9999"))).is_err());
+    }
 }
 
 #[test]
-fn retained_profit_uses_net_fees_and_high_water_for_each_ratio() {
-    for (bps, trading, retained) in [
-        (0, "50", "20"),
-        (5000, "60", "10"),
-        (8000, "66", "4"),
-        (10000, "70", "0"),
+fn realized_profit_is_cash_without_increasing_the_default_trading_limit() {
+    let mut f = spot_core();
+    let usdt = asset("USDT");
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant("500", true, None));
+    committed(&mut f, allocate("allocate", "A", "50", "main-task"));
+    committed(&mut f, activate("activate", "A", 1, None));
+    for (slot, buy_price, buy_fee, sell_price, sell_fee, net) in [
+        (1, "25", "0.75", "46.25", "0.5", "20"),
+        (4, "20", "0", "10", "0", "10"),
+        (7, "10", "0", "25", "0", "25"),
     ] {
-        let mut f = spot_core();
-        let usdt = asset("USDT");
-        let opening = f.core.to_state_json();
-        committed(&mut f, grant("500", true, None));
-        committed(&mut f, allocate("allocate", "A", "50", "main-task"));
-        committed(&mut f, activate("activate", "A", 1, None));
-        committed(&mut f, policy("profit-policy", "A", bps));
-        let buy = order(&mut f, "A", 1, Side::Buy, "25", "1");
-        post(&mut f, &buy, "25", "1", "0.75", "buy-fee");
-        assert!(submit(&mut f, settle("while-open", "A")).is_err());
-        let sell = order(&mut f, "A", 2, Side::Sell, "46.25", "1");
-        post(&mut f, &sell, "46.25", "1", "0.5", "sell-fee");
-        assert_eq!(
-            f.core
-                .ledger()
-                .strategy(&strategy("A"))
-                .unwrap()
-                .assets
-                .balance(&usdt)
-                .free,
-            cash("70")
-        );
-        assert_eq!(
-            admit(&mut f, "A", 3, Side::Buy, "51", "1")
-                .disposition
-                .code(),
-            Some("CAPITAL_AUTHORIZATION")
-        );
-
-        let row = settle("settle", "A");
-        let receipt = committed(&mut f, row.clone());
-        let allocation = f.core.capital().allocation("A").unwrap();
-        assert_eq!(receipt.effect.str_field("net_realized").unwrap(), "20");
-        assert_eq!(allocation.trading_limit().unwrap(), cash(trading));
-        assert_eq!(allocation.retained_profit, cash(retained));
-        assert_eq!(f.core.ledger().retained_profit(&usdt), cash(retained));
-        assert_eq!(f.core.ledger().total(&usdt).unwrap(), cash("10020"));
+        let buy = order(&mut f, "A", slot, Side::Buy, buy_price, "1");
+        post(&mut f, &buy, buy_price, "1", buy_fee, &format!("entry-{slot}"));
+        let sell = order(&mut f, "A", slot + 1, Side::Sell, sell_price, "1");
+        post(&mut f, &sell, sell_price, "1", sell_fee, &format!("exit-{slot}"));
+        assert_eq!(flat_profit(&f, "A"), net);
+        let book = f.core.ledger().strategy(&strategy("A")).unwrap();
+        assert_eq!(book.assets.balance(&usdt).free, cash("50").checked_add(cash(net)).unwrap());
+        assert_eq!(f.core.ledger().total(&usdt).unwrap(), cash("10000").checked_add(cash(net)).unwrap());
         assert_eq!(f.core.capital().remaining_principal(), cash("450"));
         assert_eq!(
-            submit(&mut f, row).unwrap(),
-            CapitalSubmission::Durable(receipt)
+            admit(&mut f, "A", slot + 2, Side::Buy, "51", "1").disposition.code(),
+            Some("CAPITAL_AUTHORIZATION")
         );
-        assert_eq!(
-            committed(&mut f, settle("resettle", "A"))
-                .effect
-                .str_field("increment")
-                .unwrap(),
-            "0"
-        );
-
-        let buy = order(&mut f, "A", 4, Side::Buy, "20", "1");
-        post(&mut f, &buy, "20", "1", "0", "drawdown-buy");
-        let sell = order(&mut f, "A", 5, Side::Sell, "10", "1");
-        post(&mut f, &sell, "10", "1", "0", "drawdown-sell");
-        assert_eq!(
-            committed(&mut f, settle("drawdown", "A"))
-                .effect
-                .str_field("increment")
-                .unwrap(),
-            "0"
-        );
-        let buy = order(&mut f, "A", 6, Side::Buy, "10", "1");
-        post(&mut f, &buy, "10", "1", "0", "recovery-buy");
-        let sell = order(&mut f, "A", 7, Side::Sell, "25", "1");
-        post(&mut f, &sell, "25", "1", "0", "recovery-sell");
-        assert_eq!(
-            committed(&mut f, settle("recover-peak", "A"))
-                .effect
-                .str_field("increment")
-                .unwrap(),
-            "5"
-        );
-        let events = f.core.drain_events();
-        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
-        replay.replay_events(&events).unwrap();
-        assert_eq!(replay.to_state_json(), f.core.to_state_json());
     }
+    let mut recovered = EconomicCore::from_state_json(&opening).unwrap();
+    recovered.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(recovered.to_state_json(), f.core.to_state_json());
 }
 
 #[test]
@@ -846,30 +788,27 @@ fn audit_a1_renewal_cannot_reduce_or_forget_an_existing_task_commitment() {
     let add = command("renewed-topup", "ADD_PRINCIPAL").set("grant_generation", Json::int(2))
         .set("allocation_id", Json::str("B")).set("amount", Json::str("1"));
     assert!(submit(&mut f, add).unwrap_err().to_string().contains("disallows additional principal"));
-    let activation = activate("legacy-contract", "A", 1, None).set("grant_generation", Json::int(2));
-    committed(&mut f, activation.clone());
-    let old_order = order(&mut f, "A", 5, Side::Buy, "100", "0.1");
-    let mut events = f.core.drain_events();
-    for event in &mut events[..2] {
-        event.payload = event.payload.clone().set("schema", Json::str("myrmeon-capital-management/2"));
-    }
-    let request = events[0].payload.get("command").unwrap().clone().set("task_limits", no_topups("69"));
-    events[0].payload = events[0].payload.clone().set("command", request);
-    for event in &mut events[..2] {
-        event.payload_digest = Digest::of_json(&event.payload);
-        event.event_id = event.compute_event_id();
-    }
+    committed(&mut f, activate("approved", "A", 1, None).set("grant_generation", Json::int(2)));
+    let order = order(&mut f, "A", 5, Side::Buy, "100", "0.1");
+    let events = f.core.drain_events();
     let mut recovered = spot_core();
     recovered.core = EconomicCore::from_state_json(&before).unwrap();
+    for version in 1..=6 {
+        let mut event = events[0].clone();
+        let request = event.payload.get("command").unwrap().clone().set("task_limits", no_topups("69"));
+        event.payload = event.payload
+            .set("schema", Json::str(format!("myrmeon-capital-management/{version}")))
+            .set("command", request);
+        event.payload_digest = Digest::of_json(&event.payload);
+        event.event_id = event.compute_event_id();
+        let error = recovered.core.replay_event(&event).unwrap_err().to_string();
+        assert!(error.contains(if version == 6 { "committed task capital" } else { "REINITIALIZE_REQUIRED" }), "{error}");
+        assert_eq!(recovered.core.to_state_json(), before);
+    }
     recovered.core.replay_events(&events).unwrap();
-    assert!(recovered.core.capital().active_contract(&strategy("A"), 100).is_none());
-    assert!(submit(&mut recovered, activation.set("command_id", Json::str("blocked-new-contract"))).is_err());
-    let refused = admit(&mut recovered, "A", 6, Side::Buy, "100", "0.1");
-    assert!(matches!(refused.disposition, Disposition::Rejected { .. }));
-    assert!(recovered.core.capital().order_owner(&old_order.logical_order_id).is_some());
-    post(&mut recovered, &old_order, "100", "0.1", "0", "legacy-contract-fill");
-    committed(&mut recovered, valid.set("command_id", Json::str("correct-lower-legacy-task"))
-        .set("grant_generation", Json::int(3)));
+    assert_eq!(recovered.core.to_state_json(), f.core.to_state_json());
+    assert!(recovered.core.capital().order_owner(&order.logical_order_id).is_some());
+    post(&mut recovered, &order, "100", "0.1", "0", "confirmed-contract-fill");
 }
 
 #[test]
@@ -924,6 +863,11 @@ fn audit_a3_no_order_does_not_invalidate_a_verified_funding_cut() {
     recovered.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(recovered.to_state_json(), f.core.to_state_json());
     assert!(EconomicCore::from_state_json(&recovered.to_state_json()).unwrap().usdm_profit_funding_ready(recovered.seq(), 201));
+    let funding = ["account_observations", "usdm_funding"];
+    assert_snapshot_field_rejected(&recovered, &funding, "economic_sequence", None);
+    assert_snapshot_field_rejected(&recovered, &funding, "economic_sequence", Some(Json::int(0)));
+    assert_snapshot_field_rejected(&recovered, &["account_observations"],
+        "legacy_releases", Some(Json::object()));
 
     committed(&mut f, command("capital-actually-changed", "ADD_PRINCIPAL").set("allocation_id", Json::str("A"))
         .set("amount", Json::str("1")));
@@ -992,10 +936,9 @@ fn perp_profit_counts_attributed_funding_and_preserves_the_single_margin_owner()
     )
     .is_err());
     committed(&mut f, activate("perp-contract", "A", 1, None));
-    committed(&mut f, policy("perp-policy", "A", 5000));
     let buy = order(&mut f, "A", 1, Side::Buy, "100", "1");
     post(&mut f, &buy, "100", "1", "0.5", "entry");
-    assert!(submit(&mut f, settle("open-margin", "A")).is_err());
+    assert!(f.core.perp().total_margin().unwrap().is_positive());
     let sell = order(&mut f, "A", 2, Side::Sell, "124", "1");
     post(&mut f, &sell, "124", "1", "0.5", "exit");
     assert_eq!(f.core.perp().total_margin().unwrap(), Cash::ZERO);
@@ -1049,18 +992,12 @@ fn perp_profit_counts_attributed_funding_and_preserves_the_single_margin_owner()
         .reconcile_account_witness(&witness, &f.logical, &f.mono)
         .unwrap();
     assert!(problems.is_empty(), "{problems:?}");
-    let result = committed(&mut f, settle("funded-profit", "A"));
-    assert_eq!(result.effect.str_field("net_realized").unwrap(), "20");
-    assert_eq!(
-        f.core
-            .capital()
-            .allocation("A")
-            .unwrap()
-            .trading_limit()
-            .unwrap(),
-        cash("60")
-    );
-    assert_eq!(f.core.ledger().retained_profit(&usdt), cash("10"));
+    assert_eq!(flat_profit(&f, "A"), "20");
+    let capital = f.core.capital();
+    assert_eq!(capital.trading_limit(capital.allocation("A").unwrap()).unwrap(), cash("50"));
+    let book = f.core.ledger().strategy(&strategy("A")).unwrap();
+    assert_eq!(book.assets.balance(&usdt).free, cash("70"));
+    assert_eq!(f.core.ledger().total(&usdt).unwrap(), cash("10020"));
     let mut recovered = EconomicCore::from_state_json(&opening).unwrap();
     recovered.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(recovered.to_state_json(), f.core.to_state_json());
@@ -1080,7 +1017,6 @@ fn prediction_profit_waits_for_finalized_redemption_and_counts_its_net_payout() 
     committed(&mut f, grant("500", true, None));
     committed(&mut f, allocate("claim-funds", "A", "50", "main-task"));
     committed(&mut f, activate("claim-contract", "A", 1, None));
-    committed(&mut f, policy("claim-policy", "A", 8000));
     let buy = order(&mut f, "A", 1, Side::Buy, "0.5", "40");
     post(&mut f, &buy, "0.5", "40", "0.5", "acquired-outcome");
     let owners = Json::array(vec![Json::object()
@@ -1097,11 +1033,15 @@ fn prediction_profit_waits_for_finalized_redemption_and_counts_its_net_payout() 
         .core
         .reserve_prediction_redemption(&plan, &f.logical, &f.mono)
         .unwrap();
-    assert!(submit(&mut f, settle("unfinalized-claim", "A")).is_err());
+    assert_eq!(f.core.ledger().strategy(&strategy("A")).unwrap().assets.balance(&pusd).free, cash("29.5"));
+    assert_eq!(f.core.capital_book_view(&strategy("A"), &Default::default()).unwrap()
+        .get("net_realized_profit"), Some(&Json::Null));
     let mut history = f.core.drain_events();
     f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
     assert!(f.core.pending_prediction_redemption(hold));
-    assert!(submit(&mut f, settle("unfinalized-after-checkpoint", "A")).is_err());
+    assert_eq!(f.core.ledger().strategy(&strategy("A")).unwrap().assets.balance(&pusd).free, cash("29.5"));
+    assert_eq!(f.core.capital_book_view(&strategy("A"), &Default::default()).unwrap()
+        .get("net_realized_profit"), Some(&Json::Null));
     let fact = Json::object()
         .set("transaction_id", Json::str("a".repeat(64)))
         .set("wallet", Json::str(wallet))
@@ -1121,88 +1061,16 @@ fn prediction_profit_waits_for_finalized_redemption_and_counts_its_net_payout() 
         .core
         .apply_finalized_prediction_redemption(&fact, &f.logical, &f.mono)
         .unwrap());
-    let result = committed(&mut f, settle("claim-profit", "A"));
-    assert_eq!(result.effect.str_field("net_realized").unwrap(), "18.5");
-    assert_eq!(
-        f.core
-            .capital()
-            .allocation("A")
-            .unwrap()
-            .trading_limit()
-            .unwrap(),
-        cash("64.8")
-    );
-    assert_eq!(f.core.ledger().retained_profit(&pusd), cash("3.7"));
+    assert_eq!(flat_profit(&f, "A"), "18.5");
+    let capital = f.core.capital();
+    assert_eq!(capital.trading_limit(capital.allocation("A").unwrap()).unwrap(), cash("50"));
+    assert_eq!(f.core.ledger().strategy(&strategy("A")).unwrap().assets.balance(&pusd).free, cash("68.5"));
     assert_eq!(f.core.ledger().total(&pusd).unwrap(), cash("218.5"));
     history.extend(f.core.drain_events());
     let mut recovered = EconomicCore::from_state_json(&opening).unwrap();
     recovered.replay_events(&history).unwrap();
     let snapshot = EconomicCore::from_recovery_image(f.core.recovery_image().unwrap()).unwrap();
     assert_eq!(recovered.to_state_json(), snapshot.to_state_json());
-}
-
-#[test]
-fn scheduled_profit_cursor_survives_checkpoint_coalesces_missed_periods_and_expires() {
-    let mut f = spot_core();
-    let opening = f.core.to_state_json();
-    committed(&mut f, grant("500", true, None));
-    committed(&mut f, allocate("alloc-a", "A", "50", "main-task"));
-    committed(&mut f, allocate("alloc-b", "B", "10", "main-task"));
-    assert!(submit(&mut f, settle("missing-policy", "A")).is_err());
-    committed(
-        &mut f,
-        policy("periodic-a", "A", 8000).set("period_ms", Json::int(100)),
-    );
-    committed(
-        &mut f,
-        policy("periodic-b", "B", 5000).set("period_ms", Json::int(110)),
-    );
-    assert!(submit(
-        &mut f,
-        settle("self-reported-ratio", "A").set("reinvest_bps", Json::int(10000))
-    )
-    .is_err());
-    assert!(f.core.due_capital_settlement(199).is_none());
-    let due = f.core.due_capital_settlement(550).unwrap();
-    assert_eq!(due.to_json().int_field("due_at_ms").unwrap(), 200);
-    let sibling = f
-        .core
-        .due_capital_settlement_after(550, Some((200, "A")))
-        .unwrap();
-    assert_eq!(sibling.to_json().str_field("allocation_id").unwrap(), "B");
-    let mut history = f.core.drain_events();
-    f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
-    assert_eq!(f.core.due_capital_settlement(550), Some(due.clone()));
-    let CapitalSubmission::Pending(receipt) = f
-        .core
-        .propose_capital_command(&due, 550, &f.logical, &f.mono)
-        .unwrap()
-    else {
-        panic!("scheduled settlement should await ACK")
-    };
-    assert!(f.core.due_capital_settlement(551).is_none());
-    ack(&mut f, &receipt);
-    assert_eq!(
-        f.core
-            .capital()
-            .allocation("A")
-            .unwrap()
-            .profit_policy
-            .unwrap()
-            .next_due_ms,
-        Some(600)
-    );
-    assert_eq!(
-        f.core
-            .propose_capital_command(&due, 900, &f.logical, &f.mono)
-            .unwrap(),
-        CapitalSubmission::Durable(receipt)
-    );
-    assert!(f.core.due_capital_settlement(1000).is_none());
-    history.extend(f.core.drain_events());
-    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
-    replay.replay_events(&history).unwrap();
-    assert_eq!(replay.to_state_json(), f.core.to_state_json());
 }
 
 #[test]
@@ -1290,17 +1158,10 @@ fn split_moves_only_transferable_principal_and_keeps_confirmed_order_reserve() {
     let source = f.core.capital().allocation("source").unwrap();
     assert_eq!(source.principal, cash("21"));
     assert_eq!(
-        source.principal_sources.as_ref().unwrap().split_out,
+        source.principal_sources.split_out,
         cash("79")
     );
-    let child = f
-        .core
-        .capital()
-        .allocation("left")
-        .unwrap()
-        .principal_sources
-        .as_ref()
-        .unwrap();
+    let child = &f.core.capital().allocation("left").unwrap().principal_sources;
     assert_eq!(child.source_allocation_id.as_deref(), Some("source"));
     assert_eq!(child.split_in, cash("60"));
     assert_eq!(
@@ -1331,7 +1192,6 @@ fn capital_view_requires_fresh_marks_and_refuses_unexplained_book_cash() {
             .set("amount", Json::str("20")),
     );
     committed(&mut f, activate("active", "A", 1, None));
-    committed(&mut f, policy("settlement-policy", "A", 8000));
     // An external account cash posting is not strategy profit. It changes only the
     // independently available, unallocated quote bucket.
     let d = &f.core.config().descriptor;
@@ -1422,10 +1282,12 @@ fn capital_view_requires_fresh_marks_and_refuses_unexplained_book_cash() {
         .assets
         .credit_free(&usdt, cash("1"))
         .unwrap();
-    assert!(submit(&mut f, settle("unexplained-cash", "A"))
-        .unwrap_err()
-        .to_string()
-        .contains("posted cash"));
+    let refusal = |f: &Fixture, reason: &str| {
+        let view = f.core.capital_book_view(&owner, &BTreeMap::new()).unwrap();
+        assert_eq!(view.get("net_realized_profit"), Some(&Json::Null));
+        assert!(view.str_field("net_realized_unavailable_reason").unwrap().contains(reason));
+    };
+    refusal(&f, "posted cash");
     f.core
         .ledger_mut()
         .strategy_mut(&owner)
@@ -1439,10 +1301,7 @@ fn capital_view_requires_fresh_marks_and_refuses_unexplained_book_cash() {
         .unwrap()
         .non_quote_fees
         .insert(asset("BNB"), cash("1"));
-    assert!(submit(&mut f, settle("unvalued-fee", "A"))
-        .unwrap_err()
-        .to_string()
-        .contains("unvalued non-quote fee"));
+    refusal(&f, "unvalued non-quote fee");
     f.core
         .ledger_mut()
         .strategy_mut(&owner)
@@ -1482,10 +1341,7 @@ fn capital_view_requires_fresh_marks_and_refuses_unexplained_book_cash() {
         .is_empty());
     for id in ["unattributed-account-fee", "unattributed-after-restart"] {
         let state = f.core.to_state_json();
-        assert!(submit(&mut f, settle(id, "A"))
-            .unwrap_err()
-            .to_string()
-            .contains("account fee lacks verified capital book attribution"));
+        refusal(&f, "account fee lacks verified capital book attribution");
         assert_eq!(state, f.core.to_state_json());
         if id == "unattributed-account-fee" {
             f.core = EconomicCore::from_state_json(&state).unwrap();
@@ -1633,8 +1489,7 @@ fn distinct_account_grant_task_and_draw_limits_survive_renewal() {
         assert_eq!(opening, f.core.to_state_json());
     }
     let terms = grant("2000", true, None)
-        .set("principal_limit", Json::str("3000"))
-        .set("max_reinvest_bps", Json::int(3000));
+        .set("principal_limit", Json::str("3000"));
     committed(&mut f, terms.clone());
     let first = allocate("first-800", "A", "800", "main-task");
     let receipt = committed(&mut f, first.clone());
@@ -1648,99 +1503,11 @@ fn distinct_account_grant_task_and_draw_limits_survive_renewal() {
         .set("grant_generation", Json::int(2)).set("expires_at_ms", Json::int(2000)));
     let renewed = f.core.capital().grant().unwrap();
     assert_eq!(renewed.principal_limit, cash("3000"));
-    assert_eq!(renewed.max_reinvest_bps, 3000);
     assert_eq!(renewed.task_limits["main-task"].max_principal, cash("2000"));
     assert_eq!(f.core.capital().remaining_principal(), cash("2200"));
     committed(&mut f, allocate("remaining-1200", "B", "1200", "main-task")
         .set("grant_generation", Json::int(2)));
     assert_eq!(f.core.capital().remaining_principal(), cash("1000"));
-    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
-    replay.replay_events(&f.core.drain_events()).unwrap();
-    assert_eq!(replay.to_state_json(), f.core.to_state_json());
-}
-
-#[test]
-fn renewed_reinvestment_cap_blocks_old_policy_without_resetting_high_water() {
-    let mut f = spot_core();
-    let opening = f.core.to_state_json();
-    committed(&mut f, grant("500", true, None));
-    committed(&mut f, allocate("allocate", "A", "200", "main-task"));
-    committed(&mut f, activate("active", "A", 1, None));
-    committed(&mut f, policy("initial-policy", "A", 8000));
-    for (slot, price) in [(1, "80"), (3, "40")] {
-        let buy = order(&mut f, "A", slot, Side::Buy, "20", "1");
-        post(&mut f, &buy, "20", "1", "0", &format!("buy-{slot}"));
-        let sell = order(&mut f, "A", slot + 1, Side::Sell, price, "1");
-        post(&mut f, &sell, price, "1", "0", &format!("sell-{slot}"));
-        if slot == 1 {
-            let receipt = committed(&mut f, settle("first", "A"));
-            assert_eq!(receipt.effect.str_field("increment"), Ok("60"));
-        }
-    }
-    committed(&mut f, grant("500", true, None)
-        .set("command_id", Json::str("renew-lower"))
-        .set("grant_generation", Json::int(2)).set("max_reinvest_bps", Json::int(3000)));
-    assert!(f.core.capital().confirmed_contract(&strategy("A")).is_none());
-    let generation_two = |row: Json| row.set("grant_generation", Json::int(2));
-    let prior = f.core.to_state_json();
-    for attempt in [settle("above-policy", "A"), policy("above-limit", "A", 3001)] {
-        assert!(matches!(submit(&mut f, generation_two(attempt)),
-            Err(myrmeon_core::EconError::Conflict { what: "profit reinvestment exceeds grant policy" })));
-    }
-    assert_eq!(f.core.to_state_json(), prior);
-    committed(&mut f, generation_two(policy("new-policy", "A", 3000)));
-    assert_eq!(f.core.capital().allocation("A").unwrap().profit_high_water, cash("60"));
-    let receipt = committed(&mut f, generation_two(settle("second", "A")));
-    for (key, value) in [("net_realized","80"), ("increment","20"), ("reinvested","6"), ("retained","14")] {
-        assert_eq!(receipt.effect.str_field(key), Ok(value));
-    }
-    assert_eq!(f.core.capital().allocation("A").unwrap().profit_high_water, cash("80"));
-    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
-    replay.replay_events(&f.core.drain_events()).unwrap();
-    assert_eq!(replay.to_state_json(), f.core.to_state_json());
-}
-
-#[test]
-fn blocked_two_second_book_returns_to_rotation_with_one_second_sibling() {
-    let mut f = spot_core();
-    let opening = f.core.to_state_json();
-    committed(&mut f, grant("500", true, None).set("expires_at_ms", Json::int(60_000)));
-    for (id, period) in [("A", 2000), ("B", 1000)] {
-        committed(&mut f, allocate(&format!("book-{id}"), id, "100", "main-task"));
-        committed(&mut f, policy(&format!("policy-{id}"), id, 3000)
-            .set("period_ms", Json::int(period)));
-    }
-    committed(&mut f, activate("active", "A", 1, None));
-    let buy = order(&mut f, "A", 1, Side::Buy, "20", "1");
-    post(&mut f, &buy, "20", "1", "0", "buy");
-    let sell = order(&mut f, "A", 2, Side::Sell, "40", "1");
-    let mut cursor = myrmeon_core::capital::CapitalSettlementCursor::default();
-    let mut settled = Vec::new();
-    let mut refused = false;
-    for now in (2100..=12100).step_by(1000) {
-        let Some(cmd) = cursor.next_due(&f.core, now) else { continue; };
-        let row = cmd.to_json();
-        let id = row.str_field("allocation_id").unwrap();
-        let due = row.int_field("due_at_ms").unwrap() as u64;
-        let result = f.core.propose_capital_command(&cmd, now, &f.logical, &f.mono);
-        if id == "A" && !refused {
-            assert!(result.is_err());
-            refused = true;
-            post(&mut f, &sell, "40", "1", "0", "sell");
-            continue;
-        }
-        let CapitalSubmission::Pending(receipt) = result.unwrap() else { panic!("not new"); };
-        ack(&mut f, &receipt);
-        assert_eq!(f.core.propose_capital_command(&cmd, now, &f.logical, &f.mono).unwrap(),
-            CapitalSubmission::Durable(receipt));
-        assert!(!settled.contains(&(id.to_owned(), due)));
-        settled.push((id.to_owned(), due));
-    }
-    assert!(refused);
-    assert!(settled.contains(&("A".to_owned(), 2100)), "{settled:?}");
-    assert!(settled.iter().filter(|(id,_)| id=="A").count() >= 2);
-    assert!(settled.iter().filter(|(id,_)| id=="B").count() >= 2);
-    assert_eq!(f.core.capital().allocation("A").unwrap().reinvested_profit, cash("6"));
     let mut replay = EconomicCore::from_state_json(&opening).unwrap();
     replay.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(replay.to_state_json(), f.core.to_state_json());

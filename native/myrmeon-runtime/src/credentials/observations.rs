@@ -80,6 +80,10 @@ pub fn record(
     let failure = failure.or(match comparison {
         "MATCH" => None,
         "MISMATCH" => Some("ACCOUNT_IDENTITY_MISMATCH"),
+        "UNOBSERVED" if readings.and_then(|v| v.get("network")).is_some_and(|net|
+            net.str_field("status") == Ok("UNAVAILABLE") &&
+            matches!(net.str_field("reason"), Ok("CLOB_TLS_NOT_ESTABLISHED" | "VENUE_TLS_NOT_ESTABLISHED"))
+        ) => Some("ACCOUNT_NETWORK_UNAVAILABLE"),
         _ => Some("ACCOUNT_IDENTITY_UNOBSERVED"),
     });
     let readings = readings.filter(|_| failure.is_none());
@@ -293,6 +297,21 @@ mod tests {
         let rotated = record(&dir, "a", &identity(), 2, "MISMATCH", Some(&wrong), None).unwrap();
         assert!(segments(&accounts(&rotated)["a"]).is_empty());
         assert!(accounts(&rotated)["a"].get("last_matched_at_ns").is_none());
+    }
+
+    #[test]
+    fn tls_failure_does_not_publish_unverified_balances_or_mask_mismatches() {
+        let dir = temp();
+        for reason in ["CLOB_TLS_NOT_ESTABLISHED", "VENUE_TLS_NOT_ESTABLISHED"] {
+            let network = Json::object().set("status", Json::str("UNAVAILABLE")).set("reason", Json::str(reason));
+            let snapshot = Json::object().set("network", network).set("balance", Json::str("999"));
+            for (comparison, code) in [("UNOBSERVED", "ACCOUNT_NETWORK_UNAVAILABLE"), ("MISMATCH", "ACCOUNT_IDENTITY_MISMATCH")] {
+                let doc = record(&dir, "a", &identity(), 1, comparison, Some(&snapshot), None).unwrap();
+                let row = &accounts(&doc)["a"];
+                assert_eq!(row.str_field("last_error"), Ok(code));
+                assert!(segments(row).is_empty());
+            }
+        }
     }
 
     #[test]

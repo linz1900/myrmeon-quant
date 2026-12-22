@@ -740,7 +740,7 @@ mod tests {
         let proof_rows = slot.get("order_proofs").unwrap().get("objects").unwrap().as_array().unwrap();
         assert_eq!(proof_rows.len(), 1);
         assert_eq!(proof_rows[0].str_field("order_id"), Ok(order_id.hex().as_str()));
-        assert_eq!(slot.get("image").unwrap().str_field("schema"), Ok("myrmeon-economic-recovery-image/2"));
+        assert_eq!(slot.get("image").unwrap().str_field("schema"), Ok("myrmeon-economic-recovery-image/4"));
         eprintln!("cross_epoch_slot={} generation=1 epoch={} seq={} tail={} verified_objects=1 image_bytes={}",
             witness.display(), head.stream_epoch, head.sequence, reopened.range.events, seeded.startup_seed.int_field("image_bytes").unwrap());
         let proof_scope = OrderIdentityScope {

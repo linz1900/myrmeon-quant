@@ -165,7 +165,7 @@ def verify(args):
             "base": "BTC", "quote": "USDT", "fee_bps": 10,
             "limits": {"max_order_notional":"1000","min_order_notional":"1","max_in_flight_notional":"2000",
                        "max_open_orders":4,"price_band_bps":500},
-            "capital": {"policy":"FIXED_CAPITAL","cap":"1000","reinvest_realized_approved":False},
+            "capital": {"policy":"FIXED_CAPITAL","cap":"1000"},
             "client_namespace":"cpu-fixture","order_deadline_ns":1_000_000_000,"risk_contract_version":"risk/1",
             "balances":{"USDT":"1000"}, "allocations":[],
             "venue":{"addr":"127.0.0.1:1","token":"cpu-fixture"},

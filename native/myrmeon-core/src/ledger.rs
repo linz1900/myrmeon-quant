@@ -15,7 +15,7 @@ use crate::ids::{AssetId, StrategyId};
 use crate::json::Json;
 use std::collections::BTreeMap;
 
-pub const LEDGER_STATE_SCHEMA: &str = "myrmeon-ledger-state/1";
+pub const LEDGER_STATE_SCHEMA: &str = "myrmeon-ledger-state/2";
 
 fn cash_json(value: Cash) -> Json {
     Json::str(value.to_canonical())
@@ -288,16 +288,36 @@ pub struct Lot {
     pub asset: AssetId,
     pub qty: Cash,
     pub cost: Cash,
+    /// Original fill basis. The cash fee was already debited on purchase.
+    pub(crate) delivered: Cash,
+    pub(crate) entry_fee: Cash,
     pub at_ns: i64,
     pub fill_ref: Option<crate::ids::Digest>,
 }
 
 impl Lot {
+    /// Cumulative allocation matches the reported fee for the closed fraction.
+    /// The final sale absorbs any sub-atom remainder, regardless of fill count.
+    pub fn open_entry_fee(&self) -> Result<Cash> {
+        if self.qty.is_zero() {
+            return Ok(Cash::ZERO);
+        }
+        if self.entry_fee.is_zero() || self.qty == self.delivered {
+            return Ok(self.entry_fee);
+        }
+        let closed = self.delivered.checked_sub(self.qty)?;
+        self.entry_fee.checked_sub(crate::fixed::scale_ratio(
+            self.entry_fee, closed.raw(), self.delivered.raw(), false,
+        )?)
+    }
+
     pub fn to_state_json(self) -> Json {
         Json::object()
             .set("asset", Json::str(self.asset.as_str()))
             .set("qty", cash_json(self.qty))
             .set("cost", cash_json(self.cost))
+            .set("delivered", cash_json(self.delivered))
+            .set("entry_fee", cash_json(self.entry_fee))
             .set("at_ns", Json::int(self.at_ns))
             .set(
                 "fill_ref",
@@ -313,11 +333,14 @@ impl Lot {
             asset: asset_field(value, "asset")?,
             qty: cash_field(value, "qty")?,
             cost: cash_field(value, "cost")?,
+            delivered: cash_field(value, "delivered")?,
+            entry_fee: cash_field(value, "entry_fee")?,
             at_ns: value.int_field("at_ns")?,
             fill_ref: opt_digest_field(value, "fill_ref")?,
         };
-        if lot.qty.is_negative() || lot.cost.is_negative() {
-            return Err(EconError::InvalidJson("negative inventory lot".into()));
+        if !lot.qty.is_positive() || lot.cost.is_negative()
+            || lot.delivered < lot.qty || lot.entry_fee.is_negative() {
+            return Err(EconError::InvalidJson("invalid inventory lot or entry fee basis".into()));
         }
         Ok(lot)
     }
@@ -350,6 +373,29 @@ impl StrategyBook {
     pub(crate) fn managed_lot_basis(&self) -> Result<&BTreeMap<AssetId, (Cash, Cash)>> {
         self.managed_lot_basis.as_deref().ok_or(EconError::NotFound { what: "managed inventory basis" })?
             .as_ref().map_err(Clone::clone)
+    }
+
+    /// Rebuild the derived basis after a capital-level lot transfer (management
+    /// path only, never a fill). An existing error is kept fail-closed.
+    pub(crate) fn rebuild_managed_lot_basis(&mut self) {
+        let Some(tracked) = self.managed_lot_basis.as_deref_mut() else { return };
+        if tracked.is_err() {
+            return;
+        }
+        let mut rows = BTreeMap::<AssetId, (Cash, Cash)>::new();
+        for lot in &self.lots {
+            let pair = rows.entry(lot.asset.clone()).or_default();
+            let qty = pair.0.checked_add(lot.qty);
+            let cost = pair.1.checked_add(lot.cost);
+            match (qty, cost) {
+                (Ok(qty), Ok(cost)) => *pair = (qty, cost),
+                (Err(error), _) | (_, Err(error)) => {
+                    *tracked = Err(error);
+                    return;
+                }
+            }
+        }
+        *tracked = Ok(rows);
     }
 
     /// Cost lots and reserved cash are nonnegative. Grouping by asset
@@ -419,9 +465,10 @@ impl StrategyBook {
         assets
     }
 
-    fn consume_lots(&mut self, base: &AssetId, consumed: Cash) -> Result<Cash> {
+    fn consume_lots(&mut self, base: &AssetId, consumed: Cash) -> Result<(Cash, Cash)> {
         let mut remaining = consumed;
         let mut cost_basis = Cash::ZERO;
+        let mut entry_fee = Cash::ZERO;
         let mut spent_lots: Vec<usize> = Vec::new();
         for (index, lot) in self.lots.iter_mut().enumerate() {
             if remaining.is_zero() {
@@ -444,7 +491,9 @@ impl StrategyBook {
                     false,
                 )?
             };
+            let open_fee = lot.open_entry_fee()?;
             lot.qty = lot.qty.checked_sub(take)?;
+            entry_fee = entry_fee.checked_add(open_fee.checked_sub(lot.open_entry_fee()?)?)?;
             lot.cost = lot.cost.checked_sub(lot_cost)?;
             cost_basis = cost_basis.checked_add(lot_cost)?;
             remaining = remaining.checked_sub(take)?;
@@ -464,18 +513,19 @@ impl StrategyBook {
             self.lots.remove(index);
         }
         if self.managed_lot_basis.is_some() {
-            let removed = Lot { asset: base.clone(), qty: consumed, cost: cost_basis, at_ns: 0, fill_ref: None };
+            let removed = Lot { asset: base.clone(), qty: consumed, cost: cost_basis,
+                delivered: consumed, entry_fee, at_ns: 0, fill_ref: None };
             Self::apply_managed_lot_changes(&mut self.managed_lot_basis, std::iter::once(&removed), std::iter::empty());
         }
-        Ok(cost_basis)
+        Ok((cost_basis, entry_fee))
     }
 
     pub(crate) fn settle_redemption(
         &mut self, base: &AssetId, quote: &AssetId, collateral: &AssetId,
         shares: Cash, received: Cash, fee_asset: &AssetId, fee: Cash,
-    ) -> Result<Json> {
+    ) -> Result<(Json, Cash)> {
         self.assets.debit_free(base, shares)?;
-        let cost = self.consume_lots(base, shares)?;
+        let (cost, entry_fee) = self.consume_lots(base, shares)?;
         self.assets.credit_free(collateral, received)?;
         let quote_fee = if fee_asset == quote { fee } else { Cash::ZERO };
         if fee.is_positive() {
@@ -493,14 +543,14 @@ impl StrategyBook {
         } else {
             Json::Null
         };
-        Ok(Json::object().set("burned_shares", cash_json(shares))
+        Ok((Json::object().set("burned_shares", cash_json(shares))
             .set("collateral_asset", Json::str(collateral.as_str()))
             .set("received", cash_json(received))
             .set("fee_asset", Json::str(fee_asset.as_str()))
             .set("fee", cash_json(fee))
             .set("cost_basis", cash_json(cost))
             .set("valuation_asset", Json::str(quote.as_str()))
-            .set("realized_pnl", pnl))
+            .set("realized_pnl", pnl), entry_fee))
     }
 
     pub fn to_state_json(&self) -> Json {
@@ -577,6 +627,8 @@ impl StrategyBook {
 pub struct FillSettlement {
     pub cost_basis: Cash,
     pub realized_pnl: Cash,
+    /// Previously paid quote fee attributable to the lots just sold.
+    pub realized_entry_fee: Cash,
     pub fee: Cash,
     pub released_reservation: Cash,
 }
@@ -586,6 +638,7 @@ impl FillSettlement {
         Json::object()
             .set("cost_basis", cash_json(self.cost_basis))
             .set("realized_pnl", cash_json(self.realized_pnl))
+            .set("realized_entry_fee", cash_json(self.realized_entry_fee))
             .set("fee", cash_json(self.fee))
             .set("released_reservation", cash_json(self.released_reservation))
     }
@@ -594,6 +647,7 @@ impl FillSettlement {
         Ok(FillSettlement {
             cost_basis: cash_field(value, "cost_basis")?,
             realized_pnl: cash_field(value, "realized_pnl")?,
+            realized_entry_fee: cash_field(value, "realized_entry_fee")?,
             fee: cash_field(value, "fee")?,
             released_reservation: cash_field(value, "released_reservation")?,
         })
@@ -606,7 +660,6 @@ pub struct DomainLedger {
     strategies: BTreeMap<StrategyId, StrategyBook>,
     unallocated: BTreeMap<AssetId, Cash>,
     suspense: BTreeMap<AssetId, Cash>,
-    retained_profit: BTreeMap<AssetId, Cash>,
 }
 
 /// Exact replacement values staged by the single economic owner. Capital management
@@ -615,7 +668,6 @@ pub struct DomainLedger {
 pub(crate) struct CapitalCashPosting {
     pub(crate) unallocated: Option<Cash>,
     pub(crate) desk_cash: Option<(StrategyId, Cash)>,
-    pub(crate) retained: Option<Cash>,
     pub(crate) strategy_cash: BTreeMap<StrategyId, Cash>,
 }
 
@@ -662,10 +714,6 @@ impl DomainLedger {
         Ok(self.unallocated(asset).checked_add(self.suspense(asset).min(Cash::ZERO))?.max(Cash::ZERO))
     }
 
-    pub fn retained_profit(&self, asset: &AssetId) -> Cash {
-        self.retained_profit.get(asset).copied().unwrap_or_default()
-    }
-
     pub(crate) fn commit_capital_cash(&mut self, asset: &AssetId, posting: CapitalCashPosting,
         credits: Option<&BTreeMap<StrategyId, Cash>>) {
         if let Some((owner, cash)) = posting.desk_cash {
@@ -675,9 +723,6 @@ impl DomainLedger {
         }
         if let Some(unallocated) = posting.unallocated {
             self.unallocated.insert(asset.clone(), unallocated);
-        }
-        if let Some(retained) = posting.retained {
-            self.retained_profit.insert(asset.clone(), retained);
         }
         for (owner, cash) in posting.strategy_cash {
             let book = self.ensure_strategy(&owner);
@@ -714,6 +759,15 @@ impl DomainLedger {
         let book = self.strategy_mut(owner)?;
         book.enable_managed_lot_basis();
         book.managed_lot_basis().map(|_| ())
+    }
+
+    /// Install the fully staged FIFO slices of one capital transfer. Called only
+    /// by the single economic owner inside the journaled capital posting.
+    pub(crate) fn replace_lots_after_transfer(&mut self, owner: &StrategyId, lots: Vec<Lot>) -> Result<()> {
+        let book = self.strategy_mut(owner)?;
+        book.lots = lots;
+        book.rebuild_managed_lot_basis();
+        Ok(())
     }
 
     /// Install externally verified opening balances (management path only).
@@ -773,6 +827,8 @@ impl DomainLedger {
                 asset: asset.clone(),
                 qty,
                 cost,
+                delivered: qty,
+                entry_fee: Cash::ZERO,
                 at_ns: 0,
                 fill_ref: None,
             });
@@ -813,15 +869,14 @@ impl DomainLedger {
     }
 
     pub fn accounted_assets(&self) -> std::collections::BTreeSet<AssetId> {
-        self.unallocated.keys().chain(self.suspense.keys()).chain(self.retained_profit.keys()).cloned()
+        self.unallocated.keys().chain(self.suspense.keys()).cloned()
             .chain(self.strategies.values().flat_map(|book| book.assets.assets().map(|(asset, _)| asset.clone())))
             .collect()
     }
 
     /// Total accounted quantity of an asset across strategies, unallocated and suspense.
     pub fn total(&self, asset: &AssetId) -> Result<Cash> {
-        let mut total = self.unallocated(asset).checked_add(self.suspense(asset))?
-            .checked_add(self.retained_profit(asset))?;
+        let mut total = self.unallocated(asset).checked_add(self.suspense(asset))?;
         for book in self.strategies.values() {
             total = total.checked_add(book.assets.total(asset)?)?;
         }
@@ -1004,6 +1059,8 @@ impl DomainLedger {
             asset: base.clone(),
             qty: delivered,
             cost,
+            delivered,
+            entry_fee: fee,
             at_ns,
             fill_ref,
         });
@@ -1012,6 +1069,7 @@ impl DomainLedger {
         Ok(FillSettlement {
             cost_basis: cost,
             realized_pnl: Cash::ZERO,
+            realized_entry_fee: Cash::ZERO,
             fee,
             released_reservation: leftover,
         })
@@ -1054,7 +1112,7 @@ impl DomainLedger {
         notional: Cash,
         fee: Cash,
         reserved_base: Cash,
-        at_ns: i64,
+        _at_ns: i64,
         _fill_ref: Option<crate::ids::Digest>,
     ) -> Result<FillSettlement> {
         if qty.is_negative() || fee.is_negative() || reserved_base.is_negative() {
@@ -1070,7 +1128,7 @@ impl DomainLedger {
                 observed: qty.to_canonical(),
             });
         }
-        let cost_basis = book.consume_lots(base, consumed)?;
+        let (cost_basis, realized_entry_fee) = book.consume_lots(base, consumed)?;
         let released = reserved_base.checked_sub(consumed)?;
         book.assets.consume_reserved(base, consumed)?;
         if !released.is_zero() {
@@ -1084,6 +1142,7 @@ impl DomainLedger {
         Ok(FillSettlement {
             cost_basis,
             realized_pnl: pnl,
+            realized_entry_fee,
             fee,
             released_reservation: released,
         })
@@ -1133,9 +1192,6 @@ impl DomainLedger {
                     what: "negative unallocated bucket",
                 });
             }
-        }
-        if self.retained_profit.values().any(|amount| !amount.is_positive()) {
-            return Err(EconError::Conflict { what: "invalid protected profit balance" });
         }
         for (strategy, book) in &self.strategies {
             book.assets.check_balances().map_err(|_| EconError::Conflict {
@@ -1193,20 +1249,16 @@ impl DomainLedger {
                     .set("amount", cash_json(*amount))
             })
             .collect();
-        let body = Json::object()
+        Json::object()
             .set("schema", Json::str(LEDGER_STATE_SCHEMA))
             .set("strategies", Json::array(strategies))
             .set("unallocated", Json::array(unallocated))
-            .set("suspense", Json::array(suspense));
-        if self.retained_profit.is_empty() { return body; }
-        body.set("retained_profit", Json::array(self.retained_profit.iter().map(|(asset, amount)| {
-            Json::object().set("asset", Json::str(asset.as_str())).set("amount", cash_json(*amount))
-        }).collect()))
+            .set("suspense", Json::array(suspense))
     }
 
     pub fn from_state_json(value: &Json) -> Result<DomainLedger> {
-        if value.str_field("schema")? != LEDGER_STATE_SCHEMA {
-            return Err(EconError::Unsupported("ledger state schema"));
+        if value.str_field("schema")? != LEDGER_STATE_SCHEMA || value.get("retained_profit").is_some() {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible ledger; verify exchange state and reset"));
         }
         let mut strategies = BTreeMap::new();
         for entry in value
@@ -1253,17 +1305,10 @@ impl DomainLedger {
                 return Err(EconError::InvalidJson("duplicate suspense".into()));
             }
         }
-        let mut retained_profit = BTreeMap::new();
-        for row in value.config_array("retained_profit")?.into_iter().flatten() {
-            if retained_profit.insert(asset_field(row, "asset")?, cash_field(row, "amount")?).is_some() {
-                return Err(EconError::InvalidJson("duplicate retained profit asset".into()));
-            }
-        }
         let ledger = DomainLedger {
             strategies,
             unallocated,
             suspense,
-            retained_profit,
         };
         ledger.check_invariants()?;
         Ok(ledger)
@@ -1319,6 +1364,45 @@ mod tests {
             )
             .unwrap();
         ledger
+    }
+
+    #[test]
+    fn partial_sales_and_redemption_share_one_fifo_fee_across_restart() {
+        let mut ledger = funded();
+        let owner = strategy("s1");
+        let quote = asset("USDT");
+        let base = asset("YES");
+        let quantity = Cash::parse("3").unwrap();
+        let unit = Cash::parse("1").unwrap();
+        let fee = Cash::from_raw(2);
+        let reserve = quantity.checked_add(fee).unwrap();
+        ledger.strategy_mut(&owner).unwrap().assets.reserve(&quote, reserve).unwrap();
+        let buy = ledger.settle_buy(&owner, &base, &quote, quantity,
+            Price::parse("1").unwrap(), fee, reserve, 0, None).unwrap();
+        assert_eq!(buy.realized_entry_fee, Cash::ZERO);
+        for expected in [0, 1] {
+            ledger = DomainLedger::from_state_json(&ledger.to_state_json()).unwrap();
+            ledger.strategy_mut(&owner).unwrap().assets.reserve(&base, unit).unwrap();
+            let sale = ledger.settle_sell(&owner, &base, &quote, unit,
+                Price::parse("1").unwrap(), Cash::ZERO, unit, 1, None).unwrap();
+            assert_eq!(sale.realized_entry_fee, Cash::from_raw(expected));
+            assert_eq!(FillSettlement::from_json(&sale.to_json()).unwrap(), sale);
+        }
+        let book = ledger.strategy_mut(&owner).unwrap();
+        let (_, last_fee) = book.settle_redemption(
+            &base, &quote, &quote, unit, unit, &quote, Cash::ZERO,
+        ).unwrap();
+        assert_eq!(last_fee, Cash::from_raw(1));
+        assert_eq!(book.fees_paid, fee);
+        assert_eq!(book.assets.balance(&quote).free, Cash::parse("6000").unwrap().checked_sub(fee).unwrap());
+        assert_eq!(book.lot_qty(&base).unwrap(), Cash::ZERO);
+    }
+
+    #[test]
+    fn ledger_v1_is_refused_even_when_empty() {
+        let prior = DomainLedger::new().to_state_json().set("schema", Json::str("myrmeon-ledger-state/1"));
+        let err = DomainLedger::from_state_json(&prior).unwrap_err();
+        assert!(err.to_string().contains("REINITIALIZE_REQUIRED"));
     }
 
     #[test]

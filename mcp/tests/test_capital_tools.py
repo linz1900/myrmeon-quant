@@ -62,15 +62,18 @@ class CapitalToolTests(unittest.TestCase):
                 capital(args)
             self.assertEqual(native.call_count, 1)
 
-    def test_preflight_to_managed_single_contract_preserves_exact_body(self):
+    def test_continuous_preflight_preserves_exact_body(self):
         scope = {"venue": "binance", "product": "SPOT", "instrument": "BTCUSDT"}
         context = {"grant_id": "budget", "grant_generation": 1}
         arguments = {**context, "command_id": "submit-one", "contract_id": "contract-one", "generation": 1,
-                     "allocation_id": "alloc-one", "expires_at_ms": 1_800_000_000_000, "kind": "SINGLE_EXECUTION",
-                     "execution_id": "execution-one", "strategy_request": {"schema": "myrmeon-manifest-validation-request/1",
+                     "allocation_id": "alloc-one", "expires_at_ms": 1_800_000_000_000, "kind": "CONTINUOUS",
+                     "strategy_request": {"schema": "myrmeon-manifest-validation-request/1",
                        "execution_scope": scope, "manifest": {"strategy_id": "strategy-one", "token": "inline field"},
                        "program": {"rules": []}}}
         validate(server.SCHEMAS["capital_preflight_contract"], arguments)
+        with self.assertRaises(SchemaViolation):
+            validate(server.SCHEMAS["capital_preflight_contract"],
+                     dict(arguments, kind="SINGLE_EXECUTION", execution_id="once"))
         capability = {"schema": "myrmeon-capital-capability/1", "principal": server.PRINCIPAL,
                       "timeline": "lane-one", "task_id": "task-one"}
         with TemporaryDirectory() as folder, patch.object(server, "read_json", return_value=capability), \
@@ -90,17 +93,21 @@ class CapitalToolTests(unittest.TestCase):
             instance.bridge.control.side_effect = control
             reviewed = server._dispatch(instance, "capital_preflight_contract", arguments).structured_content
             exact = reviewed["activation_arguments"]
-            validate(server.SCHEMAS["submit_single_contract"], exact)
-            submitted = server._dispatch(instance, "submit_single_contract", exact).structured_content
+            validate(server.SCHEMAS["capital_activate_contract"], exact)
+            submitted = server._dispatch(instance, "capital_activate_contract", exact).structured_content
             self.assertEqual(submitted["status"], "DURABLE")
             self.assertEqual(frames[0]["command"], frames[1])
             self.assertEqual(instance.grants.authorize.call_count, 2)
             instance.grants.authorize.assert_called_with(("capital_use",), capital_grant={"lane": "lane-one", "task_id": "task-one", **context})
 
-    def test_legacy_single_schema_remains_available_and_mixed_form_fails(self):
-        schema = server.SCHEMAS["submit_single_contract"]
-        original = {"execution_id": "same-id", "manifest_digest": "0" * 64, "program_digest": "1" * 64}
-        validate(schema, original)
-        for extra in ({"grant_id": "new-grant"}, {"principal": "spoof"}, {"action": "AUTHORIZE"}):
-            with self.assertRaises(SchemaViolation):
-                validate(schema, {**original, **extra})
+    def test_prepared_and_managed_single_dispatch_retired_even_with_old_grants(self):
+        instance = Mock(local_workbench=False)
+        self.assertNotIn("submit_single_contract", server.SCHEMAS)
+        with patch.object(server, "FACADE", instance):
+            for request in (dict(execution_id="one", manifest_digest="0" * 64, program_digest="1" * 64),
+                            dict(grant_id="old", contract=dict(kind="SINGLE_EXECUTION"))):
+                result = server.dispatch_tool("submit_single_contract", request)
+                self.assertTrue(result.is_error)
+                self.assertEqual(result.structured_content["error"], "CAPABILITY_RETIRED")
+        instance.ensure_recovered.assert_not_called()
+        instance.bridge.control.assert_not_called()

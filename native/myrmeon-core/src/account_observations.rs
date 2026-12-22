@@ -29,7 +29,6 @@ pub(super) struct AccountObservations {
     external_due: BTreeMap<AssetId, Cash>,
     differences: Vec<String>,
     last_witness: Option<Json>,
-    pub(super) legacy_releases: BTreeMap<LogicalOrderId, Json>,
 }
 
 fn rows<'a>(doc: &'a Json, name: &str) -> Result<&'a [Json]> {
@@ -88,8 +87,7 @@ impl AccountObservations {
         !(self.unclaimed.is_empty()
             && self.conflicts.is_empty()
             && self.differences.is_empty()
-            && self.external_due.is_empty()
-            && self.legacy_releases.is_empty())
+            && self.external_due.is_empty())
     }
 
     pub(super) fn disputed_fill(&self, key: Digest) -> bool {
@@ -146,15 +144,6 @@ impl AccountObservations {
                 "last_witness",
                 self.last_witness.clone().unwrap_or(Json::Null),
             )
-            .set(
-                "legacy_releases",
-                Json::Object(
-                    self.legacy_releases
-                        .iter()
-                        .map(|(id, row)| (id.hex(), row.clone()))
-                        .collect(),
-                ),
-            )
             .set("settlements", Json::Object(self.settlements.clone()))
             .set(
                 "external_due",
@@ -171,7 +160,10 @@ impl AccountObservations {
             )
     }
 
-    pub(super) fn from_json(value: &Json, financial_revision: u64) -> Result<Self> {
+    pub(super) fn from_json(value: &Json) -> Result<Self> {
+        if value.get("legacy_releases").is_some() {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: old terminal reservation state"));
+        }
         let map = |name| {
             value
                 .get(name)
@@ -194,8 +186,8 @@ impl AccountObservations {
         }
         let native = value.get("usdm_funding");
         let usdm_origin_ms = native.map(|row| row.uint_field("origin_ms")).transpose()?;
-        let usdm_economic_sequence = native.filter(|row| row.get("economic_sequence").is_some())
-            .map(|row| row.uint_field("economic_sequence")).transpose()?;
+        let usdm_economic_sequence = native.map(|row| row.uint_field("economic_sequence"))
+            .transpose()?.unwrap_or_default();
         let usdm_through_ms = native.and_then(|row| row.get("through_ms"))
             .filter(|v| **v != Json::Null).map(|v| v.as_i64().and_then(|n| u64::try_from(n).ok())
                 .ok_or_else(|| EconError::InvalidJson("USD-M funding cutoff".into()))).transpose()?;
@@ -208,12 +200,11 @@ impl AccountObservations {
                     .ok_or_else(|| EconError::InvalidJson("USD-M funding proof number".into()));
                 Ok((read(sequence)?, read(revision)?))
             }).transpose()?;
-        let usdm_profit_proof = match usdm_economic_sequence {
-            Some(_) => usdm_profit_proof,
-            // Old checkpoint proofs used the externally visible decision revision.
-            None => usdm_profit_proof.filter(|(_, revision)| *revision == financial_revision)
-                .map(|(sequence, _)| (sequence, 0)),
-        };
+        if usdm_profit_proof.is_some_and(|(seq, change)| {
+            seq == 0 || change > seq || change > usdm_economic_sequence || usdm_through_ms.is_none()
+        }) || usdm_through_ms.zip(usdm_origin_ms).is_some_and(|(end, origin)| end < origin) {
+            return Err(EconError::Conflict { what: "invalid USD-M funding evidence" });
+        }
         let mut state = Self {
             unclaimed, unclaimed_by_trade, unclaimed_by_client,
             conflicts: entries("conflicts")?,
@@ -229,17 +220,13 @@ impl AccountObservations {
             funding_totals: BTreeMap::new(),
             usdm_origin_ms,
             usdm_through_ms,
-            usdm_economic_sequence: usdm_economic_sequence.unwrap_or_default(),
+            usdm_economic_sequence,
             usdm_profit_proof,
             unattributed_cost_count: 0,
             last_witness: value
                 .get("last_witness")
                 .filter(|v| **v != Json::Null)
                 .cloned(),
-            legacy_releases: map("legacy_releases")?
-                .iter()
-                .map(|(id, row)| Ok((LogicalOrderId(Digest::parse_hex(id)?), row.clone())))
-                .collect::<Result<_>>()?,
             external_due: map("external_due")?
                 .iter()
                 .map(|(asset, v)| {
@@ -1065,18 +1052,8 @@ impl EconomicCore {
                 self.ledger.commit_suspense(planned);
                 self.account_observations.insert_unclaimed(key, fact.clone());
             }
-            Some("TERMINAL_RESERVE_CORRECTION") => {
-                self.install_legacy_reservation(p)?;
-            }
-            Some("PERP_COST_CORRECTION") => {
-                let owner = StrategyId::new(p.str_field("strategy")?)?;
-                let instrument = InstrumentId::new(p.str_field("instrument")?)?;
-                if self.basis_correction(&owner, &instrument)?.as_ref() != Some(p) {
-                    return Err(EconError::Conflict {
-                        what: "legacy cost correction lacks original fill evidence",
-                    });
-                }
-                self.post_basis_correction(&owner, &instrument, p)?;
+            Some("TERMINAL_RESERVE_CORRECTION" | "PERP_COST_CORRECTION") => {
+                return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: old recovery adjustment"));
             }
             Some("DECISION_CONFLICT_RESOLVED") => {
                 let _verification = Digest::parse_hex(p.str_field("verification")?)?;
@@ -1299,6 +1276,14 @@ impl EconomicCore {
         Ok(())
     }
 
+    fn fee_owner_matches(row: &Json, order: &OrderEntry, venue_order_id: &str) -> bool {
+        [
+            ("strategy", order.strategy.as_str()),
+            ("client_order_id", order.client_order_id.as_str()),
+            ("venue_order_id", venue_order_id),
+        ].iter().all(|(key, expected)| row.get(key).is_none_or(|v| v.as_str() == Some(*expected)))
+    }
+
     fn enrich_pending_fee(
         &mut self,
         row: &Json,
@@ -1315,7 +1300,12 @@ impl EconomicCore {
         let Some(original) = self.account_observations.unclaimed.get(&key) else {
             return Ok(());
         };
+        // An inconsistent late fee must not turn an unresolved fill into a
+        // posted trade before the owner can be proved.
         if field(original, "fee_asset").is_some()
+            || field(original, "client_order_id").and_then(|id| self.order_by_client_id(id))
+                .is_none_or(|order| !Self::fee_owner_matches(row, order,
+                    field(original, "venue_order_id").unwrap_or_default()))
             || Cash::parse(row.str_field("amount")?)?.checked_neg()?
                 != Cash::parse(original.str_field("fee")?)?
         {
@@ -1348,6 +1338,8 @@ impl EconomicCore {
             "asset",
             "instrument",
             "native_trade_id",
+            "client_order_id",
+            "venue_order_id",
             "strategy",
         ]
         .iter()
@@ -1424,7 +1416,8 @@ impl EconomicCore {
                     .fill_index
                     .get(&composite)
                     .and_then(|owner| self.orders.get(owner))
-                    .and_then(|o| o.has_fill(native))
+                    .and_then(|o| o.has_fill(native)
+                        .filter(|f| Self::fee_owner_matches(row, o, &f.venue_order_id)))
                     .map(|f| (f.fee_asset.clone(), f.fee));
                 if expected != Some((asset.clone(), fee)) {
                     return Err(EconError::Conflict {
@@ -1697,244 +1690,41 @@ impl EconomicCore {
 }
 
 impl EconomicCore {
-    fn install_legacy_reservation(&mut self, payload: &Json) -> Result<()> {
-        let id = LogicalOrderId(Digest::parse_hex(payload.str_field("order")?)?);
-        if self.account_observations.legacy_releases.get(&id) != Some(payload) {
-            return Err(EconError::Conflict {
-                what: "legacy release source mismatch",
-            });
-        }
-        let order = self.orders.get(&id).ok_or(EconError::NotFound {
-            what: "legacy terminal order",
-        })?;
-        if !order.terminal_fills_complete() {
-            let mut staged = order.clone();
-            let cash = Cash::parse(payload.str_field("cash")?)?;
-            let qty = Cash::parse(payload.str_field("qty")?)?;
-            let fee = Cash::parse(payload.str_field("fee")?)?;
-            let active = cash.checked_add(qty)?;
-            staged.reserved_cash = staged.reserved_cash.checked_add(cash)?;
-            staged.reserved_qty = staged.reserved_qty.checked_add(qty)?;
-            staged.reserved_fee = staged.reserved_fee.checked_add(fee)?;
-            staged.released = staged.released.checked_sub(active)?;
-            let asset = self.reservation_asset(&staged);
-            let mut ledger = self
-                .ledger
-                .strategy(&staged.strategy)
-                .ok_or(EconError::NotFound {
-                    what: "legacy strategy",
-                })?
-                .assets
-                .clone();
-            ledger.cover_observed_fill(&asset, active)?;
-            if let SpotFeePolicy::Third { asset, .. } = &self.config.descriptor.spot_fees {
-                ledger.cover_observed_fill(asset, fee)?;
-            }
-            self.ledger.strategy_mut(&staged.strategy)?.assets = ledger;
-            self.orders.insert(id, staged);
-        }
-        self.account_observations.legacy_releases.remove(&id);
-        self.update_local_position_claims(id);
-        Ok(())
+    /// A finalized wallet delta can have only one possible owner. Even an
+    /// unused or revoked grant requires explicit reconciliation thereafter.
+    /// The caller must still prove a fresh, matched wallet observation.
+    pub fn manual_cash_owner_is_unique(&self) -> bool {
+        let mut books = self.ledger.strategies();
+        let Some((owner, _)) = books.next() else { return false };
+        self.config.descriptor.product == Product::PredictionClaim
+            && owner.as_str() == crate::capital::DESK && books.next().is_none()
+            && self.capital.grant().is_none()
+            && self.capital.allocation_for_strategy(owner).is_none()
+            && self.capital.contract(owner).is_none()
+            && self.ledger.suspense(&self.config.quote).is_zero()
+            && self.ledger.unallocated(&self.config.quote).is_zero()
+            && self.account_observations.unattributed_cost_count() == 0
+            && self.pending_installs.is_empty() && !self.orders.has_unknown()
+            && !self.has_pending_prediction_redemptions()
+            && !self.has_unresolved_settlement()
     }
 
-    pub(super) fn correct_legacy_reservations(
-        &mut self,
-        logical: &LogicalTime,
-        mono: &MonoTime,
-    ) -> Result<()> {
-        let rows: Vec<_> = self
-            .account_observations
-            .legacy_releases
-            .values()
-            .cloned()
-            .collect();
-        for correction in rows {
-            self.install_legacy_reservation(&correction)?;
-            self.issue_account_observation(correction, None, None, logical, mono);
-        }
-        Ok(())
-    }
-
-    fn basis_correction(
-        &self,
-        owner: &StrategyId,
-        instrument: &InstrumentId,
-    ) -> Result<Option<Json>> {
-        let p = self
-            .perp
-            .position(owner, instrument)
-            .ok_or(EconError::NotFound {
-                what: "perpetual basis owner",
-            })?;
-        let mut sources = Vec::new();
-        let mut adjustment = p.legacy_cash_adjustment;
-        let mut realized = p.realized_pnl;
-        let mut residual = p.realized_remainder_raw;
-        let basis = match p.entry_notional_raw {
-            Some(n) if !p.legacy_cash_adjustment.is_zero() || p.legacy_display.is_some() => n,
-            Some(_) => return Ok(None),
-            None => {
-                // One-way openings and complete flat round trips are order independent.
-                // A mixed open history requires the actual installation-order Journal.
-                let mut count = 0u64;
-                let mut quantity = Cash::ZERO;
-                let mut total = 0i128;
-                for order in self
-                    .orders
-                    .values()
-                    .filter(|o| o.strategy == *owner && o.instrument == *instrument)
-                {
-                    for fill in &order.fills {
-                        if !p.is_flat() && (order.side == Side::Buy) != p.is_long() {
-                            return Ok(None);
-                        }
-                        let dq = if order.side == Side::Buy {
-                            fill.qty
-                        } else {
-                            fill.qty.checked_neg()?
-                        };
-                        quantity = quantity.checked_add(dq)?;
-                        total = i128::from(fill.price.raw())
-                            .checked_mul(dq.raw())
-                            .and_then(|v| total.checked_add(v))
-                            .ok_or(EconError::Overflow("verified fill basis"))?;
-                        count += 1;
-                        sources.push(Json::str(fill.source_report_digest.hex()));
-                    }
-                }
-                if quantity != p.qty || count != p.fill_count || count == 0 {
-                    return Ok(None);
-                }
-                if p.is_flat() {
-                    let proceeds = total
-                        .checked_neg()
-                        .ok_or(EconError::Overflow("verified realized PnL"))?;
-                    realized = Cash::from_raw(proceeds / crate::fixed::SCALE);
-                    residual = proceeds % crate::fixed::SCALE;
-                    adjustment = realized.checked_sub(p.realized_pnl)?;
-                    0
-                } else {
-                    total
-                        .checked_abs()
-                        .ok_or(EconError::Overflow("verified absolute basis"))?
-                }
-            }
-        };
-        Ok(Some(
-            Json::object()
-                .set("disposition", Json::str("PERP_COST_CORRECTION"))
-                .set("strategy", Json::str(owner.as_str()))
-                .set("instrument", Json::str(instrument.as_str()))
-                .set("entry_notional_raw", Json::str(basis.to_string()))
-                .set("cash_adjustment", Json::str(adjustment.to_canonical()))
-                .set("realized_after", Json::str(realized.to_canonical()))
-                .set("realized_remainder_raw", Json::str(residual.to_string()))
-                .set(
-                    "source",
-                    Json::str(if sources.is_empty() {
-                        "verified-ordered-journal"
-                    } else {
-                        "verified-opening-fills"
-                    }),
-                )
-                .set("source_fill_reports", Json::array(sources)),
-        ))
-    }
-
-    fn post_basis_correction(
-        &mut self,
-        owner: &StrategyId,
-        instrument: &InstrumentId,
-        payload: &Json,
-    ) -> Result<()> {
-        let basis = payload
-            .str_field("entry_notional_raw")?
-            .parse::<i128>()
-            .map_err(|_| EconError::InvalidInput("entry basis".into()))?;
-        let amount = Cash::parse(payload.str_field("cash_adjustment")?)?;
-        let realized = Cash::parse(payload.str_field("realized_after")?)?;
-        let residual = payload
-            .str_field("realized_remainder_raw")?
-            .parse::<i128>()
-            .map_err(|_| EconError::InvalidInput("realized remainder".into()))?;
-        let p = self
-            .perp
-            .position_mut(owner, instrument, crate::perp::PositionSide::Both)
-            .ok_or(EconError::NotFound {
-                what: "perpetual basis owner",
-            })?;
-        let display = if p.is_flat() {
-            Price::ZERO
-        } else {
-            Price::from_raw(
-                i64::try_from(basis / p.abs_qty()?.raw())
-                    .map_err(|_| EconError::Overflow("corrected perpetual entry"))?,
-            )
-        };
-        if !amount.is_zero() {
-            self.ledger
-                .strategy_mut(owner)?
-                .assets
-                .apply_external_cash(&self.config.quote, amount)?;
-        }
-        p.entry_notional_raw = Some(basis);
-        p.entry_price = display;
-        p.realized_pnl = realized;
-        p.realized_remainder_raw = residual;
-        p.legacy_cash_adjustment = Cash::ZERO;
-        p.legacy_display = None;
-        Ok(())
-    }
-
-    pub(super) fn reconcile_perp_basis(
-        &mut self,
-        logical: &LogicalTime,
-        mono: &MonoTime,
-    ) -> Result<()> {
-        if !self.perp.has_unknown_basis() {
-            return Ok(());
-        }
-        let keys: Vec<_> = self
-            .perp
-            .strategies()
-            .flat_map(|(owner, ps)| ps.keys().filter_map(|(instrument, side)| {
-                (*side == crate::perp::PositionSide::Both).then(|| (owner.clone(), instrument.clone()))
-            }))
-            .collect();
-        for (owner, instrument) in keys {
-            if let Some(payload) = self.basis_correction(&owner, &instrument)? {
-                self.post_basis_correction(&owner, &instrument, &payload)?;
-                self.issue_account_observation(payload, None, None, logical, mono);
-            }
-        }
-        Ok(())
-    }
-}
-
-// Personal quote cash is a wallet resource, not a strategy return. A verified
-// net movement adjusts free cash only. Existing reservations stay installed.
-impl EconomicCore {
     fn apply_personal_cash_cut(&mut self, row:&Json) -> Result<()> {
-        let owner=StrategyId::new("desk-tickets")?;
+        let owner=StrategyId::new(crate::capital::DESK)?;
         let asset=self.config.quote.clone();
         let before=self.ledger.total(&asset)?;
         let after=Cash::parse(row.str_field("balance")?)?;
         let delta=after.checked_sub(before)?;
-        if self.config.descriptor.product != Product::PredictionClaim
+        if !self.manual_cash_owner_is_unique()
             || row.str_field("source")? != "personal-finalized-balance/1"
             || row.str_field("kind")? != "TRANSFER"
             || row.str_field("asset")? != asset.as_str()
             || row.str_field("wallet")?.is_empty()
             || row.uint_field::<u64>("block")?==0 || row.uint_field::<u64>("chain")?==0
-            || row.str_field("block_hash")?.len()!=66
+            || row.str_field("block_hash")?.strip_prefix("0x").is_none_or(|hash|
+                hash.len()!=64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
             || row.str_field("id")? != format!("personal:{}:{}",row.uint_field::<u64>("chain")?,row.uint_field::<u64>("block")?)
             || delta.is_zero() || after.is_negative() || Cash::parse(row.str_field("amount")?)?!=delta
-            || self.ledger.strategies().count()!=1 || self.ledger.strategy(&owner).is_none()
-            || !self.ledger.suspense(&asset).is_zero() || !self.ledger.unallocated(&asset).is_zero()
-            || !self.ledger.retained_profit(&asset).is_zero()
-            || self.capital.allocation_for_strategy(&owner).is_some() || self.capital.contract(&owner).is_some()
-            || self.account_observations.external_due.contains_key(&asset)
         { return Err(EconError::Conflict{what:"personal wallet cut mismatch"}); }
         let key=Self::settlement_key(row)?;
         if self.account_observations.settlements.values().any(|old| {

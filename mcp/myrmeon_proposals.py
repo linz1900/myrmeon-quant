@@ -1,4 +1,6 @@
 """Data-only inbox. No credential, lane, approval, or execution dependencies."""
+from datetime import datetime, timezone
+from decimal import Decimal, localcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -28,11 +30,29 @@ def normalize_contract(value):
     if not isinstance(value, dict):
         raise ValueError("Expected contract JSON")
     reject_secret_fields(value)
+    if "position_transfer" in value and ("initial_allocation" in value or "single_execution" in value
+            or not isinstance(value.get("execution", {}), dict) or value.get("execution", {}).get("product") == "PERP"):
+        raise ValueError("Position transfers require a continuous cash strategy without initial_allocation")
+    if "initial_allocation" in value:
+        value = value.copy()
+        amount = value.pop("initial_allocation")
+        execution = value.get("execution", {})
+        if (not isinstance(value.get("strategy"), dict) or "single_execution" in value
+                or ("schema" not in value and value.get("kind") != "CONTINUOUS")
+                or not isinstance(execution, dict) or execution.get("product") == "PERP"):
+            raise ValueError("initial_allocation requires a continuous cash strategy")
+        if (not isinstance(amount, str) or not re.fullmatch(
+                r"(?:0|[1-9][0-9]{0,17})(?:[.][0-9]{1,8})?", amount)
+                or not amount.strip("0.")):
+            raise ValueError("initial_allocation requires a positive decimal string")
     if "schema" not in value:
-        return value, None  # Existing connection intent remains readable.
+        if ("reinvest_bps" in value or value.get("kind") == "CONTINUOUS" and {"capital", "opening_budget"} & value.keys()
+                and value.get("execution", {}).get("product") != "PERP"):
+            raise ValueError("Remove legacy capital or profit settings. Manage cash strategies in Funding.")
+        return value, None
     if value["schema"] != "myrmeon-manual-contract/1":
         raise ValueError("Unsupported manual contract schema")
-    if set(value) - {"schema", "strategy", "single_execution", "execution", "limits", "validity", "account", "wind_down", "additional_markets"}:
+    if set(value) - {"schema", "strategy", "single_execution", "execution", "limits", "validity", "account", "wind_down", "additional_markets", "position_transfer"}:
         raise ValueError("Unknown manual contract field")
     if ("strategy" in value) == ("single_execution" in value):
         raise ValueError("Supply strategy or single_execution")
@@ -41,6 +61,15 @@ def normalize_contract(value):
             raise ValueError(f"Required object: {key}")
     execution, limits, validity = (value[k] for k in ("execution", "limits", "validity"))
     limits = dict(limits)
+    required = {"max_order"}
+    if "fee_upper_bps" in limits:
+        required.add("fee_upper_bps")
+    if "fee_upper_bps" in limits and (type(limits["fee_upper_bps"]) is not int or not 0 <= limits["fee_upper_bps"] <= 10000):
+        raise ValueError("Expected a fee ceiling in integer basis points")
+    if "single_execution" in value or execution.get("product") == "PERP":
+        required.add("capital")
+    if execution.get("venue") == "binance":
+        required.add("max_position_notional")
     settings = limits.pop("ticket_settings", None)
     if "ticket_settings" in value["limits"] and ("single_execution" not in value or not isinstance(settings,dict)):
         raise ValueError("Ticket settings require a single execution and explicit limits")
@@ -50,15 +79,15 @@ def normalize_contract(value):
             expected |= {"initial_margin_bps", "maintenance_margin_bps"}
         elif "inventory" in execution:
             expected.add("inventory")
-        if set(execution) != expected or set(limits) != {"capital", "max_order", "max_position_notional", "fee_upper_bps"} or set(validity) != {"expires_at"}:
-            raise ValueError("Expected Binance execution binding, capital, order and position caps, fee ceiling and expiry")
+        if set(execution) != expected or set(limits) != required or set(validity) != {"expires_at"}:
+            raise ValueError("Check Binance binding, limits and expiry. Tickets and USD-M require capital")
         intent = dict(execution=execution, **limits, **validity)
     elif execution.get("venue") != "polymarket" or execution.get("product") != "PREDICTION_CLAIM":
         raise ValueError("Manual adapter unavailable for this venue/product")
     elif set(execution) != {"venue", "product", "market", "asset_id", "outcome", "tick_size"}:
         raise ValueError("execution needs venue, product, market, asset_id, outcome and tick_size")
-    elif set(limits) != {"capital", "max_order", "fee_upper_bps"} or set(validity) != {"expires_at"}:
-        raise ValueError("Required limits: capital, max_order, fee_upper_bps; validity: expires_at")
+    elif set(limits) != required or set(validity) != {"expires_at"}:
+        raise ValueError("Expected max_order and expires_at. Tickets require capital")
     else:
         intent = {k: execution[k] for k in ("market", "asset_id", "outcome", "tick_size")}
         intent.update(limits)
@@ -76,6 +105,26 @@ def normalize_contract(value):
         if "strategy" not in value or not isinstance(value["wind_down"], dict):
             raise ValueError("Wind-down needs a continuous strategy and explicit limits")
         intent["wind_down"] = value["wind_down"]
+    if "position_transfer" in value:
+        transfer = value["position_transfer"]
+        if ("strategy" not in value or not isinstance(transfer, dict)
+                or set(transfer) != {"sources"} or not isinstance(transfer["sources"], list)
+                or not 1 <= len(transfer["sources"]) <= 8):
+            raise ValueError("position_transfer requires explicit continuous-strategy sources")
+        sources = []
+        for source in transfer["sources"]:
+            if not isinstance(source, dict) or set(source) != {"source", "quantity"}:
+                raise ValueError("position_transfer source requires source and quantity")
+            name, quantity = source["source"], source["quantity"]
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", name)
+                    or not isinstance(quantity, str)
+                    or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:[.][0-9]{1,8})?", quantity)
+                    or Decimal(quantity) <= 0):
+                raise ValueError("position_transfer source or quantity is invalid")
+            sources.append(dict(source=name, quantity=quantity))
+        if len({row["source"] for row in sources}) != len(sources):
+            raise ValueError("position_transfer sources must be unique")
+        intent["position_transfer"] = dict(sources=sources)
     if "strategy" in value:
         intent.update(kind="CONTINUOUS", strategy=value["strategy"])
     else:
@@ -117,6 +166,108 @@ def encode(principal, contract):
     if len(raw.encode()) > 450_000:
         raise ValueError("Proposal too large")
     return raw, sha256(raw.encode()).hexdigest()
+
+
+def _amount(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,8})?", raw) or Decimal(raw) <= 0:
+        raise ValueError("Use positive decimal strings with up to eight fractional digits")
+    return Decimal(raw)
+
+
+def _execution(market, limits, bridge, ticket):
+    if "market_id" in market:
+        from myrmeon_mcp_polymarket import resolved_book, market_claim_fields, market_fee_bps
+        book, row = resolved_book(market, bridge)
+        if row.get("id") != market["market_id"] or row.get("closed") is not False or row.get("acceptingOrders") is not True or row.get("active") is False:
+            raise ValueError("Market is unavailable for orders")
+        tick = Decimal(str(book["book"]["tick_size"]))
+        if not tick.is_finite() or not 0 < tick < 1 or tick.normalize().as_tuple().exponent < -8:
+            raise ValueError("Unsupported market price step")
+        fee = market_fee_bps(row)
+        if fee is None or fee > limits.get("fee_upper_bps", 10000):
+            raise ValueError("Market fee unavailable or above the requested ceiling")
+        if ticket:
+            limits["fee_upper_bps"] = fee
+        return dict(venue="polymarket", product="PREDICTION_CLAIM", market=market_claim_fields(row),
+                    asset_id=book["claim"]["asset_id"], outcome=market["outcome"],
+                    tick_size=format(tick.normalize(), "f")), book["claim"]["instrument"]
+    base, quote = market["base"], market["quote"]
+    if base == quote or any(not re.fullmatch("[A-Z0-9]{1,20}", v) for v in (base, quote)):
+        raise ValueError("Use distinct uppercase Binance base and quote assets")
+    if market["product"] == "PERP":
+        if not 0 < market.get("maintenance_margin_bps", 0) <= market.get("initial_margin_bps", 0) <= 10000:
+            raise ValueError("Supply USD-M initial and maintenance margin in basis points")
+    elif set(market) != {"base","quote","product"}:
+        raise ValueError("Margin settings require PERP")
+    return dict(venue="binance", instrument=base+quote, **market), base+quote
+
+
+def _ticket(args, execution, limits):
+    key, order = args.get("execution_id", ""), args["order"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", key):
+        raise ValueError("Supply a stable execution_id for this ticket")
+    fields = {"side","order_type","quantity"}
+    kind = order["order_type"]
+    if execution["venue"] == "polymarket":
+        if kind not in ("GTC","FAK","FOK") or not 0 < _amount(order.get("price")) < 1 or Decimal(order["price"]) % Decimal(execution["tick_size"]):
+            raise ValueError("Use GTC, FAK or FOK with a tick-aligned price between zero and one")
+        fields.add("price")
+        if order["side"] == "BUY" and kind != "GTC":
+            fields.remove("quantity")
+            fields.add("total_pusd")
+    else:
+        if kind == "LIMIT":
+            fields.update(("price","time_in_force"))
+        elif kind != "MARKET":
+            raise ValueError("Use LIMIT or MARKET for Binance")
+        if execution["product"] == "PERP" and "reduce_only" in order:
+            fields.add("reduce_only")
+    if fields != set(order):
+        raise ValueError("Expected order fields: " + ", ".join(sorted(fields)))
+    cap = _amount(limits["max_order"])
+    if "total_pusd" in order:
+        total = _amount(order["total_pusd"])
+        if total > cap or total % Decimal("0.000001"):
+            raise ValueError("Budget exceeds max_order or is not in whole micro-pUSD")
+    else:
+        qty = _amount(order["quantity"])
+        with localcontext() as context:
+            context.prec = 60
+            if "price" in order and qty * _amount(order["price"]) > cap:
+                raise ValueError("Order value exceeds max_order")
+    return dict(id=key, order=order)
+
+
+def generate_contract(args, bridge):
+    reject_secret_fields(args)
+    ticket = "order" in args
+    if ticket == ("strategy" in args) or (ticket and ("wind_down" in args or "initial_allocation" in args or "position_transfer" in args)) or (not ticket and "execution_id" in args):
+        raise ValueError("Choose one order with execution_id or one continuous strategy")
+    expires = datetime.fromisoformat(args["expires_at"].replace("Z","+00:00"))
+    if expires.tzinfo is None or expires <= datetime.now(timezone.utc):
+        raise ValueError("Use a future expiry with a timezone")
+    limits = dict(args["limits"])
+    for name in ("capital", "max_order", "max_position_notional"):
+        if name in limits:
+            _amount(limits[name])
+    execution, instrument = _execution(args["market"], limits, bridge, ticket)
+    draft = dict(schema="myrmeon-manual-contract/1", account=args["account"], execution=execution,
+                 limits=limits, validity=dict(expires_at=args["expires_at"]))
+    if ticket:
+        draft["single_execution"] = _ticket(args, execution, limits)
+    else:
+        strategy = args["strategy"]
+        scope = dict(venue=execution["venue"], product=execution["product"], instrument=instrument)
+        if strategy.get("execution_scope") != scope:
+            raise ValueError("Strategy execution_scope must match the selected market")
+        manifest = strategy["manifest"]
+        if "LIVE" not in manifest["mode_compat"] or not manifest.get("order_deadline_ns") or manifest["strategy_id"] == "desk-tickets":
+            raise ValueError("Compose a live-compatible strategy with order_deadline_ns and its own strategy_id")
+        if bridge.validate_manifest(strategy).get("ok") is not True:
+            raise ValueError("Native strategy validation failed")
+        draft.update({k:args[k] for k in ("strategy","initial_allocation","position_transfer","wind_down") if k in args})
+    encode("generator", draft)
+    return draft
 
 
 def folder(root):

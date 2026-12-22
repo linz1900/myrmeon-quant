@@ -1,5 +1,6 @@
 //! Durable management protocol for the authority that owns one economic domain.
 use crate::{Cash, Digest, EconError, InstrumentId, Json, LogicalOrderId, Result, StrategyId};
+use crate::ids::AssetId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Deref,
@@ -8,35 +9,6 @@ use std::{
 mod desk;
 pub use desk::{DeskPrincipal, RevolvingBook};
 pub(crate) use desk::DESK;
-
-/// Volatile scan state only. The durable schedule, authorization checks and
-/// idempotency key always come from the current Core. Bound a scan by the time
-/// of its first poll so that a fast sibling cannot extend the round forever.
-#[derive(Default)]
-pub struct CapitalSettlementCursor {
-    through_ms: u64,
-    after: Option<(u64, String)>,
-}
-
-impl CapitalSettlementCursor {
-    pub fn next_due(&mut self, core: &crate::core::EconomicCore, now_ms: u64) -> Option<CapitalCommand> {
-        let within_round = self.after.as_ref().and_then(|(due, id)| {
-            core.due_capital_settlement_after(now_ms, Some((*due, id.as_str())))
-                .filter(|command| matches!(&command.action,
-                    CapitalAction::SettleProfit { due_at_ms: Some(at), .. } if *at <= self.through_ms))
-        });
-        let next = within_round.or_else(|| {
-            self.through_ms = now_ms;
-            core.due_capital_settlement(now_ms)
-        });
-        self.after = next.as_ref().and_then(|command| match &command.action {
-            CapitalAction::SettleProfit { allocation_id, due_at_ms: Some(at), .. } =>
-                Some((*at, allocation_id.clone())),
-            _ => None,
-        });
-        next
-    }
-}
 
 pub(crate) fn cash(value: &Json, key: &str) -> Result<Cash> {
     Cash::parse(value.str_field(key)?)
@@ -79,14 +51,6 @@ fn reject_extra_fields(value: &Json, expected: &Json) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-pub(crate) fn read_bps(value: &Json, key: &str) -> Result<u16> {
-    let bps = value.uint_field(key)?;
-    if bps > 10_000 {
-        return Err(EconError::InvalidInput(format!("{key} outside 0..=10000")));
-    }
-    Ok(bps)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,8 +129,6 @@ pub struct CapitalGrant {
     pub principal_limit: Cash,
     pub expires_at_ms: u64,
     pub task_limits: BTreeMap<String, CapitalTaskLimit>,
-    pub max_reinvest_bps: u16,
-    /// Empty only in older Journal commands and snapshots.
     pub instruments: BTreeSet<InstrumentId>,
     pub account_liability: CapitalAccountLiability,
     pub revoked: bool,
@@ -201,7 +163,40 @@ impl CapitalGrant {
         !self.revoked && now_ms < self.expires_at_ms
     }
 
-    fn read(row: &Json) -> Result<Self> {
+    /// The owner reviews the new term and ceilings together. No implicit
+    /// changes to the source, delegate, task membership or trading scope.
+    pub fn validate_expired_renewal(&self, next: &Self) -> Result<()> {
+        let mut original = self.clone();
+        if let (Some(prior), Some(scope)) = (&self.desk_source, &next.desk_source) {
+            if !self.revoked && next.expires_at_ms > self.expires_at_ms && scope.includes_previous(prior) {
+                original.desk_source.clone_from(&next.desk_source);
+            }
+        }
+        original.validate_renewal(next)
+    }
+
+    pub fn validate_renewal(&self, next: &Self) -> Result<()> {
+        let denied = || EconError::Conflict { what: "grant renewal changed identity or delegation" };
+        let mut expected = self.clone();
+        expected.revoked = false; // Live revocations are terminal at admission.
+        expected.grant.generation = self.generation.checked_add(1).ok_or_else(denied)?;
+        expected.expires_at_ms = next.expires_at_ms;
+        if self.desk_source.is_some() && self.account_liability == CapitalAccountLiability::AllocatedCapital {
+            expected.principal_limit = next.principal_limit;
+            for (id, task) in &mut expected.task_limits {
+                task.max_principal = next.task_limits.get(id).ok_or_else(denied)?.max_principal;
+            }
+        }
+        if &expected != next {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub fn read(row: &Json) -> Result<Self> {
+        if row.get("max_reinvest_bps").is_some() {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: obsolete grant terms"));
+        }
         let task_limits = field(row, "task_limits")?
             .as_object()
             .ok_or_else(|| EconError::InvalidJson("invalid capital task limits".into()))?;
@@ -209,17 +204,17 @@ impl CapitalGrant {
             .iter()
             .map(|(id, rule)| Ok((identifier(id)?, CapitalTaskLimit::from_json(rule)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let routes = row.config_array("instruments")?;
+        let routes = row.config_array("instruments")?
+            .ok_or(EconError::Unsupported("REINITIALIZE_REQUIRED: missing capital instrument scope"))?;
         let instruments = routes
-            .into_iter()
-            .flatten()
+            .iter()
             .map(|value| {
                 InstrumentId::new(value.as_str().ok_or_else(|| {
                     EconError::InvalidJson("capital instrument must be a string".into())
                 })?)
             })
             .collect::<Result<BTreeSet<_>>>()?;
-        if routes.is_some_and(|rows| rows.is_empty() || rows.len() != instruments.len()) {
+        if routes.is_empty() || routes.len() != instruments.len() {
             return Err(EconError::InvalidInput(
                 "capital instruments must be nonempty and unique".into(),
             ));
@@ -233,7 +228,6 @@ impl CapitalGrant {
             desk_source: row.get("principal_source")
                 .map(|scope| DeskPrincipal::read(scope, &task_limits)).transpose()?,
             task_limits,
-            max_reinvest_bps: read_bps(row, "max_reinvest_bps")?,
             instruments,
             account_liability: match row.config_str("account_liability")? {
                 None => CapitalAccountLiability::AllocatedCapital,
@@ -264,7 +258,6 @@ impl CapitalGrant {
             )
             .set("principal_limit", cash_json(self.principal_limit))
             .set("expires_at_ms", Json::int(self.expires_at_ms as i64))
-            .set("max_reinvest_bps", Json::int(self.max_reinvest_bps.into()))
             .set(
                 "task_limits",
                 Json::Object(
@@ -281,9 +274,6 @@ impl CapitalGrant {
         let row = if self.account_liability == CapitalAccountLiability::FullUsdMWallet {
             row.set("account_liability", Json::str(self.account_liability.as_str()))
         } else { row };
-        if self.instruments.is_empty() {
-            return row;
-        }
         row.set(
             "instruments",
             Json::array(
@@ -338,6 +328,39 @@ pub struct CapitalContract {
 }
 
 impl CapitalContract {
+    /// A live order is admitted as a native request, never a strategy decision.
+    pub fn check_execution_scope(&self, mode: crate::ids::Mode) -> Result<()> {
+        if self.strategy.as_str() == DESK
+            || (self.kind == CapitalContractKind::SingleExecution && mode == crate::ids::Mode::Live)
+            || self.definition.get("personal_ticket_floor_v1").is_some()
+            || self.definition.get("personal_ticket_cap_v1").is_some()
+            || self.definition.get("personal_market_v1").is_some()
+            || (self.execution_id.is_some() && self.definition.get("personal_symbol_v1").is_some())
+        {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: unsupported manual strategy contract"));
+        }
+        Ok(())
+    }
+
+    /// Cash contracts restrict execution. Only an acknowledged transfer funds a book.
+    pub fn desk_order_cap(&self) -> Result<Cash> {
+        let invalid = || EconError::Unsupported("INVALID_DESK_CONTRACT_LIMITS");
+        let terms = self.definition.get("desk_limits_v2").ok_or_else(invalid)?;
+        let cap = Cash::parse(terms.str_field("max_order")?)?;
+        if self.kind != CapitalContractKind::Continuous || self.execution_id.is_some()
+            || self.strategy.as_str() == DESK || !cap.is_positive()
+            || terms.as_object().is_none_or(|o| o.len() != 1)
+            || self.definition.as_object().is_none_or(|fields| {
+                !fields.contains_key("manifest") || !fields.contains_key("program")
+                    || fields.keys().any(|key| !matches!(key.as_str(),
+                        "instrument" | "manifest" | "program" | "manual_exit" | "position_transfer" | "desk_limits_v2"))
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(cap)
+    }
+
     pub fn from_json(row: &Json) -> Result<Self> {
         let kind = match row.str_field("kind")? {
             "CONTINUOUS" => CapitalContractKind::Continuous,
@@ -380,6 +403,12 @@ impl CapitalContract {
             return Err(EconError::InvalidInput(
                 "capital contract digest, generation or execution binding mismatch".into(),
             ));
+        }
+        if contract.definition.get("desk_limits_v1").is_some() {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: obsolete cash contract"));
+        }
+        if contract.definition.get("desk_limits_v2").is_some() {
+            contract.desk_order_cap()?;
         }
         reject_extra_fields(row, &contract.to_json())?;
         Ok(contract)
@@ -442,6 +471,170 @@ impl CapitalAllocationSpec {
     }
 }
 
+/// One explicitly selected source book and the fixed-point quantity that
+/// leaves its free inventory. Reservations, settlement and redemption keeps
+/// stay with the source book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionTransferSource {
+    pub source_strategy: StrategyId,
+    pub quantity: Cash,
+}
+
+impl PositionTransferSource {
+    fn read(row: &Json) -> Result<Self> {
+        let source = Self {
+            source_strategy: StrategyId::new(identifier(row.str_field("source_strategy")?)?)?,
+            quantity: cash(row, "quantity")?,
+        };
+        reject_extra_fields(row, &source.to_json())?;
+        Ok(source)
+    }
+
+    fn to_json(&self) -> Json {
+        Json::object()
+            .set("source_strategy", Json::str(self.source_strategy.as_str()))
+            .set("quantity", cash_json(self.quantity))
+    }
+}
+
+/// One immutable FIFO slice that moved between books. `delivered` is the
+/// fragment's original delivered quantity, so its remaining entry fee keeps
+/// the ordinary proportional amortization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionTransferLeg {
+    pub fill_ref: Digest,
+    pub at_ns: i64,
+    pub quantity: Cash,
+    pub cost: Cash,
+    pub entry_fee: Cash,
+}
+
+impl PositionTransferLeg {
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("fill_ref", Json::str(self.fill_ref.hex()))
+            .set("at_ns", Json::int(self.at_ns))
+            .set("quantity", cash_json(self.quantity))
+            .set("cost", cash_json(self.cost))
+            .set("entry_fee", cash_json(self.entry_fee))
+    }
+
+    pub fn from_json(row: &Json) -> Result<Self> {
+        let leg = Self {
+            fill_ref: Digest::parse_hex(row.str_field("fill_ref")?)?,
+            at_ns: row.int_field("at_ns")?,
+            quantity: cash(row, "quantity")?,
+            cost: cash(row, "cost")?,
+            entry_fee: cash(row, "entry_fee")?,
+        };
+        if !leg.quantity.is_positive() || leg.cost.is_negative() || leg.entry_fee.is_negative() {
+            return Err(EconError::InvalidJson("invalid position transfer leg".into()));
+        }
+        reject_extra_fields(row, &leg.to_json())?;
+        Ok(leg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionTransferSourceRecord {
+    pub source_strategy: StrategyId,
+    pub quantity: Cash,
+    pub legs: Vec<PositionTransferLeg>,
+}
+
+impl PositionTransferSourceRecord {
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("source_strategy", Json::str(self.source_strategy.as_str()))
+            .set("quantity", cash_json(self.quantity))
+            .set(
+                "legs",
+                Json::array(self.legs.iter().map(PositionTransferLeg::to_json).collect()),
+            )
+    }
+
+    pub fn from_json(row: &Json) -> Result<Self> {
+        let record = Self {
+            source_strategy: StrategyId::new(identifier(row.str_field("source_strategy")?)?)?,
+            quantity: cash(row, "quantity")?,
+            legs: rows(row, "legs")?
+                .iter()
+                .map(PositionTransferLeg::from_json)
+                .collect::<Result<_>>()?,
+        };
+        let total = record
+            .legs
+            .iter()
+            .try_fold(Cash::ZERO, |sum, leg| sum.checked_add(leg.quantity))?;
+        if !record.quantity.is_positive() || total != record.quantity {
+            return Err(EconError::InvalidJson("position transfer source quantity mismatch".into()));
+        }
+        reject_extra_fields(row, &record.to_json())?;
+        Ok(record)
+    }
+}
+
+/// Durable, replayable proof of which lots moved between books. The original
+/// buy fill identity stays intact; the destination fragment records the fee
+/// share that travelled with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionTransferRecord {
+    pub command_id: String,
+    pub instrument: InstrumentId,
+    pub asset: AssetId,
+    pub task_id: String,
+    pub destination_strategy: StrategyId,
+    pub destination_allocation_id: String,
+    pub sources: Vec<PositionTransferSourceRecord>,
+}
+
+impl PositionTransferRecord {
+    pub fn to_json(&self) -> Json {
+        Json::object()
+            .set("command_id", Json::str(&self.command_id))
+            .set("instrument", Json::str(self.instrument.as_str()))
+            .set("asset", Json::str(self.asset.as_str()))
+            .set("task_id", Json::str(&self.task_id))
+            .set("destination_strategy", Json::str(self.destination_strategy.as_str()))
+            .set(
+                "destination_allocation_id",
+                Json::str(&self.destination_allocation_id),
+            )
+            .set(
+                "sources",
+                Json::array(self.sources.iter().map(PositionTransferSourceRecord::to_json).collect()),
+            )
+    }
+
+    pub fn from_json(row: &Json) -> Result<Self> {
+        let record = Self {
+            command_id: identifier(row.str_field("command_id")?)?,
+            instrument: InstrumentId::new(identifier(row.str_field("instrument")?)?)?,
+            asset: AssetId::new(identifier(row.str_field("asset")?)?)?,
+            task_id: identifier(row.str_field("task_id")?)?,
+            destination_strategy: StrategyId::new(identifier(row.str_field("destination_strategy")?)?)?,
+            destination_allocation_id: identifier(row.str_field("destination_allocation_id")?)?,
+            sources: rows(row, "sources")?
+                .iter()
+                .map(PositionTransferSourceRecord::from_json)
+                .collect::<Result<_>>()?,
+        };
+        if record.sources.is_empty() {
+            return Err(EconError::InvalidJson("empty position transfer".into()));
+        }
+        let mut seen = BTreeSet::new();
+        if record
+            .sources
+            .iter()
+            .any(|source| !seen.insert(source.source_strategy.clone()))
+        {
+            return Err(EconError::InvalidJson("duplicate position transfer source".into()));
+        }
+        reject_extra_fields(row, &record.to_json())?;
+        Ok(record)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapitalAction {
     Authorize(CapitalGrant),
@@ -463,11 +656,12 @@ pub enum CapitalAction {
         other_cash: Cash,
     },
     /// A single operator-approved return after loss of funding authority.
-    /// Neither destination nor non-principal cash can be supplied by the caller.
+    /// Destination is fixed. The approval binds principal and surplus separately.
     ExitPrincipal {
         grant: CapitalGrantRef,
         allocation_id: String,
         amount: Cash,
+        other_cash: Cash,
         financial_revision: u64,
         expires_at_ms: u64,
     },
@@ -476,21 +670,21 @@ pub enum CapitalAction {
         source_allocation_id: String,
         allocations: Vec<CapitalAllocationSpec>,
     },
+    /// Move only explicitly selected free inventory between two books of this
+    /// same account. No cash, principal, profit or spending capacity is made.
+    TransferPosition {
+        grant: CapitalGrantRef,
+        task_id: String,
+        allocation_id: String,
+        strategy_id: StrategyId,
+        instrument: InstrumentId,
+        asset: AssetId,
+        sources: Vec<PositionTransferSource>,
+        financial_revision: u64,
+    },
     ActivateContract {
         grant: CapitalGrantRef,
         contract: CapitalContract,
-    },
-    SetProfitPolicy {
-        grant: CapitalGrantRef,
-        allocation_id: String,
-        reinvest_bps: u16,
-        period_ms: Option<u64>,
-    },
-    SettleProfit {
-        grant: CapitalGrantRef,
-        allocation_id: String,
-        legacy_reinvest_bps: Option<u16>,
-        due_at_ms: Option<u64>,
     },
 }
 
@@ -504,17 +698,16 @@ impl CapitalCommand {
     /// Maximum remaining lifetime of a one-shot inactive-grant exit.
     pub const MAX_EXIT_REVIEW_MS: u64 = 60_000;
 
-    /// Shared by Live desk intake and replay. Never stage symbol registration,
-    /// contract activation or profit scheduling on a principal-only grant.
+    /// Principal grants never authorize symbol registration or contract activation.
     pub fn is_desk_principal_action(&self) -> bool {
         match &self.action {
-            CapitalAction::Authorize(grant) => grant.max_reinvest_bps == 0 && grant.desk_source.is_some(),
+            CapitalAction::Authorize(grant) => grant.desk_source.is_some(),
             CapitalAction::Revoke(_) | CapitalAction::AddPrincipal { .. }
-            | CapitalAction::ExitPrincipal { .. } => true,
+            | CapitalAction::ReturnPrincipal { .. } | CapitalAction::ExitPrincipal { .. } => true,
             CapitalAction::Allocate { allocation, .. } => allocation.pending_symbol.is_none(),
-            CapitalAction::ReturnPrincipal { other_cash, .. } => other_cash.is_zero(),
-            CapitalAction::Split { allocations, .. } => allocations.len() == 2
+            CapitalAction::Split { allocations, .. } => (1..=2).contains(&allocations.len())
                 && allocations.iter().all(|a| a.pending_symbol.is_none() && a.strategy.as_str() != DESK),
+            CapitalAction::TransferPosition { .. } => true,
             _ => false,
         }
     }
@@ -528,9 +721,8 @@ impl CapitalCommand {
             | CapitalAction::ReturnPrincipal { grant, .. }
             | CapitalAction::ExitPrincipal { grant, .. }
             | CapitalAction::Split { grant, .. }
-            | CapitalAction::ActivateContract { grant, .. }
-            | CapitalAction::SetProfitPolicy { grant, .. }
-            | CapitalAction::SettleProfit { grant, .. } => grant,
+            | CapitalAction::TransferPosition { grant, .. }
+            | CapitalAction::ActivateContract { grant, .. } => grant,
         }
     }
 
@@ -566,6 +758,7 @@ impl CapitalCommand {
                 grant,
                 allocation_id: identifier(row.str_field("allocation_id")?)?,
                 amount: cash(row, "amount")?,
+                other_cash: row.config_str("other_cash")?.map(Cash::parse).transpose()?.unwrap_or(Cash::ZERO),
                 financial_revision: row.uint_field("financial_revision")?,
                 expires_at_ms: row.uint_field("expires_at_ms")?,
             },
@@ -581,24 +774,22 @@ impl CapitalCommand {
                     })
                     .collect::<Result<_>>()?,
             },
+            "TRANSFER_POSITION" => CapitalAction::TransferPosition {
+                grant,
+                task_id: identifier(row.str_field("task_id")?)?,
+                allocation_id: identifier(row.str_field("allocation_id")?)?,
+                strategy_id: StrategyId::new(identifier(row.str_field("strategy_id")?)?)?,
+                instrument: InstrumentId::new(identifier(row.str_field("instrument")?)?)?,
+                asset: AssetId::new(identifier(row.str_field("asset")?)?)?,
+                sources: rows(row, "sources")?
+                    .iter()
+                    .map(PositionTransferSource::read)
+                    .collect::<Result<_>>()?,
+                financial_revision: row.uint_field("financial_revision")?,
+            },
             "ACTIVATE_CONTRACT" => CapitalAction::ActivateContract {
                 grant,
                 contract: CapitalContract::from_json(field(row, "contract")?)?,
-            },
-            "SETTLE_PROFIT" => CapitalAction::SettleProfit {
-                grant,
-                allocation_id: identifier(row.str_field("allocation_id")?)?,
-                legacy_reinvest_bps: row
-                    .get("reinvest_bps")
-                    .map(|_| read_bps(row, "reinvest_bps"))
-                    .transpose()?,
-                due_at_ms: optional_positive_ms(row, "due_at_ms")?,
-            },
-            "SET_PROFIT_POLICY" => CapitalAction::SetProfitPolicy {
-                grant,
-                allocation_id: identifier(row.str_field("allocation_id")?)?,
-                reinvest_bps: read_bps(row, "reinvest_bps")?,
-                period_ms: optional_positive_ms(row, "period_ms")?,
             },
             _ => return Err(EconError::InvalidInput("unknown capital action".into())),
         };
@@ -642,11 +833,12 @@ impl CapitalCommand {
                 .set("amount", cash_json(*amount))
                 .set("other_cash", cash_json(*other_cash)),
             CapitalAction::ExitPrincipal {
-                allocation_id, amount, financial_revision, expires_at_ms, ..
+                allocation_id, amount, other_cash, financial_revision, expires_at_ms, ..
             } => row
                 .set("action", Json::str("EXIT_PRINCIPAL"))
                 .set("allocation_id", Json::str(allocation_id))
                 .set("amount", cash_json(*amount))
+                .set("other_cash", cash_json(*other_cash))
                 .set("financial_revision", Json::int(*financial_revision as i64))
                 .set("expires_at_ms", Json::int(*expires_at_ms as i64)),
             CapitalAction::Split {
@@ -665,48 +857,37 @@ impl CapitalCommand {
                             .collect(),
                     ),
                 ),
+            CapitalAction::TransferPosition {
+                task_id,
+                allocation_id,
+                strategy_id,
+                instrument,
+                asset,
+                sources,
+                financial_revision,
+                ..
+            } => row
+                .set("action", Json::str("TRANSFER_POSITION"))
+                .set("task_id", Json::str(task_id))
+                .set("allocation_id", Json::str(allocation_id))
+                .set("strategy_id", Json::str(strategy_id.as_str()))
+                .set("instrument", Json::str(instrument.as_str()))
+                .set("asset", Json::str(asset.as_str()))
+                .set(
+                    "sources",
+                    Json::array(
+                        sources
+                            .iter()
+                            .map(PositionTransferSource::to_json)
+                            .collect(),
+                    ),
+                )
+                .set("financial_revision", Json::int(*financial_revision as i64)),
             CapitalAction::ActivateContract { contract, .. } => row
                 .set("action", Json::str("ACTIVATE_CONTRACT"))
                 .set("contract", contract.to_json()),
-            CapitalAction::SettleProfit {
-                allocation_id,
-                legacy_reinvest_bps,
-                due_at_ms,
-                ..
-            } => {
-                let mut row = row
-                    .set("action", Json::str("SETTLE_PROFIT"))
-                    .set("allocation_id", Json::str(allocation_id));
-                if let Some(bps) = legacy_reinvest_bps {
-                    row = row.set("reinvest_bps", Json::int((*bps).into()));
-                }
-                if let Some(due) = due_at_ms {
-                    row = row.set("due_at_ms", Json::int(*due as i64));
-                }
-                row
-            }
-            CapitalAction::SetProfitPolicy {
-                allocation_id,
-                reinvest_bps,
-                period_ms,
-                ..
-            } => {
-                let row = row
-                    .set("action", Json::str("SET_PROFIT_POLICY"))
-                    .set("allocation_id", Json::str(allocation_id))
-                    .set("reinvest_bps", Json::int((*reinvest_bps).into()));
-                match period_ms {
-                    Some(period) => row.set("period_ms", Json::int(*period as i64)),
-                    None => row,
-                }
-            }
         }
     }
-}
-
-fn optional_positive_ms(row: &Json, key: &str) -> Result<Option<u64>> {
-    row.config_integer_in(key, 1, i64::MAX)
-        .map(|value| value.map(|n| n as u64))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,15 +936,10 @@ pub struct CapitalAllocation {
     pub strategy: StrategyId,
     pub principal: Cash,
     pub allow_additional_principal: bool,
-    pub reinvested_profit: Cash,
-    pub retained_profit: Cash,
-    pub profit_high_water: Cash,
-    pub settlement_sequence: u64,
-    pub principal_sources: Option<CapitalPrincipalSources>,
+    pub principal_sources: CapitalPrincipalSources,
     pub revolving: Option<RevolvingBook>,
-    pub profit_policy: Option<CapitalProfitPolicy>,
     pub bound_instrument: Option<InstrumentId>,
-    pub(crate) unattributed_cost_cut: Option<u64>,
+    pub(crate) unattributed_cost_cut: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -802,71 +978,9 @@ impl CapitalPrincipalSources {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapitalProfitPolicy {
-    pub reinvest_bps: u16,
-    pub period_ms: Option<u64>,
-    pub next_due_ms: Option<u64>,
-}
-
-impl CapitalProfitPolicy {
-    fn to_json(self) -> Json {
-        let mut row = Json::object().set("reinvest_bps", Json::int(self.reinvest_bps.into()));
-        if let Some(period) = self.period_ms {
-            row = row.set("period_ms", Json::int(period as i64));
-        }
-        if let Some(due) = self.next_due_ms {
-            row = row.set("next_due_ms", Json::int(due as i64));
-        }
-        row
-    }
-
-    fn from_json(row: &Json) -> Result<Self> {
-        let period_ms = optional_positive_ms(row, "period_ms")?;
-        let next_due_ms = optional_positive_ms(row, "next_due_ms")?;
-        if period_ms.is_some() != next_due_ms.is_some() {
-            return Err(EconError::Conflict {
-                what: "capital profit schedule has no matching period or due time",
-            });
-        }
-        Ok(Self {
-            reinvest_bps: read_bps(row, "reinvest_bps")?,
-            period_ms,
-            next_due_ms,
-        })
-    }
-}
-
 impl CapitalAllocation {
-    pub fn trading_limit(&self) -> Result<Cash> {
-        if self.revolving.as_ref().is_some_and(|r| r.deficit.is_positive()) {
-            return Ok(Cash::ZERO);
-        }
-        self.managed_principal()?.checked_add(self.available_reinvestment()?)
-    }
-
     pub fn to_json(&self) -> Json {
-        let mut row = self.legacy_json();
-        if let Some(book) = &self.revolving {
-            row = row.set("revolving", book.to_json());
-        }
-        if let Some(sources) = &self.principal_sources {
-            row = row.set("principal_sources", sources.to_json());
-        }
-        if let Some(policy) = self.profit_policy {
-            row = row.set("profit_policy", policy.to_json());
-        }
-        if let Some(instrument) = &self.bound_instrument {
-            row = row.set("instrument", Json::str(instrument.as_str()));
-        }
-        if let Some(cut) = self.unattributed_cost_cut {
-            row = row.set("unattributed_cost_cut", Json::int(cut as i64));
-        }
-        row
-    }
-
-    pub(crate) fn legacy_json(&self) -> Json {
-        Json::object()
+        let mut row = Json::object()
             .set("allocation_id", Json::str(&self.allocation_id))
             .set("task_id", Json::str(&self.task_id))
             .set("strategy_id", Json::str(self.strategy.as_str()))
@@ -875,13 +989,15 @@ impl CapitalAllocation {
                 "allow_additional_principal",
                 Json::Bool(self.allow_additional_principal),
             )
-            .set("reinvested_profit", cash_json(self.reinvested_profit))
-            .set("retained_profit", cash_json(self.retained_profit))
-            .set("profit_high_water", cash_json(self.profit_high_water))
-            .set(
-                "settlement_sequence",
-                Json::int(self.settlement_sequence as i64),
-            )
+            .set("principal_sources", self.principal_sources.to_json())
+            .set("unattributed_cost_cut", Json::int(self.unattributed_cost_cut as i64));
+        if let Some(book) = &self.revolving {
+            row = row.set("revolving", book.to_json());
+        }
+        if let Some(instrument) = &self.bound_instrument {
+            row = row.set("instrument", Json::str(instrument.as_str()));
+        }
+        row
     }
 
     fn from_json(row: &Json) -> Result<Self> {
@@ -891,26 +1007,16 @@ impl CapitalAllocation {
             strategy: StrategyId::new(identifier(row.str_field("strategy_id")?)?)?,
             principal: cash(row, "principal")?,
             allow_additional_principal: row.bool_field("allow_additional_principal")?,
-            reinvested_profit: cash(row, "reinvested_profit")?,
-            retained_profit: cash(row, "retained_profit")?,
-            profit_high_water: cash(row, "profit_high_water")?,
-            settlement_sequence: row.uint_field("settlement_sequence")?,
             revolving: row.get("revolving").map(RevolvingBook::read).transpose()?,
-            principal_sources: row
-                .get("principal_sources")
-                .map(CapitalPrincipalSources::from_json)
-                .transpose()?,
-            profit_policy: row
-                .get("profit_policy")
-                .map(CapitalProfitPolicy::from_json)
-                .transpose()?,
+            principal_sources: CapitalPrincipalSources::from_json(row.get("principal_sources")
+                .ok_or(EconError::Unsupported("REINITIALIZE_REQUIRED: missing capital provenance"))?)?,
             bound_instrument: row
                 .config_str("instrument")?
                 .map(InstrumentId::new)
                 .transpose()?,
             unattributed_cost_cut: row
                 .config_integer_in("unattributed_cost_cut", 0, i64::MAX)?
-                .map(|n| n as u64),
+                .ok_or(EconError::Unsupported("REINITIALIZE_REQUIRED: missing allocation fee evidence"))? as u64,
         })
     }
 }
@@ -969,9 +1075,18 @@ pub(crate) struct PendingCapital {
     pub returned: Option<(String, Cash)>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PositionTransferFlows {
+    pub cost_in: Cash,
+    pub cost_out: Cash,
+    pub fee_in: Cash,
+    pub fee_out: Cash,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapitalState {
     pub(crate) grant: Option<CapitalGrant>,
+    pub(crate) expired_grant_generation: u64,
     pub(crate) committed_principal: Cash,
     pub(crate) task_committed: BTreeMap<String, Cash>,
     pub(crate) allocations: BTreeMap<String, CapitalAllocation>,
@@ -981,35 +1096,35 @@ pub struct CapitalState {
     pub(crate) executions: BTreeMap<String, Option<String>>,
     pub(crate) order_owners: BTreeMap<LogicalOrderId, CapitalOrderOwnership>,
     pub(crate) receipts: BTreeMap<String, CapitalReceipt>,
-    /// Derived from durable allocation policy. Earliest due is available without a scan.
-    pub(crate) settlement_due: BTreeSet<(u64, String)>,
     pub(crate) pending: Option<PendingCapital>,
+    pub(crate) position_transfers: Vec<PositionTransferRecord>,
+    pub(crate) transfer_flows: BTreeMap<StrategyId, PositionTransferFlows>,
+    pub(crate) transferred_fills: BTreeMap<StrategyId, BTreeSet<Digest>>,
 }
 
 impl CapitalState {
-    /// Only a desk return or split can remove the last principal unit. Both
-    /// require a flat, reconciled book and close its contract generation.
-    /// Preserve the durable policy and phase. A later deposit reindexes the
-    /// original due time, so the usual single overdue settlement can advance it.
-    pub(crate) fn scheduled_settlement(&self, book: &CapitalAllocation) -> Option<u64> {
-        let due = book.profit_policy?.next_due_ms?;
-        if let (Some(r), Some(src)) = (&book.revolving, &book.principal_sources) {
-            if book.principal.is_zero()
-                && (r.returned.is_positive() || src.split_out.is_positive())
-                && r.loss.is_zero()
-                && r.deficit.is_zero()
-                && r.protected_recovery.is_zero()
-                && r.used_reinvestment.is_zero()
-                && book.reinvested_profit == r.returned_reinvestment
-                && book.retained_profit.is_zero()
-                && r.net == book.profit_high_water
-                && self.contract(&book.strategy).map_or(0, |c| c.generation)
-                    == r.closed_contract_generation
-            {
-                return None;
+    // A grant transition is itself the durable proof of closure. No
+    // additional event or per-order scan is required on the trading path.
+    pub(crate) fn retire_grant_contracts(&mut self) {
+        let Some(grant) = self.grant.as_ref() else { return };
+        for (bound, contract) in self.contracts.values() {
+            if bound == &grant.grant {
+                if let Some(book) = self.allocations.get_mut(&contract.allocation_id)
+                    .and_then(|a| a.revolving.as_mut())
+                {
+                    book.closed_contract_generation = book.closed_contract_generation.max(contract.generation);
+                }
             }
         }
-        Some(due)
+    }
+
+    pub fn grant_expired(&self) -> bool {
+        self.grant().is_some_and(|g| g.generation <= self.expired_grant_generation)
+    }
+
+    /// Assets, including retained earnings, never override the separate risk ceilings.
+    pub fn trading_limit(&self, book: &CapitalAllocation) -> Result<Cash> {
+        book.managed_principal()?.checked_add(book.surplus()?)
     }
 
     pub fn grant(&self) -> Option<&CapitalGrant> {
@@ -1022,7 +1137,7 @@ impl CapitalState {
         if self.pending.as_ref().is_some_and(|pending| pending.all_managed) {
             return None;
         }
-        self.grant().filter(|grant| !grant.revoked)
+        self.grant().filter(|grant| !grant.revoked && !self.grant_expired())
     }
 
     pub fn remaining_principal(&self) -> Cash {
@@ -1101,24 +1216,70 @@ impl CapitalState {
         self.receipts.get(command_id)
     }
 
+    pub fn position_transfers(&self) -> impl Iterator<Item = &PositionTransferRecord> {
+        self.position_transfers.iter()
+    }
+
+    pub fn position_transfer_flows(&self, strategy: &StrategyId) -> Result<PositionTransferFlows> {
+        Ok(self.transfer_flows.get(strategy).copied().unwrap_or_default())
+    }
+
+    pub(crate) fn transferred_basis(&self, record: &PositionTransferRecord)
+        -> Result<BTreeMap<StrategyId, PositionTransferFlows>>
+    {
+        let mut changes = BTreeMap::new();
+        let mut to = self.position_transfer_flows(&record.destination_strategy)?;
+        for source in &record.sources {
+            let mut from = self.position_transfer_flows(&source.source_strategy)?;
+            for leg in &source.legs {
+                from.cost_out = from.cost_out.checked_add(leg.cost)?;
+                from.fee_out = from.fee_out.checked_add(leg.entry_fee)?;
+                to.cost_in = to.cost_in.checked_add(leg.cost)?;
+                to.fee_in = to.fee_in.checked_add(leg.entry_fee)?;
+            }
+            changes.insert(source.source_strategy.clone(), from);
+        }
+        changes.insert(record.destination_strategy.clone(), to);
+        Ok(changes)
+    }
+
+    pub(crate) fn record_transfer(&mut self, record: PositionTransferRecord,
+        changes: BTreeMap<StrategyId, PositionTransferFlows>) {
+        let fills = self.transferred_fills.entry(record.destination_strategy.clone()).or_default();
+        for source in &record.sources {
+            fills.extend(source.legs.iter().map(|leg| leg.fill_ref));
+        }
+        self.transfer_flows.extend(changes);
+        self.position_transfers.push(record);
+    }
+
     pub fn pending_receipt(&self) -> Option<&CapitalReceipt> {
         self.receipt(&self.pending.as_ref()?.command_id)
     }
 
-    /// Durable, non-revoked identity only. New exposure still requires active_contract.
-    pub fn confirmed_contract(&self, strategy: &StrategyId) -> Option<&CapitalContract> {
+    pub fn cancellation_grant(&self, strategy: &StrategyId) -> Option<&CapitalGrantRef> {
         if self.pending.as_ref().is_some_and(|pending| {
             pending.all_managed || pending.affected_strategies.contains(strategy)
         }) {
             return None;
         }
-        let (bound_grant, contract) = self.contracts.get(strategy)?;
+        let (bound, _) = self.contracts.get(strategy)?;
+        let current = &self.grant.as_ref()?.grant;
+        (current.grant_id == bound.grant_id && current.generation >= bound.generation)
+            .then_some(bound)
+    }
+
+    pub fn confirmed_contract(&self, strategy: &StrategyId) -> Option<&CapitalContract> {
+        let contract = self.contract(strategy)?;
         let grant = self.grant.as_ref()?;
-        if self.allocation(&contract.allocation_id)?.revolving.as_ref()
-            .is_some_and(|r| r.closed_contract_generation >= contract.generation) {
+        let allocation = self.allocation(&contract.allocation_id)?;
+        if self.cancellation_grant(strategy)? != &grant.grant
+            || grant.revoked || self.grant_expired()
+            || allocation.revolving.as_ref().is_some_and(|r| r.closed_contract_generation >= contract.generation)
+        {
             return None;
         }
-        (!grant.revoked && &grant.grant == bound_grant).then_some(contract)
+        Some(contract)
     }
 
     pub(crate) fn order_ownership(&self, strategy: &StrategyId) -> Option<CapitalOrderOwnership> {
@@ -1163,6 +1324,7 @@ impl CapitalState {
                     .map(CapitalGrant::to_json)
                     .unwrap_or(Json::Null),
             )
+            .set("grant_expired", Json::Bool(self.grant_expired()))
             .set("allocated_principal", cash_json(self.committed_principal))
             .set("remaining_principal", cash_json(self.remaining_principal()))
             .set(
@@ -1220,10 +1382,10 @@ impl CapitalState {
                     )
             })
             .unwrap_or(Json::Null);
-        self.to_json()
-            .set("schema", Json::str(if self.grant().is_some_and(|g| g.desk_source.is_some()) {
-                "myrmeon-capital-state/2"
-            } else { "myrmeon-capital-state/1" }))
+        let row = self
+            .to_json()
+            .set("schema", Json::str("myrmeon-capital-state/4"))
+            .set("expired_grant_generation", Json::int(self.expired_grant_generation as i64))
             .set("pending", pending)
             .set(
                 "contract_books",
@@ -1265,22 +1427,38 @@ impl CapitalState {
                         .map(|(id, owner)| owner.to_json().set("order_id", Json::str(id.hex())))
                         .collect(),
                 ),
+            );
+        if self.position_transfers.is_empty() {
+            row
+        } else {
+            row.set(
+                "position_transfers",
+                Json::array(
+                    self.position_transfers
+                        .iter()
+                        .map(PositionTransferRecord::to_json)
+                        .collect(),
+                ),
             )
+        }
     }
 
     pub(crate) fn from_state_json(value: &Json) -> Result<Self> {
-        let schema = value.str_field("schema")?;
-        if !matches!(schema, "myrmeon-capital-state/1" | "myrmeon-capital-state/2") {
-            return Err(EconError::Unsupported("capital state schema"));
+        if value.str_field("schema")? != "myrmeon-capital-state/4" {
+            return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible capital state schema; verify exchange state and reset the profile"));
         }
         let mut state = Self {
             grant: match field(value, "grant")? {
                 Json::Null => None,
                 row => Some(CapitalGrant::from_state_json(row)?),
             },
+            expired_grant_generation: value.uint_field("expired_grant_generation")?,
             committed_principal: cash(value, "allocated_principal")?,
             ..Self::default()
         };
+        if state.expired_grant_generation > state.grant().map_or(0, |g| g.generation) {
+            return Err(EconError::InvalidJson("invalid expired grant generation".into()));
+        }
         let task_committed = field(value, "task_committed")?
             .as_object()
             .ok_or_else(|| EconError::InvalidJson("invalid task principal totals".into()))?;
@@ -1325,12 +1503,6 @@ impl CapitalState {
                 return Err(EconError::Conflict {
                     what: "duplicate capital contract",
                 });
-            }
-        }
-        // Restore the same derived queue only after contract generations are known.
-        for allocation in state.allocations.values() {
-            if let Some(due) = state.scheduled_settlement(allocation) {
-                state.settlement_due.insert((due, allocation.allocation_id.clone()));
             }
         }
         let contract_books = field(value, "contract_books")?.as_object().ok_or_else(|| {
@@ -1383,6 +1555,22 @@ impl CapitalState {
                 });
             }
         }
+        if let Some(list) = value.get("position_transfers") {
+            let list = list.as_array().ok_or_else(|| {
+                EconError::InvalidJson("invalid position transfer history".into())
+            })?;
+            let mut commands = BTreeSet::new();
+            for row in list {
+                let record = PositionTransferRecord::from_json(row)?;
+                if !commands.insert(record.command_id.clone()) {
+                    return Err(EconError::Conflict {
+                        what: "duplicate position transfer record",
+                    });
+                }
+                let changes = state.transferred_basis(&record)?;
+                state.record_transfer(record, changes);
+            }
+        }
         if let row @ Json::Object(_) = field(value, "pending")? {
             let affected_strategies =
                 rows(row, "affected_strategies")?
@@ -1396,7 +1584,7 @@ impl CapitalState {
             let command_id = identifier(row.str_field("command_id")?)?;
             let mut credits = BTreeMap::new();
             let mut returned = None;
-            if schema == "myrmeon-capital-state/2" {
+            if state.grant().is_some_and(|g| g.desk_source.is_some()) {
                 let effect = &state.receipt(&command_id)
                     .ok_or(EconError::InvalidJson("unknown pending receipt".into()))?.effect;
                 for credit in rows(effect, "credits")? {
@@ -1418,9 +1606,8 @@ impl CapitalState {
                 all_managed: row.bool_field("all_managed")?,
             });
         }
-        if state.grant().is_some_and(|g| g.desk_source.is_some()) != (schema == "myrmeon-capital-state/2")
-            || schema == "myrmeon-capital-state/2" && state.to_state_json() != *value {
-            return Err(EconError::InvalidJson("noncanonical revolving capital snapshot".into()));
+        if state.to_state_json() != *value {
+            return Err(EconError::InvalidJson("noncanonical capital snapshot".into()));
         }
         Ok(state)
     }

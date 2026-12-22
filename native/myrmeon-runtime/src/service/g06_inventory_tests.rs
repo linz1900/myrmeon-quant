@@ -17,17 +17,18 @@ fn personal_sim(tag: &[u8]) -> Sim {
     sim.rt.config.execution_authorizations.clear();
     sim.rt.config.execution_risk = Some(
         Json::object()
-            .set("manual_operator", Json::str("personal-order-v1"))
+            .set("manual_operator", Json::str("private-operator"))
             .set("account_watch", Json::Bool(true))
             .set("refresh_ms", Json::int(5000))
             .set("valid_ms", Json::int(20000)),
     );
     sim.rt.config.recovery = Some(Json::object());
     sim.rt.config.capital_fixture = Some((Digest::of(tag), sim._scratch.0.clone()));
+    sim.rt.config.opening_book = sim.rt.config.desktop_opening();
     let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&sim.rt.config)).unwrap();
     sim.rt.domains = domains;
     sim.rt.risk_domain = lanes.pop().unwrap();
-    assert!(sim.rt.config.personal_order_owner());
+    assert!(sim.rt.config.has_manual_book());
     sim.rt.gateway.authorize_strategy("desk-tickets");
     sim
 }
@@ -87,27 +88,9 @@ fn own_sell_snapshot(
 }
 
 fn sell_order_and_report(sim: &mut Sim) -> (VenueReport, LogicalOrderId) {
-    let mut sell = resting_claim(&sim.rt, 1, Side::Sell);
-    if let Action::PlaceNative { qty, .. } = &mut sell.actions[0] {
-        *qty = Qty::parse("6").unwrap();
-    }
-    let mono = sim.rt.authority.now();
-    let logical = sim.rt.visible_time(&mono, None);
-    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
-    let receipt = sim
-        .rt
-        .core_mut()
-        .admit_at_trigger_deadline(
-            &sell,
-            &logical,
-            &mono,
-            Some(Price::parse("0.5").unwrap()),
-            deadline,
-        )
-        .unwrap();
-    assert_eq!(receipt.disposition, Disposition::Accepted);
-    let logical_id = receipt.order_refs[0].logical_order_id;
-    let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+    let ticket = manual_fixture_order(&mut sim.rt, 1, CLAIM, Side::Sell, "6");
+    let logical_id = ticket.logical_order_id;
+    let report = accept_order(&mut sim.rt, &ticket);
     flush_core_events(&mut sim.rt);
     sim.ack();
     (report, logical_id)
@@ -427,7 +410,9 @@ fn g06_external_gap_disposition_is_evidence_bound_ack_barriered_and_idempotent()
     // even a restart from that durable state is still blocked before any new
     // observation.
     sim.ack();
-    pump_watch(&mut sim.rt, 150);
+    // One tick installs the durable disposition. A second poll can already
+    // observe a fresh cut and clear the recheck we are about to inspect.
+    protection::tick(&mut sim.rt);
     assert!(inventory_gaps(&sim.rt).is_empty());
     assert!(inventory_rechecking(&sim.rt)
         .iter()
@@ -585,7 +570,9 @@ fn g06_external_pusd_gap_restricts_only_quote_dependent_buys_and_releases() {
         Some("ACCOUNT_INVENTORY_GAP")
     );
     sim.ack();
-    pump_watch(&mut sim.rt, 150);
+    // One tick installs the durable disposition. A second poll can already
+    // observe a fresh cut and clear the recheck we are about to inspect.
+    protection::tick(&mut sim.rt);
     assert!(inventory_gaps(&sim.rt).is_empty());
     assert!(inventory_rechecking(&sim.rt)
         .iter()

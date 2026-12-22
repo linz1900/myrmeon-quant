@@ -419,34 +419,15 @@ fn f04_deployed_and_cumulative_caps_have_different_lifetimes() {
 }
 
 #[test]
-fn f04_reinvestment_requires_approval_and_realized_profit() {
-    for (policy, approved, accepted) in [
-        (crate::risk::CapitalPolicy::FixedCapital, false, false),
-        (crate::risk::CapitalPolicy::ReinvestRealized, false, false),
-        (crate::risk::CapitalPolicy::ReinvestRealized, true, true),
-    ] {
-        let mut f = fixture();
-        f.core.config.capital = CapitalAuthorization {
-            policy,
-            cap: cash("100"),
-            reinvest_realized_approved: approved,
-            max_cumulative_notional: None,
-        };
-        let a = place(&mut f, 0, Side::Sell, "1");
-        let fill = fill_report(&f, &a, VenueReportKind::Filled, "1", "150", "1", "profit");
-        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
-        let p = make_proposal(&f, 1, Side::Buy, "100", "1.4");
-        assert_eq!(
-            matches!(
-                f.core
-                    .admit(&p, &f.logical, &f.mono, None)
-                    .unwrap()
-                    .disposition,
-                Disposition::Accepted
-            ),
-            accepted
-        );
-    }
+fn f04_account_risk_cap_never_expands_with_realized_profit() {
+    let mut f = fixture();
+    f.core.config.capital = CapitalAuthorization::fixed(cash("100"));
+    let a = place(&mut f, 0, Side::Sell, "1");
+    let fill = fill_report(&f, &a, VenueReportKind::Filled, "1", "150", "1", "profit");
+    f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+    let p = make_proposal(&f, 1, Side::Buy, "100", "1.4");
+    let decision = f.core.admit(&p, &f.logical, &f.mono, None).unwrap();
+    assert_eq!(decision.disposition.code(), Some("CAPITAL_AUTHORIZATION"));
 }
 
 #[test]

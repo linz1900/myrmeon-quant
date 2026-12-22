@@ -37,6 +37,11 @@
 .funding .fund-kpi dd { font-size: clamp(19px,2.5cqi,28px); line-height: 1.35; }
 .funding .fund-kpi:not(.stale) dd { color: var(--ok); }
 .funding .fund-kpi:not(.stale) div:nth-child(2) dd { color: var(--accent); }
+.funding .fund-profit { font-variant-numeric: tabular-nums; }
+.funding .fund-profit.gain { color: var(--ok); }
+.funding .fund-profit.loss { color: var(--bad); }
+.funding .fund-profit.flat { color: var(--secondary); }
+.funding .fund-profit-note { font-size: 13px; margin: -4px 0 14px; }
 .funding .fund-layout {
   display: grid;
   grid-template-columns: minmax(252px,30%) minmax(0,1fr);

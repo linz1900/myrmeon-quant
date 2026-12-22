@@ -11,18 +11,19 @@ from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
-from operator_live import Operator, PersonalOperator
+from operator_live import Operator, account_workspace, read_account_status
 
 
 _ID = re.compile(r"desk-[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_CAPITAL = {"authorize", "renew", "revoke", "allocate", "add", "split", "return", "exit"}
-_RISK = {"risk_set", "risk_select", "profit_policy", "settle"}
+_CAPITAL = {"authorize", "renew", "revoke", "allocate", "add", "split", "return", "exit", "transfer_position"}
+_OWNER_RISK = {"risk_set", "risk_disable", "risk_resume"}
+_RISK = _OWNER_RISK | {"risk_select"}
 _PAPER = {"contract_check", "paper_recovery", "paper_activate", "paper_once"}
-_TEXT = {"action", "allocation_id", "strategy_id", "task_id", "amount", "other_cash",
-         "reinvest_bps", "period_ms", "scope", "metric", "value", "reason", "contract_id",
+_TEXT = {"action", "allocation_id", "strategy_id", "task_id", "amount",
+         "scope", "metric", "value", "reason", "contract_id",
          "execution_id", "approval_id", "grant_id", "max_principal", "task_limit",
-         "expires_at_ms", "max_reinvest_bps", "contract_kind"}
+         "expires_at_ms", "contract_kind"}
 _FLAGS = {"allow_additional_principal", "allow_rotation"}
 _TTL_MS = 120_000
 
@@ -72,12 +73,14 @@ def make_context(bridge, lane, cli, svc, environment, account_id, principal, *, 
             raise ValueError("FUNDING_BINDING_CHANGED")
 
     def call(request):
+        from funding_actions import PRINCIPAL_OPERATIONS
         action = request["action"]
         if not (action in {"STATUS", "RISK_STATUS"}
                 or mode != "LIVE" and action == "PREFLIGHT"
-                or operator and action in {"CONFIRM_PRINCIPAL", "RISK_SET"}
+                or operator and action == "CONFIRM_PRINCIPAL"
+                or ctx["operator"] and principal == "private-operator" and action in {"RISK_SET", "RISK_DISABLE", "RISK_RESUME"}
                 or mode == "LIVE" and ctx["operator"] and action == "CONFIRM_PRINCIPAL"
-                and request["command"]["action"] in {"ALLOCATE", "ADD_PRINCIPAL", "RETURN_PRINCIPAL", "SPLIT"}
+                and request["command"]["action"] in PRINCIPAL_OPERATIONS
                 or mode == "PAPER" and action == "ACTIVATE_CONTRACT"):
             raise ValueError("FUNDING_ACTION_DENIED")
         # Recheck the original endpoint before handing the path to native control.
@@ -105,7 +108,7 @@ def make_context(bridge, lane, cli, svc, environment, account_id, principal, *, 
 
 
 def _registered(ctx, account):
-    """A legacy lane search suffices for service health, never for funding."""
+    """Funding requires the current registered account and independent venue verification."""
     svc, lane = ctx["svc"], ctx["lane"]
     ctx["cli"]._desk_source(svc)
     return (account.get("verification") == "LIVE_ACCOUNT_READ_VERIFIED"
@@ -128,6 +131,11 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
         raise ValueError("FUNDING_ACCOUNT_UNAVAILABLE")
     info = dict(credential_state=state, service_status="not_enabled", connected=None, sync_ready=None,
                 last_sync_at_ms=None, stopped=None, next_step="CHECK_SETTINGS")
+    prediction = account.get("venue") == "polymarket" and account.get("product") == "PREDICTION_CLAIM"
+    if prediction:
+        # A verified observation is never desk authority, even for receipt lookup.
+        from funding_view import account_snapshot
+        info.update(product=account["product"], account_snapshot=account_snapshot("pUSD"))
     view = dict(environment="live", account_id=account["account_id"], revision=str(account["revision"]),
                 observed_at_ms=_now(), stage="BLOCKED", personal=info, allowed_actions=[],
                 blocked_reasons=["LIVE_FUNDING_READ_ONLY"], missing_evidence=[], asset=None,
@@ -140,17 +148,16 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
         info["next_step"] = "CHECK_BINDING"
         return fallback
     try:
-        personal = PersonalOperator(bridge._env("MYRMEON_DESKTOP_CONFIG_ROOT"), bridge.ROOT)
-        if (personal.root != personal.config / "personal"
-                or any((root / "operator-profile.json").exists()
-                       for root in (personal.root, personal.config, personal.program.parent))):
-            raise ValueError("FUNDING_OPERATOR_REQUIRED")
-        lane, replacement = personal._binding_for(cli, account)
-        if lane is None or replacement is not None:
+        root = account_workspace(bridge._env("MYRMEON_DESKTOP_CONFIG_ROOT"), bridge.ROOT)
+        lane = cli.registered_lane(root, account)
+        if lane is None:
             raise ValueError("FUNDING_ACCOUNT_UNAVAILABLE")
         ctx = _owner(bridge, cli, account, lane, False)
-    except (KeyError, ValueError, OSError, TypeError, subprocess.SubprocessError):
-        info.update(service_status="needs_repair", next_step="CHECK_BINDING")
+    except (KeyError, ValueError, OSError, TypeError, subprocess.SubprocessError) as error:
+        incompatible = isinstance(error, ValueError) and str(error).startswith("REINITIALIZE_REQUIRED")
+        info.update(service_status="needs_repair", next_step="REINITIALIZE_REQUIRED" if incompatible else "CHECK_BINDING")
+        if incompatible and read_view:
+            info["database_issue"] = cli.local_database_issue(root, account)
         return fallback
     try:
         registered = _registered(ctx, account)
@@ -164,12 +171,18 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
     domain = svc["domain"]
     summary = {}
     started = time.monotonic_ns()
-    synced = personal._service_summary(cli, lane, svc["execution_risk"].get("account_watch") is True,
-                                       summary, expected_scope=f"{domain['venue']}-{domain['instrument']}")
+    reply = read_account_status(cli, lane, svc["execution_risk"].get("account_watch") is True,
+                                summary, expected_scope=f"{domain['venue']}-{domain['instrument']}")
     view["observed_at_ms"] = _now()
     info.update(service_status=summary["service_status"], next_step="CHECK_SERVICE")
-    if synced is None:
-        if read_view and registered and summary.get("detail") in {"CONTROL_QUERY_TIMEOUT", "CONTROL_QUERY_UNVERIFIED"}:
+    if reply is None:
+        offline = summary["service_status"] == "offline"
+        if offline:
+            info["connected"] = False
+        if read_view and registered:
+            info["database_issue"] = cli.local_database_issue(root, account)
+            if not offline and summary.get("detail") not in {"CONTROL_QUERY_TIMEOUT", "CONTROL_QUERY_UNVERIFIED"}:
+                return fallback
             try:
                 operation = _status(ctx, None, local_only=True)
                 if operation:
@@ -177,6 +190,7 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
             except (OSError, KeyError, TypeError, ValueError):
                 pass
         return fallback
+    synced, state, responsibilities, risk, watch = reply
     control = summary["service_control"]
     stops = (control["stopped"], control["gateway_stopped"])
     stopped = True if any(v is True for v in stops) else False if all(v is False for v in stops) else None
@@ -191,21 +205,31 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
     if (not registered or summary["service_status"] != "available" or stopped is not False
             or not synced or info["last_sync_at_ms"] is None):
         return fallback
-    watch = summary["watch"]
     epoch, writer = control["restore_epoch"], control["writer_instance_id"]
-    if (watch["account"] != account["account_id"] or type(epoch) is not int or epoch < 0
-            or watch["risk_domain"] not in (None, domain["risk_domain"]) or watch["conflict"] is not False
-            or type(watch["epoch"]) is not int or watch["epoch"] != epoch
+    if (watch.get("account") != account["account_id"] or type(epoch) is not int or epoch < 0
+            or state.get("risk_domain") not in (None, domain["risk_domain"]) or risk.get("conflict") is not False
+            or type(watch.get("epoch")) is not int or watch["epoch"] != epoch
             or not isinstance(writer, str) or not writer
-            or type(watch["remaining_ns"]) is not int or watch["remaining_ns"] <= 0):
+            or type(watch.get("remaining_ns")) is not int or watch["remaining_ns"] <= 0):
         return fallback
+    deadline = started + watch["remaining_ns"]
+    if prediction:
+        summary.update(watch=watch, resource=risk.get("resource"), coverage=watch.get("coverage"),
+                       auth_generation=state.get("auth_generation"),
+                       settlement_pending=responsibilities.get("settlement_pending"))
+        snapshot = account_snapshot(svc["quote"], summary)
+        if time.monotonic_ns() >= deadline or snapshot["observed_at_ms"] is None:
+            return fallback
     try:
         status = ctx["call"]({"action": "STATUS"})
         binding = cli._desk_binding(svc, status)
     except (KeyError, ValueError, OSError, TypeError, subprocess.SubprocessError):
-        return fallback
-    deadline = started + watch["remaining_ns"]
+        binding = None
     if time.monotonic_ns() >= deadline:
+        return fallback
+    if prediction:
+        info["account_snapshot"] = snapshot
+    if binding is None:
         return fallback
     ctx.update(status=status, operator=True, now_ms=_now(), personal=info, fallback=view,
                watch_deadline=deadline, owner=dict(writer=writer, epoch=epoch, binding=binding))
@@ -240,7 +264,7 @@ def _owner(bridge, cli, account, lane, read_summary):
             or any(domain[key] != account[key] for key in ("venue", "product"))
             or venue.get("credential_ref") != account_id
             or type(account["revision"]) is not int or venue.get("credential_revision") != account["revision"]
-            or svc.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"):
+            or not cli.manual_authority(svc)):
         raise ValueError("FUNDING_BINDING_INVALID")
     if mode == "LIVE_CONTROLLED":
         cli._desk_source(svc)
@@ -285,10 +309,15 @@ def _validate(data):
         return key == "reason" or (val not in {".", ".."} and "/" not in val and "\\" not in val)
 
     if (not isinstance(data, dict) or not string(data.get("action"))
-            or set(data) - _TEXT - _FLAGS - {"allocations", "strategy_ids"}
+            or set(data) - _TEXT - _FLAGS - {"allocations", "strategy_ids", "task_limits"}
             or any(not string(data[k], k) for k in _TEXT.intersection(data))
             or any(type(data[k]) is not bool for k in _FLAGS.intersection(data))):
         raise ValueError("FUNDING_INPUT_INVALID")
+    if "task_limits" in data:
+        limits = data["task_limits"]
+        if (data["action"] != "renew" or not isinstance(limits, dict) or not limits
+                or any(not string(name) or not string(value) for name, value in limits.items())):
+            raise ValueError("FUNDING_INPUT_INVALID")
     for key in ("strategy_ids", "allocations"):
         if key in data and (not isinstance(data[key], list) or not 1 <= len(data[key]) <= 128):
             raise ValueError("FUNDING_INPUT_INVALID")
@@ -309,11 +338,37 @@ def _authorize(ctx, data):
     if ctx["environment"] == "paper":
         if action not in _PAPER:
             raise ValueError("FUNDING_PAPER_ONLY")
-    elif (not ctx["operator"] or ctx["svc"]["mode"] == "LIVE" and action not in _CAPITAL
+    elif (not ctx["operator"] or ctx["svc"]["mode"] == "LIVE" and action not in (_CAPITAL | _OWNER_RISK)
           or action in _PAPER - {"contract_check"}
           or action == "contract_check" and "allocation_id" in data):
         raise ValueError("FUNDING_ACTION_DENIED")
     view = funding_view.project(ctx)
+    if action == "transfer_position":
+        cap = ctx["status"]["capital"]
+        grant = cap["grant"]
+        if (not cap["source_balance"]["funding_evidence_ready"] or grant["revoked"] or cap["grant_expired"]
+                or data["instrument"] not in grant["instruments"]
+                or data["strategy_id"] not in grant["principal_source"]["strategies_by_task"].get(data["task_id"], [])
+                or "renew" not in view["allowed_actions"]):
+            raise ValueError("FUNDING_ACTION_DENIED")
+        return
+    if action == "split":
+        sources = [book for book in view["books"] if book["allocation_id"] == data.get("allocation_id")]
+        if len(sources) != 1 or action not in sources[0]["allowed_actions"]:
+            raise ValueError("FUNDING_ACTION_DENIED")
+        targets = view["grant"]["groups"][sources[0]["task_id"]]["targets"]
+        if any(row["strategy_id"] == sources[0]["strategy_id"] or row["strategy_id"] not in targets
+               for row in data.get("allocations", [])):
+            raise ValueError("FUNDING_ACTION_DENIED")
+    if action in _OWNER_RISK:
+        if data.get("scope") in {"account", "strategy:desk-tickets"}:
+            allowed = action in view["allowed_actions"] and not {"strategy_id", "allocation_id"}.intersection(data)
+        else:
+            allowed = any(action in book["allowed_actions"] and data.get("strategy_id") == book["strategy_id"]
+                          and data.get("allocation_id") == book["allocation_id"] for book in view["books"])
+        if not allowed:
+            raise ValueError("FUNDING_ACTION_DENIED")
+        return
     if action in view["allowed_actions"]:
         return
     if not any(action in book["allowed_actions"]
@@ -346,6 +401,34 @@ def _record(path, row):
         os.fsync(stream.fileno())
 
 
+def _expired_rejection(ctx, plan):
+    folder = _folder(ctx)
+    request = plan["request"]
+    found = None
+    for path in folder.glob("desk-*.result.json"):
+        identity = path.name.split(".")[0]
+        if not _ID.fullmatch(identity):
+            continue
+        try:
+            row = _document(path)
+            if (row.get("action") != "renew" or row.get("stage") != "REJECTED"
+                    or row.get("operation_id") != identity or row.get("message") == "RENEWAL_CONFLICT"):
+                continue
+            old = _review(ctx, identity)
+            prior = old["plan"]["request"]
+            if (row["digest"] != _digest(old) or old["owner"]["binding"] != ctx["owner"]["binding"]
+                    or prior["command_id"] != identity or prior["action"] != "AUTHORIZE"
+                    or prior["grant_id"] != request["grant_id"]
+                    or prior["grant_generation"] != request["grant_generation"]
+                    or prior["expires_at_ms"] > ctx["now_ms"]):
+                continue
+            if found is None or prior["expires_at_ms"] > found["expires_at_ms"]:
+                found = dict(command_id=identity, expires_at_ms=prior["expires_at_ms"], request=prior)
+        except (ValueError, KeyError, OSError, TypeError, AttributeError):
+            continue
+    return found
+
+
 def _preview(ctx, data):
     action = data["action"]
     _authorize(ctx, data)
@@ -357,7 +440,7 @@ def _preview(ctx, data):
     expires = min(expires, plan.get("preflight_expires_at_ms", expires))
     if action not in {"revoke", "renew", "exit"}:
         grant = (ctx["status"].get("capital") or {}).get("grant") or {}
-        if action in {"allocate", "add", "split", "return", "risk_set", "profit_policy", "settle"}:
+        if action in {"allocate", "add", "split", "return", "transfer_position"}:
             expires = min(expires, grant["expires_at_ms"])
         if "expires_at_ms" in changes:
             expires = min(expires, int(changes["expires_at_ms"]))
@@ -367,6 +450,10 @@ def _preview(ctx, data):
                   plan=plan, changes=changes)
     if ctx["svc"]["mode"] == "LIVE":
         review["owner"] = ctx["owner"]
+    if action == "renew" and ctx["svc"]["mode"] == "LIVE":
+        previous = _expired_rejection(ctx, plan)
+        if previous:
+            review["replace_expired"] = previous
     folder = _folder(ctx)
     folder.mkdir(exist_ok=True, mode=0o700)
     _record(folder / (identity + ".review.json"), review)
@@ -377,7 +464,7 @@ def _preview(ctx, data):
 def _review(ctx, identity):
     row = _document(_folder(ctx) / (identity + ".review.json"))
     if (row["review_id"] != identity or row["scope"] != _scope(ctx)
-            or ctx["svc"]["mode"] == "LIVE" and row["input"]["action"] not in _CAPITAL):
+            or ctx["svc"]["mode"] == "LIVE" and row["input"]["action"] not in (_CAPITAL | _OWNER_RISK)):
         raise ValueError("FUNDING_REVIEW_MISMATCH")
     return row
 
@@ -414,7 +501,12 @@ def _lookup(ctx, review):
         ctx = _resolve(ctx["bridge"], "paper", ctx["account_id"])
         if _scope(ctx) != review["scope"]:
             raise ValueError("FUNDING_BINDING_CHANGED")
-    if action in _PAPER or action in {"risk_set", "risk_select"}:
+    if action in _OWNER_RISK and ctx["svc"]["mode"] == "LIVE":
+        binding = ctx["cli"]._desk_binding(ctx["svc"], ctx["call"]({"action": "STATUS"}))
+        if binding != review["owner"]["binding"]:
+            return {"status": "UNKNOWN"}
+        ctx = dict(ctx, operator=True)
+    if action in _PAPER or action in _RISK:
         return _module(action).status(ctx, plan)
     request = plan["request"]
     # STATUS checks the complete command with its original generation. A later
@@ -499,10 +591,23 @@ def _confirm(ctx, identity, digest):
     except FileExistsError:
         return _status(ctx, identity)
     try:
+        if action == "renew" and "replace_expired" in review:
+            ctx = dict(ctx, replace_expired=review["replace_expired"])
         result = (_operation(review, "STALE") if _now() >= expires
                   else _result(review, module.submit(ctx, review["plan"])))
-    except Exception:
-        return _operation(review, "UNKNOWN")
+    except Exception as exc:
+        if action == "transfer_position":
+            if isinstance(exc, ValueError) and str(exc) in {"FUNDING_ACTION_DENIED", "FUNDING_PLAN_CHANGED", "FUNDING_BINDING_CHANGED"}:
+                result = _operation(review, "REJECTED", "TRANSFER_NOT_SENT")
+            else:
+                result = _operation(review, "UNKNOWN", "TRANSFER_UNVERIFIED")
+        elif action != "renew":
+            return _operation(review, "UNKNOWN")
+        elif isinstance(exc, ValueError) and re.fullmatch(r"(?:[^\n]*: )?CAPITAL_OPERATOR_REVIEW_ID_CONFLICT", str(exc)):
+            result = _operation(review, "REJECTED", "RENEWAL_CONFLICT")
+        else:
+            reason = "RENEWAL_TIMEOUT" if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else "RENEWAL_UNVERIFIED"
+            result = _operation(review, "UNKNOWN", reason)
     try:
         _record(folder / (identity + ".result.json"), dict(digest=digest, **result))
     except OSError:

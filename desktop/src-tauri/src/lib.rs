@@ -185,7 +185,8 @@ fn desktop_bridge() -> Result<(Command, PathBuf), String> {
             let bin = program.join("bin");
             let mut cmd = Command::new(&python);
             for (key, _) in std::env::vars_os() {
-                if key.to_string_lossy().to_ascii_uppercase().starts_with("MYRMEON_") {
+                let name = key.to_string_lossy().to_ascii_uppercase();
+                if name.starts_with("MYRMEON_") && name != "MYRMEON_EXCHANGE_PROXY" {
                     cmd.env_remove(key);
                 }
             }
@@ -990,7 +991,7 @@ async fn manual_live_contract(request: Option<Value>) -> Result<Value, BridgeErr
     let (method, params) = match request {
         None => ("manual_live.submitted", json!({})),
         Some(v) if v.is_object() && v.to_string().len() <= 1024 &&
-            matches!(v["operation"].as_str(), Some("PUBLIC_TICKET_MARKET" | "TICKET_TEMPLATE" | "RESUME_OWNER" | "STOP_STRATEGY" | "WITHDRAW" | "HISTORY" | "STATUS" | "REDUCE_ONLY" | "CANCEL" | "CLOSE_AND_STOP" | "EMERGENCY_STOP")) =>
+            matches!(v["operation"].as_str(), Some("ACCOUNT_TRADING" | "BOOK_STATUS" | "PUBLIC_TICKET_MARKET" | "RESUME_ACCOUNT" | "RESUME_OWNER" | "STOP_STRATEGY" | "WITHDRAW" | "HISTORY" | "STATUS" | "REDUCE_ONLY" | "CANCEL" | "CLOSE_AND_STOP" | "EMERGENCY_STOP")) =>
             ("manual_live.manage", v),
         _ => return Err(BridgeError::new("CONTRACT_INVALID", "Invalid manual operation")),
     };

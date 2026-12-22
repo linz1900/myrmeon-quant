@@ -176,6 +176,7 @@ struct AuthorityClockCore {
     boot_namespace: String,
     origin: Instant,
     last_ns: AtomicI64,
+    contract_offset_ns: AtomicI64,
 }
 
 impl AuthorityClockHandle {
@@ -183,6 +184,7 @@ impl AuthorityClockHandle {
         AuthorityClockHandle {
             inner: Arc::new(AuthorityClockCore {
                 boot_namespace: boot_namespace.into(),
+                contract_offset_ns: AtomicI64::new(Self::system_utc_ns()),
                 origin: Instant::now(),
                 last_ns: AtomicI64::new(0),
             }),
@@ -195,24 +197,40 @@ impl AuthorityClockHandle {
 
     /// Wall-clock style UTC nanoseconds since the Unix epoch, for provenance only.
     pub fn utc_now_ns(&self) -> i64 {
+        Self::system_utc_ns()
+    }
+
+    fn system_utc_ns() -> i64 {
         use std::time::{SystemTime, UNIX_EPOCH};
         match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
             Err(_) => 0,
         }
     }
+
+    fn elapsed_ns(&self) -> i64 {
+        let elapsed = self.inner.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+        self.inner.last_ns.fetch_max(elapsed, Ordering::AcqRel).max(elapsed)
+    }
+
+    /// For enforcing contract deadlines only. Service and writer share the
+    /// highest observed UTC offset, so a backward correction cannot extend a
+    /// lease, even while the Worker is disconnected. Never use as evidence UTC.
+    pub fn contract_now_ns(&self) -> i64 {
+        let wall = self.utc_now_ns();
+        self.contract_sample(wall, self.elapsed_ns())
+    }
+
+    fn contract_sample(&self, wall: i64, elapsed: i64) -> i64 {
+        let offset = wall.saturating_sub(elapsed);
+        let previous = self.inner.contract_offset_ns.fetch_max(offset, Ordering::AcqRel);
+        elapsed.saturating_add(previous.max(offset))
+    }
 }
 
 impl AuthorityClock for AuthorityClockHandle {
     fn now(&self) -> MonoTime {
-        let elapsed = self.inner.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-        // Monotonic by construction; the atomic only guards against platform clock regressions.
-        let observed = self
-            .inner
-            .last_ns
-            .fetch_max(elapsed, Ordering::AcqRel)
-            .max(elapsed);
-        MonoTime::new(self.inner.boot_namespace.clone(), observed)
+        MonoTime::new(self.inner.boot_namespace.clone(), self.elapsed_ns())
     }
 }
 
@@ -261,6 +279,24 @@ mod tests {
             m2.checked_diff(&m1),
             Err(EconError::ClockNamespace { .. })
         ));
+    }
+
+    #[test]
+    fn contract_deadline_survives_wall_clock_rollback_across_handles() {
+        let service = AuthorityClockHandle::new("contract");
+        let writer = service.clone();
+        let start = service.inner.contract_offset_ns.load(Ordering::Acquire);
+        // A correction before the first lease cannot move the startup floor.
+        assert_eq!(writer.contract_sample(start - 20, 10), start + 10);
+        let expiry = start + 100;
+        assert_eq!(service.contract_sample(expiry, 20), expiry);
+        // Keep counting elapsed time from the forward jump, even after a
+        // second correction and a new Worker binding on another handle.
+        assert_eq!(writer.contract_sample(start, 21), expiry + 1);
+        assert_eq!(service.contract_sample(start + 50, 50), expiry + 30);
+        assert_eq!(writer.contract_sample(i64::MAX, 60), i64::MAX);
+        assert_eq!(service.contract_sample(0, 70), i64::MAX);
+        assert!(service.utc_now_ns() < i64::MAX);
     }
 
     #[test]

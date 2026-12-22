@@ -13,9 +13,50 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const IMAGE: &str = "myrmeon-economic-checkpoint/2";
-const POINTER: &str = "myrmeon-economic-checkpoint-pointer/1";
+const IMAGE: &str = "myrmeon-economic-checkpoint/4";
+const POINTER: &str = "myrmeon-economic-checkpoint-pointer/2";
 const POINTER_BYTES: usize = 64 << 10;
+
+pub(crate) fn reject_legacy(doc: &Json) -> Result<()> {
+    let legacy = matches!(doc.str_field("schema"), Ok("myrmeon-economic-checkpoint/1"
+        | "myrmeon-economic-checkpoint/2" | "myrmeon-economic-checkpoint-pointer/1"))
+        || doc.get("image").is_some_and(|image| matches!(image.str_field("schema"),
+            Ok("myrmeon-economic-recovery-image/1" | "myrmeon-economic-recovery-image/2")));
+    if legacy {
+        return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: legacy economic checkpoint"));
+    }
+    Ok(())
+}
+
+// A leftover image cannot become an empty opening or be overwritten by a
+// checkpoint publisher. Inspect both slots, even the one not selected for
+// restore. A torn slot is handled by the pinned previous-generation proof.
+pub(crate) fn preflight(status: &Path, epoch: u64) -> Result<()> {
+    for (suffix, schema) in [
+        ("economic-checkpoint.current.json", POINTER),
+        ("economic-checkpoint.json", crate::recovery::ECONOMIC_CHECKPOINT_SCHEMA),
+        ("economic-checkpoint.0.json", IMAGE),
+        ("economic-checkpoint.1.json", IMAGE),
+    ] {
+        let path = status.with_extension(suffix);
+        let max = if schema == POINTER { POINTER_BYTES } else { MAX_PERSISTED_ECONOMIC_STATE_BYTES };
+        let Some(bytes) = read(&path, max)? else { continue; };
+        let document = std::str::from_utf8(&bytes).map_err(|_| invalid())
+            .and_then(Json::parse_persisted_economic_state);
+        match document {
+            Ok(doc) => {
+                reject_legacy(&doc)?;
+                if doc.str_field("schema")? != schema { return Err(invalid()); }
+            }
+            Err(_) if schema == IMAGE => {}
+            Err(error) => return Err(error),
+        }
+        if epoch == 0 {
+            return Err(EconError::Conflict { what: "existing economic checkpoint without a Service epoch" });
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Eviction {
@@ -427,6 +468,7 @@ impl Store {
         let doc = unseal(Json::parse(
             std::str::from_utf8(&bytes).map_err(|_| invalid())?,
         )?)?;
+        reject_legacy(&doc)?;
         if doc.str_field("schema")? != POINTER || doc.get("scope") != Some(&self.scope) {
             return Err(invalid());
         }
@@ -476,6 +518,7 @@ impl Store {
         let mut doc = unseal(Json::parse_persisted_economic_state(
             std::str::from_utf8(&bytes).map_err(|_| invalid())?,
         )?)?;
+        reject_legacy(&doc)?;
         if doc.str_field("schema")? != IMAGE
             || doc.get("scope") != Some(&self.scope)
             || doc.uint_field::<u64>("generation")? != slot.generation

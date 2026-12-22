@@ -10,7 +10,7 @@ import workbench_bridge as bridge
 
 
 class ProbeRoute(unittest.TestCase):
-    def test_first_hop_uses_saved_route_unless_explicitly_excluded(self):
+    def test_first_hop_matches_explicit_native_exchange_route(self):
         public = ("api.binance.com", 443)
         gateway = ("saved.invalid", 8888)
         saved = "http://saved.invalid:8888"
@@ -19,13 +19,14 @@ class ProbeRoute(unittest.TestCase):
             (saved, {}, gateway, False),
             (saved, other, gateway, False),
             ("direct", other, public, False),
-            (saved, dict(other, NO_PROXY=".binance.com"), public, True),
+            (saved, dict(other, NO_PROXY=".binance.com"), gateway, False),
             (saved, dict(other, NO_PROXY="example.invalid"), gateway, False),
         ):
+            if os.name == "nt":
+                environment = dict(environment, SYSTEMROOT=os.environ["SYSTEMROOT"])
             with self.subTest(setting=setting, environment=environment), \
                     patch.dict(os.environ, environment, clear=True), \
                     patch.object(bridge, "read_user_settings", return_value=dict(exchange_proxy=setting)), \
-                    patch("urllib.request.proxy_bypass", side_effect=self.env_bypass), \
                     patch("socket.create_connection", side_effect=ConnectionRefusedError) as connect:
                 result = bridge.settings_probe({})
                 connect.assert_called_once()
@@ -36,11 +37,19 @@ class ProbeRoute(unittest.TestCase):
                 self.assertEqual(result["error"], "ConnectionRefusedError")
                 self.assertEqual(dict(os.environ), environment)
 
-    @staticmethod
-    def env_bypass(host):
-        # Isolate the exception list from host OS registry / system preferences.
-        from urllib.request import proxy_bypass_environment
-        return proxy_bypass_environment(host)
+    def test_bridge_children_use_the_selected_exchange_route(self):
+        import io
+        for saved, expected in [(None, "http://process.invalid:9999"), ("direct", "direct"),
+                                ("http://saved.invalid:8888", "http://saved.invalid:8888")]:
+            with patch.dict(os.environ, MYRMEON_EXCHANGE_PROXY="http://process.invalid:9999"), \
+                    patch.object(bridge, "read_user_settings", return_value={"exchange_proxy": saved}), \
+                    patch.object(sys, "stdin", io.StringIO("")), patch.object(sys, "stdout", io.StringIO()), \
+                    patch.object(bridge, "_control_bin", return_value=__file__), patch("subprocess.run") as run:
+                bridge.main()
+                run.return_value.returncode = 0
+                run.return_value.stdout = '{"account_id":"a","identity_comparison":"UNOBSERVED","last_error":"ACCOUNT_NETWORK_UNAVAILABLE"}'
+                self.assertEqual(bridge.accounts_refresh({"account":"a"})["error"], "ACCOUNT_NETWORK_UNAVAILABLE")
+                self.assertEqual(run.call_args.kwargs["env"]["MYRMEON_EXCHANGE_PROXY"], expected)
 
     def test_invalid_saved_route_never_falls_back_to_direct(self):
         for value in ("http://bad.invalid:0", "http://bad.invalid:65536", "bad"):
@@ -51,7 +60,6 @@ class ProbeRoute(unittest.TestCase):
 
     def test_proxy_tunnels_to_the_public_host_and_does_not_follow_redirects(self):
         with patch.object(bridge, "effective_proxy", return_value=("http://saved.invalid:8888", "desktop")), \
-                patch("urllib.request.proxy_bypass", return_value=False), \
                 patch("http.client.HTTPSConnection") as client:
             connection = client.return_value
             response = connection.getresponse.return_value.__enter__.return_value

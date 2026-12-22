@@ -20,6 +20,15 @@ SID = re.compile(r"S-1-5-21-(?:[0-9]+-){3}[0-9]+")
 IDENTITY = re.compile(r"[0-9a-f]{32}")
 
 
+def _desk_stage(review):
+    action = ((review.get("book") or {}).get("funding") or {}).get("action")
+    if action == "DESK_INITIAL":
+        return {"desk_activation": True, "initial_funding": True}
+    if action == "DESK_REUSE":
+        return {"desk_activation": True}
+    return {}
+
+
 def normalize_contract(value):
     from myrmeon_proposals import normalize_contract as normalize
     return normalize(value)
@@ -73,7 +82,94 @@ def _remaining_timeout(deadline, limit):
     return min(remaining, limit)
 
 
+def read_account_status(cli, lane, watch_required, summary, *, expected_scope=None):
+    try:
+        status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
+                            "--action", "status", timeout=3)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        summary["service_status"] = "control_unavailable"
+        summary["allowed_actions"] = ["retry"]
+        summary["detail"] = "CONTROL_QUERY_TIMEOUT"
+        return None
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        summary["service_status"] = "control_unavailable"
+        summary["allowed_actions"] = ["retry"]
+        summary["detail"] = "CONTROL_QUERY_UNVERIFIED"
+        if (isinstance(error, ValueError)
+                and re.search(r"control connect: .*\(os error (?:61|111|10061)\)$", str(error))):
+            try:
+                report = cli.verified_owner_exit(lane)
+            except (OSError, ValueError):
+                return None
+            if {"journal", "service"} <= report["components"].keys():
+                summary.update(service_status="offline", allowed_actions=["resume"], detail=None)
+        return None
+    if not isinstance(status, dict) or (expected_scope is not None and (
+            status.get("mode") != "LIVE" or status.get("scope") != expected_scope
+            or not status.get("writer_instance_id"))):
+        summary.update(service_status="control_unavailable", allowed_actions=["retry"])
+        return None
+    responsibilities = status.get("responsibilities") if isinstance(status.get("responsibilities"), dict) else {}
+    risk = responsibilities.get("risk")
+    risk = risk if isinstance(risk, dict) else {}
+    runtime = risk.get("account_runtime")
+    runtime = runtime if isinstance(runtime, dict) else {}
+    watch = risk.get("account_watch")
+    watch = watch if isinstance(watch, dict) else {}
+    summary["last_sync_at_ns"] = watch.get("last_match_ns")
+    market = status.get("market")
+    if isinstance(market, dict) and isinstance(market.get("readers"), list):
+        summary["market_data_disconnected"] = not market["readers"]
+    summary["service_control"] = {
+        "send_control": status.get("send_control"),
+        "stopped": status.get("stopped"),
+        "gateway_stopped": status.get("gateway_stopped"),
+        "restore_epoch": status.get("restore_epoch"),
+        "restore_reason": status.get("restore_reason"),
+        "journal_durable": responsibilities.get("journal_durable"),
+        "writer_instance_id": status.get("writer_instance_id"),
+    }
+    synced = (runtime.get("sync_ready") is True and risk.get("conflict") is not True
+              and (not (watch_required or watch) or watch.get("trusted") is True))
+    reason = status.get("stop_reason")
+    if status.get("economic_restore_complete") is not True:
+        summary["service_status"] = "needs_review"
+        summary["detail"] = status.get("restore_reason") or "ECONOMIC_RESTORE_INCOMPLETE"
+        summary["missing_evidence"] = cli._missing_recovery_evidence(
+            lane, status.get("restore_epoch"), status.get("writer_instance_id"))
+    elif (status.get("stopped") is True or status.get("gateway_stopped") is True
+          or status.get("send_control") != "AUTHORIZED"):
+        if isinstance(reason, str) and reason.startswith("maintenance-upgrade-"):
+            summary["service_status"] = "maintenance_stopped"
+            summary["allowed_actions"] = ["resume"]
+            summary["detail"] = "MAINTENANCE_STOP"
+        elif isinstance(reason, str) and "emergency" in reason.lower():
+            summary["service_status"] = "emergency_stopped"
+            summary["detail"] = "USER_EMERGENCY_STOP"
+        else:
+            summary["service_status"] = "stopped"
+            summary["detail"] = "MANUAL_OR_UNDOCUMENTED_STOP"
+    elif not synced:
+        summary["service_status"] = "sync_unverified"
+        summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
+    else:
+        summary["service_status"] = "available"
+    return synced, status, responsibilities, risk, watch
+
+def account_workspace(config, program):
+    if not config or not Path(config).is_absolute():
+        raise ValueError("Open Myrmeon from the installed desktop to load your saved settings")
+    config = Path(config).resolve(strict=True)
+    root = config / "personal"
+    if root.resolve() != root or any((p / "operator-profile.json").exists()
+                                     for p in (root, config, Path(program).resolve().parent)):
+        raise ValueError("Profile mismatch. Open the original operator workspace")
+    return root
+
+
 class Operator:
+    _service_summary = staticmethod(read_account_status)
+
     def __init__(self, root, program):
         self.root, self.program = Path(root).resolve(), Path(program).resolve()
 
@@ -139,7 +235,7 @@ class Operator:
         except FileExistsError:
             if dest.stat().st_size != len(data) or dest.read_bytes() != data:
                 raise ValueError("Existing strategy differs. Review it separately")
-        return {"imported": True, "digest": digest}
+        return {"imported": True, "digest": digest, "filename": path.name}
 
     def review(self, intent, account, language="en"):
         self.check()
@@ -147,6 +243,7 @@ class Operator:
             raise ValueError("Unsupported review language")
         if not isinstance(intent, dict) or len(json.dumps(intent).encode()) > 500_000:
             raise ValueError("Expected one contract JSON object smaller than 500 KB")
+        amount = intent.get("initial_allocation")
         intent, embedded_account = normalize_contract(intent)
         if embedded_account is not None and account is not None and embedded_account != account:
             raise ValueError("Account differs from the pasted contract")
@@ -159,8 +256,14 @@ class Operator:
         path = folder / (identity + ".json")
         cli = self.cli()
         cli.write(path, intent)
-        # start=True pins the eventual launch in the review. No confirmation here.
-        result = cli.connect_live(self.args(path, account, language=language))
+        args = self.args(path, account, language=language)
+        if (isinstance(self, PersonalOperator) and getattr(self, "bridge", None)
+                and intent.get("kind") == "CONTINUOUS"):
+            from contract_funding import attach
+            attach(args, self.bridge, cli, identity, amount)
+        result = cli.connect_live(args)
+        if result.get("funding_required") or result.get("funding_pending"):
+            return result
         if result.get("status") != "REVIEW_REQUIRED":
             raise ValueError("Existing contract requires its original recovery procedure")
         lane = Path(result["lane"]).resolve(strict=True)
@@ -171,9 +274,10 @@ class Operator:
                   {"review": result["review_sha256"], "account": account, "language": language,
                    **({"market_only": True} if market else {}),
                    "lane": lane.relative_to(self.root).as_posix(), "strategy": result["strategy"], "book":result.get("book"),
-                   "replacement":result.get("replacement"),"personal":result.get("personal")})
+                   "personal":result.get("personal")})
         return {"id": identity, "review_sha256": result["review_sha256"],
                 **({"market_only": True} if market else {}),
+                **_desk_stage(result),
                 "summary": result["summary"], "account_only":result["strategy"]=="personal-account", "status": "REVIEW_REQUIRED"}
 
     def confirm(self, identity, digest):
@@ -182,18 +286,33 @@ class Operator:
             raise ValueError("Invalid contract identity")
         folder = self.root / "manual-contracts"
         recorded = json.loads((folder / (identity + ".review.json")).read_text(encoding="utf8"))
-        if digest != recorded["review"]:
+        if digest != recorded["review"] or recorded.get("replacement"):
             raise ValueError("The reviewed contract changed")
         receipt = folder / (identity + ".submitted.json")
-        if receipt.exists():
+        initial = _desk_stage(recorded).get("initial_funding")
+        if initial and receipt.exists():
+            done = folder / (identity + ".result.json")
+            if done.exists():
+                return {"status": self.cli().document(done)["status"], "id": identity}
+        elif receipt.exists():
             raise ValueError("Already submitted. Inspect its existing receipt. Do not send again")
         # Persist the attempt before approval/start. Unknown outcomes are never retried.
         cli = self.cli()
         intent = cli.document(folder / (identity + ".json"))
-        if intent.get("kind") == "CONTINUOUS":
+        if intent.get("kind") == "SINGLE_EXECUTION":
+            # Never reinterpret a static strategy review as a native order.
+            if not (recorded.get("personal") or recorded.get("market_only")
+                    or recorded["strategy"] == "personal-account"):
+                raise ValueError(cli.REINITIALIZE_REQUIRED)
+        elif intent.get("kind") == "CONTINUOUS":
             request = intent["strategy"]
             cli.verified_python_source(self.root, request.get("request", request))
         args = self.args(folder / (identity + ".json"), recorded["account"], digest, recorded.get("language","en"))
+        args.reviewed_strategy = recorded["strategy"]
+        args.reviewed_book = recorded.get("book") or {}
+        if initial:
+            from contract_funding import attach
+            attach(args, self.bridge, cli, identity, None)
         def reject_domain():
             raise ValueError("Review purpose changed. Start a new review")
 
@@ -230,7 +349,8 @@ class Operator:
             if partial and partial["contract"] == (recorded.get("book") or {}).get("contract"):
                 cli.write(folder / (identity + ".result.json"), partial)
             raise
-        # Append the outcome separately so the attempt marker is immutable.
+        if initial and result["status"] == "FUNDING_PENDING":
+            return {"status": result["status"], "id": identity}
         cli.write(folder / (identity + ".result.json"), result)
         return {"status": result["status"], "id": identity,
                 "execution_id": result.get("execution_id"), "pid": result.get("pid")}
@@ -244,6 +364,7 @@ class Operator:
             identity = marker.name.split(".")[0]
             if not IDENTITY.fullmatch(identity):
                 continue
+            review = {}
             try:
                 review = json.loads((folder / (identity + ".review.json")).read_text(encoding="utf8"))
                 if review.get("market_only") is True:
@@ -255,43 +376,60 @@ class Operator:
                     state = json.loads(receipt.read_text(encoding="utf8"))["status"]
             except (OSError, ValueError, KeyError):
                 label, state = "?", "RECEIPT_UNAVAILABLE"
-            rows.append(dict(id=identity, strategy=label, submitted=marker.stat().st_mtime, receipt=state))
+            row = dict(id=identity, strategy=label, submitted=marker.stat().st_mtime, receipt=state, **_desk_stage(review))
+            try:
+                intent = json.loads((folder / (identity + ".json")).read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                intent = {}
+            if isinstance(review, dict) and isinstance(intent, dict):
+                book = review.get("book") if isinstance(review.get("book"), dict) else {}
+                funding = book.get("funding") if isinstance(book.get("funding"), dict) else {}
+                execution = intent.get("execution") if isinstance(intent.get("execution"), dict) else {}
+                strategy = intent.get("strategy") if isinstance(intent.get("strategy"), dict) else {}
+                scope = strategy.get("execution_scope") if isinstance(strategy.get("execution_scope"), dict) else {}
+                market = execution.get("market") if isinstance(execution.get("market"), dict) else {}
+                validity = intent.get("validity") if isinstance(intent.get("validity"), dict) else {}
+                expiry = intent.get("expires_at") or validity.get("expires_at")
+                fields = {
+                    "account": review.get("account"),
+                    "contract_id": book.get("contract"),
+                    "allocation_id": funding.get("allocation_id"),
+                    "kind": intent.get("kind"),
+                    "venue": execution.get("venue") or scope.get("venue"),
+                    "product": execution.get("product") or scope.get("product"),
+                    "instrument": execution.get("instrument") or scope.get("instrument") or book.get("instrument"),
+                    "market": (market.get("question") or market.get("slug") or market.get("id")
+                               or execution.get("instrument") or scope.get("instrument")),
+                    "outcome": execution.get("outcome") or intent.get("outcome"),
+                    "expires_at": expiry,
+                }
+                row.update({key: value for key, value in fields.items()
+                            if isinstance(value, str) and value})
+            rows.append(row)
         return sorted(rows, key=lambda r: r["submitted"], reverse=True)
-
-    def ticket_template(self,cli,folder,identity,intent,service):
-        # Read only the pinned single-order market and limits. Never copy
-        # a command, execution ID, position, amount, side or limit price.
-        outcome = cli.document(folder / (identity + ".result.json"))
-        if intent["kind"] != "SINGLE_EXECUTION" or outcome.get("status") not in ("CONTRACT_COMMITTED","ARMED","DECIDED","PERSONAL_ORDER_RECEIVED"):
-            raise ValueError("Select a confirmed personal ticket")
-        fields = {k:str(intent[k]) for k in ("capital","max_order","max_position_notional","fee_upper_bps","tick_size","asset_id") if k in intent}
-        if "market" in intent:
-            fields.update(market=json.dumps(intent["market"],ensure_ascii=False))
-        scope = intent.get("execution",{})
-        fields.update({k:str(scope[k]) for k in ("base","quote","initial_margin_bps","maintenance_margin_bps") if k in scope})
-        fields.update(product=service["domain"]["product"])
-        return dict(id=identity, account=service["domain"]["account"], fields=fields, expires_at=intent["expires_at"])
 
     def manage(self, params):
         action = params.get("operation")
         # One budget for catalogue, binding, recovery and the final status.
         # Leave time for transport within the desktop's 120 second request.
-        deadline = (time.monotonic()+112 if isinstance(self, PersonalOperator)
-                    and action in ("RESUME_ACCOUNT","RESUME_OWNER") else None)
+        deadline = time.monotonic()+112 if action in ("RESUME_ACCOUNT", "RESUME_OWNER") else None
         self.check()
-        if (isinstance(self, PersonalOperator) and action == "RESUME_ACCOUNT"
-                and set(params) == {"id", "operation"}):
+        if action == "ACCOUNT_TRADING":
+            owner = params.get("id")
+            if (not isinstance(self, PersonalOperator) or set(params) != {"operation","id","revision","enabled"}
+                    or not isinstance(owner,str) or not re.fullmatch(r"[a-z0-9_-]{1,64}",owner)
+                    or params["enabled"] not in ("true","false")):
+                raise ValueError("Invalid account permission")
+            cli = self.cli()
+            rows = cli.native("myrmeon-control","credentials","status")["accounts"]
+            row, = [a for a in rows if a["account_id"] == owner and a["environment"] == "LIVE"
+                    and a["state"] == "CONFIGURED" and str(a["revision"]) == params["revision"]]
+            return {"trading_authorized":cli.trading_permission(self.root, row, enabled=params["enabled"]=="true")}
+        if action == "RESUME_ACCOUNT":
+            if set(params) != {"id","operation"}:
+                raise ValueError("Invalid account recovery request")
             return self.resume_account(params["id"], deadline=deadline)
-        if (isinstance(self, PersonalOperator) and action == "RESUME_OWNER"
-                and set(params) == {"id", "operation"}):
-            try:
-                return self.resume_account(params["id"], deadline=deadline)
-            except ValueError as error:
-                if str(error) != "Account not found":
-                    raise
-                # Not an account id: fall through to a legacy original receipt.
-        if (isinstance(self, PersonalOperator) and action in ("WITHDRAW", "CANCEL")
-                and "account" in params and "request_id" in params):
+        if action in ("WITHDRAW", "CANCEL") and "account" in params and "request_id" in params:
             expected = {"account", "request_id", "operation"}
             if action == "CANCEL":
                 expected |= {"order", "order_revision"}
@@ -308,7 +446,7 @@ class Operator:
                 raise ValueError("Invalid history request")
             params = {"id":identity, "operation":action}
         fields = {"WITHDRAW":{"revision"},"RESUME_OWNER":set(), "STOP_STRATEGY":{"revision"}, "STATUS": set(), "BOOK_STATUS": set(), "REDUCE_ONLY": {"revision"}, "CLOSE_AND_STOP": {"revision"},
-                  "HISTORY": set(), "TICKET_TEMPLATE": set(),
+                  "HISTORY": set(),
                   "CANCEL": {"revision", "order", "order_revision"}, "EMERGENCY_STOP": set()}
         if action not in fields:
             raise ValueError("Unknown operator action")
@@ -331,19 +469,30 @@ class Operator:
         if not re.fullmatch(r"live/owner-[a-z0-9_-]{1,64}/[a-f0-9]{24}", relative):
             raise ValueError("No private contract binding. Use the original owner")
         lane = (self.root / relative).resolve(strict=True)
+        if lane != self.root / relative or recorded.get("replacement"):
+            raise ValueError("Original receipt does not identify a current account")
+        service = cli.document(lane/"service.json")
+        # Only a registered Manual account may answer an order or funding receipt.
+        # Static strategy receipts retain their independent grant verification below.
+        desk = _desk_stage(recorded)
+        activation = recorded.get("strategy") == "personal-account"
+        if activation or recorded.get("personal") or desk:
+            if action == "RESUME_OWNER":
+                raise ValueError("请从交易账户栏恢复。 / Resume from the registered account.")
+            if self._current_lane(cli, service["domain"]["account"]) != lane:
+                raise ValueError("Receipt is outside the registered account")
+        elif (intent.get("kind") != "CONTINUOUS" or
+              isinstance(self, PersonalOperator) and service["domain"]["product"] != "PERP"):
+            raise ValueError(cli.REINITIALIZE_REQUIRED)
         book = recorded.get("book")
-        if recorded.get("strategy")=="personal-account":
+        if activation:
             inspection = cli.document(lane/"live-review.json")["lane"]
             pin = ["personal-account/1",inspection["lane_sha256"],True,intent]
-            if (not isinstance(self,PersonalOperator) or lane != self.root/relative
-                    or attempt.get("review_sha256")!=recorded["review"]
-                    or cli.personal_fingerprint(lane,pin)!=recorded["review"] or action not in ("STATUS","RESUME_OWNER")):
+            if (attempt.get("review_sha256")!=recorded["review"]
+                    or cli.personal_fingerprint(lane,pin)!=recorded["review"] or action != "STATUS"):
                 raise ValueError("Account activation record unavailable")
-            if action=="RESUME_OWNER":
-                snapshot = cli.resume_personal_account(lane,deadline=deadline)
-            else:
-                snapshot = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
-            domain = cli.document(lane/"service.json")["domain"]
+            snapshot = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","status")
+            domain = service["domain"]
             return dict(id=identity,revision=recorded["review"],account=domain["account"],strategy="personal-account",
                         venue=domain["venue"],instrument=domain["instrument"],orders=[],continuous=False,
                         account_activation=snapshot.get("send_control") or "UNKNOWN")
@@ -352,17 +501,11 @@ class Operator:
             terms = binding["terms"]
             request_id = terms["request_id"]
             pin = ["personal-order/1",terms,binding["digest"],intent]
-            if (not isinstance(self,PersonalOperator) or lane != self.root/relative
+            if (intent.get("kind") != "SINGLE_EXECUTION" or recorded["strategy"] != "personal-order"
                     or attempt.get("review_sha256") != recorded["review"]
                     or cli.personal_fingerprint(lane,pin) != recorded["review"]
                     or intent["execution_id"] != request_id):
                 raise ValueError("Personal request binding changed")
-            service = cli.document(lane/"service.json")
-            if action == "TICKET_TEMPLATE":
-                return self.ticket_template(cli,folder,identity,intent,service)
-            if action=="RESUME_OWNER":
-                cli.resume_owner(lane,deadline=deadline)
-                action="STATUS"
             if action=="HISTORY":
                 status = self.manage(dict(id=identity,operation="STATUS"))
                 rows = [] if section=="decisions" or int(offset) else [
@@ -384,11 +527,13 @@ class Operator:
                     if not any(o["id"]==extra["order"] and o["revision"]==extra["order_revision"]
                                and o["cancelable"] for o in before["orders"]):
                         raise ValueError("Stale cancellation request")
-            if deadline is not None:
-                extra["timeout"] = _remaining_timeout(deadline,45)
             response = cli.personal_control(lane,action,request_id,**extra)
             if action != "STATUS":
                 return self.manage(dict(id=identity,operation="STATUS"))
+            # A losing concurrent submission can leave its own attempt marker.
+            # Never let that receipt display, withdraw or cancel the winner.
+            if response.get("review_sha256") != binding["digest"]:
+                raise ValueError("Personal receipt does not match the original order")
             order = terms["order"]
             personal = {k:response.get(k) for k in ("request_id","request","phase","state","reason","detail","order","write","liability","journal_sequence")}
             personal["withdraw"] = any(a in ("WITHDRAW","WITHDRAW_REQUEST") for a in response.get("actions") or [])
@@ -403,35 +548,20 @@ class Operator:
                         restored=response.get("restored") is True)
         if action == "WITHDRAW":
             raise ValueError("Expected a personal order")
-        pinned = cli.connection_id(lane,intent,True)
+        if desk and (not isinstance(self,PersonalOperator) or intent["kind"]!="CONTINUOUS"):
+            raise ValueError("Use the original personal funding receipt")
+        pinned = cli.desk_contract_binding(lane,intent) if desk else cli.connection_id(lane,intent,True)
         if book:
-            pinned = cli.owner_review_id(pinned, recorded.get("replacement"))
             pinned = sha256(json.dumps([pinned,book],sort_keys=True).encode()).hexdigest()
-        elif recorded.get("replacement"):
-            pinned = cli.owner_review_id(pinned, recorded["replacement"])
-        elif ("replacement" not in recorded and pinned != recorded["review"]
-              and isinstance(self, PersonalOperator) and lane == self.root / relative
-              and attempt.get("review_sha256") == recorded["review"]):
-            # Build 7 did not store the replacement proof in the review.
-            # Reconstruct only if the exact digest matches the original launch.
-            if cli.document(lane / "launch.json").get("review") == recorded["review"]:
-                for base in (lane.parent, self.config / "live" / lane.parent.name):
-                    for review_file in base.glob("*/live-review.json"):
-                        if review_file.resolve() != review_file:
-                            continue
-                        try:
-                            old = cli.document(review_file)["lane"]["lane_sha256"]
-                        except (KeyError, ValueError, OSError, TypeError):
-                            continue
-                        for name in ("service.json","service.before-fee-fix.json"):
-                            proof = dict(service_config=str(review_file.parent/name), previous_sha256=old)
-                            if cli.owner_review_id(pinned,proof) == recorded["review"]:
-                                pinned = recorded["review"]
-        if (lane != self.root / relative or attempt.get("review_sha256") != recorded["review"]
-                or pinned != recorded["review"]):
+        if attempt.get("review_sha256") != recorded["review"] or pinned != recorded["review"]:
             raise ValueError("Existing operator configuration changed. Verify the original receipt")
-        service = cli.document(lane / "service.json")
-        grant = cli.static_operator_grant(service)
+        if desk.get("initial_funding"):
+            from contract_funding import activation_record
+            book, pinned = activation_record(cli, folder, identity, book, cli.desk_contract_binding(lane,intent))
+        if desk:
+            cli._desk_source(service)
+        else:
+            grant = cli.static_operator_grant(service)
         contract = service["execution_risk"]["manual_operator"]
         if book:
             contract=book["contract"]
@@ -443,14 +573,19 @@ class Operator:
             if not book or "activation_sha256" not in book:
                 raise ValueError("No staged book review")
             return dict(id=identity, **cli.book_status(lane,service,book,pinned))
-        if action == "TICKET_TEMPLATE":
-            return self.ticket_template(cli,folder,identity,intent,service)
         if action == "RESUME_OWNER":
+            if isinstance(self, PersonalOperator):
+                # The ordinary desktop only has static contracts for fixed USD-M books.
+                # Reconcile the registered service without restarting a strategy Worker.
+                current, account = self._registration(cli, service["domain"]["account"], deadline)
+                if (current != lane or account.get("live_enabled") is not True or service.get("mode") != "LIVE"
+                        or cli._desk_digest(service) != account.get("approved_lane_sha256")
+                        or not service.get("recovery")
+                        or service["domain"].get("margin_policy") != "FIXED_USDM_BOOKS_V1"):
+                    raise ValueError("Static contract outside the registered account")
             cli.resume_owner(lane,deadline=deadline)
             action = "STATUS"
         if action == "STOP_STRATEGY":
-            if intent["kind"]!="CONTINUOUS":
-                raise ValueError("Expected continuous strategy")
             before = self.manage(dict(id=identity,operation="STATUS"))
             if before["revision"]!=params["revision"] or not before["restored"]:
                 raise ValueError("Refresh the original contract")
@@ -488,124 +623,19 @@ class Operator:
         if reply.get("status") != "OK" or reply.get("contract") != contract or reply.get("strategy") != recorded["strategy"]:
             raise ValueError(reply.get("reason", "Unverified operator reply. Refresh status"))
         return {**reply, "id": identity, "account": service["domain"]["account"],
-                "additional_book":bool(book),"continuous":intent["kind"]=="CONTINUOUS",
+                "additional_book":bool(book),"continuous":True,
                 "instrument": reply.get("instrument") or (book or {}).get("instrument") or service["domain"]["instrument"], "outcome": intent.get("outcome",service["domain"]["product"]),
                 "expires_at": intent["expires_at"]}
 
-
-class PersonalOperator(Operator):
-    """Use the saved desktop config, never the research control lane or renderer paths."""
-
-    def __init__(self, config, program):
-        if not config or not Path(config).is_absolute():
-            raise ValueError("Open Myrmeon from the installed desktop to load your saved settings")
-        self.config = Path(config).resolve(strict=True)
-        super().__init__(self.config / "personal", program)
-
-    def check(self):
-        if (self.root != self.config / "personal" or (self.config / "operator-profile.json").exists()
-                or (self.program.parent / "operator-profile.json").exists()
-                or (self.root / "operator-profile.json").exists()):
-            raise ValueError("Profile mismatch. Open the original operator workspace")
-        self.root.mkdir(exist_ok=True)
-        for name in ("live", "manual-contracts", "strategies", "callbacks"):
-            path = self.root / name
-            if path.resolve() != path:
-                raise ValueError("Unexpected personal workspace path")
-
-    def args(self, *args, **kwargs):
-        result = super().args(*args, **kwargs)
-        result.pg_config = self.config / "pg.json"
-        result.personal_desktop = True
-        result.callback_profile = self.callback_profile
-        return result
-
-    def callback_profile(self, action):
-        # Only invoked on personal confirmation. Copy the pinned, user-selected
-        # file and packaged helpers, never a path or executable supplied by MCP.
-        python = Path(sys.base_prefix) / "python.exe"
-        digest = action["source_sha256"]
-        ext = ".exe" if action["language"] == "RUST_PROCESS" else ".py"
-        files = {"operator-profile.json": json.dumps(
-            {"schema":"myrmeon-personal-callback/1","python":str(python)}).encode()}
-        if ext == ".py":
-            if not python.is_file():
-                raise ValueError("Missing direct desktop Python interpreter")
-            for name in ("myrmeon_callback_host.py", "myrmeon_strategy.py"):
-                files["program/tools/research/" + name] = (self.program / "tools/research" / name).read_bytes()
-        key = sha256(b"".join(sha256(data).digest() for data in files.values())).hexdigest()
-        folder = self.root / "callbacks" / key
-        source = "strategies/" + digest + ext
-        files[source] = (self.root / source).read_bytes()
-        if sha256(files[source]).hexdigest() != digest:
-            raise ValueError("Strategy digest changed")
-        for name, data in files.items():
-            target = folder / name
-            if target.resolve() != target:
-                raise ValueError("Unexpected callback profile path")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with target.open("xb") as stream:
-                    stream.write(data)
-            except FileExistsError:
-                if target.stat().st_size != len(data) or target.read_bytes() != data:
-                    raise ValueError("Existing callback profile differs")
-        return folder
-
-    def _current_activation(self, lane):
-        """Return the one submitted activation receipt bound to this exact live owner."""
-        cli = self.cli()
-        folder = self.root / "manual-contracts"
-        relative = lane.relative_to(self.root).as_posix()
-        try:
-            inspection = cli.document(lane / "live-review.json")["lane"]["lane_sha256"]
-            if not re.fullmatch(r"[0-9a-f]{64}", inspection):
-                return None
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        matches = []
-        for path in folder.glob("*.review.json"):
-            identity = path.name.removesuffix(".review.json")
-            if not IDENTITY.fullmatch(identity):
-                continue
-            try:
-                recorded = cli.document(path)
-                if (recorded.get("strategy") != "personal-account"
-                        or recorded.get("lane") != relative
-                        or not re.fullmatch(r"[0-9a-f]{64}", str(recorded.get("review", "")))):
-                    continue
-                attempt = cli.document(folder / (identity + ".submitted.json"))
-                if attempt.get("review_sha256") != recorded["review"]:
-                    continue
-                intent = cli.document(folder / (identity + ".json"))
-                pin = ["personal-account/1", inspection, True, intent]
-                if cli.personal_fingerprint(lane, pin) == recorded["review"]:
-                    matches.append(identity)
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-        return matches[0] if len(matches) == 1 else None
-
-    def _binding_for(self, cli, account, *, deadline=None):
-        """Use the native verified service record; scan history only for old approvals."""
-        configured = account.get("service_config")
-        if configured is None:
-            if deadline is not None:
-                return cli.desktop_binding(self.root, account, deadline=deadline)
-            return cli.desktop_binding(self.root, account)
-        if not isinstance(configured, str) or not configured:
-            raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
-        path = Path(configured)
-        try:
-            if not path.is_absolute() or path.name != "service.json" or path.resolve(strict=True) != path:
-                raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE")
-            if not (path.is_relative_to(self.root) or path.is_relative_to(self.config / "live")):
-                raise ValueError("ACCOUNT_SERVICE_RECORD_PATH_DIFFERS")
-        except OSError as error:
-            raise ValueError("ACCOUNT_SERVICE_RECORD_UNREADABLE") from error
-        registered = account.get("registered_revision")
-        if registered is not None and registered != account.get("revision"):
-            raise ValueError("ACCOUNT_SERVICE_RECORD_REVISION_DIFFERS")
-        return path.parent, None
+    @staticmethod
+    def _service(cli, lane, account):
+        service = cli.document(lane / "service.json")
+        # Pin the second read to the registration just verified by registered_lane.
+        if (account.get("live_enabled") is not True or service.get("mode") != "LIVE"
+                or not cli.manual_authority(service) or service.get("execution_authorizations") != []
+                or cli._desk_digest(service) != account.get("approved_lane_sha256")):
+            raise ValueError("Binding scope or credential revision differs")
+        return service
 
     def accounts(self):
         """Read-only projection for the single current account card. Never resumes or sends."""
@@ -628,7 +658,6 @@ class PersonalOperator(Operator):
                 "credential_state": account.get("state"),
                 "service_status": "not_enabled",
                 "allowed_actions": [],
-                "recovery_receipt": None,
                 "detail": None,
                 "last_sync_at_ns": None,
                 "service_control": None,
@@ -638,24 +667,21 @@ class PersonalOperator(Operator):
                 summary["detail"] = "CREDENTIAL_NOT_CONFIGURED"
                 continue
             try:
-                lane, replacement = self._binding_for(cli, account)
-            except Exception:
-                lane, replacement = None, None
+                lane = cli.registered_lane(self.root, account)
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 summary["service_status"] = "needs_repair" if account.get("live_enabled") else "not_enabled"
-                summary["detail"] = "BINDING_NOT_UNIQUE_OR_UNREADABLE"
+                summary["detail"] = ("REINITIALIZE_REQUIRED" if str(error).startswith("REINITIALIZE_REQUIRED")
+                                     else "BINDING_NOT_UNIQUE_OR_UNREADABLE")
+                if summary["detail"] == "REINITIALIZE_REQUIRED":
+                    summary["database_issue"] = cli.local_database_issue(self.root, account)
                 continue
             if lane is None:
-                summary["service_status"] = "needs_repair" if (replacement is not None or account.get("live_enabled")) else "not_enabled"
-                summary["detail"] = "EXISTING_BINDING_REQUIRES_REPAIR" if replacement is not None else None
+                summary["service_status"] = "needs_repair" if account.get("live_enabled") else "not_enabled"
+                if isinstance(self, PersonalOperator) and not account.get("live_enabled"):
+                    summary["trading_authorized"] = cli.trading_permission(self.root, account)
                 continue
             try:
-                service = cli.document(lane / "service.json")
-                if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
-                        or service.get("domain", {}).get("account") != account_id
-                        or service.get("venue", {}).get("credential_revision") != account.get("revision")):
-                    summary["service_status"] = "needs_repair"
-                    summary["detail"] = "BINDING_SCOPE_OR_REVISION_DIFFERS"
-                    continue
+                service = self._service(cli, lane, account)
             except (OSError, ValueError, TypeError):
                 summary["service_status"] = "needs_repair"
                 summary["detail"] = "BINDING_SCOPE_OR_REVISION_DIFFERS"
@@ -707,6 +733,8 @@ class PersonalOperator(Operator):
                 and defaults["instrument"] == defaults["base"] + defaults["quote"]
                 and defaults["base"] != defaults["quote"])
             self._service_summary(cli, lane, watch_required, summary)
+            if summary["service_status"] in {"offline", "control_unavailable"}:
+                summary["database_issue"] = cli.local_database_issue(self.root, account)
             if summary["service_control"] is None:
                 continue
             defaults["spot_pair_review"] = defaults["spot_pair_scope"] and summary["service_status"] == "available"
@@ -714,101 +742,35 @@ class PersonalOperator(Operator):
                 summary["allowed_actions"] = []
         return {"schema": "myrmeon-personal-accounts/1", "accounts": sorted(rows, key=lambda r: r["account_id"])}
 
-    @staticmethod
-    def _service_summary(cli, lane, watch_required, summary, *, expected_scope=None):
-        """Read a single owner. A confirmed STOP and account sync are independent facts."""
-        try:
-            status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
-                                "--action", "status", timeout=3)
-        except subprocess.TimeoutExpired:
-            summary["service_status"] = "control_unavailable"
-            summary["allowed_actions"] = ["retry"]
-            summary["detail"] = "CONTROL_QUERY_TIMEOUT"
-            return None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            summary["service_status"] = "control_unavailable"
-            summary["allowed_actions"] = ["retry"]
-            summary["detail"] = "CONTROL_QUERY_UNVERIFIED"
-            return None
-        if expected_scope is not None and (not isinstance(status, dict)
-                or status.get("mode") != "LIVE" or status.get("scope") != expected_scope
-                or not status.get("writer_instance_id")):
-            summary["service_status"] = "control_unavailable"
-            return None
-        responsibilities = status.get("responsibilities") if isinstance(status.get("responsibilities"), dict) else {}
-        risk = responsibilities.get("risk")
-        risk = risk if isinstance(risk, dict) else {}
-        runtime = risk.get("account_runtime")
-        runtime = runtime if isinstance(runtime, dict) else {}
-        watch = risk.get("account_watch")
-        watch = watch if isinstance(watch, dict) else {}
-        if expected_scope is not None:
-            # Internal evidence for a desktop funding review. Never add private
-            # watch or account identifiers to the public account projection.
-            summary["watch"] = {k: watch.get(k) for k in ("account", "epoch", "remaining_ns")}
-            summary["watch"].update(risk_domain=status.get("risk_domain"), conflict=risk.get("conflict"))
-        # as_of_ns describes the local report, even if the venue query failed.
-        summary["last_sync_at_ns"] = watch.get("last_match_ns")
-        summary["service_control"] = {
-            "send_control": status.get("send_control"),
-            "stopped": status.get("stopped"),
-            "gateway_stopped": status.get("gateway_stopped"),
-            "restore_epoch": status.get("restore_epoch"),
-            "restore_reason": status.get("restore_reason"),
-            "journal_durable": responsibilities.get("journal_durable"),
-            "writer_instance_id": status.get("writer_instance_id"),
-        }
-        synced = (runtime.get("sync_ready") is True and risk.get("conflict") is not True
-                  and (not (watch_required or watch) or watch.get("trusted") is True))
-        reason = status.get("stop_reason")
-        if status.get("economic_restore_complete") is not True:
-            summary["service_status"] = "needs_review"
-            summary["detail"] = status.get("restore_reason") or "ECONOMIC_RESTORE_INCOMPLETE"
-            summary["missing_evidence"] = cli._missing_recovery_evidence(
-                lane, status.get("restore_epoch"), status.get("writer_instance_id"))
-        elif (status.get("stopped") is True or status.get("gateway_stopped") is True
-              or status.get("send_control") != "AUTHORIZED"):
-            if isinstance(reason, str) and reason.startswith("maintenance-upgrade-"):
-                summary["service_status"] = "maintenance_stopped"
-                summary["allowed_actions"] = ["resume"]
-                summary["detail"] = "MAINTENANCE_STOP"
-            elif isinstance(reason, str) and "emergency" in reason.lower():
-                summary["service_status"] = "emergency_stopped"
-                summary["detail"] = "USER_EMERGENCY_STOP"
-            else:
-                summary["service_status"] = "stopped"
-                summary["detail"] = "MANUAL_OR_UNDOCUMENTED_STOP"
-        elif not synced:
-            summary["service_status"] = "sync_unverified"
-            summary["detail"] = runtime.get("sync_reason") or "ACCOUNT_SYNC_UNVERIFIED"
-        else:
-            summary["service_status"] = "available"
-        return synced
+    def _registration(self, cli, account_id, deadline):
+        if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
+            raise ValueError("Invalid account identity")
+        timeout = _remaining_timeout(deadline,10) if deadline is not None else 10
+        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=timeout)
+        matches = [row for row in catalogue.get("accounts", [])
+                   if isinstance(row, dict) and row.get("account_id") == account_id]
+        if len(matches) != 1:
+            raise ValueError("Account not found")
+        account, = matches
+        lane = cli.registered_lane(self.root, account)
+        if lane is None:
+            raise ValueError("Current account binding unavailable")
+        return lane, account
+
+    def _current_lane(self, cli, account_id, *, deadline=None):
+        lane, account = self._registration(cli, account_id, deadline)
+        self._service(cli, lane, account)
+        return lane
 
     def resume_account(self, account_id, *, deadline=None):
         """Explicit recovery for the verified current account, never receipt authority."""
-        if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
-            raise ValueError("Invalid account identity")
         if deadline is None:
             deadline = time.monotonic()+112
         cli = self.cli()
         try:
-            catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=_remaining_timeout(deadline,10))
-            account = next((row for row in catalogue.get("accounts", [])
-                            if isinstance(row, dict) and row.get("account_id") == account_id), None)
-            if account is None:
-                raise ValueError("Account not found")
-            lane, _replacement = self._binding_for(cli, account, deadline=deadline)
+            lane = self._current_lane(cli, account_id, deadline=deadline)
         except (subprocess.TimeoutExpired, TimeoutError) as error:
-            # Neither lookup changes state. Keep command paths out of renderer errors.
             raise cli.control_query_fault(error) from error
-        if lane is None:
-            raise ValueError("Current account binding unavailable")
-        service = cli.document(lane / "service.json")
-        if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
-                or service.get("domain", {}).get("account") != account_id
-                or service.get("venue", {}).get("credential_revision") != account.get("revision")):
-            raise ValueError("Binding scope or credential revision differs")
         cli.resume_personal_account(lane, deadline=deadline)
         return {"schema": "myrmeon-personal-resume/1", "account_id": account_id, "status": "OK"}
 
@@ -818,23 +780,9 @@ class PersonalOperator(Operator):
         account_id = params["account"]
         request_id = params["request_id"]
         action = params["operation"]
-        if not isinstance(account_id, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account_id):
-            raise ValueError("Invalid account identity")
         if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
             raise ValueError("Invalid original request identity")
-        catalogue = cli.native("myrmeon-control", "credentials", "status", timeout=10)
-        account = next((row for row in catalogue.get("accounts", [])
-                        if isinstance(row, dict) and row.get("account_id") == account_id), None)
-        if account is None:
-            raise ValueError("Account not found")
-        lane, _replacement = self._binding_for(cli, account)
-        if lane is None:
-            raise ValueError("Current account binding unavailable")
-        service = cli.document(lane / "service.json")
-        if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
-                or service.get("domain", {}).get("account") != account_id
-                or service.get("venue", {}).get("credential_revision") != account.get("revision")):
-            raise ValueError("Binding scope or credential revision differs")
+        lane = self._current_lane(cli, account_id)
         extra = {}
         if action == "CANCEL":
             for field in ("order", "order_revision"):
@@ -861,7 +809,7 @@ class PersonalOperator(Operator):
                     "orders": [], "requests": [], "complete": False, "unverified": [],
                     "observed_at_ns": None}
         try:
-            lane, replacement = self._binding_for(cli, account)
+            lane = cli.registered_lane(self.root, account)
         except Exception:
             response["reason"] = "ACCOUNT_BINDING_UNVERIFIED"
             return response
@@ -869,12 +817,7 @@ class PersonalOperator(Operator):
             response["reason"] = "NO_CURRENT_ACCOUNT_SERVICE"
             return response
         try:
-            service = cli.document(lane / "service.json")
-            if (service.get("execution_risk", {}).get("manual_operator") != "personal-order-v1"
-                    or service.get("domain", {}).get("account") != account_id
-                    or service.get("venue", {}).get("credential_revision") != account.get("revision")):
-                response["reason"] = "ACCOUNT_BINDING_UNVERIFIED"
-                return response
+            service = self._service(cli, lane, account)
         except (OSError, ValueError, TypeError):
             response["reason"] = "ACCOUNT_BINDING_UNVERIFIED"
             return response
@@ -929,9 +872,67 @@ class PersonalOperator(Operator):
         }
 
 
+class PersonalOperator(Operator):
+    """Use the saved desktop config, never the research control lane or renderer paths."""
+
+    def __init__(self, config, program):
+        if not config or not Path(config).is_absolute():
+            raise ValueError("Open Myrmeon from the installed desktop to load your saved settings")
+        self.config = Path(config).resolve(strict=True)
+        super().__init__(self.config / "personal", program)
+
+    def check(self):
+        if account_workspace(self.config, self.program) != self.root:
+            raise ValueError("Unexpected personal workspace path")
+        self.root.mkdir(exist_ok=True)
+        for name in ("live", "manual-contracts", "strategies", "callbacks"):
+            path = self.root / name
+            if path.resolve() != path:
+                raise ValueError("Unexpected personal workspace path")
+
+    def args(self, *args, **kwargs):
+        result = super().args(*args, **kwargs)
+        result.pg_config = self.config / "pg.json"
+        result.personal_desktop = True
+        result.callback_profile = self.callback_profile
+        return result
+
+    def callback_profile(self, action, *, lane=None):
+        # Only invoked on personal confirmation. Copy the pinned, user-selected
+        # file and packaged helpers, never a path or executable supplied by MCP.
+        python = Path(sys.base_prefix) / "python.exe"
+        digest = action["source_sha256"]
+        ext = ".exe" if action["language"] == "RUST_PROCESS" else ".py"
+        files = {"operator-profile.json": json.dumps(
+            {"schema":"myrmeon-personal-callback/1","python":str(python)}).encode()}
+        if ext == ".py":
+            if not python.is_file():
+                raise ValueError("Missing direct desktop Python interpreter")
+            for name in ("myrmeon_callback_host.py", "myrmeon_strategy.py"):
+                files["program/tools/research/" + name] = (self.program / "tools/research" / name).read_bytes()
+        key = sha256(b"".join(sha256(data).digest() for data in files.values())).hexdigest()
+        folder = (self.root / "callbacks" / key if lane is None else lane / "callbacks" / digest)
+        source = "strategies/" + digest + ext
+        files[source] = (self.root / source).read_bytes()
+        if sha256(files[source]).hexdigest() != digest:
+            raise ValueError("Strategy digest changed")
+        for name, data in files.items():
+            target = folder / name
+            if target.resolve() != target:
+                raise ValueError("Unexpected callback profile path")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with target.open("xb") as stream:
+                    stream.write(data)
+            except FileExistsError:
+                if target.stat().st_size != len(data) or target.read_bytes() != data:
+                    raise ValueError("Existing callback profile differs")
+        return folder
+
+
 def public_ticket_market(params):
-    from decimal import Decimal, ROUND_CEILING
-    from myrmeon_mcp_polymarket import GAMMA, CLOB, market_claim_fields, read_public
+    from decimal import Decimal
+    from myrmeon_mcp_polymarket import GAMMA, CLOB, market_claim_fields, market_fee_bps, read_public
     mid, token = params.get("market_id"), params.get("asset_id")
     if (set(params) != {"operation","market_id","asset_id"} or not isinstance(mid,str)
             or not re.fullmatch("[0-9]{1,24}",mid) or not isinstance(token,str)
@@ -958,14 +959,9 @@ def public_ticket_market(params):
     if not tick.is_finite() or not 0<tick<1:
         raise ValueError("Invalid price tick")
     result.update(tick_size=format(tick,"f"),asset_id=token)
-    if row.get("feesEnabled") is False:
-        result["fee_bps"]="0"
-    elif row.get("feesEnabled") is True:
-        schedule=row.get("feeSchedule") or {}
-        if type(schedule.get("exponent")) is int and schedule["exponent"]>=1 and "rate" in schedule:
-            rate=Decimal(str(schedule["rate"]))
-            if rate.is_finite() and 0<rate<=1:
-                result["fee_bps"]=str(int((rate*10000).to_integral_value(rounding=ROUND_CEILING)))
+    fee = market_fee_bps(row)
+    if fee is not None:
+        result["fee_bps"] = str(fee)
     for key,fn in (("asks",min),("bids",max)):
         prices=[Decimal(str(level["price"])) for level in book.get(key,[]) if Decimal(str(level["size"]))>0]
         if prices and all(p.is_finite() and 0<p<1 for p in prices):
@@ -973,7 +969,7 @@ def public_ticket_market(params):
     return result
 
 
-def handle(program, action, params):
+def handle(program, action, params, bridge=None):
     if action=="manage" and params.get("operation")=="PUBLIC_TICKET_MARKET":
         return public_ticket_market(params)
     root = os.environ.get("MYRMEON_OPERATOR_ROOT")
@@ -983,14 +979,15 @@ def handle(program, action, params):
         operator = Operator(root, program)
     else:
         operator = PersonalOperator(os.environ.get("MYRMEON_DESKTOP_CONFIG_ROOT"), program)
+    operator.bridge = bridge
     if not LOCK.acquire(blocking=False):
         raise ValueError("An operator action is in progress")
     try:
-        if action == "accounts" and not params and isinstance(operator, PersonalOperator):
+        if action == "accounts" and not params:
+            operator.check()
             return operator.accounts()
-        if (action == "activity" and "account" in params
-                and set(params) <= {"account", "cursor", "limit"}
-                and isinstance(operator, PersonalOperator)):
+        if action == "activity" and "account" in params and set(params) <= {"account", "cursor", "limit"}:
+            operator.check()
             limit = params.get("limit")
             return operator.activity(params["account"], params.get("cursor"),
                                      25 if limit is None else limit)

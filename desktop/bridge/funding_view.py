@@ -22,6 +22,57 @@ def _bool(value):
     return value if type(value) is bool else None
 
 
+def account_snapshot(asset, summary=None):
+    """Display only the observed wallet, never ledger cash or order capacity."""
+    result = dict(source="ACCOUNT_WATCH", asset=asset, observed_at_ms=None,
+                  available=None, locked=None, total=None, external_hold=None,
+                  external_count=None, open_orders=None, settlement_pending=None, other_assets=None)
+    if summary is None:
+        return result
+    resource = _object(summary.get("resource"))
+    generation = summary.get("auth_generation")
+    last = summary.get("last_sync_at_ns")
+    epoch = _object(summary.get("watch")).get("epoch")
+    stale, unavailable = resource.get("stale_assets"), resource.get("unavailable_assets")
+    if (resource.get("conflict", True) is not None
+            or type(epoch) is not int or epoch < 0 or type(resource.get("epoch")) is not int or resource["epoch"] != epoch
+            or type(generation) is not int or generation < 0
+            or type(resource.get("generation")) is not int or resource["generation"] != generation
+            or type(last) is not int or last <= 0
+            or type(resource.get("observed_wall_ns")) is not int or resource["observed_wall_ns"] != last
+            or not all(isinstance(rows, list) and all(isinstance(v, str) for v in rows)
+                       for rows in (stale, unavailable))):
+        return result
+
+    def count(value):
+        return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+    def quantity(value):
+        return _amount(value) if isinstance(value, str) and not value.startswith("-") else None
+
+    assets = _object(resource.get("assets"))
+    holds = _object(resource.get("external_holds"))
+    unknown = set(stale).union(unavailable)
+
+    def asset_row(name):
+        row = _object(assets.get(name)) if name not in unknown else {}
+        return dict(asset=name, available=quantity(row.get("available")), locked=quantity(row.get("locked")),
+                    total=quantity(row.get("total")), external_hold=quantity(holds.get(name)) if row else None)
+
+    coverage = _object(summary.get("coverage"))
+    result.update(asset_row(asset), observed_at_ms=last // 1_000_000,
+                  open_orders=count(coverage.get("open_orders")), external_count=count(resource.get("external_count")),
+                  settlement_pending=_bool(summary.get("settlement_pending")))
+    # The watch covers a bounded set of assets, not necessarily the entire
+    # wallet. Never interpret a missing or partial list as an empty wallet.
+    names = coverage.get("balance_assets")
+    if (isinstance(names, list) and asset in names and len(names) == len(assets)
+            and all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,128}", v) for v in names)
+            and set(names) == assets.keys()):
+        result["other_assets"] = [asset_row(name) for name in names if name != asset] or None
+    return result
+
+
 def _ids(values):
     return [v for v in values if isinstance(v, str) and v] if isinstance(values, list) else []
 
@@ -42,6 +93,9 @@ def _risk(policy, account=None):
                        ("current_drawdown_bps", valuation.get("drawdown_bps"))):
         if type(value) is int:
             row[key] = value
+    if account is not None:
+        rate = valuation.get("day_return_bps")
+        row["day_return_bps"] = rate if type(rate) is int and abs(rate) <= 2**53 - 1 else None
     if type(valuation.get("at_ns")) is int:
         row["valuation_at_ns"] = str(valuation["at_ns"])
     if type((account or policy).get("revision")) is int:
@@ -80,33 +134,25 @@ def _book(row, cap, limits, contracts):
     task, strategy = row["task_id"], row["strategy_id"]
     rule = cap["grant"]["task_limits"][task]
     rev = _object(row.get("revolving"))
+    sources = _object(row.get("principal_sources"))
+    initial = sources.get("initial")  # split_in is cumulative, not a valid opening snapshot.
+    profit = row.get("book_realized_profit") if rev else row.get("net_realized_profit")
     book = dict(allocation_id=row["allocation_id"], strategy_id=strategy, task_id=task,
+                initial_principal=initial if _positive(initial) else None,
+                unrealized_profit=_amount(row.get("unrealized_profit")),
                 principal=_amount(row.get("managed_principal") if "principal_source" in cap["grant"] else row.get("principal")),
                 committed=_amount(row.get("principal")), free=_amount(row.get("free_cash")),
-                reinvested=_amount(row.get("available_reinvestment") if rev else row.get("reinvested_profit")),
-                loss=_amount(rev.get("principal_loss")), retained=_amount(row.get("retained_profit")),
-                profit=_amount(row.get("net_realized_profit")), other_cash=_amount(rev.get("protected_recovery")),
+                net_inflow=_amount(row.get("net_inflow")), deployed=_amount(row.get("deployed_capital")),
+                allow_additional_principal=_bool(row.get("allow_additional_principal")),
+                loss=_amount(rev.get("principal_loss")), surplus=_amount(row.get("surplus")),
+                quote_realized_net=_amount(rev.get("net")),
+                profit=None if row.get("financial_view_unavailable_reason") else _amount(profit), trading_limit=_amount(row.get("trading_limit")),
                 returnable=None, allowed_actions=[], blocked_reasons=[])
-    for key, value in (("profit_high_water", row.get("profit_high_water")),
+    for key, value in (
                        ("task_limit", rule.get("max_principal")),
                        ("task_remaining", _object(cap.get("task_remaining")).get(task))):
         if _amount(value):
             book[key] = value
-    # STATUS omits the policy when unset. A configured manual policy omits
-    # both scheduling fields. Never manufacture the next run from wall time.
-    policy = _object(row.get("profit_policy"))
-    if "profit_policy" not in row:
-        book["schedule"] = "UNSET"
-    elif type(policy.get("reinvest_bps")) is int and 0 <= policy["reinvest_bps"] <= 10000:
-        book["reinvest_bps"] = policy["reinvest_bps"]
-        if "period_ms" not in policy and "next_due_ms" not in policy:
-            book["schedule"] = "MANUAL"
-        elif all(type(policy.get(k)) is int and 0 < policy[k] <= 8640000000000000
-                 for k in ("period_ms", "next_due_ms")):
-            book.update(schedule="PERIODIC", period_ms=policy["period_ms"], next_due_ms=policy["next_due_ms"])
-    sequence = row.get("settlement_sequence")
-    if type(sequence) is int and 0 <= sequence < 2**64:
-        book["settlement_sequence"] = str(sequence)
     if type(row.get("financial_revision")) is int:
         book["revision"] = str(row["financial_revision"])
     if "strategy:" + strategy in limits:
@@ -121,6 +167,44 @@ def _strategy_clear(book):
     return risk is None or (risk["restricted"] is False and risk["latched"] is False and risk["fresh"] is True)
 
 
+def _prediction_funding_verified(ctx, balance):
+    limit = _amount(balance.get("funding_limit"))
+    free = _amount(balance.get("free"))
+    if not limit or not free or not 0 <= Decimal(limit) <= Decimal(free):
+        return False
+    if ctx["svc"]["mode"] == "LIVE":
+        snapshot = ctx["personal"]["account_snapshot"]
+        return all(snapshot[key] is not None for key in ("available", "locked", "total"))
+    return True
+
+
+def _contracts(cli, cap, workers, now_ms):
+    # STATUS is owner-scoped. A recovered contract can have no running Worker.
+    # Reject orphaned or ambiguous ownership before offering any cash movement.
+    grant = cap["grant"]
+    books = {row["allocation_id"]: row for row in cap["allocations"]}
+    contracts, refs, bound = {}, set(), {}
+    if not isinstance(cap["contracts"], list) or not isinstance(workers, list):
+        raise ValueError("UNVERIFIED_SCOPE")
+    for contract in cap["contracts"]:
+        strategy, ref = contract["strategy_id"], contract["contract_id"]
+        book = books[contract["allocation_id"]]
+        if (book["strategy_id"] != strategy or strategy in contracts
+                or not isinstance(ref, str) or not ref or ref in refs or contract["kind"] != "CONTINUOUS"
+                or type(contract["expires_at_ms"]) is not int or contract["expires_at_ms"] <= 0
+                or contract["grant_id"] != grant["grant_id"] or type(contract["grant_generation"]) is not int
+                or not 0 < contract["grant_generation"] <= grant["grant_generation"]):
+            raise ValueError("UNVERIFIED_SCOPE")
+        contracts[strategy] = contract
+        refs.add(ref)
+        if cli.desk_contract_bound(book, contract, now_ms):
+            bound[contract["allocation_id"]] = ref
+    for worker in workers:
+        contract = contracts.pop(worker["strategy_id"])
+        bound[contract["allocation_id"]] = contract["contract_id"]
+    return bound
+
+
 def _desk_actions(ctx, view, cap, balance, clear):
     cli = ctx["cli"]
     controlled = ctx["svc"]["mode"] == "LIVE_CONTROLLED"
@@ -130,18 +214,22 @@ def _desk_actions(ctx, view, cap, balance, clear):
     used = {row["strategy_id"] for row in cap["allocations"]}
     targets = {task: set(ids) - used for task, ids in owners.items()}
     actions = view["allowed_actions"]
+    prediction = source.get("product") == "PREDICTION_CLAIM"
+    if prediction and not _prediction_funding_verified(ctx, balance):
+        # A wallet difference needs attribution. Revocation moves no cash.
+        if not grant["revoked"]:
+            actions.append("revoke")
+        view["blocked_reasons"].append("RECONCILE_REQUIRED")
+        return
+    active = not grant["revoked"] and not cap["grant_expired"] and ctx["now_ms"] < grant["expires_at_ms"]
     if not grant["revoked"]:
         if clear and grant["grant_generation"] < 2**63 - 1:
             actions.append("renew")
         actions.append("revoke")
-    active = not grant["revoked"] and ctx["now_ms"] < grant["expires_at_ms"]
     if controlled and active and clear:
         # No allocation_id here. The operator can check a plan, never start it.
         if any(targets.values()):
             actions.append("contract_check")
-        for book in view["books"]:
-            if _strategy_clear(book):
-                book["allowed_actions"].append("risk_set")
     if not active:
         view["blocked_reasons"].append("GRANT_INACTIVE")
     if (balance.get("funding_evidence_ready") is not active
@@ -150,7 +238,9 @@ def _desk_actions(ctx, view, cap, balance, clear):
             or cap.get("pending_return_principal") != "0"):
         view["blocked_reasons"].append("RECONCILE_REQUIRED")
         return
-    available = active and clear and _positive(balance.get("free")) and _positive(cap.get("remaining_principal"))
+    draw = balance.get("funding_limit") if prediction else balance.get("free")
+    available = (active and clear and _positive(draw) and _positive(balance.get("free"))
+                 and _positive(cap.get("remaining_principal")))
     eligible = []
     for task, rule in grant["task_limits"].items():
         known = task in cap["task_committed"]
@@ -159,46 +249,56 @@ def _desk_actions(ctx, view, cap, balance, clear):
             eligible.append(task)
     if eligible:
         actions.append("allocate")
+        view["allocation_targets"] = {sid: task for task in eligible for sid in sorted(targets[task])}
     if len(eligible) == 1:
         # The one eligible task has a single ceiling across all its approved
         # strategies. Select an existing bound. Never infer cash from positions.
         task = eligible[0]
-        bounds = (balance["free"], cap["remaining_principal"], cap["task_remaining"][task],
+        bounds = (balance["free"], draw, cap["remaining_principal"], cap["task_remaining"][task],
                   grant["task_limits"][task]["max_principal"])
         view["allocatable"] = min(bounds, key=cli.decimal_cash)
+    # Same-task destinations include previously funded books, even when the
+    # Manual draw limit is exhausted. A transfer does not increase that limit.
+    destinations = {task: set(ids) for task, ids in targets.items()}
     for book, row in zip(view["books"], cap["allocations"]):
         task = row["task_id"]
         options = book["allowed_actions"]
+        if "contract" in book:
+            book["blocked_reasons"].append("CONTRACT_BOUND")
+            continue
         if (row.get("financial_revision") != balance["financial_revision"]
-                or row.get("financial_view_unavailable_reason") or book["profit"] is None
-                or row.get("deployed_capital") != "0" or row["revolving"].get("deficit") != "0"
-                or "contract" in book):
+                or row.get("financial_view_unavailable_reason") or _amount(row.get("net_realized_profit")) is None
+                or row.get("deployed_capital") != "0" or row["revolving"].get("deficit") != "0"):
             book["blocked_reasons"].append("RECONCILE_REQUIRED")
             continue
-        increase = clear and _strategy_clear(book)
-        if controlled and active and increase:
-            options.append("profit_policy")
-            if ("reinvest_bps" in book and book["reinvest_bps"] <= grant["max_reinvest_bps"]
-                    and "profit_high_water" in book and Decimal(book["profit"]) > Decimal(book["profit_high_water"])):
-                options.append("settle")
-        if active and increase:
-            if (available and row.get("allow_additional_principal") is True
-                    and grant["task_limits"][task]["allow_additional_principal"] is True
-                    and _positive(book.get("task_remaining"))):
-                bounds = (balance["free"], cap["remaining_principal"], cap["task_remaining"][task],
-                          grant["task_limits"][task]["max_principal"])
-                book["top_up_limit"] = min(bounds, key=cli.decimal_cash)
-                options.append("add")
         try:
             limit = cli._desk_return_limit(cap, task, row)
         except (KeyError, ValueError, TypeError):
             book["blocked_reasons"].append("RECONCILE_REQUIRED")
             continue
+        increase = clear and _strategy_clear(book)
+        if active and increase:
+            if (available and row.get("allow_additional_principal") is True
+                    and grant["task_limits"][task]["allow_additional_principal"] is True
+                    and _positive(book.get("task_remaining"))):
+                bounds = (balance["free"], draw, cap["remaining_principal"], cap["task_remaining"][task],
+                          grant["task_limits"][task]["max_principal"])
+                book["top_up_limit"] = min(bounds, key=cli.decimal_cash)
+                options.append("add")
         book["returnable"] = format(limit, "f")
         if limit > 0:
             options.append("return" if active else "exit")
-            if active and increase and task in source["rotation_tasks"] and len(targets[task]) >= 2:
-                options.append("split")
+        if (active and increase and book["allow_additional_principal"] is True
+                and grant["task_limits"][task]["allow_additional_principal"]):
+            destinations[task].add(book["strategy_id"])
+    for task, ids in destinations.items():
+        view["grant"]["groups"][task]["targets"] = sorted(ids)
+    for book in view["books"]:
+        task = book["task_id"]
+        can_move = len(destinations[task]) > int(book["strategy_id"] in destinations[task])
+        if (active and clear and "return" in book["allowed_actions"] and _strategy_clear(book)
+                and task in source["rotation_tasks"] and can_move):
+            book["allowed_actions"].append("split")
 
 
 def _total(books, key):
@@ -246,6 +346,10 @@ def _project(ctx, view):
             raise ValueError("UNVERIFIED_SCOPE")
         view["personal"] = ctx["personal"]
     view["asset"] = svc.get("quote") if isinstance(svc.get("quote"), str) else None
+    if live:
+        limit = _amount(_object(svc.get("capital")).get("cap"))
+        if limit and limit != cli.PERSONAL_UNBOUNDED:
+            view["account_limit"] = limit
     cap = _object(status.get("capital"))
     grant = _object(cap.get("grant"))
     fixed = _object(svc.get("capital"))
@@ -266,7 +370,7 @@ def _project(ctx, view):
         if ("task_id" in cap or cap.get("truncated", False) is not False or status.get("truncated", False) is not False
                 or grant.get("principal") != ctx["principal"]
                 or type(grant["expires_at_ms"]) is not int or type(grant["revoked"]) is not bool
-                or type(grant["max_reinvest_bps"]) is not int or not isinstance(grant["grant_id"], str)
+                or not isinstance(grant["grant_id"], str)
                 or not isinstance(cap["allocations"], list)):
             raise ValueError("UNVERIFIED_SCOPE")
         if live:
@@ -280,8 +384,9 @@ def _project(ctx, view):
         if live:
             cli._confirmed_desk_grant(status, grant["credential_binding"],
                                       exit_at_ms=ctx["now_ms"] if grant["revoked"] else None)
-            if personal and (status["workers"] != [] or cap["contracts"] != []):
+            if type(cap["grant_expired"]) is not bool:
                 raise ValueError("UNVERIFIED_SCOPE")
+            contracts = _contracts(cli, cap, status["workers"], ctx["now_ms"])
     elif unavailable:
         view["blocked_reasons"].append("CAPITAL_UNAVAILABLE")
         if live:
@@ -294,7 +399,8 @@ def _project(ctx, view):
     elif personal:
         balance = status["source_balance"]
         _balance(view, source, balance, True)
-        if balance["funding_evidence_ready"] is not True or balance.get("exit_evidence_ready") is not False:
+        if (balance["funding_evidence_ready"] is not True or balance.get("exit_evidence_ready") is not False
+                or source["product"] == "PREDICTION_CLAIM" and not _prediction_funding_verified(ctx, balance)):
             view["blocked_reasons"].append("RECONCILE_REQUIRED")
             return
 
@@ -304,6 +410,14 @@ def _project(ctx, view):
                      or time.monotonic_ns() >= ctx["watch_deadline"]):
         raise ValueError("UNVERIFIED_SCOPE")
     actions = view["allowed_actions"]
+    owner_risk = ("risk_set", "risk_disable", "risk_resume")
+    risk_verified = (live and limits is not None and "configured" in view["risk"]
+                     and (view["risk"]["fresh"] is True or not view["risk"]["configured"] and view["risk"]["fresh"] is None)
+                     and all(view["risk"][key] is not None for key in ("restricted", "latched")))
+    if risk_verified:
+        manual = limits.get("strategy:desk-tickets")
+        view["manual_risk"] = dict(_risk(_object(manual)), configured=manual is not None)
+        actions.extend(owner_risk)
     if not live:
         actions.extend(action for action in _ids(ctx.get("paper_actions"))
                        if action in ("paper_recovery", "paper_once"))
@@ -313,13 +427,27 @@ def _project(ctx, view):
             actions.append("authorize")
     else:
         view["grant"] = dict(grant_id=grant["grant_id"], expires_at_ms=grant["expires_at_ms"],
-                             revoked=grant["revoked"], max_reinvest_bps=grant["max_reinvest_bps"],
+                             revoked=grant["revoked"],
                              remaining=_amount(cap.get("remaining_principal")))
         if _amount(grant.get("principal_limit")):
             view["grant"]["principal_limit"] = grant["principal_limit"]
         view["tasks"] = list(grant["task_limits"])
-        contracts = {item["allocation_id"]: item["contract_id"] for item in cap.get("contracts", [])
-                     if isinstance(item.get("contract_id"), str)}
+        if live:
+            names = grant["principal_source"]
+            limits_match = len(view["tasks"]) == 1 and cli.decimal_cash(
+                grant["task_limits"][view["tasks"][0]]["max_principal"]) == cli.decimal_cash(grant["principal_limit"])
+            view["grant"].update(committed=_amount(cap.get("allocated_principal")), shared_budget=limits_match,
+                                 expired=cap["grant_expired"] or ctx["now_ms"] >= grant["expires_at_ms"],
+                                 instruments=grant["instruments"],
+                                 groups={task: dict(strategies=names["strategies_by_task"][task],
+                                                    allow_rotation=task in names["rotation_tasks"],
+                                                    allow_additional_principal=rule["allow_additional_principal"],
+                                                    committed=_amount(cap["task_committed"].get(task, "0")),
+                                                    max_principal=rule["max_principal"])
+                                         for task, rule in grant["task_limits"].items()})
+        else:
+            contracts = {item["allocation_id"]: item["contract_id"] for item in cap.get("contracts", [])
+                         if isinstance(item.get("contract_id"), str)}
         seen = set()
         for row in cap["allocations"]:
             if (any(not isinstance(row[k], str) or not row[k] for k in ("allocation_id", "strategy_id", "task_id"))
@@ -329,6 +457,10 @@ def _project(ctx, view):
             seen.add(row["allocation_id"])
             view["strategies"].append(row["strategy_id"])
             book = _book(row, cap, limits or {}, contracts)
+            if (risk_verified and row["strategy_id"] != "desk-tickets"
+                    and (not personal or type(row.get("financial_revision")) is int
+                         and row["financial_revision"] == cap["source_balance"].get("financial_revision"))):
+                book["allowed_actions"].extend(owner_risk)
             if not live and not grant["revoked"] and ctx["now_ms"] < grant["expires_at_ms"]:
                 options = _object(ctx.get("paper_book_actions")).get(row["allocation_id"])
                 book["allowed_actions"].extend(a for a in _ids(options) if a in ("contract_check", "paper_activate", "paper_once"))
@@ -369,9 +501,15 @@ def project(ctx):
         _project(ctx, view)
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
         if "fallback" in ctx:
-            return ctx["fallback"]
-        return dict(empty, books=[], strategies=[], tasks=[], allowed_actions=[],
-                    blocked_reasons=["UNVERIFIED_SCOPE"], missing_evidence=[])
+            view = ctx["fallback"]
+        else:
+            return dict(empty, books=[], strategies=[], tasks=[], allowed_actions=[],
+                        blocked_reasons=["UNVERIFIED_SCOPE"], missing_evidence=[])
+    # The risk query can consume the remaining watch lease, including when
+    # it times out. Never publish an expired snapshot via the fallback path.
+    if "account_snapshot" in ctx.get("personal", {}) and time.monotonic_ns() >= ctx["watch_deadline"]:
+        ctx["personal"]["account_snapshot"] = account_snapshot(ctx["svc"]["quote"])
+        return ctx["fallback"]
     if "fallback" in ctx and "CAPITAL_UNAVAILABLE" in view["blocked_reasons"]:
         return ctx["fallback"]
     return view

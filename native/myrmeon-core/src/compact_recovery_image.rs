@@ -1,8 +1,8 @@
-//! Version two economic recovery images store each proven identity once.
+//! Compact economic recovery images store each proven identity once.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const SCHEMA: &str = "myrmeon-economic-recovery-image/2";
+pub(super) const SCHEMA: &str = "myrmeon-economic-recovery-image/4";
 pub(super) type TransportIdentities = BTreeMap<(String, u64), Option<Digest>>;
 
 impl EconomicCore {

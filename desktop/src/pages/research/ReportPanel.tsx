@@ -155,7 +155,7 @@ export function ReportPanel({
                 {stamp(entry.created_at_ns)}<br/>{entry.buy_budget?(zh?"预算 ":"Budget ")+money(entry.buy_budget.max_total):(zh?"数量 ":"Qty ")+entry.qty}
               </Step>
               <Step title={zh?"模拟交易所到达":"Venue arrival"} value={stamp(entry.arrived_at_ns)}>{entry.venue_disposition??"—"}</Step>
-              <Step emphasis title={zh?"成交量":"Filled quantity"} value={entry.filled_qty}>
+              <Step title={zh?"成交量":"Filled quantity"} value={entry.filled_qty}>
                 {zh?"已记录成交 ":"Recorded fills "}{entry.fill_count}
               </Step>
               <Step title={zh?"订单状态":"Order state"} value={entry.state}>
