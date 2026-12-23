@@ -17,7 +17,7 @@
     <a href="INSTALL.md">安装文档</a> ·
     <a href="README.md">English</a>
   </p>
-  <p><strong>Windows x86-64</strong> · MIT License · 本地优先</p>
+  <p><strong>Windows x86-64</strong> · PolyForm Noncommercial License 1.0.0 · 本地优先</p>
 </div>
 
 **Windows x64** · [声明式、Rust 和 Python 策略的回测与 Paper 对照](docs/custom-strategies.md) · [退场成本与操作](docs/wind-down-design.md) · [关联订单持久化与恢复](docs/local-order-groups.md) · [分批减仓与多腿模拟](docs/exit-schedule.md)
@@ -36,7 +36,7 @@
 
 > **这个项目的目标是让个人交易者也能使用过去只有专业量化团队才具备的研究工具。**
 
-Myrmeon Quant 是一个开源、本地优先的 AI 原生量化研究与交易平台，采用 **Rust 原生交易内核**。它将行情数据、策略开发、机器学习、回测与实盘执行整合到个人电脑上。
+Myrmeon Quant 是一个源码可见、本地优先的 AI 原生量化研究与交易平台，采用 **Rust 原生交易内核**。它将行情数据、策略开发、机器学习、回测与实盘执行整合到个人电脑上。
 
 你可以与 AI Agent 共同探索市场、验证假设和开发策略，也可以让它自主开展研究。你可以授权 Agent 管理 Paper 策略或提交实盘提案。数据、账户与交易权限始终由用户掌控。
 
@@ -251,7 +251,7 @@ cargo test --release --locked --offline -p myrmeon-core --lib t17_order_lifecycl
 
 Myrmeon 提供研究与交易基础设施，不提供投资建议或收益保证。交易具有风险，用户应对策略决策、账户权限及资金风险负责。
 
-Myrmeon 采用 [MIT License](LICENSE)。随包第三方组件遵循各自的许可证条款。
+Myrmeon 采用 [PolyForm Noncommercial License 1.0.0](LICENSE)。随包第三方组件遵循各自的许可证条款。
 
 ## 支持项目与版本通知
 
@@ -260,6 +260,12 @@ Myrmeon 采用 [MIT License](LICENSE)。随包第三方组件遵循各自的许�
 如需接收新版本通知，请打开 [GitHub 仓库](https://github.com/linz1900/myrmeon-quant)，选择 **Watch → Custom → Releases**。
 
 [⭐ 在 GitHub 上加星](https://github.com/linz1900/myrmeon-quant) · [查看发行版本](https://github.com/linz1900/myrmeon-quant/releases) · [反馈问题](https://github.com/linz1900/myrmeon-quant/issues)
+
+## 联系我
+
+Myrmeon 的[源码可供非商业使用](LICENSE)。如需商业授权、架构评审或定制部署，请联系 [linjim1900@gmail.com](mailto:linjim1900@gmail.com)。
+
+我正在寻找 Staff Engineer、创始工程师以及 AI 与交易交叉领域的机会。如果你正在打造相关产品，欢迎私信我或发邮件至 [linjim1900@gmail.com](mailto:linjim1900@gmail.com)。
 
 ---
 

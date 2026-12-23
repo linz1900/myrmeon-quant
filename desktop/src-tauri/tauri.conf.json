@@ -31,7 +31,7 @@
     "targets": "all",
     "publisher": "Linz",
     "copyright": "Copyright © 2026 Linz",
-    "license": "MIT",
+    "license": "PolyForm-Noncommercial-1.0.0",
     "licenseFile": "../../LICENSE",
     "homepage": "https://github.com/linz1900/myrmeon-quant",
     "shortDescription": "AI-Native Quantitative Research & Trading Platform",

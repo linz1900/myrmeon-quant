@@ -230,7 +230,7 @@ def attribution_text(entry: dict) -> str:
         lines.append(f"Package: {entry['source']}")
     lines.append("")
     lines.append("This component is redistributed inside the Myrmeon Quant Windows x64 package.")
-    lines.append("Its license text is provided in this directory; the Myrmeon project itself is MIT.")
+    lines.append("Its license text is provided in this directory; Myrmeon itself uses the PolyForm Noncommercial License 1.0.0.")
     return "\n".join(lines) + "\n"
 
 

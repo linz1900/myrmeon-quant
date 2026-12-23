@@ -16,7 +16,7 @@
     <a href="INSTALL.md">Documentation</a> ·
     <a href="README_CN.md">简体中文</a>
   </p>
-  <p><strong>Windows x86-64</strong> · MIT License · Local-first</p>
+  <p><strong>Windows x86-64</strong> · PolyForm Noncommercial License 1.0.0 · Local-first</p>
 </div>
 
 **Windows x64** · [Compare declarative, Rust and Python strategies in Replay and Paper](docs/custom-strategies.md). [Estimate exit costs](docs/wind-down-design.md), [track linked exits in the Journal](docs/local-order-groups.md) and [simulate coordinated reductions](docs/exit-schedule.md).
@@ -35,7 +35,7 @@ One personal service can host reviewed Binance Spot symbols, Polymarket outcomes
 
 > **The goal of this project is to put the research tools of professional quant teams within reach of individual traders.**
 
-Myrmeon Quant is an open-source, local-first platform for quantitative research and algorithmic trading, powered by a **native Rust trading engine**. It brings market data, strategy development, machine learning, backtesting, and live execution together on your own computer.
+Myrmeon Quant is a source-available, local-first platform for quantitative research and algorithmic trading, powered by a **native Rust trading engine**. It brings market data, strategy development, machine learning, backtesting, and live execution together on your own computer.
 
 Work with an AI agent to explore markets, test hypotheses, and develop strategies, or let it pursue a research question independently. You can authorize it to manage Paper strategies or submit Live proposals. Your data, accounts, and trading permissions stay under your control.
 
@@ -256,7 +256,7 @@ Have an idea, found a bug, or want to contribute? Open an issue on GitHub. For b
 
 Myrmeon is research and trading software, not investment advice or a promise of returns. Trading involves risk. You are responsible for your strategies, account permissions, and the capital you put at risk.
 
-Myrmeon is released under the [MIT License](LICENSE). Third-party components are distributed under their respective licenses.
+Myrmeon is released under the [PolyForm Noncommercial License 1.0.0](LICENSE). Third-party components are distributed under their respective licenses.
 
 ## Support the project
 
@@ -265,6 +265,12 @@ If you find Myrmeon useful, give the repository a star. Feedback, research ideas
 To follow new releases, select **Watch → Custom → Releases** on the [GitHub repository](https://github.com/linz1900/myrmeon-quant).
 
 [⭐ Star on GitHub](https://github.com/linz1900/myrmeon-quant) · [View Releases](https://github.com/linz1900/myrmeon-quant/releases) · [Report an issue](https://github.com/linz1900/myrmeon-quant/issues)
+
+## Get in touch
+
+Myrmeon’s [source code is available for noncommercial use](LICENSE). For commercial licensing, architecture reviews, or custom deployments, email me at [linjim1900@gmail.com](mailto:linjim1900@gmail.com).
+
+I’m exploring Staff Engineer and Founding Engineer roles, especially at the intersection of AI and trading. If you’re building in this space, DM me or email [linjim1900@gmail.com](mailto:linjim1900@gmail.com).
 
 ---
 

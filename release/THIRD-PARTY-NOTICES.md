@@ -9,7 +9,7 @@ copy or redistribute this package.
 
 Myrmeon Quant source code and the project-owned content in this package (documentation,
 configuration templates, synthetic datasets, scripts, brand artwork) are licensed under the
-MIT License; see the top-level `LICENSE` file. Nothing in this notice changes the licence of
+PolyForm Noncommercial License 1.0.0; see the top-level `LICENSE` file. Nothing in this notice changes the licence of
 Myrmeon itself.
 
 ## 2. What this package redistributes

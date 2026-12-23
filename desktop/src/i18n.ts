@@ -450,7 +450,7 @@ const D: Dictionary = {
   product: ["产品", "Product"],
   apiVersion: ["接口版本", "Interface version"],
   license: ["许可证", "Licenses"],
-  licenseNote: ["发行包内提供 MIT LICENSE 与第三方组件声明（THIRD-PARTY-NOTICES.md）。", "The release package includes the MIT LICENSE and third-party notices (THIRD-PARTY-NOTICES.md)."],
+  licenseNote: ["发行包内提供 PolyForm Noncommercial License 1.0.0 与第三方组件声明（THIRD-PARTY-NOTICES.md）。", "The release package includes the PolyForm Noncommercial License 1.0.0 and third-party notices (THIRD-PARTY-NOTICES.md)."],
   updateHint: ["本地更新包安装沿用现有发行流程；当前没有在线版本服务，因此不提供虚构的检查更新按钮。",
                "Local update packages use the existing release flow. There is no online version service, so no placeholder update button is shown."],
   languageRow: ["界面语言", "Language"],

@@ -474,7 +474,7 @@ console executables - **installing and running them does not require Rust**.
 | `SHA256SUMS` | SHA-256 of every shipped file except itself and `PACKAGE-MANIFEST.json` (which records the same hashes) |
 | `PACKAGE-MANIFEST.json` | compatibility integrity manifest for in-place upgrades (lists every shipped file with size and SHA-256) |
 | `RELEASE-MANIFEST.json` | package identity, binary hashes, SBOM references |
-| `LICENSE` | MIT project license |
+| `LICENSE` | PolyForm Noncommercial License 1.0.0 |
 | `THIRD-PARTY-NOTICES.md` | third-party component notices (dependency inventory in `sbom/`) |
 | `third-party\` | licence texts, Apache NOTICE retention, Microsoft loader notice and `LICENSES-INDEX.json` |
 
@@ -577,7 +577,7 @@ no live venue credentials or capital.
 * Local stdio MCP product (mcp/README.md), compiled registry, validator and interval helpers and three recorded research datasets
 * CycloneDX 1.5 SBOM derived from `cargo metadata --format-version 1 --locked`
 * Install / uninstall / rollback notes
-* MIT project license (`LICENSE`) and third-party notices (`THIRD-PARTY-NOTICES.md`)
+* PolyForm Noncommercial License 1.0.0 (`LICENSE`) and third-party notices (`THIRD-PARTY-NOTICES.md`)
 * Self-contained deterministic backtest sample + clean-environment smoke script
 
 ## Verification performed when this package was produced
@@ -980,7 +980,7 @@ runs `myrmeon-control.exe`, and reproduces the shipped deterministic backtest di
 | `SHA256SUMS` | SHA-256 of every shipped file except itself and `PACKAGE-MANIFEST.json` (which records the same hashes) |
 | `PACKAGE-MANIFEST.json` | compatibility integrity manifest for in-place upgrades (every shipped file with size and SHA-256) |
 | `RELEASE-MANIFEST.json` | package identity, binary hashes, SBOM references |
-| `LICENSE` | MIT project license |
+| `LICENSE` | PolyForm Noncommercial License 1.0.0 |
 | `THIRD-PARTY-NOTICES.md` | third-party component notices (dependency inventory in `sbom\`) |
 | `third-party\` | licence texts, Apache NOTICE retention, Microsoft loader notice and `LICENSES-INDEX.json` |
 
@@ -1166,7 +1166,7 @@ $releaseManifest = [ordered]@{
         package_manifest = 'PACKAGE-MANIFEST.json'
         system_changes = 'none (no PATH, registry, service or scheduled-task changes)'
     }
-    license           = 'MIT'
+    license           = 'PolyForm-Noncommercial-1.0.0'
     license_file      = 'LICENSE'
     third_party_notices = 'THIRD-PARTY-NOTICES.md'
     package_manifest  = 'PACKAGE-MANIFEST.json'
