@@ -163,6 +163,18 @@ These are precisely the kinds of problems Myrmeon is designed to help agents unc
 
 A strategy that fails under scrutiny can be just as valuable to the research process as one that succeeds.
 
+### Discipline before execution
+
+Myrmeon does not allow AI agents to place orders directly. Before an agent can put a trading idea into action, it must express that idea as a strategy contract. The contract defines how the strategy makes decisions, how it uses capital, and the conditions under which it operates. Once approved by the user, the execution engine carries it out.
+
+I see an interesting parallel between emotional trading in humans and overfitting in machine learning. A trader who abandons a strategy after a few losses and a model that adapts too closely to recent observations may be making essentially the same mistake. Both are giving too much weight to too little evidence.
+
+AI agents are susceptible to this tendency as well. Their ability to construct convincing explanations can make it particularly difficult to distinguish genuine insight from a reaction to noise.
+
+A strategy contract makes the decision-making process explicit, traceable, and open to revision. When something goes wrong, we can revisit the assumptions, examine the evidence, and improve the strategy.
+
+**A good decision can lose money. A bad decision can make money. We should hold ourselves accountable for the decisions we make, not simply the outcomes they produce.**
+
 ## Architecture
 
 ### How live orders run
