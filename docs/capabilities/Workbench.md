@@ -1,5 +1,11 @@
 # Local Tauri workbench
 
+## Market data workspace
+
+**Markets**, **Data sources**, **Captures** and **Imports** share the instrument context. The first view explains capabilities, the second manages public observations and recording, and the last two identify retained data. Return to Markets from a record to check its exact coverage. A support label can appear beside a next action such as selecting an instrument.
+
+**Settings → Accounts** presents the exchange read, the local Service and order history separately. A current balance cannot confirm that an earlier order was filled. A recorded STOP result includes its observation time. Query the current Service before relying on it. See [troubleshooting](../../TROUBLESHOOTING.md).
+
 Run `scripts/Start-Myrmeon-Desktop.ps1 -Python FULL_PATH -ConfigRoot CONFIG -DataRoot DATA` with the Python 3.12 environment used by MCP. The desktop uses Windows WebView2 and a private stdio bridge. [Install](../../INSTALL.md) · [Capabilities](../../CAPABILITIES.md)
 
 | Area | What you can inspect |

@@ -23,7 +23,10 @@ class AccountEntry(unittest.TestCase):
         shutil.copytree(ROOT/"release/templates", program/"config")
         self.enterContext(patch.multiple(cli, PROGRAM=program, native=self.native, binary=lambda name:name,
             ports=lambda n:["127.0.0.1:12401"]*n, initial_collateral=lambda account:self.balance,
-            binance_opening=lambda account,perp:{"USDT":self.balance}, launch_reviewed=self.launch))
+            binance_opening=lambda account,perp:{"USDT":self.balance}, launch_reviewed=self.launch,
+            polymarket_fee_basis=lambda intent: cli.with_fee_basis(intent, 100),
+            binance_fee_basis=lambda account, intent: cli.with_fee_basis(intent, 100)))
+        self.enterContext(patch("socket.create_connection", side_effect=AssertionError("offline fixture")))
         self.home = home
 
     def market(self, venue, suffix):
@@ -90,7 +93,11 @@ class AccountEntry(unittest.TestCase):
             return dict(type="CAPITAL_RESULT", status="UNBOUND", desk_binding="a"*64)
         self.assertEqual((args[3], data["operation"]), ("personal-order", "PREVIEW"))
         self.assertEqual(data["terms"]["request_id"], data["request_id"])
-        self.assertEqual(data["terms"]["order"]["max_order"], self.single["max_order"])
+        if data["request_id"] == "inherited":
+            self.assertNotIn("max_order", data["terms"]["order"])
+            self.assertNotIn(cli.PERSONAL_UNBOUNDED, json.dumps(data["terms"]))
+        else:
+            self.assertEqual(data["terms"]["order"]["max_order"], self.single["max_order"])
         self.operations.append("PREVIEW")
         return dict(status="OK", verdict="READY", allowed=True, request_id=data["request_id"], review_sha256="f"*64)
 
@@ -184,6 +191,13 @@ class AccountEntry(unittest.TestCase):
                     self.assertEqual(preview["lane"], str(self.lane))
                     self.assertEqual(preview["execution_id"], "second")
                     self.assertEqual(self.operations, ["STATUS", "PREVIEW"])
+                    inherited = {key: value for key, value in self.single.items()
+                                 if key not in ("max_order", "capital", "max_position_notional")}
+                    inherited.update(inherit_account_limits=True, execution_id="inherited")
+                    next_review = self.review(inherited)
+                    self.assertIn("Account limits apply", next_review["summary"])
+                    self.assertEqual(self.operations, ["STATUS", "PREVIEW", "PREVIEW"])
+                    self.assertEqual(cli.document(self.lane/"service.json"), svc)
                     self.assertEqual(list(self.lane.parent.glob("*/service.json")), [self.lane/"service.json"])
 
     def test_single_execution_rejected_at_every_static_live_entry(self):

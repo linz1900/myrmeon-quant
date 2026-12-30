@@ -195,8 +195,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls.count("SUBMIT")==1
     print("M3 PASS original service reattach, no resubmit")
 
-    # Both confirmations can pass preview before one SUBMIT wins. The losing
-    # receipt has a real attempt marker but must never inherit the winner's ID.
+    # Reusing a request ID with different terms must fail before SUBMIT.
+    # Older conflicting receipts must never inherit the winning request.
     d["single_execution"]["order"]["price"]="0.49"
     def collision(name,*args,**kw):
         if name=="myrmeon-control" and args[3:4]==("personal-order",):
@@ -204,13 +204,17 @@ with tempfile.TemporaryDirectory() as tmp:
             if data["operation"]=="PREVIEW":
                 return dict(status="OK",request_id=data["request_id"],review_sha256="d"*64,**preview)
             if data["operation"]=="SUBMIT":
-                raise ValueError("DuplicateConflict")
+                raise AssertionError("Duplicate reached SUBMIT")
         return native(name,*args,**kw)
     with patch.object(c,"native",collision):
         lost=review()
         try: op.confirm(lost["id"],lost["review_sha256"])
         except ValueError as exc: assert "DuplicateConflict" in str(exc)
         else: raise AssertionError("Accepted a conflicting request")
+    # Recreate the losing marker written by older versions before native refusal.
+    marker = op.root/"manual-contracts"/(lost["id"]+".submitted.json")
+    assert not marker.exists()
+    c.write(marker, dict(state="SUBMISSION_PENDING", review_sha256=lost["review_sha256"]))
     row.update(request="WAITING",actions=["WITHDRAW"],orders=[])
     for action in ("STATUS","WITHDRAW","CANCEL"):
         params=dict(id=lost["id"],operation=action)

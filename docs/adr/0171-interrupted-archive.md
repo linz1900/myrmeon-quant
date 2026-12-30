@@ -1,0 +1,7 @@
+# ADR 0171 · Recheck a retained comparison against a second observation
+
+Accepted 29 December 2026. Extends [ADR 0169](0169-controlled-archive.md) for private offline LIVE_CONTROLLED copies.
+
+A pre-interruption comparison by itself cannot detect an updated Worker, an external delivery or a consumed approval. Even a matching cash figure says nothing about the writer boundary. Export the canonical read-only comparison only after verifying the full historical inventory. Supply a second independently pinned observation of the current stopped copy, all five outside histories and the installed comparison bytes in a separate directory. Require exact source continuity and reapply the [Core interruption check](../../native/myrmeon-core/src/migration.rs) after replay. Preserve both observations on refusal.
+
+Accept only positive evidence of the expected read-only report. A missing report never implies a safe return to an earlier writer. Requiring byte identity may reject harmless re-encoding. This is intentional given the absence of a proven lossless conversion. No CLI path selects a writer or restores a grant. Neither directory separation nor an observation digest establishes freshness, trustworthy custody or atomic exclusion. Revisit when independent sources provide verified coverage with stable revisions. [Procedure](../closed-copy.md) and [evidence](../../../plans/2.5.0/evidence/engine/closed-copy.md).

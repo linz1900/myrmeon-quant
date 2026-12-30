@@ -3,6 +3,17 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub const VERSION: &str = "myrmeon-risk/2";
+
+// Display prices truncate weighted averages. Compare the two rounded-up
+// notionals on each axis before summing so one hedge cannot mask the other.
+pub(super) fn perp_axis_notional(
+    position: &crate::perp::PerpPosition,
+    order_price: Price,
+) -> Result<Cash> {
+    let basis = position.entry_notional_ceil()?;
+    Ok(basis.max(position.notional(order_price)?))
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 struct Exposure {
     cash: Cash,
@@ -140,10 +151,22 @@ fn remaining(order: &OrderEntry, fee: Bps) -> Result<Exposure> {
 #[derive(Default, Debug, Clone)]
 pub(super) struct Outstanding {
     pub(super) fee: Bps,
+    pub(super) claim_fees: BTreeMap<InstrumentId, Bps>,
     symbols: BTreeMap<InstrumentId, (Exposure, BTreeMap<StrategyId, Exposure>)>,
     pub(super) invalid: bool,
 }
 impl Outstanding {
+    // Clearing order rows during recovery must preserve restored market bindings.
+    pub(super) fn clear_orders(&mut self) {
+        self.symbols.clear();
+        self.invalid = false;
+    }
+
+    fn exposure(&self, order: &OrderEntry) -> Result<Exposure> {
+        let fee = self.claim_fees.get(&order.instrument).copied().unwrap_or(self.fee);
+        remaining(order, fee)
+    }
+
     pub(super) fn adjust(&mut self, o: &OrderEntry, add: bool) {
         if self.invalid
             || o.reduce_only
@@ -153,7 +176,7 @@ impl Outstanding {
             return;
         }
         let update = || -> Result<()> {
-            let amount = remaining(o, self.fee)?;
+            let amount = self.exposure(o)?;
             let (old, new) = if add {
                 (Exposure::default(), amount)
             } else {
@@ -220,9 +243,23 @@ impl Inventory {
 impl EconomicCore {
     /// Service-only current valuation, independent of the original price band.
     pub fn set_spot_position_mark(&mut self, instrument: &InstrumentId, mark: Price) {
+        if self
+            .independent_spot_binding
+            .as_ref()
+            .is_some_and(|h| h.changed(instrument, mark))
+        {
+            self.independent_spot_binding = None;
+        }
         if let Some(inv) = self.position_inventory.as_mut() {
             inv.spot_marks.insert(instrument.clone(), mark);
         }
+    }
+    pub(super) fn spot_position_mark(&self, instrument: &InstrumentId) -> Option<Price> {
+        self.position_inventory
+            .as_ref()?
+            .spot_marks
+            .get(instrument)
+            .copied()
     }
     pub(super) fn rebuild_position_inventory(&mut self) -> Result<()> {
         if self.position_inventory.is_none() {
@@ -281,11 +318,7 @@ impl EconomicCore {
         if o.reduce_only || o.product != Product::Perpetual && o.side == Side::Sell {
             return Ok(None);
         }
-        let reference = self
-            .position_inventory
-            .as_ref()
-            .and_then(|v| v.spot_marks.get(&o.instrument).copied())
-            .or(reference);
+        let reference = self.spot_position_mark(&o.instrument).or(reference);
         let basis = match o.product {
             Product::Spot => "spot_reference",
             Product::Perpetual => "gross_margin_notional",
@@ -345,14 +378,14 @@ impl EconomicCore {
                 ),
             )));
         }
-        let delta = remaining(o, self.config.fee_bps)?.cash;
+        let delta = index.exposure(o)?.cash;
         let mut provisional = Exposure::default();
         for order in batch.iter().map(|p| &p.entry).filter(|v| {
             v.instrument == o.instrument
                 && !v.reduce_only
                 && (v.side == Side::Buy || v.product == Product::Perpetual)
         }) {
-            provisional.change(Exposure::default(), remaining(order, self.config.fee_bps)?)?;
+            provisional.change(Exposure::default(), index.exposure(order)?)?;
         }
         for (scope, limit, aggregate) in [
             ("strategy", limits.max_position_notional, false),
@@ -419,11 +452,7 @@ impl EconomicCore {
                         .into_iter()
                         .filter_map(|axis| self.perp.position_on(&o.strategy, &o.instrument, axis))
                         .try_fold(Cash::ZERO, |sum, p| {
-                            sum.checked_add(
-                                p.entry_price
-                                    .max(o.price)
-                                    .mul_qty_ceil(cash_to_qty(p.abs_qty()?)?)?,
-                            )
+                            sum.checked_add(perp_axis_notional(p, o.price)?)
                         })?
                 }
             };

@@ -16,6 +16,7 @@ use myrmeon_platform::durable::DurableLog;
 use myrmeon_platform::ipc::{bind, handshake_server, read_frame, set_timeouts, write_frame};
 use std::path::{Path, PathBuf};
 mod history;
+pub(crate) use history::{read_venue_history, venue_history_absent};
 pub use history::{read_terminal_witness, VenueTerminalWitness};
 
 #[derive(Debug, Clone)]
@@ -155,6 +156,9 @@ fn rebuild_from_tape(config: &VenueConfig, tape: &DurableLog) -> Result<SimVenue
     let mut quote_balance = config.quote_liquidity;
     for record in tape.read_all().map_err(|e| EconError::InvalidInput(e.to_string()))? {
         let trade = &record.payload;
+        if trade.get("claim_position_v1").is_some() {
+            return Err(EconError::InvalidInput("Polygon position in simulated venue tape".into()));
+        }
         let symbol = trade.str_field("instrument").unwrap_or(&config.instrument);
         let asset = if symbol == config.instrument {
             &base
@@ -194,6 +198,7 @@ fn rebuild_from_tape(config: &VenueConfig, tape: &DurableLog) -> Result<SimVenue
             .seen_client_orders
             .insert(client.clone(), venue_order.clone());
         venue.trades.push(VenueTrade {
+            claim_position: None,
             gross_quote,
             instrument: Some(InstrumentId::new(symbol)?),
             fee_asset: Some(fee_asset),
@@ -259,9 +264,21 @@ fn stage_reports(sequenced: bool, high: &mut i64, outstanding: &mut std::collect
 
 pub fn run(config_path: &Path) -> Result<()> {
     let config = VenueConfig::load(config_path)?;
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    let partial = config_path.with_file_name("fixture-partial").is_file()
+        && std::fs::read_to_string(config_path.with_file_name("fixture-cut")).as_deref().ok() == Some("shared-inflight")
+        && config.bind.parse::<std::net::SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
+        && config.product == myrmeon_core::ids::Product::Spot
+        && config.spot_instruments.is_empty()
+        && config.spot_fees == SpotFeePolicy::Quote
+        && config.fee_bps.raw() == if config_path.with_file_name("fixture-fee-confirmation").is_file() {
+            10
+        } else {
+            0
+        };
     let boot = boot_namespace(&config.boot_file)
         .map_err(|e| EconError::InvalidInput(format!("boot: {e}")))?;
-    let mut tape = DurableLog::open(&config.tape_path)
+    let mut tape = DurableLog::open_single_writer(&config.tape_path)
         .map_err(|e| EconError::InvalidInput(format!("tape: {e}")))?;
     let mut venue = rebuild_from_tape(&config, &tape)?;
     let mut market_history = history::MarketHistory::open(&config, &tape, &mut venue)?;
@@ -493,6 +510,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                             .seen_client_orders
                             .insert(client.as_str().to_string(), venue_order_id.clone());
                         let report = VenueReport {
+                            claim_position: None,
                             gross_quote: None,
                             venue: VenueId::new(config.venue.clone())?,
                             account: AccountId::new(config.account.clone())?,
@@ -531,10 +549,27 @@ pub fn run(config_path: &Path) -> Result<()> {
                     } else {
                         trades_before > 0 && config.controlled_unknown_after_first_fill
                     };
+                    // The sibling has already traded. Split only the first
+                    // owned ask in this disposable, armed shared PAPER lane.
+                    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                    if partial && trades_before == 1
+                        && config_path.with_file_name("fixture-pair").is_file()
+                        && config_path.with_file_name("fixture-arm").is_file()
+                    {
+                        if side != Side::Buy || qty != Qty::parse("0.4")? || budget.is_some() || require_full {
+                            return Err(EconError::InvalidInput("unexpected shared PAPER fixture order".into()));
+                        }
+                        venue.markets.get_mut(&venue.instrument)
+                            .ok_or(EconError::InvalidInput("missing shared PAPER fixture depth".into()))?
+                            .fixture_split_next_ask(Qty::parse("0.2")?);
+                    }
                     match venue.submit_with_fill_policy(config.product, &client, side, price, qty, budget, logical, require_full) {
                         Ok(reports) => {
                             let mut cumulative = Qty::ZERO;
                             for trade in &venue.trades[trades_before..] {
+                                if trade.claim_position.is_some() {
+                                    return Err(EconError::InvalidInput("Polygon position in simulated trade".into()));
+                                }
                                 cumulative = cumulative.checked_add(trade.qty)?;
                                 if config.product == myrmeon_core::ids::Product::Perpetual {
                                     position = if trade.side == Side::Buy {
@@ -574,6 +609,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                                 // if writing the UNKNOWN frame fails and the lane resumes.
                                 controlled_unknown_fired = true;
                                 Some(VenueReport {
+                                    claim_position: None,
                                     gross_quote: None,
                                     venue: VenueId::new(config.venue.clone())?,
                                     account: AccountId::new(config.account.clone())?,
@@ -706,7 +742,11 @@ mod fee_tests {
             assert_eq!(rebuilt.trades[0].fee_asset.as_ref(), Some(&rebuilt.quote));
             assert_eq!(rebuilt.trades[1].fee_asset.as_ref(), Some(&rebuilt.base));
         }
+        let fake = log.read_all().unwrap()[0].payload.clone().set("claim_position_v1", Json::object());
+        log.append(&fake, true).unwrap();
+        assert!(rebuild_from_tape(&cfg, &log).is_err());
         drop(log);
+        assert!(crate::recovery::read_venue_tape(&tape_path).is_err());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(tape_path).unwrap();
         std::fs::remove_dir(dir).unwrap();
@@ -720,6 +760,7 @@ mod controlled_unknown_tests {
     fn report(kind: VenueReportKind) -> VenueReport {
         let fill = kind == VenueReportKind::Filled;
         VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: VenueId::new("binance-spot").unwrap(),
             account: AccountId::new("fixture").unwrap(),

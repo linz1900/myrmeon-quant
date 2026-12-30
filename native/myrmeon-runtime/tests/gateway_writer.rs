@@ -353,6 +353,7 @@ impl Harness {
                         .install_transport_fact(&fact, &self.logical, &mono)
                         .expect("transport fact must install");
                 }
+                GatewayEvent::RefusedCancelOpen(_) => panic!("unexpected cancellation proof"),
                 GatewayEvent::TransportError(detail) => panic!("gateway transport error: {detail}"),
             }
             self.installed_events += 1;
@@ -406,6 +407,7 @@ impl Drop for Harness {
 
 fn report_for(order: &ApprovedOrderRef, kind: VenueReportKind, qty: &str) -> VenueReport {
     VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("gw-acct").unwrap(),

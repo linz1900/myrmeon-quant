@@ -6,7 +6,7 @@
 
 use crate::error::{EconError, Result};
 use crate::event::{Level, SpotFeePolicy, VenueReport, VenueReportKind};
-use crate::fixed::{Bps, Cash, Price, Qty};
+use crate::fixed::{Bps, Cash, Price, Qty, SCALE};
 use crate::ids::{
     AccountId, AssetId, ClientOrderId, InstrumentId, LogicalOrderId, Product, Side, StrategyId,
     VenueId,
@@ -23,6 +23,118 @@ pub struct MatchFill {
     pub qty: Qty,
     pub price: Price,
     pub fee: Cash,
+}
+
+/// One ordinary simulated Spot order. Keep the 16-place product until
+/// rounding the prefix. Each execution receives only the new difference.
+#[derive(Default)]
+struct SpotAmounts {
+    exact_quote: i128,
+    qty: Qty,
+    principal: Cash,
+    fee: Cash,
+}
+
+impl SpotAmounts {
+    fn push(
+        &mut self,
+        side: Side,
+        price: Price,
+        qty: Qty,
+        rate: Bps,
+        policy: &SpotFeePolicy,
+    ) -> Result<(Cash, Cash)> {
+        if !price.is_positive() || !qty.is_positive() {
+            return Err(EconError::InvalidInput("nonpositive simulated execution".into()));
+        }
+        let rate = Bps::new(rate.raw())?;
+        let product = i128::from(price.raw()) * i128::from(qty.raw());
+        // A sub-quantum level is never executable in the simulated book.
+        if product < SCALE {
+            return Err(EconError::InvalidInput("unrepresentable simulated execution".into()));
+        }
+        self.qty = self.qty.checked_add(qty)?;
+        self.exact_quote = self.exact_quote.checked_add(product)
+            .ok_or(EconError::Overflow("simulated Spot consideration"))?;
+        let exact = self.exact_quote;
+        let principal = Cash::from_raw(exact / SCALE
+            + i128::from(side == Side::Buy && exact % SCALE != 0));
+        let fee = match policy {
+            SpotFeePolicy::Quote => {
+                // Split before multiplying. The full product times the rate
+                // can overflow i128 even for a legal price and quantity.
+                let divisor = SCALE * 10_000;
+                let rate = i128::from(rate.raw());
+                let residual = (exact % divisor) * rate;
+                Cash::from_raw((exact / divisor) * rate
+                    + residual / divisor + i128::from(residual % divisor != 0))
+            }
+            SpotFeePolicy::Base => Cash::from(self.qty).fee_ceil(rate)?,
+            SpotFeePolicy::Third { .. } => {
+                return Err(EconError::Unsupported("unsupported simulated Spot fee currency"));
+            }
+        };
+        let delta = (principal.checked_sub(self.principal)?, fee.checked_sub(self.fee)?);
+        self.principal = principal;
+        self.fee = fee;
+        Ok(delta)
+    }
+}
+
+fn settleable_spot_delta(
+    side: Side, policy: &SpotFeePolicy, qty: Qty, principal: Cash, fee: Cash,
+) -> bool {
+    match (side, policy) {
+        (Side::Buy, SpotFeePolicy::Base) => fee < Cash::from(qty),
+        (Side::Sell, SpotFeePolicy::Quote) => fee <= principal,
+        _ => true,
+    }
+}
+
+/// Reconstruct order prefixes from OMS history on both application and
+/// replay. Older simulated orders consistently omitted gross consideration.
+pub(crate) fn verify_spot_amounts(
+    order: &crate::oms::OrderEntry,
+    report: &VenueReport,
+    config: &crate::core::EconomicCoreConfig,
+    base: &AssetId,
+) -> Result<Cash> {
+    let invalid = || EconError::Conflict { what: "simulated Spot execution amounts" };
+    if report.gross_quote.is_none() {
+        return if order.fills.iter().any(|f| f.gross_quote.is_some()) {
+            Err(invalid())
+        } else {
+            Ok(Cash::ZERO)
+        };
+    }
+    let policy = &config.descriptor.spot_fees;
+    let fee_asset = match policy {
+        SpotFeePolicy::Quote => &config.quote,
+        SpotFeePolicy::Base => base,
+        SpotFeePolicy::Third { .. } => return Err(invalid()),
+    };
+    let mut amounts = SpotAmounts::default();
+    let mut paid = Cash::ZERO;
+    let mut check = |price, qty, principal, fee: Cash, asset: &AssetId| -> Result<()> {
+        let (expected, _) = amounts.push(order.side, price, qty, config.fee_bps, policy)?;
+        paid = paid.checked_add(fee)?;
+        // Paper's venue can charge less than the registered ceiling. A lower
+        // rate can still yield a larger *increment* at a rounding boundary.
+        if principal != Some(expected) || fee.is_negative() || asset != fee_asset
+            || !settleable_spot_delta(order.side, policy, qty, expected, fee)
+            || paid > amounts.fee
+            || config.descriptor.mode == crate::ids::Mode::Backtest && paid != amounts.fee
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    for fill in &order.fills {
+        check(fill.price, fill.qty.to_qty()?, fill.gross_quote, fill.fee, &fill.fee_asset)?;
+    }
+    check(report.price, report.qty, report.gross_quote, report.fee, &report.fee_asset)?;
+    // Remaining cumulative ceiling after every previously installed execution.
+    amounts.fee.checked_sub(paid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +194,18 @@ pub fn match_ioc(
     asks: &[Level],
     fees: &FeeSchedule,
 ) -> Result<MatchOutcome> {
+    match_levels(side, limit, qty, bids, asks, fees, None)
+}
+
+fn match_levels(
+    side: Side,
+    limit: Price,
+    qty: Qty,
+    bids: &[Level],
+    asks: &[Level],
+    fees: &FeeSchedule,
+    spot: Option<&SpotFeePolicy>,
+) -> Result<MatchOutcome> {
     if !qty.is_positive() {
         return Err(EconError::InvalidInput("quantity must be positive".into()));
     }
@@ -90,6 +214,7 @@ pub fn match_ioc(
     }
     let mut remaining = qty;
     let mut fills = Vec::new();
+    let mut amounts = SpotAmounts::default();
     let levels = match side {
         Side::Buy => asks,
         Side::Sell => bids,
@@ -113,9 +238,17 @@ pub fn match_ioc(
         // A positive fill needs representable consideration. Do not skip an
         // unconsumed level to buy or sell at a worse price.
         if notional.is_zero() { break; }
-        let fee = fees.notional_fee(notional)?;
+        let (principal, fee) = match spot {
+            Some(policy) => amounts.push(side, level.price, take, fees.taker_bps, policy)?,
+            None => (notional, fees.notional_fee(notional)?),
+        };
+        // Never consume this level or skip ahead if its rounded fee would
+        // erase a base purchase or produce negative quote sale proceeds.
+        if spot.is_some_and(|policy| !settleable_spot_delta(side, policy, take, principal, fee)) {
+            break;
+        }
         fills.push(MatchFill {
-            principal: notional,
+            principal,
             qty: take,
             price: level.price,
             fee,
@@ -196,9 +329,18 @@ impl LiquiditySide {
 pub struct SimulatedBook {
     bids: LiquiditySide,
     asks: LiquiditySide,
+    #[cfg(feature = "client-range-fixtures")]
+    fixture_ask_head: Option<Qty>,
 }
 
 impl SimulatedBook {
+    /// Model a smaller resting maker ahead of the remaining best ask on the
+    /// next controlled venue submission. Never change the aggregate depth.
+    #[cfg(feature = "client-range-fixtures")]
+    pub fn fixture_split_next_ask(&mut self, head: Qty) {
+        self.fixture_ask_head = Some(head);
+    }
+
     pub fn best_remaining_price(&self, taker_side: Side) -> Option<Price> {
         match taker_side {
             Side::Buy => self.asks.remaining.iter().find(|l| !l.qty.is_zero()),
@@ -215,6 +357,14 @@ impl SimulatedBook {
 
     fn quote_ioc(&self, side: Side, limit: Price, qty: Qty, fees: &FeeSchedule) -> Result<MatchOutcome> {
         match_ioc(side, limit, qty, &self.bids.remaining, &self.asks.remaining, fees)
+    }
+
+    /// Ordinary Spot quantities only. Both principal and fee are the final
+    /// execution deltas, including when fees are denominated in the base.
+    pub fn quote_spot_ioc(
+        &self, side: Side, limit: Price, qty: Qty, fees: &FeeSchedule, policy: &SpotFeePolicy,
+    ) -> Result<MatchOutcome> {
+        match_levels(side, limit, qty, &self.bids.remaining, &self.asks.remaining, fees, Some(policy))
     }
 
     // Budget FAK matching walks the same remaining ask ladder as share IOC. Both collateral
@@ -356,6 +506,7 @@ pub struct SimVenueState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VenueTrade {
+    pub claim_position: Option<crate::event::ClaimPosition>,
     pub gross_quote: Option<Cash>,
     /// Historical single-market tapes predate this field.
     pub instrument: Option<InstrumentId>,
@@ -446,11 +597,31 @@ impl SimVenueState {
             });
         }
         let book=self.markets.entry(self.instrument.clone()).or_default();
+        let ordinary_spot = product == Product::Spot && budget.is_none();
+        #[cfg(feature = "client-range-fixtures")]
+        let ask_head = book.fixture_ask_head.take();
         let mut outcome=match budget {
+            #[cfg(feature = "client-range-fixtures")]
+            _ if ask_head.is_some() => {
+                let head = ask_head.unwrap();
+                let mut asks = book.asks.remaining.clone();
+                let index = asks.iter().position(|l| l.qty.is_positive())
+                    .ok_or(EconError::InvalidInput("no remaining fixture ask".into()))?;
+                let best = asks[index];
+                if !ordinary_spot || side != Side::Buy || !head.is_positive() || head >= best.qty {
+                    return Err(EconError::InvalidInput("invalid fixture ask split".into()));
+                }
+                // Only the matching view has two makers at one price. Fees,
+                // depletion, native IDs and tape entries follow normal matching.
+                asks[index].qty = best.qty.checked_sub(head)?;
+                asks.insert(index, Level { price: best.price, qty: head });
+                match_levels(side, limit, qty, &book.bids.remaining, &asks, &self.fees, Some(&self.fee_policy))?
+            }
             Some(b) if side == Side::Buy && qty.is_zero() && product == Product::PredictionClaim =>
                 book.quote_prediction_budget(limit, b, &self.fees)?,
             Some(b) if side==Side::Buy && qty.is_zero()=>book.quote_budget(limit,b,&self.fees)?,
             Some(_)=>return Err(EconError::InvalidInput("invalid cash order terms".into())),
+            None if ordinary_spot => book.quote_spot_ioc(side, limit, qty, &self.fees, &self.fee_policy)?,
             None=>book.quote_ioc(side,limit,qty,&self.fees)?,
         };
         if require_full && outcome.status != MatchStatus::Filled {
@@ -465,7 +636,9 @@ impl SimVenueState {
         let mut quote_balance = self.ledger.unallocated(&self.quote);
         let mut executable = 0;
         for fill in &mut outcome.fills {
-            fill.fee = self.fees.fill_fee(product, &self.fee_policy, fill)?;
+            if !ordinary_spot {
+                fill.fee = self.fees.fill_fee(product, &self.fee_policy, fill)?;
+            }
             match self.balances_after_fill(&self.base, side, fill, &fee_asset, base_balance, quote_balance) {
                 Ok((base, quote)) => {
                     base_balance = base;
@@ -498,11 +671,14 @@ impl SimVenueState {
         ));
         let mut filled = Qty::ZERO;
         for (i,fill) in outcome.fills[..executable].iter().enumerate() {
+            let gross_quote = (ordinary_spot || budget.is_some() || product == Product::PredictionClaim)
+                .then_some(fill.principal);
             self.markets.get_mut(&self.instrument).expect("quoted market").consume_fill(side, fill.price, fill.qty)?;
             let trade_id = format!("{}t{}", self.venue.as_str(), self.next_trade_id);
             self.next_trade_id += 1;
             self.trades.push(VenueTrade {
-                gross_quote: (budget.is_some() || product == Product::PredictionClaim).then_some(fill.principal),
+                claim_position: None,
+                gross_quote,
                 instrument: Some(self.instrument.clone()),
                 fee_asset: Some(fee_asset.clone()),
                 venue_order_id: venue_order_id.clone(),
@@ -530,7 +706,7 @@ impl SimVenueState {
                 fill.fee,
                 at.clone(),
             );
-            report.gross_quote=(budget.is_some() || product == Product::PredictionClaim).then_some(fill.principal);
+            report.gross_quote = gross_quote;
             report.fee_asset = fee_asset.clone();
             reports.push(report);
         }
@@ -618,6 +794,7 @@ impl SimVenueState {
         at: LogicalTime,
     ) -> VenueReport {
         VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: self.venue.clone(),
             account: self.account.clone(),
@@ -669,7 +846,7 @@ pub fn validate_book(bids: &[Level], asks: &[Level]) -> Result<()> {
     Ok(())
 }
 
-/// Convenience: apply one fill directly to a strategy ledger for backtest accounting.
+/// Apply a quoted, quote-fee execution delta to a backtest strategy.
 pub fn apply_venue_fill_to_strategy(
     ledger: &mut DomainLedger,
     strategy: &StrategyId,
@@ -681,9 +858,14 @@ pub fn apply_venue_fill_to_strategy(
     reserved_qty: Cash,
     at_ns: i64,
 ) -> Result<()> {
+    if !fill.principal.is_positive() || fill.principal < fill.price.mul_qty_floor(fill.qty)?
+        || fill.principal > fill.price.mul_qty_ceil(fill.qty)?
+    {
+        return Err(EconError::InvalidInput("invalid simulated execution delta".into()));
+    }
     match side {
         Side::Buy => {
-            let needed = fill.price.mul_qty_ceil(fill.qty)?.checked_add(fill.fee)?;
+            let needed = fill.principal.checked_add(fill.fee)?;
             if needed > reserved_cash {
                 return Err(EconError::LimitExceeded {
                     rule: "buy_fill_reservation",
@@ -691,12 +873,13 @@ pub fn apply_venue_fill_to_strategy(
                     observed: needed.to_canonical(),
                 });
             }
-            ledger.settle_buy(
+            ledger.settle_buy_net(
                 strategy,
                 base,
                 quote,
                 Cash::from(fill.qty),
-                fill.price,
+                Cash::from(fill.qty),
+                fill.principal,
                 fill.fee,
                 needed,
                 at_ns,
@@ -712,12 +895,13 @@ pub fn apply_venue_fill_to_strategy(
                     observed: qty.to_canonical(),
                 });
             }
-            ledger.settle_sell(
+            ledger.settle_sell_net(
                 strategy,
                 base,
                 quote,
                 qty,
-                fill.price,
+                qty,
+                fill.principal,
                 fill.fee,
                 qty,
                 at_ns,
@@ -753,6 +937,10 @@ pub fn product_supported(product: Product) -> bool {
 pub fn logical_ref(order: LogicalOrderId) -> String {
     order.hex()
 }
+
+#[cfg(test)]
+#[path = "simulation_rounding_tests.rs"]
+mod spot_rounding_tests;
 
 #[cfg(test)]
 mod tests {
@@ -880,6 +1068,47 @@ mod tests {
         assert_eq!(accepted.last().unwrap().kind, VenueReportKind::Filled);
         assert_eq!(accepted.last().unwrap().gross_quote, Some(Cash::parse("0.8").unwrap()));
         assert_eq!(venue.ledger.unallocated(&quote), Cash::parse("0.8").unwrap());
+    }
+
+    #[cfg(feature = "client-range-fixtures")]
+    #[test]
+    fn controlled_ask_split_uses_two_native_trades_and_one_depth_pool() {
+        use VenueReportKind::{Accepted, Filled, PartiallyFilled};
+        let mut venue = SimVenueState::new(
+            VenueId::new("sim").unwrap(),
+            AccountId::new("sim-acct").unwrap(),
+            InstrumentId::new("BTCUSDT").unwrap(),
+            AssetId::new("BTC").unwrap(),
+            AssetId::new("USDT").unwrap(),
+            Cash::parse("1").unwrap(),
+            Cash::ZERO,
+            FeeSchedule { taker_bps: Bps(0) },
+        );
+        let qty = |s: &str| Qty::parse(s).unwrap();
+        let client = |n| ClientOrderId::new("acct-1", n).unwrap();
+        let at = LogicalTime::new(crate::time::TimelineId::new("tl").unwrap(), 1);
+        let price = Price::parse("101").unwrap();
+        venue.apply_market(vec![], vec![level("101", "1")], None).unwrap();
+        venue.markets.get_mut(&venue.instrument).unwrap().fixture_split_next_ask(qty("0.2"));
+        let reports = venue.submit_ioc(&client(1), Side::Buy, price, qty("0.4"), at.clone()).unwrap();
+        assert_eq!(reports.iter().map(|r| r.kind).collect::<Vec<_>>(), [Accepted, PartiallyFilled, Filled]);
+        assert_eq!(reports[1].venue_order_id, reports[2].venue_order_id);
+        assert_ne!(reports[1].native_trade_id, reports[2].native_trade_id);
+        for (report, trade) in reports[1..].iter().zip(&venue.trades) {
+            assert_eq!(report.native_trade_id.as_ref(), Some(&trade.native_trade_id));
+            assert_eq!(report.qty, qty("0.2"));
+            assert_eq!(report.gross_quote, Some(Cash::parse("20.2").unwrap()));
+            assert_eq!(report.fee, Cash::ZERO);
+        }
+        venue.apply_market(vec![], vec![level("101", "1")], None).unwrap();
+        let next = venue.submit_ioc(&client(2), Side::Buy, price, qty("0.6"), at).unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[1].kind, Filled);
+        assert_eq!(next[1].qty, qty("0.6"));
+        assert_eq!(venue.trades.len(), 3);
+        assert_eq!(venue.markets[&venue.instrument].best_remaining_price(Side::Buy), None);
+        assert_eq!(venue.ledger.unallocated(&venue.base), Cash::ZERO);
+        assert_eq!(venue.ledger.unallocated(&venue.quote), Cash::parse("101").unwrap());
     }
 
     #[test]

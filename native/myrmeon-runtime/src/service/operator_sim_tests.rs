@@ -15,6 +15,10 @@ const CLAIM: &str = "synthetic-outcome";
 struct Venue(mpsc::Sender<String>, bool);
 
 impl VenueTransport for Venue {
+    fn drain_reports(&self) -> std::io::Result<Vec<String>> {
+        Ok(vec![])
+    }
+
     fn endpoint(&self) -> String {
         "memory".into()
     }
@@ -48,7 +52,11 @@ impl VenueTransport for Venue {
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for file in ["stop.json", "status.json", "status.management.log"] {
+        for file in [
+            "stop.json", "status.json", "status.management.log",
+            "status.strategy-revocations.jsonl", "status.strategy-stops.json",
+            "status.spot-orders.json", "stop.spot-orders-head", "rc4-history-fixture.json",
+        ] {
             let _ = std::fs::remove_file(self.0.join(file));
         }
         let _ = std::fs::remove_dir(&self.0);
@@ -60,6 +68,8 @@ struct Sim {
     wire: mpsc::Receiver<JournalWire>,
     cancels: mpsc::Receiver<String>,
     _scratch: Scratch,
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    recorded_appends: Option<Vec<DomainEvent>>,
 }
 
 impl Sim {
@@ -181,6 +191,14 @@ impl Sim {
             )
             .unwrap();
         let mut rt = Runtime {
+            client_session: client_session::Session::Disabled,
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            spot_opening_pin: None,
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            spot_capital_head: Some(Digest::ZERO),
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            spot_admissions: Default::default(),
+            recovery_review: Default::default(),
             #[cfg(feature = "polymarket-native")]
             prediction_transport: None,
             #[cfg(feature = "interval")]
@@ -191,12 +209,14 @@ impl Sim {
             rolling: None,
             protection: Default::default(),
             stop_durability: None,
+            shutdown: Default::default(),
             faults: faults::Context::beside(&config.status_file, None, None, None),
             journal_incident: None,
             journal_wait_since: None,
             margin_read_only: false,
             lifecycle: None,
             capital_owner: None,
+            spot_history_pin: None,
             diagnostics: Diagnostics::new(),
             groups: Vec::new(),
             config,
@@ -217,6 +237,7 @@ impl Sim {
             #[cfg(feature = "interval")]
             pending_series: VecDeque::new(),
             execution_books: BTreeMap::new(),
+            execution_gaps: Default::default(),
             paper_mark: None,
             paper_stop_witness: None,
             execution_book_sources: BTreeMap::new(),
@@ -236,11 +257,12 @@ impl Sim {
             timeline,
             journal,
             journal_tx,
-            journal_awaiting_ack: false,
+            journal_awaiting_ack: None,
             journal_blocked: false,
             local_risk: risk_dispatch::LocalRisk::new(true),
             journal_deferred: Vec::new(),
             journal_invalid_batch: false,
+            journal_integrity_fault: None,
             journal_retry_after: None,
             journal_ack_rejections: BTreeMap::new(),
             gateway,
@@ -248,6 +270,7 @@ impl Sim {
             stopped: false,
             send_control: "AUTHORIZED",
             stopped_strategies: BTreeSet::new(),
+            scoped_stops: ScopedStops::default(),
             gateway_reconciled_prefix: None,
             gateway_disconnected: false,
             historical_read_pending: false,
@@ -283,6 +306,8 @@ impl Sim {
             wire,
             cancels,
             _scratch: scratch,
+            #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            recorded_appends: None,
         }
     }
 
@@ -307,6 +332,10 @@ impl Sim {
         });
         handle_journal_ack_frame(&mut self.rt, &frame);
         assert_eq!(self.rt.journal.durable_prefix(), last.sequence);
+        #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        if let Some(log) = self.recorded_appends.as_mut() {
+            log.extend_from_slice(&events);
+        }
         events
     }
 
@@ -715,6 +744,32 @@ fn operator_close_and_stop_requires_durable_request_and_matched_flat_snapshot() 
     assert!(restored.is_stopped() && sim.rt.gateway.is_stopped());
 }
 
+#[test]
+fn c4_preview_uses_registered_fee_and_checks_declared_ceiling() {
+    use myrmeon_core::Bps;
+    for (default, registered) in [(100, 500), (500, 100)] {
+        let mut sim = Sim::fixture(false, None, true);
+        let rt = &mut sim.rt;
+        rt.config.fee_bps = Bps(default);
+        let (domains, mut lanes, _) = install_lanes(std::slice::from_ref(&rt.config)).unwrap();
+        rt.domains = domains;
+        rt.risk_domain = lanes.pop().unwrap();
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let id = InstrumentId::new("pm.extra").unwrap();
+        let spec = Json::object()
+            .set("market", Json::object())
+            .set("asset_id", Json::str("512"))
+            .set("tick_size", Json::str("0.001"))
+            .set("fee_upper_bps", Json::int(registered));
+        rt.core_mut().register_personal_market(&id, &spec, &logical, &mono).unwrap();
+        let primary = InstrumentId::new(CLAIM).unwrap();
+        assert_eq!(protection::personal_fee_ceiling(rt, &primary, Bps(700)), Ok(Bps(default)));
+        assert_eq!(protection::personal_fee_ceiling(rt, &id, Bps(700)), Ok(Bps(registered)));
+        assert_eq!(protection::personal_fee_ceiling(rt, &id, Bps(registered - 1)), Err("ORDER_FEE_LIMIT"));
+    }
+}
+
 // Seed Manual obligations through the same durable request and exact terms
 // binding as the desktop. No strategy can impersonate the Manual owner.
 #[cfg(feature = "capital-controlled-fixtures")]
@@ -765,7 +820,83 @@ fn resting_claim(rt: &Runtime, slot: u32, side: Side) -> DecisionProposal {
 
 // Seed a resting claim through the real admission, transport and venue-report paths.
 // Only the subsequent operator cancellation can enter our in-memory writer.
+#[test]
+fn recovery_progress_rejects_stale_scope_even_with_a_valid_correction_ack() {
+    for change in ["unchanged", "generation", "economic", "epoch", "rejected", "pending",
+        "backpressure", "historical", "disconnected"] {
+        let mut sim = Sim::new(false);
+        let rt = &mut sim.rt;
+        let proposal = resting_claim(rt, 0, Side::Buy);
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let deadline = mono.ticks_ns + rt.config.order_deadline_ns;
+        let receipt = rt.core_mut().admit_at_trigger_deadline(
+            &proposal, &logical, &mono, Some(Price::parse("0.5").unwrap()), deadline,
+        ).unwrap();
+        accept_order(rt, &receipt.order_refs[0]);
+        flush_core_events(rt);
+        let end = rt.core().seq();
+        rt.economic_restore_complete = false;
+        rt.restore = RestoreState {
+            epoch: 2, correction_end: end, reconciled_in_memory: true,
+            diagnostics: Some(Json::object()),
+            pending_cut: Some(recovery_review::Cut::capture(rt.core(), 2)),
+            ..Default::default()
+        };
+        match change {
+            "generation" => {
+                let generation = rt.core().auth_generation();
+                rt.core_mut().set_auth_generation(generation + 1);
+            }
+            "economic" => { rt.core_mut().stop("late emergency", &logical, &mono).unwrap(); }
+            "epoch" => rt.restore.epoch += 1,
+            "backpressure" => rt.backpressure = true,
+            "historical" => rt.historical_read_pending = true,
+            "disconnected" => rt.gateway_disconnected = true,
+            "rejected" => rt.shutdown.applied_report(false),
+            "pending" => {
+                assert!(rt.shutdown.delivery.reports(vec![1], |_| {
+                    assert!(rt.shutdown.reports_pending());
+                    true
+                }));
+            }
+            _ => {}
+        }
+        sim.ack();
+        assert_eq!(sim.rt.journal.durable_prefix(), end);
+        assert_eq!(sim.rt.economic_restore_complete, change == "unchanged", "{change}");
+        if change == "pending" {
+            assert!(sim.rt.restore.reconciled_in_memory);
+            sim.rt.shutdown.applied_report(true);
+            publish_recovery_progress(&mut sim.rt);
+            assert!(sim.rt.economic_restore_complete);
+            continue;
+        }
+        if change != "unchanged" {
+            assert_eq!(sim.rt.restore.reason, "RECOVERY_EVIDENCE_CHANGED");
+            assert!(!sim.rt.restore.reconciled_in_memory);
+        }
+    }
+}
+
+mod cancel_ownership_tests {
+    include!("cancel_ownership_tests.rs");
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+mod rv5_tests {
+    include!("rv5_paused_fills_tests.rs");
+}
+
+mod cancel_refusal_tests {
+    include!("cancel_refusal_tests.rs");
+}
+
 fn resting_order(sim: &mut Sim) -> Json {
+    resting_order_with_id(sim, "sim-gtc")
+}
+
+fn resting_order_with_id(sim: &mut Sim, native_id: &str) -> Json {
     let rt = &mut sim.rt;
     let proposal = resting_claim(rt, 0, Side::Buy);
     let price = Price::parse("0.5").unwrap();
@@ -777,7 +908,7 @@ fn resting_order(sim: &mut Sim) -> Json {
         .admit_at_trigger_deadline(&proposal, &logical, &mono, Some(price), deadline)
         .unwrap();
     assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
-    accept_order(rt, &receipt.order_refs[0]);
+    accept_identified(rt, &receipt.order_refs[0], native_id);
     flush_core_events(rt);
     sim.ack();
     let view = sim.status();
@@ -787,6 +918,10 @@ fn resting_order(sim: &mut Sim) -> Json {
         .set("order", row.get("id").unwrap().clone())
         .set("order_revision", row.get("revision").unwrap().clone())
 }
+
+// A Polymarket terminal must bind the same nonzero order hash as the
+// initial acceptance, including across the split-Journal simulation.
+const EXIT_CLAIM_HASH: &str = "0x5757575757575757575757575757575757575757575757575757575757575757";
 
 fn accept_order(rt: &mut Runtime, order: &ApprovedOrderRef) -> VenueReport {
     accept_identified(rt, order, "sim-gtc")
@@ -809,6 +944,7 @@ fn accept_identified(rt: &mut Runtime, order: &ApprovedOrderRef, claim_id: &str)
         .install_transport_fact(&fact, &logical, &mono)
         .unwrap();
     let report = VenueReport {
+        claim_position: None,
         kind: VenueReportKind::Accepted,
         venue: order.venue.clone(),
         account: AccountId::new(&rt.config.account).unwrap(),
@@ -1349,7 +1485,7 @@ fn operator_partial_exit_keeps_residual_and_does_not_charge_duplicate_decisions(
         "{:?}",
         first.receipt
     );
-    let accepted = accept_order(&mut sim.rt, &first.receipt.order_refs[0]);
+    let accepted = accept_identified(&mut sim.rt, &first.receipt.order_refs[0], EXIT_CLAIM_HASH);
     assert_eq!(sim.status().str_field("exit_phase"), Ok("WAITING_ORDERS"));
     operator::finish_if_clear(&mut sim.rt);
     assert!(!sim.rt.stopped);
@@ -1478,7 +1614,7 @@ fn operator_handoff_cancels_only_pinned_venue_exit_and_reconciles_residual() {
         let sell = resting_claim(&sim.rt, 0, Side::Sell);
         let first = admit_exit(&mut sim.rt, &sell);
         assert_eq!(first.receipt.disposition, Disposition::Accepted);
-        let accepted = accept_order(&mut sim.rt, &first.receipt.order_refs[0]);
+        let accepted = accept_identified(&mut sim.rt, &first.receipt.order_refs[0], EXIT_CLAIM_HASH);
         flush_core_events(&mut sim.rt);
         sim.ack();
         let close = command(1, revised("CLOSE_AND_STOP", &sim.status()));
@@ -1495,7 +1631,7 @@ fn operator_handoff_cancels_only_pinned_venue_exit_and_reconciles_residual() {
         sim.ack();
         assert_eq!(
             sim.cancels.recv_timeout(Duration::from_secs(5)).unwrap(),
-            "sim-gtc"
+            EXIT_CLAIM_HASH
         );
         let qty = Qty::parse("4").unwrap();
         apply_sale_report(
@@ -1729,7 +1865,7 @@ fn operator_binance_scopes_and_cancels_only_the_selected_resting_order() {
     }
 }
 
-fn binance_fill(sim: &mut Sim, order: &ApprovedOrderRef, trade: &str) {
+fn binance_fill(sim: &mut Sim, order: &ApprovedOrderRef, trade: &str) -> Vec<DomainEvent> {
     let report = accept_order(&mut sim.rt, order);
     apply_sale_report(
         &mut sim.rt,
@@ -1745,7 +1881,7 @@ fn binance_fill(sim: &mut Sim, order: &ApprovedOrderRef, trade: &str) {
         },
     );
     flush_core_events(&mut sim.rt);
-    sim.ack();
+    sim.ack_events()
 }
 
 #[test]
@@ -1784,7 +1920,7 @@ fn operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction() 
         let opening_order = binance_limit(&sim.rt, 0, opening, "1", false);
         let admission = admit_exit(&mut sim.rt, &opening_order);
         assert_eq!(admission.receipt.disposition, Disposition::Accepted);
-        binance_fill(&mut sim, &admission.submission_refs()[0], "entry");
+        let mut fills = binance_fill(&mut sim, &admission.submission_refs()[0], "entry");
         let status = sim.status();
         let position = &status.get("positions").unwrap().as_array().unwrap()[0];
         assert_eq!(position.str_field("quantity"), Ok(holding));
@@ -1867,7 +2003,21 @@ fn operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction() 
             "simulated-placement"
         );
         assert_eq!(sim.status().int_field("attempts"), Ok(1));
-        binance_fill(&mut sim, order, "exit");
+        fills.extend(binance_fill(&mut sim, order, "exit"));
+        if perp {
+            let project = |events: &[DomainEvent]| crate::history::test_order_movements(sim.rt.core(), events, owner.as_str());
+            let page = project(&fills).unwrap();
+            assert_eq!(page.str_field("product"), Ok("PERP"));
+            let rows = page.get("perpetual").unwrap();
+            let margin = Cash::parse(rows.str_field("margin_added").unwrap()).unwrap();
+            assert!(margin.is_positive());
+            assert_eq!(rows.str_field("margin_added"), rows.str_field("margin_released"));
+            assert_eq!(rows.str_field("realized_pnl"), Ok("0"));
+            assert_eq!(page.get("remaining_lots"), Some(&Json::array(vec![])));
+            assert!(page.get("origin_inventory").is_none());
+            fills.retain(|e| e.event_type != myrmeon_core::event::DomainEventType::FillApplied);
+            assert!(project(&fills).is_err());
+        }
         operator::finish_if_clear(&mut sim.rt);
         assert!(!sim.rt.stopped);
         observe(&mut sim.rt, "10000", Cash::ZERO);
@@ -2462,6 +2612,10 @@ fn b1_late_fill_of_original_sell_auto_resolves_after_durable_ack_and_fresh_read(
 }
 
 #[cfg(test)]
+#[path = "personal_isolation_tests.rs"]
+mod personal_isolation_tests;
+
+#[cfg(test)]
 #[path = "v09_queue_recheck_tests.rs"]
 mod v09_queue_recheck_tests;
 
@@ -2818,8 +2972,9 @@ fn desk_owner_cancel_checks_durable_binding_before_and_after_expiry_or_revocatio
                 let mut replay = sim.rt.core().clone();
                 let mut grant = sim.rt.core().capital().grant().unwrap().clone();
                 grant.grant.generation += 1;
-                grant.expires_at_ms += 10_000;
+                *grant.expires_at_ms.as_mut().unwrap() += 10_000;
                 propose(&mut sim.rt, CapitalCommand {
+                    reviewed_replacement_digest: None,
                     command_id: "renew".into(),
                     action: CapitalAction::Authorize(grant),
                 }.to_json());
@@ -3093,7 +3248,7 @@ fn grant_expiry_without_worker_or_contract_survives_rollback_replay_and_restart(
                 propose(&mut sim.rt, desk_allocation("80"));
                 log.extend(sim.ack_events());
             }
-            let expiry = sim.rt.core().capital().grant().unwrap().expires_at_ms;
+            let expiry = sim.rt.core().capital().grant().unwrap().expires_at_ms.unwrap();
             let draw = if allocated {
                 cmd("ADD_PRINCIPAL").set("allocation_id", Json::str("A")).set("amount", Json::str("1"))
             } else { desk_allocation("1") };
@@ -3147,8 +3302,8 @@ fn grant_renewal_retires_the_previous_worker_and_cannot_reuse_an_old_review() {
     let now = capital::contract_now_ms(&sim.rt);
     let mut grant = sim.rt.core().capital().grant().unwrap().clone();
     grant.grant.generation += 1;
-    grant.expires_at_ms += 10_000;
-    let renewal = CapitalCommand { command_id: "renew-only".into(), action: CapitalAction::Authorize(grant) };
+    *grant.expires_at_ms.as_mut().unwrap() += 10_000;
+    let renewal = CapitalCommand { reviewed_replacement_digest: None, command_id: "renew-only".into(), action: CapitalAction::Authorize(grant) };
     propose(&mut sim.rt, renewal.to_json());
     log.extend(sim.ack_events());
     capital::retire_expired_desk_workers(&mut sim.rt, now);
@@ -3167,7 +3322,7 @@ fn desk_grant_clock_rollback_rejects_draw_but_preserves_reviewed_exit() {
     use myrmeon_core::capital::CapitalCommand;
     let (sim, _, _) = funded_desk();
     let core = sim.rt.core();
-    let expiry = core.capital().grant().unwrap().expires_at_ms;
+    let expiry = core.capital().grant().unwrap().expires_at_ms.unwrap();
     let wall = expiry - 1;
     let check = |row: Json, observed: u64| {
         let request = CapitalCommand::from_json(&row).unwrap();
@@ -3254,7 +3409,7 @@ fn live_desk_status_and_principal_only_require_the_original_verified_owner() {
     assert!(!a.allow_additional_principal && b.allow_additional_principal);
     assert_eq!(a.principal, Cash::parse("70").unwrap());
     assert_eq!(b.principal, Cash::parse("10").unwrap());
-    assert_eq!(sim.rt.core().capital().remaining_principal(), Cash::parse("20").unwrap());
+    assert_eq!(sim.rt.core().capital().remaining_principal(), Some(Cash::parse("20").unwrap()));
     assert!(capital::simulate_redelivery(&mut sim.rt, &desk_activation("A", "denied")).unwrap_err().to_string()
         .contains("DESK_CAPITAL_ACTION_NOT_ENABLED"));
     for (actor, action) in [("other", "RISK_SET"), ("private-operator", "RISK_DELEGATE"),
@@ -3397,6 +3552,10 @@ fn replay_protected_desk(previous: &Sim, opening: &EconomicCore, log: &[DomainEv
 }
 
 fn restart_protected_desk(previous: &Sim, replay: &EconomicCore, last: &DomainEvent) -> Sim {
+    restart_protected_at(previous, replay, last, "100")
+}
+
+fn restart_protected_at(previous: &Sim, replay: &EconomicCore, last: &DomainEvent, bid: &str) -> Sim {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     sim.rt.config.allocations = previous.rt.config.allocations.clone();
     sim.rt.config.execution_authorizations.clear();
@@ -3410,6 +3569,8 @@ fn restart_protected_desk(previous: &Sim, replay: &EconomicCore, last: &DomainEv
     *sim.rt.core_mut() = restored;
     sim.rt.journal.resume_from_durable(last.sequence, last.event_id).unwrap();
     install_desk_bid(&mut sim.rt);
+    sim.rt.execution_books.get_mut(&InstrumentId::new("BTCUSDT").unwrap()).unwrap()
+        .bids[0].price = Price::parse(bid).unwrap();
     protection::init(&mut sim.rt, None).unwrap();
     sim
 }
@@ -3761,6 +3922,7 @@ fn offline_close_recovery_installs_activation_before_trade_once_across_restart()
     assert!(core.reconcile_close_activation(&wrong, &logical, &mono).is_err());
     assert_eq!(core.to_state_json(), image);
     let trade = VenueTrade {
+        claim_position: None,
         gross_quote: None, instrument: Some(instrument.clone()), fee_asset: Some(child.fee_asset.clone()),
         venue_order_id: child.venue_order_id.clone(), client_order_id: child.client_order_id.clone(),
         native_trade_id: "121".into(), side: Side::Sell, qty, price: Price::parse("96").unwrap(),
@@ -3836,6 +3998,107 @@ fn protected_personal_sale_requires_available_inventory_and_durable_reduction() 
 
 
 #[test]
+#[cfg(feature = "capital-controlled-fixtures")]
+fn g2_bridge_replacement_digest_matches_native_status_and_fences_late_closure() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use myrmeon_core::capital::CapitalCommand;
+    let Some(python) = std::env::var_os("MYRMEON_TEST_PYTHON") else {
+        eprintln!("SKIP g2_bridge_replacement requires MYRMEON_TEST_PYTHON");
+        return;
+    };
+    let (mut sim, _, grant) = desk_setup(Mode::LiveControlled);
+    propose(&mut sim.rt, grant.clone());
+    sim.ack();
+    propose(&mut sim.rt, desk_allocation("80"));
+    sim.ack();
+    propose(&mut sim.rt, desk_allocation("20").set("command_id", Json::str("fund-b"))
+        .set("allocation_id", Json::str("B")).set("strategy_id", Json::str("B")));
+    sim.ack();
+    for owner in ["B", "A"] {
+        propose(&mut sim.rt, desk_activation(owner, &format!("active-{owner}"))
+            .set("command_id", Json::str(format!("run-{owner}"))));
+        sim.ack();
+    }
+    let rt = &mut sim.rt;
+    let status = capital::query(rt, "private-operator", &cmd("STATUS"), None);
+    assert_eq!(status.str_field("status"), Ok("OK"));
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replacement_review.py");
+    let mut bridge = Command::new(python).args(["-I", "-B", "-X", "utf8"]).arg(script)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    bridge.stdin.take().unwrap().write_all(&status.canonical_bytes()).unwrap();
+    let reply = bridge.wait_with_output().unwrap();
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let digest = String::from_utf8(reply.stdout).unwrap();
+    assert_eq!(digest.trim(), rt.core().reviewed_replacement_digest().unwrap().hex());
+    let query = cmd("STATUS").set("review_command_id", Json::str("replacement"));
+    let check = capital::query(rt, "private-operator", &query, None);
+    assert_eq!(check.str_field("available_command_id"), Ok("replacement"));
+    assert_eq!(check.str_field("reviewed_replacement_digest"), Ok(digest.trim()));
+    let new_expiry = grant.int_field("expires_at_ms").unwrap() + 60000;
+    let row = grant.set("command_id", Json::str("replacement"))
+        .set("grant_generation", Json::int(2))
+        .set("expires_at_ms", Json::int(new_expiry))
+        .set("reviewed_replacement_digest", Json::str(digest.trim()));
+    let request = CapitalCommand::from_json(&row).unwrap();
+    let now = (jsonutil::now_ns() / 1_000_000) as u64;
+    rt.core().preflight_capital_command(&request, now).unwrap();
+    let mut accepted = rt.core().clone();
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    accepted.propose_capital_command(&request, now, &logical, &mono).unwrap();
+    let owner = StrategyId::new("B").unwrap();
+    let expiry = rt.core().capital().contract(&owner).unwrap().expires_at_ms;
+    assert!(rt.core_mut().observe_desk_expiry(&owner, expiry, &logical, &mono).unwrap());
+    let changed = capital::query(rt, "private-operator", &query, None);
+    assert_ne!(changed.str_field("reviewed_replacement_digest"), Ok(digest.trim()));
+    let before = rt.core().semantic_digest();
+    let result = rt.core_mut().propose_capital_command(&request, expiry, &logical, &mono);
+    assert!(result.unwrap_err().to_string().contains("replacement review is stale"));
+    assert_eq!(rt.core().semantic_digest(), before);
+}
+
+#[test]
+fn n2_desktop_authorization_status_preserves_revisions_after_a_later_draw_and_replay() {
+    let (mut sim, mut opening, grant) = desk_setup(Mode::LiveControlled);
+    let before = sim.rt.core().financial_revision();
+    propose(&mut sim.rt, grant.clone());
+    let after = sim.rt.core().financial_revision();
+    let mut history = sim.ack_events();
+    let Json::Object(mut request) = grant else { unreachable!() };
+    request.remove("principal");
+    request.remove("credential_binding");
+    let request = Json::Object(request);
+    let read = |rt: &Runtime, row: Json| {
+        let query = cmd("STATUS").set("desktop_commands", Json::array(vec![row]));
+        capital::query(rt, "private-operator", &query, None)
+    };
+    let receipt = |rt: &Runtime| {
+        let reply = read(rt, request.clone());
+        assert_eq!(reply.str_field("status"), Ok("OK"));
+        let rows = reply.get("receipts").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].str_field("status"), Ok("DURABLE"));
+        let receipt = rows[0].get("receipt").unwrap();
+        assert_eq!(receipt.str_field("command_id"), request.str_field("command_id"));
+        let effect = receipt.get("effect").unwrap();
+        assert_eq!(effect.uint_field::<u64>("financial_revision_before"), Ok(before));
+        assert_eq!(effect.uint_field::<u64>("financial_revision_after"), Ok(after));
+        receipt.clone()
+    };
+    let initial = receipt(&sim.rt);
+    propose(&mut sim.rt, desk_allocation("80"));
+    history.extend(sim.ack_events());
+    assert!(sim.rt.core().financial_revision() > after);
+    assert_eq!(receipt(&sim.rt), initial);
+    opening.replay_events(&history).unwrap();
+    *sim.rt.core_mut() = opening;
+    assert_eq!(receipt(&sim.rt), initial);
+    let changed = request.clone().set("expires_at_ms", Json::int(1));
+    assert_eq!(read(&sim.rt, changed).str_field("status"), Ok("BLOCKED"));
+}
+
+#[test]
 fn desktop_receipts_are_read_only_and_bound_to_the_current_owner() {
     let mut sim = Sim::product_fixture(Product::Spot, false, None, false);
     let mut log = sim_grant(&mut sim, false);
@@ -3861,6 +4124,17 @@ fn desktop_receipts_are_read_only_and_bound_to_the_current_owner() {
     assert_eq!(capital::query(&restart.rt, "private-operator", &stale, None).str_field("status"), Ok("BLOCKED"));
     assert!(restart.wire.try_recv().is_err());
 }
+
+#[path = "extension_expiry_tests.rs"]
+mod extension_expiry_tests;
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[path = "extension_owner_tests.rs"]
+mod extension_owner_tests;
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[path = "grant_switch_tests.rs"]
+mod grant_switch_tests;
 
 #[path = "t25_tests.rs"]
 mod t25_tests;
@@ -3930,4 +4204,813 @@ fn parent_releases_all_orders_settled_by_one_spot_quote() {
         assert_eq!(rt.core().order_behavior_claim(id).unwrap().1, !settled);
         assert_eq!(shared.lock().unwrap().owner.prepare(&other, &[probe.clone()]).is_ok(), settled);
     }
+}
+
+fn scoped_stop_sim(contract_id: &str) -> Sim {
+    let (mut sim, _, _) = funded_desk();
+    propose(&mut sim.rt, desk_activation("A", contract_id));
+    sim.ack();
+    sim.rt.gateway.authorize_strategy("A");
+    assert!(sim.rt.lifecycle.is_none());
+    assert!(capital::managed(&sim.rt, &StrategyId::new("A").unwrap()));
+    sim
+}
+
+fn retry_scoped_stop(rt: &mut Runtime, reason: &str) -> Json {
+    let scope = rt.config.scope.clone();
+    let command = ControlCommand::new(
+        "private-operator", "scoped-stop-1", rt.config.mode, scope.clone(), 0, None,
+        ControlAction::Stop { scope: scope.clone(), reason: reason.into() },
+    ).unwrap();
+    apply_strategy_stop(rt, &command, scope.as_str(), "A", reason)
+}
+
+#[test]
+fn e1_scoped_stop_review_rejects_replacement_before_first_delivery() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    let owner = StrategyId::new("A").unwrap();
+    let review = Json::object()
+        .set("schema", Json::str("myrmeon-capital-stop/1"))
+        .set("target_digest", Json::str(capital_stop_target(rt, &owner).unwrap().hex()));
+    assert!(strategy_stop_binding_matches(rt, "A", &review));
+    assert!(!strategy_stop_binding_matches(rt, "B", &review));
+    assert!(!strategy_stop_binding_matches(rt, "A", &review.clone().set("extra", Json::Null)));
+    let replacement = scoped_stop_sim("replacement");
+    *rt.core_mut() = replacement.rt.core().clone();
+    assert!(!strategy_stop_binding_matches(rt, "A", &review));
+    assert!(rt.gateway.stop_records().is_empty());
+    assert!(!rt.config.status_file.with_extension("strategy-revocations.jsonl").exists());
+}
+
+#[test]
+fn e1_scoped_stop_restart_finishes_cash_close_once() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    let owner = StrategyId::new("A").unwrap();
+    assert_eq!(retry_scoped_stop(rt, "manual strategy stop").bool_field("durable_ack"), Ok(true));
+    assert!(rt.core().capital().confirmed_contract(&owner).is_some());
+    rt.scoped_stops = Default::default();
+    load_strategy_stops(rt, true).unwrap();
+    capital::maintenance(rt);
+    assert!(rt.core().capital().confirmed_contract(&owner).is_none());
+    assert!(rt.scoped_stops.ends.is_empty());
+    assert!(!rt.gateway.is_stopped());
+}
+
+#[test]
+fn e1_scoped_stop_lost_reply_reuses_one_durable_revocation() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    let owner = StrategyId::new("A").unwrap();
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let first = retry_scoped_stop(rt, "pause");
+    assert_eq!(first.bool_field("durable_ack"), Ok(true));
+    assert!(rt.stopped_strategies.contains(&owner) && rt.gateway.is_strategy_stopped(&owner));
+    let original = gateway::load_revocations(&log).unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].command_id, "scoped-stop-1");
+    assert_eq!(original[0].risk_domain, rt.risk_domain);
+
+    // The caller lost the reply and only has the original command.
+    let retry = retry_scoped_stop(rt, "pause");
+    assert_eq!(gateway::load_revocations(&log).unwrap(), original);
+    assert_eq!(retry.bool_field("durable_ack"), Ok(true));
+    assert_eq!(retry.get("stop_record"), first.get("stop_record"));
+    assert_eq!(retry_scoped_stop(rt, "terminate").str_field("status"), Ok("BLOCKED"));
+    assert_eq!(gateway::load_revocations(&log).unwrap(), original);
+    assert!(rt.stopped_strategies.contains(&owner) && rt.gateway.is_strategy_stopped(&owner));
+    assert!(!rt.gateway.is_stopped());
+}
+
+#[test]
+fn e2_strategy_stop_bridge_returns_original_receipt_before_refresh() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Some(python) = std::env::var_os("MYRMEON_TEST_PYTHON") else {
+        eprintln!("SKIP e2_strategy_stop_bridge requires MYRMEON_TEST_PYTHON");
+        return;
+    };
+    let (mut sim, _, _) = desk_resting_order(Product::Spot, false);
+    let rt = &mut sim.rt;
+    rt.gateway.authorize_strategy("A");
+    // The simulator overrides the venue after constructing its default scope.
+    // Rebuild the scope exactly as the production Service config does.
+    rt.config.scope = myrmeon_core::ids::ScopeId::new(
+        format!("{}-{}", rt.config.venue_name, rt.config.instrument)).unwrap();
+    let status = command(1, request("STATUS").set("contract", Json::str("reviewed")));
+    let view = operator::dispatch(rt, &status).unwrap();
+    let reason = "manual strategy stop";
+    let identity = "1".repeat(32);
+    let binding = Json::object()
+        .set("schema", Json::str("myrmeon-capital-stop/1"))
+        .set("target_digest", Json::str(view.str_field("capital_stop_target").unwrap()));
+    assert!(strategy_stop_binding_matches(rt, "A", &binding));
+    let id = Digest::of_json(&Json::array(vec![Json::str(&identity), Json::str("reviewed"),
+        Json::str("A"), Json::str(reason), binding])).hex();
+    let scope = rt.config.scope.clone();
+    let stop = ControlCommand::new(
+        "private-operator", &id, rt.config.mode, scope.clone(), 0, None,
+        ControlAction::Stop { scope: scope.clone(), reason: reason.into() },
+    ).unwrap();
+    let first = apply_strategy_stop(rt, &stop, scope.as_str(), "A", reason);
+    let retry = apply_strategy_stop(rt, &stop, scope.as_str(), "A", reason);
+    assert_eq!(first.bool_field("durable_ack"), Ok(true), "{first:?}");
+    assert_eq!(retry.bool_field("replayed"), Ok(true), "{retry:?}");
+    let inputs = Json::object().set("id", Json::str(identity))
+        .set("status", view).set("responses", Json::array(vec![first, retry]))
+        .set("domain", Json::object()
+            .set("venue", Json::str(&rt.config.venue_name)).set("account", Json::str(&rt.config.account))
+            .set("instrument", Json::str(&rt.config.instrument)).set("product", Json::str(rt.config.product.as_str())))
+        .set("mode", Json::str(rt.config.mode.as_str()));
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/strategy_stop_receipt.py");
+    let mut bridge = Command::new(python).args(["-I", "-B", "-X", "utf8"]).arg(script)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    bridge.stdin.take().unwrap().write_all(&inputs.canonical_bytes()).unwrap();
+    let reply = bridge.wait_with_output().unwrap();
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    assert_eq!(String::from_utf8(reply.stdout).unwrap().trim(), id);
+    assert_eq!(gateway::load_revocations(&rt.config.status_file.with_extension("strategy-revocations.jsonl"))
+        .unwrap().len(), 1);
+}
+
+#[test]
+fn e1_scoped_stop_retry_rejects_replaced_contract_under_same_tag() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    assert_eq!(retry_scoped_stop(rt, "pause").bool_field("durable_ack"), Ok(true));
+    let original = gateway::load_revocations(&log).unwrap();
+    let gate = rt.gateway.stop_records();
+
+    // Inject a new confirmed contract at dispatch, retaining the prior STOP evidence.
+    // This isolates identity checking from the separate replacement admission rules.
+    let replacement = scoped_stop_sim("replacement");
+    *rt.core_mut() = replacement.rt.core().clone();
+    let owner = StrategyId::new("A").unwrap();
+    assert_eq!(rt.core().capital().contract(&owner).unwrap().contract_id, "replacement");
+    let retry = retry_scoped_stop(rt, "pause");
+    assert_eq!(retry.str_field("status"), Ok("BLOCKED"));
+    assert_ne!(retry.bool_field("durable_ack"), Ok(true));
+    assert_eq!(rt.gateway.stop_records(), gate);
+    assert_eq!(gateway::load_revocations(&log).unwrap(), original);
+}
+
+#[test]
+fn e1_scoped_stop_reload_repairs_only_missing_confirmed_tags() {
+    let mut first = scoped_stop_sim("original");
+    let receipt = retry_scoped_stop(&mut first.rt, "pause");
+    assert_eq!(receipt.bool_field("durable_ack"), Ok(true));
+    let source = first.rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let original = std::fs::read(&source).unwrap();
+    for cut in ["before-create", "before-update", "after-update", "extra-tag"] {
+        let mut next = scoped_stop_sim("original");
+        let rt = &mut next.rt;
+        // Reuse the exact confirmed contract, including its original expiry.
+        *rt.core_mut() = first.rt.core().clone();
+        let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+        let tags = rt.config.status_file.with_extension("strategy-stops.json");
+        std::fs::write(&log, &original).unwrap();
+        if cut != "before-create" {
+            let values = match cut {
+                "before-update" => vec![],
+                "after-update" => vec![Json::str("A")],
+                _ => vec![Json::str("A"), Json::str("B")],
+            };
+            jsonutil::save_durable(&tags, &Json::object()
+                .set("schema", Json::str("myrmeon-strategy-stops/1"))
+                .set("strategies", Json::array(values))).unwrap();
+        }
+        let loaded = load_strategy_stops(rt, true);
+        let owner = StrategyId::new("A").unwrap();
+        assert!(rt.gateway.is_strategy_stopped(&owner) && rt.stopped_strategies.contains(&owner));
+        let saved = jsonutil::load(&tags).unwrap();
+        let retry = retry_scoped_stop(rt, "pause");
+        if cut == "extra-tag" {
+            assert!(loaded.is_err());
+            assert_eq!(saved.get("strategies"), Some(&Json::array(vec![Json::str("A"), Json::str("B")])));
+            assert_ne!(retry.bool_field("durable_ack"), Ok(true));
+        } else {
+            loaded.unwrap();
+            assert_eq!(saved.get("strategies"), Some(&Json::array(vec![Json::str("A")])));
+            assert_eq!(retry.bool_field("durable_ack"), Ok(true));
+            assert_eq!(retry.get("stop_record"), receipt.get("stop_record"));
+        }
+        assert_eq!(std::fs::read(&log).unwrap(), original);
+    }
+}
+
+#[test]
+fn e1_scoped_stop_foreign_and_legacy_ids_cannot_attest_to_a_contract() {
+    let mut first = scoped_stop_sim("original");
+    assert_eq!(retry_scoped_stop(&mut first.rt, "pause").bool_field("durable_ack"), Ok(true));
+    let source = first.rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    for foreign in [false, true] {
+        let mut next = scoped_stop_sim("original");
+        let rt = &mut next.rt;
+        *rt.core_mut() = first.rt.core().clone();
+        let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+        let tags = rt.config.status_file.with_extension("strategy-stops.json");
+        let mut row = gateway::load_revocations(&source).unwrap().remove(0);
+        if foreign {
+            row.risk_domain = RiskDomainId::new("other-domain").unwrap();
+        } else {
+            row.capital_stop = None;
+            assert!(row.to_json().get("capital_stop").is_none());
+        }
+        gateway::persist_revocation(&log, &row).unwrap();
+        jsonutil::save_durable(&tags, &Json::object()
+            .set("schema", Json::str("myrmeon-strategy-stops/1"))
+            .set("strategies", Json::array(if foreign { vec![] } else { vec![Json::str("A")] }))).unwrap();
+        load_strategy_stops(rt, true).unwrap();
+        let owner = StrategyId::new("A").unwrap();
+        let retry = retry_scoped_stop(rt, "pause");
+        assert_eq!(retry.str_field("status"), Ok("BLOCKED"));
+        assert_eq!(rt.gateway.is_strategy_stopped(&owner), !foreign);
+        assert_eq!(rt.stopped_strategies.contains(&owner), !foreign);
+        assert_eq!(gateway::load_revocations(&log).unwrap(), vec![row]);
+    }
+}
+
+#[test]
+fn e1_scoped_stop_failed_persistence_keeps_both_gates_closed() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    let original_path = rt.config.status_file.clone();
+    // A regular file where a parent directory is required forces both writes to fail.
+    std::fs::write(&rt.config.stop_file, b"fixture").unwrap();
+    rt.config.status_file = rt.config.stop_file.join("status.json");
+    let owner = StrategyId::new("A").unwrap();
+    for _ in 0..2 {
+        let reply = retry_scoped_stop(rt, "pause");
+        assert_eq!(reply.bool_field("durable_ack"), Ok(false));
+        assert!(rt.gateway.is_strategy_stopped(&owner) && rt.stopped_strategies.contains(&owner));
+        assert!(!rt.gateway.is_stopped());
+    }
+    rt.config.status_file = original_path;
+    let repaired = retry_scoped_stop(rt, "pause");
+    assert_eq!(repaired.bool_field("durable_ack"), Ok(true));
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    assert_eq!(gateway::load_revocations(&log).unwrap().len(), 1);
+    rt.scoped_stops = ScopedStops::default();
+    load_strategy_stops(rt, true).unwrap();
+    assert_eq!(retry_scoped_stop(rt, "pause").get("stop_record"), repaired.get("stop_record"));
+    assert_eq!(gateway::load_revocations(&log).unwrap().len(), 1);
+}
+
+#[test]
+fn e1_scoped_stop_retry_after_append_does_not_append_twice() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    let tags = rt.config.status_file.with_extension("strategy-stops.json");
+    std::fs::create_dir(&tags).unwrap();
+    let reply = retry_scoped_stop(rt, "pause");
+    assert_eq!(reply.bool_field("durable_ack"), Ok(false));
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let original = std::fs::read(&log).unwrap();
+    assert_eq!(gateway::load_revocations(&log).unwrap().len(), 1);
+    std::fs::remove_dir(&tags).unwrap();
+    assert_eq!(retry_scoped_stop(rt, "pause").bool_field("durable_ack"), Ok(true));
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert_eq!(jsonutil::load(&tags).unwrap().get("strategies"),
+        Some(&Json::array(vec![Json::str("A")])));
+}
+
+#[test]
+fn e1_scoped_stop_repairs_all_missing_rows_before_acknowledging_one() {
+    let mut sim = scoped_stop_sim("original");
+    propose(&mut sim.rt, desk_allocation("20").set("command_id", Json::str("fund-b"))
+        .set("allocation_id", Json::str("B")).set("strategy_id", Json::str("B")));
+    sim.ack();
+    propose(&mut sim.rt, desk_activation("B", "other").set("command_id", Json::str("activate-b")));
+    sim.ack();
+    let rt = &mut sim.rt;
+    rt.gateway.authorize_strategy("B");
+    let original_path = rt.config.status_file.clone();
+    std::fs::write(&rt.config.stop_file, b"fixture").unwrap();
+    rt.config.status_file = rt.config.stop_file.join("status.json");
+    let scope = rt.config.scope.clone();
+    let other = ControlCommand::new(
+        "private-operator", "another-stop", rt.config.mode, scope.clone(), 0, None,
+        ControlAction::Stop { scope: scope.clone(), reason: "pause".into() },
+    ).unwrap();
+    assert_eq!(retry_scoped_stop(rt, "pause").bool_field("durable_ack"), Ok(false));
+    let second = apply_strategy_stop(rt, &other, scope.as_str(), "B", "pause");
+    assert_eq!(second.bool_field("durable_ack"), Ok(false));
+    rt.config.status_file = original_path;
+    assert_eq!(retry_scoped_stop(rt, "pause").bool_field("durable_ack"), Ok(true));
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let rows = gateway::load_revocations(&log).unwrap();
+    assert_eq!(rows.iter().map(|r| r.strategy_tag.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    rt.scoped_stops = ScopedStops::default();
+    load_strategy_stops(rt, true).unwrap();
+    assert!(!rt.gateway.is_stopped());
+    let second = apply_strategy_stop(rt, &other, scope.as_str(), "B", "pause");
+    assert_eq!(second.bool_field("durable_ack"), Ok(true));
+    assert_eq!(gateway::load_revocations(&log).unwrap(), rows);
+}
+
+#[test]
+fn e1_scoped_stop_valid_final_object_needs_a_separator_before_next_append() {
+    let mut sim = scoped_stop_sim("original");
+    let rt = &mut sim.rt;
+    assert_eq!(retry_scoped_stop(rt, "pause").bool_field("durable_ack"), Ok(true));
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let mut bytes = std::fs::read(&log).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    std::fs::write(&log, &bytes).unwrap();
+    rt.scoped_stops = ScopedStops::default();
+    load_strategy_stops(rt, true).unwrap();
+    let scope = rt.config.scope.clone();
+    let later = ControlCommand::new(
+        "private-operator", "next-stop", rt.config.mode, scope.clone(), 0, None,
+        ControlAction::Stop { scope: scope.clone(), reason: "pause".into() },
+    ).unwrap();
+    let second = apply_strategy_stop(rt, &later, scope.as_str(), "A", "pause");
+    assert_eq!(second.bool_field("durable_ack"), Ok(true));
+    let rows = gateway::load_revocations(&log).unwrap();
+    assert_eq!(rows.len(), 2);
+    bytes.pop();
+    std::fs::write(&log, &bytes).unwrap();
+    assert!(gateway::persist_revocation(&log, &rows[1]).is_err());
+    assert_eq!(std::fs::read(&log).unwrap(), bytes);
+}
+
+#[test]
+fn e1_scoped_stop_dispatch_distinguishes_a_bare_tag_from_a_contract() {
+    for binding in ["original", "stale", "bare"] {
+        let mut sim = scoped_stop_sim("original");
+        let rt = &mut sim.rt;
+        let strategy = StrategyId::new("A").unwrap();
+        let target = capital_stop_target(rt, &strategy).unwrap();
+        let scope = rt.config.scope.clone();
+        let command = ControlCommand::new(
+            "control-client", "scoped-stop-1", rt.config.mode, scope.clone(), 0, None,
+            ControlAction::Stop { scope, reason: "pause".into() },
+        ).unwrap();
+        let mut msg = protocol::control_message(&command)
+            .set("control_token", Json::str(&rt.config.control_token))
+            .set("strategy", Json::str("A"));
+        if binding != "bare" {
+            msg = msg.set("run", Json::object()
+                .set("schema", Json::str("myrmeon-capital-stop/1"))
+                .set("target_digest", Json::str(target.hex())));
+        }
+        if binding != "original" {
+            *rt.core_mut() = scoped_stop_sim("replacement").rt.core().clone();
+        }
+        handle_control(rt, 0, &msg);
+        let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+        let rows = gateway::load_revocations(&log).unwrap();
+        if binding == "stale" {
+            assert!(rows.is_empty() && !rt.gateway.is_strategy_stopped(&strategy));
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert!(rt.gateway.is_strategy_stopped(&strategy));
+            assert_eq!(rows[0].capital_stop.map(|pair| pair.0), (binding == "original").then_some(target));
+        }
+    }
+}
+
+fn shutdown_stop(rt: &mut Runtime, id: &str, reason: &str) -> Json {
+    let scope = rt.config.scope.clone();
+    let command = ControlCommand::new("test", id, rt.config.mode, scope.clone(), 0, None,
+        ControlAction::Stop { scope: scope.clone(), reason: reason.into() }).unwrap();
+    stop_sending(rt, &command, scope.as_str(), reason)
+}
+
+fn shutdown_sim() -> (Sim, mpsc::Receiver<Event>, Json) {
+    let mut sim = Sim::new(false);
+    sim.rt.writer_instance_id = Digest::of(b"operator-sim-writer").hex();
+    let (tx, rx) = mpsc::channel();
+    let (normal, _wake) = mpsc::channel();
+    let fast = UrgentIngress { tx, normal, armed: Arc::default() };
+    let lane = order_archive::Lane::new(fast, None, None).unwrap();
+    sim.rt.shutdown = shutdown::State::new(lane.sender, Arc::default());
+    let ack = shutdown_stop(&mut sim.rt, "stop", "maintenance-upgrade-test");
+    assert_eq!(ack.bool_field("durable_ack"), Ok(true));
+    assert_eq!(ack.bool_field("journal_stop_durable"), Ok(false));
+    let request = protocol::message("SHUTDOWN_DRAIN")
+        .set("scope", Json::str(sim.rt.config.scope.as_str()))
+        .set("mode", Json::str(sim.rt.config.mode.as_str()))
+        .set("control_token", Json::str(&sim.rt.config.control_token))
+        .set("command_id", Json::str("drain"))
+        .set("stop", sim.rt.shutdown.stop_record.clone().unwrap());
+    assert_eq!(shutdown::request(&mut sim.rt, &request).str_field("status"), Ok("DRAINING"));
+    (sim, rx, request)
+}
+
+#[test]
+fn shutdown_local_exit_waits_for_application_historical_input_and_close_ack() {
+    let (mut sim, rx, request) = shutdown_sim();
+    let phase = |rt: &Runtime| rt.shutdown.status(rt).str_field("phase").unwrap().to_owned();
+    let timeout = Duration::from_secs(2);
+    assert!(matches!(rx.recv_timeout(timeout), Ok(Event::WritersDrained)));
+    sim.rt.shutdown.writers_drained();
+    shutdown::advance(&mut sim.rt);
+    assert_eq!(phase(&sim.rt), "DRAINING");
+    let Ok(Event::ReportsDrained(result)) = rx.recv_timeout(timeout) else { panic!("report marker"); };
+    sim.rt.shutdown.reports_drained(result);
+    shutdown::advance(&mut sim.rt);
+    assert_eq!(phase(&sim.rt), "DRAINING");
+    sim.rt.historical_read_pending = true;
+    sim.ack();
+    shutdown::advance(&mut sim.rt);
+    assert_eq!(phase(&sim.rt), "DRAINING");
+    sim.rt.historical_read_pending = false;
+    sim.rt.journal_deferred.push(vec![]);
+    shutdown::advance(&mut sim.rt);
+    assert_eq!(phase(&sim.rt), "DRAINING");
+    sim.rt.journal_deferred.clear();
+    let through = sim.rt.journal.durable_prefix();
+    let digest = sim.rt.journal.durable_digest().hex();
+    shutdown::advance(&mut sim.rt);
+    assert_eq!(phase(&sim.rt), "AWAITING_DURABILITY");
+    let early = request.clone().set("type", Json::str("SHUTDOWN_COMMIT"))
+        .set("proof", sim.rt.shutdown.status(&sim.rt));
+    assert_eq!(shutdown::request(&mut sim.rt, &early).str_field("status"), Ok("BLOCKED"));
+    let events = sim.ack_events();
+    assert_eq!(events.len(), 1);
+    let close = &events[0];
+    assert_eq!(close.sequence, through + 1);
+    assert_eq!(close.payload.str_field("through_digest"), Ok(digest.as_str()));
+    assert_eq!(close.payload.str_field("stop_command_id"), Ok("stop"));
+    assert_eq!(close.payload.str_field("shutdown_command_id"), Ok("drain"));
+    assert!(sim.rt.core().at_shutdown_boundary());
+    let proof = sim.rt.shutdown.status(&sim.rt);
+    assert_eq!(proof.str_field("phase"), Ok("SEALED"));
+    assert_eq!(proof.str_field("proof"), Ok("JOURNAL_BOUNDARY"));
+    let commit = request.set("type", Json::str("SHUTDOWN_COMMIT")).set("proof", proof);
+    let stale = commit.clone().set("command_id", Json::str("other"));
+    assert_eq!(shutdown::request(&mut sim.rt, &stale).str_field("status"), Ok("BLOCKED"));
+    assert_eq!(shutdown::request(&mut sim.rt, &commit).str_field("status"), Ok("COMMITTED"));
+}
+
+#[test]
+fn shutdown_forced_timeout_or_escalation_cannot_use_stale_proof() {
+    for escalate in [false, true] {
+        let (mut sim, _rx, request) = shutdown_sim();
+        sim.ack();
+        sim.rt.shutdown.writers_drained();
+        sim.rt.shutdown.reports_drained(Ok(vec![]));
+        shutdown::advance(&mut sim.rt);
+        sim.ack();
+        let proof = sim.rt.shutdown.status(&sim.rt);
+        assert_eq!(proof.str_field("phase"), Ok("SEALED"));
+        if escalate {
+            let urgent = shutdown_stop(&mut sim.rt, "emergency", "emergency");
+            assert_eq!(urgent.bool_field("gateway_stopped"), Ok(true));
+        } else {
+            sim.rt.shutdown.expire();
+        }
+        shutdown::advance(&mut sim.rt);
+        assert_eq!(sim.rt.shutdown.status(&sim.rt).str_field("phase"), Ok("UNCLEAN"));
+        let commit = request.set("type", Json::str("SHUTDOWN_COMMIT")).set("proof", proof);
+        assert_eq!(shutdown::request(&mut sim.rt, &commit).str_field("status"), Ok("BLOCKED"));
+    }
+}
+
+#[test]
+fn shutdown_stop_rejection_and_durability_do_not_override_emergency() {
+    let mut sim = Sim::new(false);
+    let first = shutdown_stop(&mut sim.rt, "urgent", "emergency");
+    assert_eq!(first.bool_field("durable_ack"), Ok(true));
+    let record = jsonutil::load(&sim.rt.config.stop_file).unwrap();
+    for (id, reason) in [("new", "maintenance-upgrade-after"), ("urgent", "different")] {
+        assert_eq!(shutdown_stop(&mut sim.rt, id, reason).str_field("status"), Ok("BLOCKED"));
+    }
+    assert_eq!(jsonutil::load(&sim.rt.config.stop_file).unwrap(), record);
+    for field in ["account_id", "writer_epoch", "boot_namespace", "writer_instance_id", "risk_domain"] {
+        assert!(!shutdown::target_matches(&sim.rt, &record.clone().set(field, Json::Null)));
+    }
+    let other = record.clone().set("command_id", Json::str("unrelated"));
+    jsonutil::save_durable(&sim.rt.config.stop_file, &other).unwrap();
+    let retry = shutdown_stop(&mut sim.rt, "urgent", "emergency");
+    assert_eq!(retry.bool_field("durable_ack"), Ok(false));
+    assert_eq!(shutdown_stop(&mut sim.rt, "urgent", "emergency").str_field("status"), Ok("BLOCKED"));
+    assert_eq!(jsonutil::load(&sim.rt.config.stop_file).unwrap(), other);
+}
+
+#[test]
+fn shutdown_degraded_emergency_retry_retains_original_id_and_replays_without_prior_stop() {
+    let mut sim = Sim::new(false);
+    let mut original = sim.rt.core().clone();
+    let path = sim.rt.config.stop_file.clone();
+    std::fs::create_dir(&path).unwrap();
+    let first = shutdown_stop(&mut sim.rt, "original", "emergency");
+    assert_eq!(first.bool_field("durable_ack"), Ok(false));
+    assert!(sim.rt.stopped && sim.rt.gateway.is_stopped());
+    let sequence = sim.rt.core().seq();
+    std::fs::remove_dir(&path).unwrap();
+    let second = shutdown_stop(&mut sim.rt, "fresh", "emergency");
+    assert_eq!(second.str_field("status"), Ok("BLOCKED"));
+    assert_eq!(second.str_field("effective_stop_command_id"), Ok("original"));
+    assert_eq!(second.bool_field("stop_durability"), Ok(true));
+    assert_eq!(sim.rt.core().seq(), sequence);
+    assert_eq!(jsonutil::load(&path).unwrap().str_field("command_id"), Ok("original"));
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    assert!(shutdown::replay_local_emergency(&sim.rt.config, &mut original, &logical, &mono));
+    assert_eq!(original.active_stop_command_id(), Some("original"));
+    assert_eq!(original.stop_reason(), Some("emergency"));
+    assert!(original.stop_for_command("lane", "late", "maintenance-upgrade-old", &logical, &mono).is_err());
+}
+
+#[test]
+fn shutdown_durable_emergency_repairs_missing_file_without_granting_new_writer_authority() {
+    let mut sim = Sim::new(false);
+    let first = shutdown_stop(&mut sim.rt, "original", "emergency");
+    assert_eq!(first.bool_field("durable_ack"), Ok(true));
+    sim.ack();
+    let sequence = sim.rt.core().seq();
+    sim.rt.shutdown.stop_record = None;
+    sim.rt.stop_durability = None;
+    std::fs::remove_file(&sim.rt.config.stop_file).unwrap();
+    let result = shutdown_stop(&mut sim.rt, "fresh", "emergency");
+    assert_eq!(result.str_field("status"), Ok("BLOCKED"));
+    assert_eq!(result.str_field("effective_stop_command_id"), Ok("original"));
+    assert_eq!(result.bool_field("stop_durability"), Ok(true));
+    assert_eq!(sim.rt.core().seq(), sequence);
+    let row = jsonutil::load(&sim.rt.config.stop_file).unwrap();
+    assert_eq!(row.str_field("command_id"), Ok("original"));
+    assert!(row.get("writer_instance_id").is_none());
+    assert_eq!(shutdown_stop(&mut sim.rt, "original", "emergency").str_field("status"), Ok("BLOCKED"));
+    assert_eq!(shutdown_stop(&mut sim.rt, "third", "emergency").str_field("status"), Ok("BLOCKED"));
+    assert_eq!(jsonutil::load(&sim.rt.config.stop_file).unwrap(), row);
+}
+
+#[test]
+fn position_transfer_neutralizes_each_owner_before_sale_repricing_and_recovery() {
+    let (mut sim, opening, mut log) = funded_desk();
+    propose(&mut sim.rt, desk_allocation("20").set("command_id", Json::str("fund-b"))
+        .set("allocation_id", Json::str("B")).set("strategy_id", Json::str("B")));
+    log.extend(sim.ack_events());
+    let instrument = InstrumentId::new("BTCUSDT").unwrap();
+    let mark = |rt: &mut Runtime, value: &str| {
+        install_desk_bid(rt);
+        rt.execution_books.get_mut(&instrument).unwrap().bids[0].price = Price::parse(value).unwrap();
+        protection::loss::price(rt, &instrument);
+    };
+    let policy = |scope, limit| Json::object().set("scope", Json::str(scope))
+        .set("daily_loss", Json::str(limit)).set("drawdown_bps", Json::int(1000));
+    sim.rt.config.execution_risk = Some(Json::object().set("policies", Json::array(vec![
+        policy("strategy:A", "0.25"), policy("strategy:B", "0.25"), policy("account", "1"),
+    ])));
+    mark(&mut sim.rt, "0.4");
+    protection::init(&mut sim.rt, None).unwrap();
+    settle_protected_desk(&mut sim, &mut log);
+    for owner in ["A", "B"] {
+        propose(&mut sim.rt, desk_activation(owner, &format!("active-{owner}"))
+            .set("command_id", Json::str(format!("on-{owner}"))));
+        settle_protected_desk(&mut sim, &mut log);
+    }
+    let trade = |sim: &mut Sim, owner: &str, slot, side, qty: &str, fee: &str| {
+        let price = Price::parse("0.4").unwrap();
+        let mut proposal = binance_limit(&sim.rt, slot, side, qty, false);
+        if let Action::PlaceNative { price: limit, .. } = &mut proposal.actions[0] { *limit = price; }
+        proposal.strategy_instance = StrategyId::new(owner).unwrap();
+        proposal.decision_key.strategy_id = proposal.strategy_instance.clone();
+        let mono = sim.rt.authority.now();
+        let logical = sim.rt.visible_time(&mono, None);
+        let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+        let receipt = sim.rt.core_mut().admit_at_trigger_deadline(
+            &proposal, &logical, &mono, Some(price), deadline).unwrap();
+        assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+        let report = accept_order(&mut sim.rt, &receipt.order_refs[0]);
+        let qty = Qty::parse(qty).unwrap();
+        apply_sale_report(&mut sim.rt, VenueReport {
+            kind: VenueReportKind::Filled, qty, fee: Cash::parse(fee).unwrap(),
+            native_trade_id: Some(format!("80{slot}")),
+            gross_quote: receipt.order_refs[0].mode.requires_native_consideration(Product::Spot)
+                .then(|| price.mul_qty_floor(qty).unwrap()),
+            ..report
+        });
+        flush_core_events(&mut sim.rt);
+    };
+    let status = |rt: &mut Runtime, scope| protected_desk_status(rt, scope).get("policy").unwrap().clone();
+    let check = |rt: &mut Runtime, scope, equity: &str, daily: &str, locked| {
+        let p = status(rt, scope);
+        assert_eq!(p.bool_field("valuation_fresh"), Ok(true), "{p:?}");
+        assert_eq!(p.bool_field("restricted"), Ok(locked), "{p:?}");
+        let r = p.get("valuation").unwrap();
+        assert_eq!(r.str_field("equity"), Ok(equity));
+        assert_eq!(r.str_field("net_daily_loss"), Ok(daily));
+    };
+    trade(&mut sim, "A", 1, Side::Buy, "10", "0.01");
+    settle_protected_desk(&mut sim, &mut log);
+    mark(&mut sim.rt, "0.45");
+    settle_protected_desk(&mut sim, &mut log);
+    let peak = status(&mut sim.rt, "strategy:A").get("state").unwrap().get("high_water").unwrap().clone();
+    mark(&mut sim.rt, "0.4");
+    settle_protected_desk(&mut sim, &mut log);
+    check(&mut sim.rt, "strategy:A", "79.99", "0.01", false);
+    let movement = cmd("TRANSFER_POSITION")
+        .set("allocation_id", Json::str("B")).set("strategy_id", Json::str("B"))
+        .set("task_id", Json::str("desktop")).set("instrument", Json::str("BTCUSDT"))
+        .set("asset", Json::str("BTC")).set("financial_revision", Json::int(sim.rt.core().financial_revision() as i64))
+        .set("sources", Json::array(vec![Json::object().set("source_strategy", Json::str("A"))
+            .set("quantity", Json::str("4"))]));
+    let recipient = StrategyId::new("B").unwrap();
+    let source = [myrmeon_core::capital::PositionTransferSource {
+        source_strategy: StrategyId::new("A").unwrap(), quantity: Cash::parse("4").unwrap(),
+    }];
+    let first = sim.rt.execution_books.remove(&instrument).unwrap();
+    assert!(!protection::loss::position_priced(&sim.rt, &instrument, &recipient, &source));
+    sim.rt.execution_books.insert(instrument.clone(), first);
+    assert!(protection::loss::position_priced(&sim.rt, &instrument, &recipient, &source));
+    let prefix = log.len();
+    let checkpoint = sim.rt.core().compact_recovery_image().unwrap();
+    propose(&mut sim.rt, movement);
+    settle_protected_desk(&mut sim, &mut log);
+    let event = log[prefix..].iter().find(|e| e.payload.get("effect")
+        .is_some_and(|effect| effect.get("position_transfer").is_some())).unwrap();
+    protection::loss::capital_acknowledged(&mut sim.rt, event);
+    settle_protected_desk(&mut sim, &mut log);
+    check(&mut sim.rt, "strategy:A", "78.39", "0.01", false);
+    check(&mut sim.rt, "strategy:B", "21.6", "0", false);
+    assert_eq!(status(&mut sim.rt, "strategy:A").get("state").unwrap().get("high_water"), Some(&peak));
+    check(&mut sim.rt, "account", "9999.99", "0.01", false);
+    let origin = |sim: &Sim, log: &[DomainEvent], contract: &str| {
+        crate::history::project_test_inventory(sim.rt.core(), log, contract).unwrap()
+    };
+    let inventory = origin(&sim, &log, "active-A");
+    let rows = inventory.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    for (key, expected) in [
+        ("asset", "BTC"), ("quote", "USDT"), ("held", "6"), ("held_cost", "2.4"),
+        ("held_entry_fee", "0.006"), ("elsewhere", "4"), ("elsewhere_cost", "1.6"),
+        ("elsewhere_entry_fee", "0.004"), ("transferred_out", "4"), ("returned", "0"),
+    ] {
+        assert_eq!(rows[0].str_field(key), Ok(expected), "{key}");
+    }
+    trade(&mut sim, "B", 2, Side::Sell, "4", "0");
+    settle_protected_desk(&mut sim, &mut log);
+    assert_eq!(origin(&sim, &log, "active-B"), Json::array(vec![]));
+    let after = origin(&sim, &log, "active-A");
+    let row = &after.as_array().unwrap()[0];
+    assert_eq!(row.str_field("elsewhere"), Ok("0"));
+    assert_eq!(row.str_field("elsewhere_entry_fee"), Ok("0"));
+    assert_eq!(row.str_field("transferred_out"), Ok("4"));
+    let ledger = sim.rt.core().ledger();
+    assert_eq!(ledger.total(&AssetId::new("BTC").unwrap()).unwrap(), Cash::parse("6").unwrap());
+    assert_eq!(ledger.strategy(&recipient).unwrap().assets.balance(&AssetId::new("USDT").unwrap()).free,
+        Cash::parse("21.6").unwrap());
+    let mut cold = opening;
+    cold.replay_events(&log).unwrap();
+    let mut restored = EconomicCore::from_recovery_image(checkpoint).unwrap();
+    restored.replay_events(&log[prefix..]).unwrap();
+    assert_eq!(cold.semantic_digest(), sim.rt.core().semantic_digest());
+    assert_eq!(restored.semantic_digest(), cold.semantic_digest());
+    let mut restart = restart_protected_at(&sim, &restored, log.last().unwrap(), "0.4");
+    for current in [&mut sim, &mut restart] {
+        check(&mut current.rt, "account", "9999.99", "0.01", false);
+        check(&mut current.rt, "strategy:B", "21.6", "0", false);
+        mark(&mut current.rt, "0.35");
+        settle_protected_desk(current, &mut Vec::new());
+        check(&mut current.rt, "account", "9999.69", "0.31", false);
+        check(&mut current.rt, "strategy:A", "78.09", "0.31", true);
+        check(&mut current.rt, "strategy:B", "21.6", "0", false);
+    }
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn c5_registered_claim_prices_after_first_fill_on_both_sides_of_policy_start() {
+    use myrmeon_core::event::{Level, MarketCut};
+    for hot in [false, true] {
+        let (mut sim, _, grant) = desk_setup_product(Mode::LiveControlled, Product::PredictionClaim);
+        propose(&mut sim.rt, grant);
+        let mut log = sim.ack_events();
+        let scopes = ["account", "strategy:desk-tickets"];
+        sim.rt.config.execution_risk = Some(Json::object().set("policies", Json::array(
+            scopes.iter().map(|s| Json::object().set("scope", Json::str(*s))
+                .set("daily_loss", Json::str("1"))).collect()
+        )));
+        if hot {
+            protection::init(&mut sim.rt, None).unwrap();
+            settle_protected_desk(&mut sim, &mut log);
+        }
+        let id = InstrumentId::new("pm.extra").unwrap();
+        let mono = sim.rt.authority.now();
+        let logical = sim.rt.visible_time(&mono, None);
+        let spec = Json::object().set("market", Json::object()).set("asset_id", Json::str("512"))
+            .set("tick_size", Json::str("0.001")).set("fee_upper_bps", Json::int(100));
+        sim.rt.core_mut().register_personal_market(&id, &spec, &logical, &mono).unwrap();
+        protection::registered_pair(&mut sim.rt);
+        sim.rt.config.spot_instruments.insert(id.as_str().into(), (id.as_str().into(), Default::default()));
+        if hot {
+            protection::loss::published(&mut sim.rt, &id).unwrap();
+        } else {
+            protection::init(&mut sim.rt, None).unwrap();
+        }
+        flush_core_events(&mut sim.rt);
+        settle_protected_desk(&mut sim, &mut log);
+        let policy = |rt: &mut Runtime, scope| protected_desk_status(rt, scope).get("policy").unwrap().clone();
+        let equity = |row: &Json| Cash::parse(row.get("valuation").unwrap().str_field("equity").unwrap()).unwrap();
+        let before = scopes.map(|s| equity(&policy(&mut sim.rt, s)));
+        let order = manual_fixture_order(&mut sim.rt, 1, id.as_str(), Side::Buy, "10");
+        let report = accept_identified(&mut sim.rt, &order, EXIT_CLAIM_HASH);
+        apply_sale_report(&mut sim.rt, VenueReport {
+            kind: VenueReportKind::Filled, qty: Qty::parse("10").unwrap(),
+            gross_quote: Some(Cash::parse("5").unwrap()), native_trade_id: Some(format!("137:0x{:064x}:0", 189)),
+            fee: Cash::parse("0.01").unwrap(), ..report
+        });
+        flush_core_events(&mut sim.rt);
+        settle_protected_desk(&mut sim, &mut log);
+        for s in scopes {
+            let view = policy(&mut sim.rt, s);
+            assert_eq!(view.bool_field("restricted"), Ok(true));
+            assert_eq!(view.bool_field("valuation_fresh"), Ok(false));
+        }
+        let mono = sim.rt.authority.now();
+        let time = sim.rt.visible_time(&mono, None);
+        sim.rt.execution_books.insert(id.clone(), MarketCut {
+            venue: VenueId::new("polymarket").unwrap(), instrument: id.clone(),
+            cut_ref: myrmeon_core::core::cut_ref("new-bid", time.ticks_ns as u64, &sim.rt.timeline).unwrap(),
+            bids: vec![Level { price: Price::parse("0.45").unwrap(), qty: Qty::parse("10").unwrap() }],
+            asks: vec![], last_price: None,
+        });
+        protection::loss::price(&mut sim.rt, &id);
+        settle_protected_desk(&mut sim, &mut log);
+        for (s, prior) in scopes.into_iter().zip(before) {
+            let view = policy(&mut sim.rt, s);
+            assert_eq!(view.bool_field("valuation_fresh"), Ok(true));
+            assert_eq!(prior.checked_sub(equity(&view)).unwrap(), Cash::parse("0.51").unwrap());
+            assert_eq!(view.bool_field("restricted"), Ok(false));
+        }
+        sim.rt.config.spot_instruments.get_mut(id.as_str()).unwrap().0 = "wrong".into();
+        assert!(protection::loss::published(&mut sim.rt, &id).is_err());
+        assert_eq!(sim.rt.protection.wait_reason(&sim.rt), "ACCOUNT_CONFLICT");
+    }
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn position_transfer_refreshes_manual_and_enables_inventory_only_recipient_at_current_bid() {
+    use myrmeon_core::event::{Level, MarketCut};
+    let (mut sim, _, grant) = desk_setup_product(Mode::LiveControlled, Product::PredictionClaim);
+    propose(&mut sim.rt, grant);
+    let mut log = sim.ack_events();
+    let order = manual_fixture_order(&mut sim.rt, 1, CLAIM, Side::Buy, "10");
+    let report = accept_identified(&mut sim.rt, &order, EXIT_CLAIM_HASH);
+    apply_sale_report(&mut sim.rt, VenueReport {
+        kind: VenueReportKind::Filled, qty: Qty::parse("10").unwrap(),
+        gross_quote: Some(Cash::parse("5").unwrap()), native_trade_id: Some(format!("137:0x{:064x}:0", 188)),
+        fee: Cash::parse("0.01").unwrap(), ..report
+    });
+    flush_core_events(&mut sim.rt);
+    log.extend(sim.ack_events());
+    let instrument = InstrumentId::new(CLAIM).unwrap();
+    let mono = sim.rt.authority.now();
+    let time = sim.rt.visible_time(&mono, None);
+    sim.rt.execution_books.insert(instrument.clone(), MarketCut {
+        venue: VenueId::new("polymarket").unwrap(), instrument: instrument.clone(),
+        cut_ref: myrmeon_core::core::cut_ref("claim-bid", time.ticks_ns as u64, &sim.rt.timeline).unwrap(),
+        bids: vec![Level { price: Price::parse("0.5").unwrap(), qty: Qty::parse("10").unwrap() }],
+        asks: vec![], last_price: None,
+    });
+    sim.rt.config.execution_risk = Some(Json::object().set("policies", Json::array(vec![
+        Json::object().set("scope", Json::str("strategy:desk-tickets")).set("daily_loss", Json::str("1")),
+        Json::object().set("scope", Json::str("account")).set("daily_loss", Json::str("1")),
+    ])));
+    protection::init(&mut sim.rt, None).unwrap();
+    settle_protected_desk(&mut sim, &mut log);
+    let read = |rt: &mut Runtime, scope| protected_desk_status(rt, scope)
+        .get("policy").unwrap().get("valuation").unwrap().clone();
+    let before = read(&mut sim.rt, "strategy:desk-tickets");
+    let revision = sim.rt.core().financial_revision();
+    propose(&mut sim.rt, cmd("TRANSFER_POSITION")
+        .set("strategy_id", Json::str("B")).set("allocation_id", Json::str("B"))
+        .set("task_id", Json::str("desktop")).set("instrument", Json::str(CLAIM))
+        .set("asset", Json::str(CLAIM)).set("financial_revision", Json::int(revision as i64))
+        .set("sources", Json::array(vec![Json::object().set("source_strategy", Json::str("desk-tickets"))
+            .set("quantity", Json::str("4"))])));
+    settle_protected_desk(&mut sim, &mut log);
+    let projection = crate::history::test_order_movements(sim.rt.core(), &log, "desk-tickets").unwrap();
+    assert_eq!(projection.str_field("product"), Ok("PREDICTION_CLAIM"));
+    let lots = projection.get("origin_inventory").unwrap().as_array().unwrap();
+    assert_eq!(lots.len(), 1);
+    assert_eq!(lots[0].str_field("held"), Ok("6"));
+    assert_eq!(lots[0].str_field("elsewhere"), Ok("4"));
+    assert_eq!(lots[0].str_field("held_entry_fee"), Ok("0.006"));
+    let movements = projection.get("net_movements").unwrap().as_array().unwrap();
+    assert!(movements.iter().any(|m| m.str_field("amount") == Ok("-5.01")));
+    let after = read(&mut sim.rt, "strategy:desk-tickets");
+    let equity = |view: &Json| Cash::parse(view.str_field("equity").unwrap()).unwrap();
+    assert_eq!(equity(&before).checked_sub(equity(&after)).unwrap(), Cash::parse("2").unwrap());
+    assert_eq!(after.str_field("net_daily_loss"), Ok("0"));
+    assert_eq!(read(&mut sim.rt, "account").str_field("net_daily_loss"), Ok("0"));
+    let activate = cmd("RISK_SET").set("scope", Json::str("strategy:B"))
+        .set("metric", Json::str("daily_loss")).set("value", Json::str("0.1"))
+        .set("reason", Json::str("first valuation")).set("expected_revision", Json::int(0))
+        .set("financial_revision", Json::int(sim.rt.core().financial_revision() as i64));
+    protection::loss::command(&mut sim.rt, "private-operator", None, &activate).unwrap();
+    settle_protected_desk(&mut sim, &mut log);
+    assert_eq!(read(&mut sim.rt, "strategy:B").str_field("equity"), Ok("2"));
+    sim.rt.execution_books.get_mut(&instrument).unwrap().bids[0].price = Price::parse("0.45").unwrap();
+    protection::loss::price(&mut sim.rt, &instrument);
+    settle_protected_desk(&mut sim, &mut log);
+    assert_eq!(read(&mut sim.rt, "strategy:B").str_field("net_daily_loss"), Ok("0.2"));
+    assert_eq!(read(&mut sim.rt, "strategy:desk-tickets").str_field("net_daily_loss"), Ok("0.3"));
+    assert_eq!(read(&mut sim.rt, "account").str_field("net_daily_loss"), Ok("0.5"));
 }

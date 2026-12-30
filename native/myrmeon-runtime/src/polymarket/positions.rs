@@ -79,6 +79,12 @@ pub(super) fn observe_redemption_transaction(
         if outcomes.len() != 2 || outcomes.iter().any(|outcome| outcome.outcome_index > 1) {
             return Err(invalid("CTF receipt inspection requires two outcomes"));
         }
+        // A revert cannot have a payout. Its finalized wallet cost must
+        // remain observable even when historical contract calls fail.
+        let receipt = super::receipt::field(&witness, "receipt")?;
+        if super::receipt::number(receipt, "status")? == 0 {
+            return super::ctf_redemption::observe_ctf_redemption(outcomes, wallet, tx, &witness);
+        }
         let condition: B256 = asset.condition.parse().map_err(|_| invalid("CTF condition"))?;
         let version = asset.version;
         let denominator = payoutDenominatorCall::abi_decode_returns_validate(
@@ -86,7 +92,7 @@ pub(super) fn observe_redemption_transaction(
         ).map_err(|_| invalid("invalid CTF payout denominator"))?;
         let mut numerators = Vec::with_capacity(2);
         let mut collections = Vec::with_capacity(2);
-        for outcome in outcomes {
+        for outcome in super::ctf_redemption::binary(outcomes)? {
             let numerator = payoutNumeratorsCall::abi_decode_returns_validate(&call(version, payoutNumeratorsCall {
                 conditionId: condition, index: U256::from(outcome.outcome_index),
             }.abi_encode())?).map_err(|_| invalid("invalid CTF payout numerator"))?;
@@ -105,10 +111,11 @@ pub(super) fn observe_redemption_transaction(
     if !matches!(condition[0], 1 | 2) {
         return Err(invalid("unsupported PositionManager payout module"));
     }
-    let module = call(asset.version, moduleByIdCall {moduleId: U256::from(condition[0])}.abi_encode())?;
-    let module = moduleByIdCall::abi_decode_returns_validate(&module)
-        .map_err(|_| invalid("invalid module registry address"))?;
-    super::receipt::observe_position_redemption(asset, wallet, tx, module, &witness)
+    super::receipt::observe_position_redemption(asset, wallet, tx, || {
+        let module = call(asset.version, moduleByIdCall {moduleId: U256::from(condition[0])}.abi_encode())?;
+        moduleByIdCall::abi_decode_returns_validate(&module)
+            .map_err(|_| invalid("invalid module registry address"))
+    }, &witness)
 }
 
 pub(super) fn observe_resolution(
@@ -118,6 +125,24 @@ pub(super) fn observe_resolution(
     if outcomes.len() != 2 || wallet == Address::ZERO {
         return Err(invalid("redemption inspection requires a binary market and funded wallet address"));
     }
+    let outcomes = match outcomes[0].version {
+        MarketVersion::Ctf => super::ctf_redemption::binary(outcomes)?,
+        MarketVersion::PositionManager => {
+            let (first, second) = (&outcomes[0], &outcomes[1]);
+            if second.version != first.version || first.market_id != second.market_id
+                || first.outcome_count != 2 || second.outcome_count != 2
+                || first.instrument == second.instrument
+                || v2_condition(first)? != v2_condition(second)?
+            {
+                return Err(invalid("PositionManager outcomes must share one binary condition"));
+            }
+            match (first.outcome_index, second.outcome_index) {
+                (0, 1) => [first, second],
+                (1, 0) => [second, first],
+                _ => return Err(invalid("invalid PositionManager outcome indices")),
+            }
+        }
+    };
     if request("eth_chainId", vec![])?.as_str() != Some("0x89") {
         return Err(invalid("POLYGON_MAINNET_REQUIRED"));
     }
@@ -142,6 +167,21 @@ pub(super) fn observe_resolution(
     let condition: B256 = outcomes[0].condition.parse().map_err(|_| invalid("invalid Gamma condition"))?;
     let (denominator, resolved) = match outcomes[0].version {
         MarketVersion::Ctf => {
+            if condition == B256::ZERO {
+                return Err(invalid("invalid CTF condition"));
+            }
+            // A valid partition does not establish which wallet token owns
+            // each payout. Verify both index sets at the same finalized hash.
+            let mut collections = [B256::ZERO; 2];
+            for (index, collection) in collections.iter_mut().enumerate() {
+                let value = read(ledger, getCollectionIdCall {
+                    parent: B256::ZERO,
+                    conditionId: condition,
+                    indexSet: U256::from(1u8 << index),
+                }.abi_encode())?;
+                *collection = B256::from(value.to_be_bytes::<32>());
+            }
+            super::ctf_redemption::checked_positions(outcomes, collections)?;
             let denominator = read(ledger, payoutDenominatorCall {conditionId: condition}.abi_encode())?;
             (denominator, !denominator.is_zero())
         }
@@ -173,10 +213,6 @@ pub(super) fn observe_resolution(
                 conditionId: condition, index: U256::from(asset.outcome_index),
             }.abi_encode())?,
             MarketVersion::PositionManager => {
-                v2_condition(asset)?;
-                if !matches!(id.to_be_bytes::<32>()[0], 1 | 2) {
-                    return Err(invalid("unsupported PositionManager payout module"));
-                }
                 read(ledger, getPayoutCall {positionId: id, amount: denominator}.abi_encode())?
             }
         };
@@ -276,16 +312,26 @@ mod tests {
     use alloy_primitives::{address, b256, hex};
 
     fn observe(version: MarketVersion, weights: [u64; 2], denominator: u64) -> Result<Json> {
+        observe_pair(version, weights, denominator, |_| {})
+    }
+
+    fn observe_pair(version: MarketVersion, weights: [u64; 2], denominator: u64,
+                    change: impl FnOnce(&mut [OutcomeAsset; 2])) -> Result<Json> {
         let block = b256!("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
         let wallet = address!("0000000000000000000000000000000000000001");
         let condition = B256::new(std::array::from_fn(|i| u8::from(i == 0)));
-        let outcomes = [0, 1].map(|index| {
+        let mut outcomes = [0, 1].map(|index| {
             let mut token = condition.0;
             token[31] = index as u8;
             OutcomeAsset {
                 market_id: "binary".into(),
                 condition: format!("{condition:#x}"),
-                asset_id: U256::from_be_bytes(token).to_string(),
+                asset_id: match version {
+                    MarketVersion::Ctf => super::super::ctf_redemption::position_id(
+                        super::super::ctf_redemption::USDCE, B256::repeat_byte(1 << index),
+                    ),
+                    MarketVersion::PositionManager => U256::from_be_bytes(token),
+                }.to_string(),
                 instrument: myrmeon_core::ids::InstrumentId::new(if index == 0 { "pm.yes" } else { "pm.no" }).unwrap(),
                 outcome: if index == 0 { "Yes" } else { "No" }.into(),
                 outcome_index: index,
@@ -294,6 +340,7 @@ mod tests {
                 negative_risk: Some(false),
             }
         });
+        change(&mut outcomes);
         observe_resolution(&outcomes, wallet, |method, params| {
             match method {
                 "eth_chainId" => return Ok(Json::str("0x89")),
@@ -307,6 +354,15 @@ mod tests {
             assert_eq!(params[1].str_field("blockHash")?, format!("{block:#x}"));
             assert_eq!(params[1].get("requireCanonical").and_then(Json::as_bool), Some(true));
             let data = hex::decode(&params[0].str_field("data")?[2..]).unwrap();
+            if data.starts_with(&getCollectionIdCall::SELECTOR) {
+                assert_eq!(version, MarketVersion::Ctf);
+                assert_eq!(params[0].str_field("to")?, version.position_ledger());
+                let args = getCollectionIdCall::abi_decode_validate(&data).unwrap();
+                assert_eq!((args.parent, args.conditionId), (B256::ZERO, condition));
+                let side = u8::try_from(args.indexSet).unwrap();
+                assert!(matches!(side, 1 | 2));
+                return Ok(Json::str(format!("{:#x}", B256::repeat_byte(side))));
+            }
             if data.starts_with(&hasResultCall::SELECTOR) {
                 assert_eq!(version, MarketVersion::PositionManager);
                 assert_eq!(params[0].str_field("to")?, "0x0000000000000000000000000000000000000002");
@@ -337,6 +393,23 @@ mod tests {
             };
             Ok(Json::str(format!("0x{}", hex::encode(U256::from(amount).to_be_bytes::<32>()))))
         })
+    }
+
+    #[test]
+    fn unresolved_pair_cannot_mix_position_manager_conditions() {
+        let inspect = |change: fn(&mut [OutcomeAsset; 2])| {
+            observe_pair(MarketVersion::PositionManager, [0, 0], 1_000_000, change)
+        };
+        assert!(inspect(|o| o[1].outcome_index = 0).is_err());
+        assert!(inspect(|o| o[1].version = MarketVersion::Ctf).is_err());
+        assert!(inspect(|o| {
+            let mut other = [0; 32];
+            other[0] = 2;
+            o[1].condition = format!("{:#x}", B256::from(other));
+            other[31] = 1;
+            o[1].asset_id = U256::from_be_bytes(other).to_string();
+        }).is_err());
+        assert_eq!(inspect(|o| o.reverse()).unwrap(), inspect(|_| {}).unwrap());
     }
 
     #[test]

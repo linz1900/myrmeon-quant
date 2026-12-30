@@ -1,0 +1,22 @@
+# ADR 0107 · Delayed quote fees on funded executions
+
+28 December 2026 · Accepted for private synthetic BACKTEST and PAPER · Extends [ADR 0106](0106-covered-multi-level-ioc.md).
+
+## Problem
+
+A partial fill may be delivered before any fee report. A later report can be zero or can supersede an earlier debit after part of the purchase has already been sold. A fee estimate treated as final would change wealth too early. Editing the original fill would change historical evidence, and replaying a correction as another charge would debit cash twice.
+
+## Decision
+
+Select `reported-ioc/1` explicitly within the [covered matcher](../../native/myrmeon-core/src/delivery/matching.rs). Share admission, the order accumulator, depth, gross delivery, original lot cost and DomainLedger with the earlier models. Keep the other model decoders and historical outputs. Only this profile accepts a FEE event. The [report handler](../../native/myrmeon-core/src/delivery/matching/reported.rs) belongs to the private session. It has no independent cash balance, transport or authority.
+
+1. Bind the [fee order](../../native/myrmeon-core/src/fee_rules.rs) at admission. Keep the buy's expected incremental fee locked alongside principal after a match. The sale's modeled fee must fit within its proceeds. A sale reserves settled inventory and the unsettled proceeds remain unavailable. At delivery cover any unreported sale estimate from available quote cash. Confirmed debt has priority. When several estimates need funding, use execution order across the account.
+2. Keep the trade and delivery at gross principal. Book the signed confirmed fee at observation, even before delivery. Release only the hold for that execution. A report can create a real quote shortfall. Preserve all other reservations. Uncovered estimates and actual debt freeze both new orders and arrivals across this simulated wallet. Debt and future delivery are distinct. A subsequent credit pays down debt before creating free cash. A frozen arrival is terminal. Clearing the shortage cannot retry it.
+3. Bind a report to the funded scope, order, strategy, exact delivery and quote asset. First reports have a null predecessor. Every replacement names the current native report ID and carries the signed absolute replacement. Apply only the difference. An identical ID and body at a later visibility time is a duplicate even if superseded. Conflicts, forks and unbound reports invalidate the experiment. An unreported zero estimate keeps the session pending.
+4. Keep signed entry costs outside the nonnegative lot fee field. Observe each closed FIFO interval against the original delivered quantity. Allocate a signed fee by truncating each cumulative endpoint toward zero and differencing. The remaining lot takes the balance until its last sale. The projection checks those allocations against the current ledger lots. Sales show exit fees inside realized P&L and attributed entry fees separately. Corrections update the current projection while retaining every earlier prefix. Cash FX has no security lots.
+5. Bound opening quote cash plus all executed gross principals and absolute latest confirmed amounts by the positive Cash maximum. This conservative bound protects pending discharge, portfolio cash and signed sale attribution from a non-decodable minimum or intermediate overflow. Refuse a violating transition even when the eventual net would fit. Fractional attribution uses the full unsigned Qty range. If an observed strategy has exactly zero economic exposure, retain its zero quote line. Missing quotes for nonzero exposures remain omissions.
+6. The [private Journal](../../native/myrmeon-core/src/delivery/matching/journal.rs) records the fee ID, delivery, signed delta and actual hold release alongside order changes. A new zero report advances the financial revision. A replayed report contributes no additional fee effect. Any due delivery or queued arrival at the same time precedes the event. The input, event archive and complete observed statement are independently pinned and reconstructed.
+
+## Limits
+
+One quote fee asset, a single available tier, bounded synthetic history and a complete arrival per input. The fee bound is a representability check, never authorization. The [private comparison](../../../plans/2.5.0/evidence/engine/reported.md) and [test procedure](../../TESTING.md#delayed-quote-fees-and-corrections) do not establish external history completeness, support for arbitrary fee assets, a product Worker policy or trading permission.

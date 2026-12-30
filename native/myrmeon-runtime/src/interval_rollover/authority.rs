@@ -661,6 +661,8 @@ fn controlled_pair_has_one_budget_and_no_production_authority() -> Result<()> {
     assert!(discover(&src, 288).is_err());
     assert!(discover(&src, -1).is_err());
     rolling["mode"] = json!("LIVE");
+    // Reach the adapter and discovery checks with a current account opening.
+    rolling["account_schema"] = json!("myrmeon-account/2");
     assert!(inspect(&document(&rolling)?).is_err());
     rolling["venue"]["adapter"] = json!("POLYMARKET_NATIVE_LIVE");
     rolling["discovery"] = json!("PUBLIC_READ_ONLY");
@@ -669,6 +671,10 @@ fn controlled_pair_has_one_budget_and_no_production_authority() -> Result<()> {
         .as_object_mut()
         .unwrap()
         .remove("controlled_discovery");
+    let mut retired = rolling.clone();
+    retired.as_object_mut().unwrap().remove("account_schema");
+    let rejection = inspect(&document(&retired)?).unwrap_err();
+    assert!(rejection.to_string().contains("REINITIALIZE_REQUIRED"));
     let live = document(&rolling)?;
     let summary = inspect(&live)?;
     assert_eq!(summary.str_field("account_id")?, "simulation");

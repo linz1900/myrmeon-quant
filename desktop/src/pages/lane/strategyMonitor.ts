@@ -25,15 +25,15 @@ export function buildMonitorItems(
   const scoped = receipts.filter(receipt => receipt.account === account && isStrategyReceipt(receipt));
   const used = new Set<string>();
   const items: StrategyMonitorItem[] = books.filter(book => book.strategy_id !== "desk-tickets").map(book => {
+    // A replacement can reuse both the strategy and the allocation. Neither
+    // alone identifies the contract whose controls belong on this card.
     const related = scoped.filter(receipt =>
-      receipt.strategy === book.strategy_id
-      || (!!receipt.allocation_id && receipt.allocation_id === book.allocation_id)
-      || (!!receipt.contract_id && !!book.contract && receipt.contract_id === book.contract)
+      !!book.contract && receipt.contract_id === book.contract
+      && receipt.strategy === book.strategy_id
+      && (!receipt.allocation_id || receipt.allocation_id === book.allocation_id)
     ).sort((a, b) => b.submitted - a.submitted);
     for (const receipt of related) used.add(receipt.id);
-    const current = related.find(receipt => !!receipt.contract_id && !!book.contract && receipt.contract_id === book.contract)
-      ?? related.find(receipt => !!receipt.allocation_id && receipt.allocation_id === book.allocation_id)
-      ?? related[0];
+    const current = related[0];
     return {
       key: `book:${account}:${book.allocation_id}`,
       strategyId: book.strategy_id,
@@ -45,15 +45,17 @@ export function buildMonitorItems(
   const groups = new Map<string, OperatorReceipt[]>();
   for (const receipt of scoped) {
     if (used.has(receipt.id)) continue;
-    const rows = groups.get(receipt.strategy) ?? [];
+    const key = JSON.stringify([account, receipt.strategy, receipt.contract_id || null,
+      receipt.contract_id ? receipt.allocation_id ?? null : receipt.id]);
+    const rows = groups.get(key) ?? [];
     rows.push(receipt);
-    groups.set(receipt.strategy, rows);
+    groups.set(key, rows);
   }
-  for (const [strategyId, rows] of groups) {
+  for (const [key, rows] of groups) {
     rows.sort((a, b) => b.submitted - a.submitted);
     items.push({
-      key: `receipts:${account}:${strategyId}`,
-      strategyId,
+      key: `receipts:${key}`,
+      strategyId: rows[0].strategy,
       current: rows[0],
       receipts: rows,
     });

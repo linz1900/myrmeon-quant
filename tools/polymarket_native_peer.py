@@ -21,6 +21,7 @@ from eth_account.messages import encode_typed_data
 from eth_utils import keccak
 
 from check_polymarket_signatures import DOMAIN, FIELDS, OWNER, ROUTES, entries
+from polymarket_permission_peer import MAXIMUM, permission_reply
 
 ROOT = Path(__file__).resolve().parents[1]
 TLS = ROOT / "native/myrmeon-runtime/tests/binance_fixture"
@@ -258,6 +259,9 @@ class Witness:
                 if "original_price" in o:
                     row["price"] = o["original_price"]
                 rows.append(row)
+        hidden = self.dir / "unobservable-order"
+        if self.cfg.get("isolation_probe") and hidden.exists():
+            rows = [r for r in rows if r["id"] != hidden.read_text(encoding="ascii")]
         return rows
 
     def _external_open_pages(self):
@@ -868,6 +872,79 @@ class Witness:
                   "started_perf_ns": started_perf_ns, "started_wall_ns": started_wall_ns})
         return item
 
+    def history_fault(self):
+        if not self.cfg.get("controlled_history_faults"):
+            return None
+        path = self.dir / "history-fault.json"
+        if not path.exists():
+            return None
+        value = json.loads(path.read_text(encoding="utf8"))["fault"]
+        if value not in ("hide-trade", "hide-log", "hide-both", "hide-both-changed", "no-receipt", "wrong-fee", "wrong-qty", "second-read", None):
+            raise ValueError("unexpected controlled history fault")
+        return value
+
+    def fill_log(self, order, item, block):
+        shares = item["shares"] * 1_000_000
+        data = encode(["uint8", "uint256", "uint256", "uint256", "uint256", "bytes32", "bytes32"],
+                      [int(order.get("sale", False)),
+                       int(order.get("asset", self.cfg["asset_id"])),
+                       shares if order.get("sale") else item["principal"],
+                       item["principal"] if order.get("sale") else shares,
+                       item["fee"], bytes(32), bytes.fromhex(order["metadata"][2:])])
+        return {"transactionHash": item["tx"], "blockNumber": block["number"], "blockHash": block["hash"],
+                "address": order["exchange"], "logIndex": hex(int(item.get("log_index", 5))),
+                "removed": False, "data": hx(data),
+                "topics": [hx(keccak(text=FILL)), order["id"], hx(encode(["address"], [self.funder])),
+                           hx(encode(["address"], [OTHER]))]}
+
+    def wallet_logs(self, params, head, *, chain=None):
+        """Called under the fixture lock. Select finalized chain events independent of CLOB and receipt reads."""
+        if not isinstance(params, list) or len(params) != 1 or not isinstance(params[0], dict):
+            raise ValueError("expected one controlled log filter")
+        query = params[0]
+        if set(query) != {"fromBlock", "toBlock", "address", "topics"}:
+            raise ValueError("unexpected controlled log filter")
+        if query["topics"] != [hx(keccak(text=FILL)), None, hx(encode(["address"], [self.funder]))]:
+            raise ValueError("unexpected controlled log wallet or event")
+        addresses = query["address"]
+        known = {route[4].lower() for route in ROUTES}
+        if not isinstance(addresses, list) or not addresses or any(
+                not isinstance(a, str) or a.lower() not in known for a in addresses):
+            raise ValueError("unexpected controlled log exchange")
+        addresses = {a.lower() for a in addresses}
+        bounds = [query["fromBlock"], query["toBlock"]]
+        if any(not isinstance(v, str) or len(v) > 18 or not v.startswith("0x") or hex(int(v, 16)) != v
+               for v in bounds):
+            raise ValueError("expected explicit canonical block quantities")
+        low, high = (int(v, 16) for v in bounds)
+        if low > high or high > head or high - low >= 2048:
+            raise ValueError("invalid finalized block range")
+        fault = self.history_fault()
+        rows = []
+        for order in self.orders.values():
+            if order["exchange"].lower() not in addresses:
+                continue
+            for item in order.get("fills", ()):
+                height = 100
+                if chain is not None:
+                    key = (item["tx"], int(item.get("log_index", 5)))
+                    if key not in chain.tx_facts:
+                        continue
+                    height = chain.tx_block[item["tx"]]
+                if not low <= height <= high:
+                    continue
+                block = chain.blocks[height][0] if chain is not None else {"number": "0x64", "hash": BLOCK}
+                if fault == "wrong-fee":
+                    item = dict(item, fee=item["fee"] + 1)
+                rows.append(self.fill_log(order, item, block))
+        rows.sort(key=lambda r: (int(r["blockNumber"], 16), int(r["logIndex"], 16)))
+        if self.cfg.get("controlled_history_faults"):
+            # Per-run counter under the same lock as the finalized snapshot.
+            self.log_fault_reads = getattr(self, "log_fault_reads", 0) + 1 if fault == "second-read" else 0
+            if fault in ("hide-log", "hide-both", "hide-both-changed") or self.log_fault_reads > 1:
+                return []
+        return rows
+
     def receipt(self, o, fill=None):
         if fill is None:
             fill = (o.get("fills") or [None])[0] or dict(tx=o["tx"], shares=o["shares"],
@@ -885,20 +962,8 @@ class Witness:
             entries = [(int(fill.get("log_index", 5)), o, fill)]
         entries.sort(key=lambda item: item[0])
         base = {"transactionHash": tx, "blockHash": BLOCK, "blockNumber": "0x64"}
-        logs = []
-        for index, order, item in entries:
-            shares = item["shares"] * 1_000_000
-            data = encode(["uint8", "uint256", "uint256", "uint256", "uint256", "bytes32", "bytes32"],
-                          [int(order.get("sale", False)),
-                           int(order.get("asset", self.cfg["asset_id"])),
-                           shares if order.get("sale") else item["principal"],
-                           item["principal"] if order.get("sale") else shares,
-                           item["fee"], bytes(32), bytes.fromhex(order["metadata"][2:])])
-            logs.append({**base, "address": order["exchange"], "logIndex": hex(index),
-                         "removed": False, "data": hx(data),
-                         "topics": [hx(keccak(text=FILL)), order["id"],
-                                    hx(encode(["address"], [self.funder])),
-                                    hx(encode(["address"], [OTHER]))]})
+        block = {"number": base["blockNumber"], "hash": base["blockHash"]}
+        logs = [self.fill_log(order, item, block) for _, order, item in entries]
         return {**base, "status": "0x1", "logs": logs}
 
 
@@ -974,7 +1039,11 @@ class P1FinalizedChain:
 
     def query(self, w, method, params, now):
         self.capture(w, now)
+        if method == "eth_getLogs":
+            return w.wallet_logs(params, self.head, chain=self)
         if method == "eth_getTransactionReceipt":
+            if w.history_fault() == "no-receipt":
+                return None
             tx, = params
             height = self.tx_block.get(tx)
             if height is None:
@@ -1327,8 +1396,17 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             req = json.loads(raw)
             w = self.server.witness
+            if self.server.role == "polygon" and self.path == "/":
+                permission = permission_reply(w, req)
+                if permission is not None:
+                    w.log({"method": "eth_call", "params": req["params"], "result": permission,
+                           "started_perf_ns": started_perf, "started_wall_ns": started_wall})
+                    self.send({"jsonrpc": "2.0", "id": req["id"], "result": permission})
+                    return
+            if req.get("method") == "eth_getLogs" and (self.server.role != "polygon" or self.path != "/"):
+                raise ValueError("controlled logs require the Polygon endpoint")
             if (self.server.role != "clob" and w.p1_chain is not None
-                    and req.get("method") in ("eth_getBlockByNumber", "eth_call", "eth_getTransactionReceipt")):
+                    and req.get("method") in ("eth_getBlockByNumber", "eth_call", "eth_getTransactionReceipt", "eth_getLogs")):
                 method, params = req["method"], req["params"]
                 if req.get("jsonrpc") != "2.0":
                     raise ValueError("invalid P1 JSON-RPC version")
@@ -1405,6 +1483,19 @@ class Handler(BaseHTTPRequestHandler):
                         assert request["to"] == PRODUCTION._config.collateral_token.lower()
                         assert request["data"] == hx(keccak(text="balanceOf(address)")[:4] + encode(["address"], [w.funder]))
                         result = hx(encode(["uint256"], [w.starting_units()+w.deposit_units()]))
+                elif (method == "eth_getTransactionReceipt" and w.cfg.get("reverted_claim_tx")
+                      and params == [w.cfg["reverted_claim_tx"]]):
+                    # This synthetic external transaction never goes through a sender.
+                    result = None
+                    if (w.dir / "claim-reverted").is_file():
+                        result = {"transactionHash": params[0], "from": w.funder.lower(), "status": "0x0",
+                                  "blockHash": BLOCK, "blockNumber": "0x64", "logs": [],
+                                  "gasUsed": hex(60000), "effectiveGasPrice": hex(50000000000)}
+                elif method == "eth_getLogs":
+                    with w.lock:
+                        result = w.wallet_logs(params, 100 if final else 99)
+                elif method == "eth_getTransactionReceipt" and w.history_fault() == "no-receipt":
+                    result = None
                 elif method == "eth_getTransactionReceipt":
                     result = None
                     with w.lock:
@@ -1412,6 +1503,10 @@ class Handler(BaseHTTPRequestHandler):
                             for fill in o.get("fills", []):
                                 if fill["tx"] == params[0] and w.fill_visibility(fill, "receipt"):
                                     result = w.receipt(o, fill)
+                                    if w.history_fault() == "hide-both-changed":
+                                        # Leave the wallet and original execution intact.
+                                        entry, = result["logs"]
+                                        result = dict(result, logs=[dict(entry, logIndex="0x6")])
                                     break
                             if result is not None:
                                 break
@@ -1486,23 +1581,35 @@ class Handler(BaseHTTPRequestHandler):
                            "started_perf_ns": started_perf, "started_wall_ns": started_wall})
                 self.send(page)
                 return
-            if "fixture_claims" in w.cfg and url.path=="/balance-allowance":
-                q=parse_qs(url.query)
-                token=q.get("token_id",[None])[0]
-                assert token is not None or q["asset_type"]==["COLLATERAL"]
-                allowances={}
-                if w.cfg.get("slow_allowance") and token is None:
-                    time.sleep(0.35)
-                    allowances={route[4]:"20000000" for route in ROUTES}
-                self.send({"balance":str(w.units(token)),"allowances":allowances})
-                return
             if url.path == "/balance-allowance":
-                assert parse_qs(url.query) == {"asset_type":["COLLATERAL"], "signature_type":[str(w.signature_type)]}
-                w.log({"authentication":"ACCOUNT_L2"})
-                self.send({"balance":str(w.starting_units()+w.deposit_units()),"allowances":{}})
+                q = parse_qs(url.query)
+                token = q.get("token_id", [None])[0]
+                assert q["signature_type"] == [str(w.signature_type)]
+                expected = "CONDITIONAL" if w.cfg["version"] == "v1" else "CONDITIONAL-V2"
+                assert q["asset_type"] == (["COLLATERAL"] if token is None else [expected])
+                if "fixture_claims" in w.cfg:
+                    if w.cfg.get("slow_allowance") and token is None:
+                        time.sleep(0.35)
+                    balance = w.units(token)
+                else:
+                    w.log({"authentication":"ACCOUNT_L2"})
+                    if token is None:
+                        balance = w.starting_units() + w.deposit_units()
+                    else:
+                        assert token == w.cfg["asset_id"]
+                        with w.lock:
+                            balance = sum((-1 if row.get("sale") else 1) * row["shares"] * 1_000_000
+                                          for row in w.orders.values())
+                allowances = {route[4]: str(MAXIMUM) for route in ROUTES}
+                self.send({"balance": str(balance), "allowances": allowances})
                 return
             if url.path.startswith("/data/order/"):
                 oid = url.path.split("/")[-1]
+                hidden = w.dir / "unobservable-order"
+                if w.cfg.get("isolation_probe") and hidden.exists() and hidden.read_text(encoding="ascii") == oid:
+                    w.log({"isolation_probe": "unrecognized_order_reply"})
+                    self.send({"future_protocol_revision": 917, "observation": "not indexed"})
+                    return
                 with w.lock:
                     o = w.orders[oid]
                     fills = [dict(fill) for fill in w.visible_fills(o, "rest")]
@@ -1537,6 +1644,14 @@ class Handler(BaseHTTPRequestHandler):
                     if w.cfg.get("duplicate_fill_rows"):
                         rows = rows + [dict(row, maker_orders=[dict(m) for m in row.get("maker_orders", [])])
                                        for row in rows]
+                    fault = w.history_fault()
+                    if fault in ("hide-trade", "hide-both", "hide-both-changed"):
+                        rows = []
+                    elif fault == "wrong-qty":
+                        for row in rows:
+                            row["size"] = "3"
+                            for maker in row["maker_orders"]:
+                                maker["matched_amount"] = "3"
                     result = {"data": rows, "next_cursor": "LTE="}
             else:
                 raise AssertionError(url.path)

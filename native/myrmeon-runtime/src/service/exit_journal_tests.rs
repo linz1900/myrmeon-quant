@@ -12,7 +12,7 @@ fn operator_exit_group_survives_partial_unknown_and_split_journal() {
     let opening = sim.rt.core().to_state_json();
     let sell = resting_claim(&sim.rt, 0, Side::Sell);
     let first = admit_exit(&mut sim.rt, &sell);
-    let accepted = accept_order(&mut sim.rt, &first.receipt.order_refs[0]);
+    let accepted = accept_identified(&mut sim.rt, &first.receipt.order_refs[0], EXIT_CLAIM_HASH);
     let four = Qty::parse("4").unwrap();
     apply_sale_report(
         &mut sim.rt,

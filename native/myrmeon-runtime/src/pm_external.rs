@@ -89,13 +89,20 @@ impl WalletTerms {
 }
 
 impl Snapshot {
-    pub(crate) fn pm_consistent(&self, key: &Key) -> bool {
-        let Some(cut) = self.pm_cut.as_ref() else { return false };
-        let Some(terms) = self.pm_terms.get(key) else { return false };
+    pub(super) fn pm_cut_matches(&self, key: &Key) -> bool {
         !self.pm_pending.contains_key(key)
-            && !cut.wallet.is_empty() && cut.chain_id > 0 && cut.block_number > 0
+            && self.pm_terms.get(key).is_some_and(|terms| self.pm_cut_covers(key, terms))
+    }
+
+    pub(super) fn pm_cut_covers(&self, key: &Key, terms: &WalletTerms) -> bool {
+        let Some(cut) = self.pm_cut.as_ref() else { return false };
+        !cut.wallet.is_empty() && cut.chain_id > 0 && cut.block_number > 0
             && cut.block_hash.len() == 66 && cut.block_hash.starts_with("0x")
             && !terms.token.is_empty() && cut.claims.get(&key.0) == Some(&terms.token)
+    }
+
+    pub(crate) fn pm_consistent(&self, key: &Key) -> bool {
+        self.pm_cut_matches(key)
             && matches!(self.pm_filled.get(key), Some(Some(q))
                 if self.pm_own_verified.get(key) == Some(&Some(*q)))
     }
@@ -217,6 +224,11 @@ pub(super) fn project(
     // A previously seen order may have filled between pages. Its absence is
     // not a cancellation. A terminal detail + receipt check retires the hold.
     for (key, terms) in &snapshot.pm_pending {
+        // An absent, previously authenticated row remains fully charged
+        // through its original local reservation. Visible conflicts stay held.
+        if !snapshot.orders.contains(key) && managed.contains(key) {
+            continue;
+        }
         match terms.side {
             Side::Buy => { out.unavailable.insert(quote.clone()); }
             Side::Sell => {

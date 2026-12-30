@@ -57,6 +57,23 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub mod paused;
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub mod held_rejection;
+pub mod covered;
+pub(crate) mod reviewed_events;
+pub mod fill_history;
+pub(crate) mod receipts;
+#[cfg(all(test, feature = "paper-fee-fixtures"))]
+mod suffix_review;
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+mod paused_batch;
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub(crate) mod managed_observer;
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub(crate) mod paused_fills;
+
 /// Environment variable that enables the optional diagnostics JSONL trace.
 pub const TRACE_ENV: &str = crate::product_env::TRACE_DIR;
 /// Worker trace file name inside `MYRMEON_TRACE_DIR` (shared with the replay-paper agent).
@@ -108,7 +125,10 @@ pub struct WorkerConfig {
 
 impl WorkerConfig {
     pub fn load(path: &Path) -> Result<WorkerConfig> {
-        let value = jsonutil::load(path)?;
+        Self::from_document(jsonutil::load(path)?)
+    }
+
+    fn from_document(value: Json) -> Result<WorkerConfig> {
         let strategy_id = jsonutil::string(&value, "strategy_id")?;
         let manifest = match value.get("manifest") {
             Some(Json::Str(path)) => {
@@ -290,6 +310,7 @@ struct QueueInner {
     peak_bytes: usize,
     blocked_producer_count: u64,
     closed: bool,
+    read_failure: Option<&'static str>,
     enqueued: u64,
     dequeued: u64,
     peak: usize,
@@ -312,6 +333,7 @@ impl MessageQueue {
                 peak_bytes: 0,
                 blocked_producer_count: 0,
                 closed: false,
+                read_failure: None,
                 enqueued: 0,
                 dequeued: 0,
                 peak: 0,
@@ -346,10 +368,25 @@ impl MessageQueue {
     }
 
     fn close(&self) {
+        self.finish_input(None);
+    }
+
+    fn finish_input(&self, failure: Option<&'static str>) {
         if let Ok(mut inner) = self.inner.lock() {
+            inner.read_failure = inner.read_failure.or(failure);
             inner.closed = true;
         }
         self.cv.notify_all();
+    }
+
+    // A verified final checkpoint owns the clean exit. Draining the FIFO
+    // after an EOF, reader panic or failed read cannot create that proof.
+    fn exit_cause(&self, verified_stop: bool) -> Option<&'static str> {
+        if verified_stop {
+            return None;
+        }
+        Some(self.inner.lock().ok().and_then(|inner| inner.read_failure)
+            .unwrap_or("WORKER_INPUT_ABORTED"))
     }
 
     /// Block for the next message; `None` = the connection closed and the FIFO is drained.
@@ -376,17 +413,35 @@ impl MessageQueue {
     /// Some(None) is an idle tick; None is closed and drained. Only negotiated
     /// managed recovery uses this wakeup, not the ordinary strategy path.
     fn poll(&self, timeout: Duration) -> Option<Option<(Json, Duration)>> {
+        self.poll_matching(timeout, None)
+    }
+
+    // During managed catch-up only unnumbered checkpoint controls can pass the
+    // FIFO. All other frames keep their original order, byte charge and capacity.
+    fn poll_matching(&self, timeout: Duration, checkpoint_since: Option<Instant>) -> Option<Option<(Json, Duration)>> {
         let mut inner = self.inner.lock().ok()?;
-        if inner.items.is_empty() && !inner.closed {
+        let position = |inner: &QueueInner| match checkpoint_since {
+            None => (!inner.items.is_empty()).then_some(0),
+            Some(_) => inner.items.iter().position(|(frame, _, _)| {
+                matches!(frame.str_field("type"), Ok("WORKER_CHECKPOINT_VERIFIED" | "WORKER_CHECKPOINT_REJECTED"))
+                    && frame.get("worker_input_cursor").is_none()
+            }),
+        };
+        let mut index = position(&inner);
+        if index.is_none() && !inner.closed {
             let (guard, _) = self.cv.wait_timeout(inner, timeout).ok()?;
             inner = guard;
+            index = position(&inner);
         }
-        if let Some((value, enqueued, wire_bytes)) = inner.items.pop_front() {
+        if checkpoint_since.is_some() && inner.closed { return None; }
+        if let Some(index) = index {
+            let (value, enqueued, wire_bytes) = inner.items.remove(index)?;
             inner.bytes -= wire_bytes;
             self.cv.notify_one();
             inner.dequeued = inner.dequeued.saturating_add(1);
             let waited = enqueued.elapsed();
             inner.max_wait_ns = inner.max_wait_ns.max(waited.as_nanos().min(u64::MAX as u128) as u64);
+            if checkpoint_since.is_some_and(|start| enqueued < start) { return Some(None); }
             Some(Some((value, waited)))
         } else if inner.closed { None } else { Some(None) }
     }
@@ -435,13 +490,35 @@ impl Drop for CloseInputQueue {
     }
 }
 
+fn read_failure_code(error: &myrmeon_platform::ipc::IpcError) -> &'static str {
+    use myrmeon_platform::ipc::IpcError;
+    use std::io::ErrorKind;
+    match error {
+        IpcError::Io(err) => match err.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => "WORKER_INPUT_TIMEOUT",
+            ErrorKind::UnexpectedEof => "WORKER_INPUT_EOF",
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe =>
+                "WORKER_INPUT_RESET",
+            _ => "WORKER_INPUT_IO",
+        },
+        IpcError::Closed => "WORKER_INPUT_EOF",
+        IpcError::Unauthorized(_) | IpcError::Protocol(_) => "WORKER_INPUT_PROTOCOL",
+    }
+}
+
 /// Independent socket reader: only this producer waits for a free queue slot.
 fn spawn_message_reader(mut stream: TcpStream, queue: Arc<MessageQueue>) {
     std::thread::spawn(move || {
         let _close = CloseInputQueue(Arc::clone(&queue));
-        while let Ok((value, wire_bytes)) = myrmeon_platform::ipc::read_frame_with_wire_bytes(&mut stream) {
-            if !queue.push(value, wire_bytes) {
-                break;
+        loop {
+            match myrmeon_platform::ipc::read_frame_with_wire_bytes(&mut stream) {
+                Ok((value, wire_bytes)) => {
+                    if !queue.push(value, wire_bytes) { break; }
+                }
+                Err(error) => {
+                    queue.finish_input(Some(read_failure_code(&error)));
+                    break;
+                }
             }
         }
     });
@@ -776,6 +853,8 @@ impl BackgroundWriter {
 // ---------------------------------------------------------------------------------------
 
 struct TraceWriter {
+    run: String,
+    strategy: String,
     tx: Option<SyncSender<Json>>,
     handle: Option<std::thread::JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
@@ -787,7 +866,7 @@ struct TraceWriter {
 impl TraceWriter {
     /// Open the diagnostics trace only when `MYRMEON_TRACE_DIR` is set. Never participates in
     /// economic state; a full queue drops records and counts them.
-    fn open(dir: Option<String>) -> Option<TraceWriter> {
+    fn open(dir: Option<String>, run: String, strategy: &str) -> Option<TraceWriter> {
         let dir = dir.filter(|dir| !dir.trim().is_empty())?;
         let path = PathBuf::from(dir).join(TRACE_FILE);
         let mut open_error = None;
@@ -817,6 +896,8 @@ impl TraceWriter {
             }
         });
         Some(TraceWriter {
+            run,
+            strategy: strategy.to_owned(),
             tx: Some(tx),
             handle: Some(handle),
             dropped,
@@ -828,6 +909,13 @@ impl TraceWriter {
 
     fn record(&self, value: Json) {
         if let Some(tx) = self.tx.as_ref() {
+            // Bind every diagnostic kind here, including callbacks between cuts and
+            // suppressed admissions. Payloads cannot override the writer's identity.
+            let value = value
+                .set("schema", Json::str("myrmeon-worker-trace/1"))
+                .set("run", Json::str(&self.run))
+                .set("strategy", Json::str(&self.strategy))
+                .set("pid", Json::int(std::process::id() as i64));
             if tx.try_send(value).is_err() {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -986,8 +1074,8 @@ impl WorkerEngine {
         }
     }
 
-    fn asynchronous_learning_checkpoint(&self) -> bool {
-        matches!(self, WorkerEngine::Component(engine) if engine.asynchronous_learning_checkpoint())
+    fn uses_background_checkpoint(&self) -> bool {
+        matches!(self, WorkerEngine::Component(engine) if engine.uses_background_checkpoint())
     }
 
     fn report(&self, state: &WorkerState) -> Json {
@@ -1026,7 +1114,7 @@ impl WorkerEngine {
                     .set("total_component_calls", Json::int(engine.total_component_calls() as i64))
                     .set("component_calls", Json::Object(calls))
                     .set("state_digest", Json::str(state.digest().hex()));
-                if engine.asynchronous_learning_checkpoint() {
+                if engine.has_managed_learning() {
                     report.set("component_diagnostics", engine.component_diagnostics())
                 } else {
                     report
@@ -1172,7 +1260,7 @@ fn build_component_engine(
         &registry,
         ComponentLimits::for_plan(component_plan),
     )?;
-    if engine.asynchronous_learning_checkpoint() && config.mode.uses_native_venue() && !managed_ordered_candle {
+    if engine.has_managed_learning() && config.mode.uses_native_venue() && !managed_ordered_candle {
         return Err(EconError::Unsupported("native asynchronous learning requires the managed ordered Candle contract"));
     }
     Ok((engine, capability_status))
@@ -1588,11 +1676,16 @@ impl OccurrenceDedup {
     }
 
     fn restore(&mut self, value: &Json) -> Result<()> {
+        // Replay must preserve the observations already recorded in a clean
+        // checkpoint. Older readers could omit the two diagnostic counters.
+        let count = |key: &str| value.get(key).map(|_| value.uint_field::<u64>(key)).transpose();
+        let duplicates = count("duplicate_events")?.unwrap_or(0);
+        let stale_generations = count("stale_generation_events")?.unwrap_or(0);
         let last = value.get("last_by_source").and_then(Json::as_object)
             .ok_or_else(|| EconError::InvalidInput("missing source watermarks".into()))?;
         for (alias, v) in last {
-            self.last.insert(alias.clone(), (v.int_field("generation")? as u64,
-                v.int_field("sequence")? as u64, v.str_field("occurrence")?.into()));
+            self.last.insert(alias.clone(), (v.uint_field("generation")?,
+                v.uint_field("sequence")?, v.str_field("occurrence")?.into()));
         }
         let recent = value.get("recent").and_then(Json::as_array)
             .filter(|rows| rows.len() <= self.capacity).ok_or_else(|| EconError::InvalidInput("invalid occurrence window".into()))?;
@@ -1600,9 +1693,13 @@ impl OccurrenceDedup {
             let pair = row.as_array().filter(|r| r.len() == 2).ok_or_else(|| EconError::InvalidInput("invalid occurrence pair".into()))?;
             let key = (pair[0].as_str().ok_or(EconError::Unsupported("occurrence alias"))?.to_owned(),
                        pair[1].as_str().ok_or(EconError::Unsupported("occurrence id"))?.to_owned());
-            self.seen.insert(key.clone());
+            if !self.seen.insert(key.clone()) {
+                return Err(EconError::InvalidInput("duplicate saved occurrence".into()));
+            }
             self.order.push_back(key);
         }
+        self.duplicates = duplicates;
+        self.stale_generations = stale_generations;
         Ok(())
     }
 }
@@ -1667,6 +1764,7 @@ pub(crate) fn book_repair_image(binding: &SourceBinding, event: &NormalizedMarke
         && binding.instrument == event.binding.instrument
         && binding.authorized_scope == event.binding.authorized_scope
         && binding.schema_version == event.schema_version
+        && binding.schema_version == event.binding.schema_version
         && event.continuity.status == QualityStatus::Complete
         && matches!(
             &event.payload,
@@ -2414,6 +2512,27 @@ fn parse_account_view(account: Option<&Json>) -> Result<AccountView> {
     })
 }
 
+fn checkpoint_account(account: AccountView) -> Json {
+    Json::object()
+        .set("cash_free", Json::str(Cash::from_raw(account.cash_free).to_canonical()))
+        .set("base_free", Json::str(Cash::from_raw(account.base_free).to_canonical()))
+        .set("position", Json::str(Cash::from_raw(account.position).to_canonical()))
+        .set("projected_position", account.projected_position.map(|p| Json::str(Cash::from_raw(p).to_canonical())).unwrap_or(Json::Null))
+        .set("economic_revision", Json::int(account.economic_revision as i64))
+}
+
+/// A fresh account witness must round-trip exactly. Older market views may omit fields.
+pub(crate) fn parse_paused_account(value: &Json) -> Result<AccountView> {
+    let account = parse_account_view(Some(value))?;
+    if account.projected_position != Some(account.position) || account.position < 0
+        || account.base_free != account.position || account.cash_free < 0
+        || value.uint_field::<u64>("economic_revision").is_err()
+        || checkpoint_account(account) != *value {
+        return Err(EconError::Conflict { what: "invalid paused PAPER account" });
+    }
+    Ok(account)
+}
+
 pub(crate) fn typed_trigger_origin(
     events: &[NormalizedMarketEvent],
     channels: &BTreeSet<ChannelKind>,
@@ -2541,6 +2660,41 @@ impl WorkerFrameSender {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanRestore {
+    None,
+    Inspection,
+    PausedPaper,
+}
+
+fn clean_restore_kind(installed: &Json, config: &WorkerConfig, policy: &str, resume: Option<&Json>) -> Result<CleanRestore> {
+    let clean = installed.get("clean_restore_only") == Some(&Json::Bool(true));
+    if installed.get("paused_paper_resume") != Some(&Json::Bool(true)) {
+        return Ok(if clean { CleanRestore::Inspection } else { CleanRestore::None });
+    }
+    let refused = || EconError::Conflict { what: "paused PAPER requires an idle deterministic clean restore" };
+    let saved = resume.ok_or_else(refused)?;
+    let recovery = installed.get("worker_recovery").ok_or_else(refused)?;
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    let reviewed = paused_fills::authorized(installed, config) || reviewed_events::authorized(config);
+    #[cfg(not(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures")))]
+    let reviewed = reviewed_events::authorized(config);
+    if !clean || !installed.bool_field("managed_recovery_required")?
+        || config.mode != Mode::Paper || config.program.requires_external_strategy() && !reviewed
+        || policy != "DETERMINISTIC_COMPONENTS" || saved.str_field("paper_recovery_policy")? != policy
+        || installed.get("model_adoption_protocol").is_some()
+        || !recovery.bool_field("clean_cross_service_restore")? || recovery.bool_field("same_epoch")?
+        || recovery.int_field("replay_frames")? != 0
+        || !recovery.get("original_receipts").and_then(Json::as_array).is_some_and(|rows| rows.is_empty())
+        || saved.get("pending_decisions") != Some(&Json::object())
+        || ["model_adoption_protocol", "model_adoptions", "adoption_confirmations", "model_candidates"]
+            .iter().any(|key| saved.get(key).is_some())
+    {
+        return Err(refused());
+    }
+    Ok(CleanRestore::PausedPaper)
+}
+
 struct WorkerRuntime {
     config: WorkerConfig,
     engine: WorkerEngine,
@@ -2550,6 +2704,8 @@ struct WorkerRuntime {
     required_depth: BTreeMap<String, u32>,
     source_cuts: BTreeMap<(String, String, String), MarketCut>,
     last_account: AccountView,
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    observer: Option<managed_observer::Observer>,
     dedup: OccurrenceDedup,
     /// I02: quality-fact classification and decision gate over declared dependencies.
     quality: WorkerQuality,
@@ -2572,6 +2728,8 @@ struct WorkerRuntime {
     paper_recovery_policy: &'static str,
     adoption_protocol: ManagedAdoptionProtocol,
     checkpoint_watermark_enabled: bool,
+    // Available only after durable managed recovery negotiated a live reader.
+    catch_up_queue: Option<Arc<MessageQueue>>,
     service_epoch: u64,
     input_cursor: u64,
     /// Identity of the exact managed Worker installation (never supplied by an ACK itself).
@@ -2594,6 +2752,7 @@ struct WorkerRuntime {
     last_decision_key: Option<String>,
     pending_decisions: BTreeMap<String, Digest>,
     original_receipts: BTreeMap<String, (Digest, DecisionReceipt)>,
+    clean_restore: CleanRestore,
     replaying: bool,
     proposals: u64,
     skipped_no_decision: u64,
@@ -2613,7 +2772,6 @@ struct WorkerRuntime {
     depth_shortfall_events: u64,
     engine_errors: u64,
     carrier_from_boundary: u64,
-    run_id: String,
 }
 
 impl WorkerRuntime {
@@ -2731,6 +2889,69 @@ impl WorkerRuntime {
         // timing. Retain its old receipt checkpoint contract until B2 is implemented.
         self.checkpoint_watermark_enabled && matches!(self.paper_recovery_policy,
             "DETERMINISTIC_COMPONENTS" | "CANDLE_CPU_ONLINE" | "CANDLE_CPU_EVENT_BOUNDARY" | "CANDLE_CPU_ASYNC_ADOPTION")
+    }
+
+    fn send_committed_state(&mut self, watermark: Json) -> Result<()> {
+        let generation = watermark.get("checkpoint_generation").and_then(Json::as_i64)
+            .unwrap_or(0).max(0) as u64;
+        self.last_local_generation = generation;
+        self.observe_candidate_commit(&watermark, generation)?;
+        self.send_runtime_frame(&watermark, "worker checkpoint watermark")?;
+        self.background.note_ack_sent();
+        self.checkpoint_pending_ack = Some(PendingCommitAck {
+            ack: watermark, generation, sent_at: Instant::now(), attempts: 0,
+        });
+        Ok(())
+    }
+
+    // Replay suppresses intermediate saves. Pin the first post-replay image until
+    // the Service has read that exact file, even if new inputs are already queued.
+    fn wait_for_catch_up_checkpoint(&mut self, queue: &MessageQueue, deadline: Instant) -> Result<()> {
+        let mut sent = None;
+        while Instant::now() < deadline {
+            if sent.is_none() {
+                if let Some(commit) = self.background.take_committed_state() {
+                    if commit.uint_field::<u64>("checkpoint_generation")? <= self.last_local_generation
+                        || commit.uint_field::<u64>("input_cursor")? != self.input_cursor
+                        || commit.uint_field::<u64>("accepted_cursor")? != self.state.accepted_cursor
+                        || commit.bool_field("clean_close")?
+                    {
+                        return Err(EconError::Conflict { what: "managed Worker catch-up checkpoint mismatch" });
+                    }
+                    sent = Some(Instant::now());
+                    self.send_committed_state(commit)?;
+                }
+            } else {
+                self.retry_checkpoint_ack()?;
+            }
+            let timeout = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50));
+            let Some(next) = queue.poll_matching(timeout, Some(sent.unwrap_or_else(Instant::now))) else {
+                return Err(EconError::Conflict { what: "managed Worker disconnected during catch-up verification" });
+            };
+            let Some((reply, _)) = next else { continue; };
+            let Some(pending) = self.checkpoint_pending_ack.as_ref() else { continue; };
+            if reply.str_field("type") == Ok("WORKER_CHECKPOINT_REJECTED") {
+                if reply.str_field("reason") == Ok("CHECKPOINT_VERIFICATION_PENDING")
+                    || ["scope", "manifest_digest", "service_epoch", "checkpoint_generation"].iter()
+                        .any(|key| reply.get(key) != pending.ack.get(key)) {
+                    self.background.note_ack_ignored();
+                    continue;
+                }
+                self.background.note_ack_rejected();
+                return Err(EconError::Conflict { what: "managed Worker catch-up checkpoint rejected" });
+            }
+            if reply != crate::service::checkpoint_reply_verified(&pending.ack) {
+                self.background.note_ack_rejected();
+                continue;
+            }
+            if Instant::now() >= deadline { break; }
+            let generation = pending.generation;
+            self.handle_checkpoint_control(&reply)?;
+            if self.checkpoint_pending_ack.is_none() && self.checkpoint_verified_generation == generation {
+                return Ok(());
+            }
+        }
+        Err(EconError::Conflict { what: "managed Worker catch-up checkpoint verification timed out" })
     }
 
     /// The bounded Service round-trip for the latest same-generation acknowledgement. One
@@ -2898,9 +3119,7 @@ impl WorkerRuntime {
     }
 
     fn pending_identity_digest(&self) -> Digest {
-        Digest::of_json(&Json::object().set("schema", Json::str("myrmeon-worker-pending-identity/1"))
-            .set("pending_decisions", Json::Object(self.pending_decisions.iter()
-                .map(|(key, digest)| (key.clone(), Json::str(digest.hex()))).collect())))
+        receipts::pending_digest(&self.pending_decisions)
     }
 
     fn send_runtime_frame(&mut self, frame: &Json, context: &'static str) -> Result<()> {
@@ -2914,6 +3133,16 @@ impl WorkerRuntime {
     }
 
     fn process_frame(&mut self, message: &Json) -> Result<()> {
+        // An inspection cannot be promoted by a barrier. A paused candidate
+        // refreshes the sealed head without consuming any stream input.
+        let catch_up = message.str_field("type") == Ok("MANAGED_WORKER_CATCH_UP");
+        if self.clean_restore == CleanRestore::Inspection
+            || self.clean_restore == CleanRestore::PausedPaper && (!catch_up || message.get("worker_input_cursor").is_some())
+            || catch_up && self.clean_restore != CleanRestore::PausedPaper && message.get("paused_account").is_some()
+        {
+            return Err(EconError::Conflict { what: "unexpected input during clean Worker restore" });
+        }
+        let prior_input = self.input_cursor;
         if let Some(cursor) = message.get("worker_input_cursor").and_then(Json::as_i64) {
             if self.final_boundary.is_some() {
                 return Err(EconError::Conflict { what: "numbered Worker input after final STOP boundary" });
@@ -2932,12 +3161,46 @@ impl WorkerRuntime {
                 return self.handle_final_boundary(message);
             }
         }
-        if message.str_field("type") == Ok("MANAGED_WORKER_CATCH_UP") {
+        if catch_up {
             if !self.replaying || message.int_field("input_head")? != self.input_cursor as i64
                 || message.int_field("accepted_cursor")? != self.state.accepted_cursor as i64
                 || !self.pending_decisions.is_empty() || !self.original_receipts.is_empty()
             {
                 return Err(EconError::Conflict { what: "managed Worker catch-up boundary mismatch" });
+            }
+            let gate = match message.get("require_verified_checkpoint") {
+                None | Some(Json::Bool(false)) => None,
+                Some(Json::Bool(true)) => Some(self.catch_up_queue.clone().ok_or(EconError::Conflict {
+                    what: "managed Worker catch-up requires a negotiated durable watermark",
+                })?),
+                _ => return Err(EconError::Conflict { what: "invalid managed Worker catch-up checkpoint flag" }),
+            };
+            if self.clean_restore == CleanRestore::PausedPaper {
+                let account = message.get("paused_account").filter(|_| gate.is_some())
+                    .ok_or(EconError::Conflict { what: "paused PAPER requires a verified account checkpoint" })?;
+                let refreshed = parse_paused_account(account)?;
+                let batch = message.get("reviewed_events");
+                #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                let controlled = self.observer.is_some() && message.get("paused_observations")
+                    .and_then(|b| b.get("contract")).and_then(|c| c.get("callback")).is_some();
+                #[cfg(not(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures")))]
+                let controlled = false;
+                if (batch.is_some() && message.get("paused_observations").is_some())
+                    || self.config.program.requires_external_strategy() != (batch.is_some() || controlled)
+                {
+                    return Err(EconError::Conflict { what: "PAPER_CALLBACK_BATCH_MISMATCH" });
+                }
+                #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                {
+                    let mut observer = self.observer.clone();
+                    managed_observer::consume(observer.as_mut(), message, account, self.input_cursor, self.state.accepted_cursor)?;
+                    paused_fills::deliver(&mut self.engine, message)?;
+                    self.observer = observer;
+                }
+                if let Some(batch) = batch {
+                    reviewed_events::deliver(&self.config, &mut self.engine, batch)?;
+                }
+                self.last_account = refreshed;
             }
             let raw = self.engine.snapshot(&self.state);
             let state_digest = Digest::of(&raw);
@@ -2947,8 +3210,12 @@ impl WorkerRuntime {
                 .set("input_cursor", Json::int(self.input_cursor as i64))
                 .set("accepted_cursor", Json::int(self.state.accepted_cursor as i64))
                 .set("state_digest", Json::str(state_digest.hex())), "worker catch-up proof")?;
-            self.replaying = false;
             self.background.save_state(self.private_state_envelope_from_raw(false, raw));
+            if let Some(queue) = gate {
+                self.wait_for_catch_up_checkpoint(&queue, Instant::now() + Duration::from_secs(8))?;
+            }
+            self.clean_restore = CleanRestore::None;
+            self.replaying = false;
             return Ok(());
         }
         let checkpoint_before = self.background.requested_state.load(Ordering::Relaxed);
@@ -2957,7 +3224,13 @@ impl WorkerRuntime {
         let result = match message.str_field("type")? {
             protocol::MARKET_CUT => self.handle_cut(message),
             protocol::MARKET_EVENT => self.handle_typed(message),
-            protocol::DECISION_RECEIPT => self.handle_receipt(message),
+            protocol::DECISION_RECEIPT => {
+                // Failed matching must not let the disconnect checkpoint
+                // skip the disputed frame. Matching precedes all mutations.
+                let outcome = self.handle_receipt(message);
+                if outcome.is_err() { self.input_cursor = prior_input; }
+                outcome
+            }
             "STRATEGY_EVENT" => {
                 let err = || EconError::Unsupported("invalid strategy event binding");
                 let WorkerEngine::Component(engine) = &mut self.engine else { return Err(err()); };
@@ -3182,15 +3455,7 @@ impl WorkerRuntime {
         let mut depth_shortfall = false;
         for event in raw_events {
             let declared = self.bindings.is_empty()
-                || self.bindings.iter().any(|binding| {
-                    binding.alias == event.binding.alias
-                        && binding.venue == event.binding.venue
-                        && binding.product == event.binding.product
-                        && binding.instrument == event.binding.instrument
-                        && binding.channel == event.kind
-                        && binding.authorized_scope == event.binding.authorized_scope
-                        && binding.schema_version == event.schema_version
-                });
+                || self.bindings.iter().any(|binding| binding.matches_event_identity(&event));
             if let Err(error) = event.validate() {
                 self.engine_errors += 1;
                 if declared {
@@ -3419,13 +3684,9 @@ impl WorkerRuntime {
             if let Some(trace) = self.trace.as_ref() {
                 trace.record(
                     Json::object()
-                        .set("schema", Json::str("myrmeon-worker-trace/1"))
                         .set("kind", Json::str("DECISION_GATED"))
                         .set("ordinal", Json::int(ordinal as i64))
                         .set("typed", Json::Bool(typed_step))
-                        .set("run", Json::str(self.run_id.clone()))
-                        .set("strategy", Json::str(self.config.strategy_id.clone()))
-                        .set("pid", Json::int(std::process::id() as i64))
                         .set("gate", gate)
                         .set("suppressed_actions", suppressed),
                 );
@@ -3452,13 +3713,9 @@ impl WorkerRuntime {
             if let Some(trace) = self.trace.as_ref() {
                 trace.record(
                     Json::object()
-                        .set("schema", Json::str("myrmeon-worker-trace/1"))
                         .set("kind", Json::str("INTENT"))
                         .set("ordinal", Json::int(ordinal as i64))
                         .set("typed", Json::Bool(typed_step))
-                        .set("run", Json::str(self.run_id.clone()))
-                        .set("strategy", Json::str(self.config.strategy_id.clone()))
-                        .set("pid", Json::int(std::process::id() as i64))
                         .set("actions", Json::array(actions)),
                 );
             }
@@ -3509,7 +3766,6 @@ impl WorkerRuntime {
             return;
         };
         let record = Json::object()
-            .set("schema", Json::str("myrmeon-worker-trace/1"))
             .set(
                 "kind",
                 Json::str(if typed_step { "TYPED_EVENT" } else { "EVENT" }),
@@ -3569,9 +3825,6 @@ impl WorkerRuntime {
                 ),
             )
             .set("values", Json::array(values.to_vec()))
-            .set("run", Json::str(self.run_id.clone()))
-            .set("strategy", Json::str(self.config.strategy_id.clone()))
-            .set("pid", Json::int(std::process::id() as i64))
             .set(
                 "economic_cursor",
                 Json::int(account.economic_revision as i64),
@@ -3595,7 +3848,7 @@ impl WorkerRuntime {
                     Some(state) => record.set("adaptive_state", state),
                     None => record,
                 };
-                if engine.asynchronous_learning_checkpoint() {
+                if engine.has_managed_learning() {
                     record.set("component_diagnostics", engine.component_diagnostics())
                 } else {
                     record
@@ -3674,11 +3927,9 @@ impl WorkerRuntime {
         let key = proposal.decision_key.as_string();
         let digest = proposal.payload_digest();
         if self.replaying {
-            if let Some((original, _)) = self.original_receipts.get(&key) {
-                if *original != digest { return Err(EconError::Conflict { what: "recomputed proposal differs from original" }); }
-                self.pending_decisions.insert(key, digest);
-            }
-            return Ok(());
+            return receipts::replay_proposal(
+                &mut self.pending_decisions, &self.original_receipts, key, digest,
+            );
         }
         if let Some(validity) = input.and_then(|frame| frame.get("order_validity")) {
             frame = frame.set("order_validity", validity.clone());
@@ -3691,16 +3942,15 @@ impl WorkerRuntime {
 
     fn handle_receipt(&mut self, message: &Json) -> Result<()> {
         let receipt = protocol::receipt_from(message)?;
-        let pending = self.pending_decisions.remove(&receipt.decision_key);
-        if self.replaying {
-            if let Some((digest, stored)) = self.original_receipts.remove(&receipt.decision_key) {
-                if pending != Some(digest) || stored != receipt {
-                    return Err(EconError::Conflict { what: "original receipt lacks matching private input" });
-                }
-            } else if receipt.disposition == Disposition::Accepted && receipt.accepted_cursor > self.state.accepted_cursor {
-                return Err(EconError::Conflict { what: "accepted receipt missing from scoped registry" });
-            }
+        if receipts::pending_release(&receipt)
+            && (self.config.mode != Mode::Paper || !self.checkpoint_watermark_enabled
+                || self.input_cursor == 0
+                || message.uint_field::<u64>("worker_input_cursor") != Ok(self.input_cursor))
+        {
+            return Err(EconError::Conflict { what: receipts::UNNUMBERED_RELEASE });
         }
+        receipts::resolve(&mut self.pending_decisions, &mut self.original_receipts,
+            self.replaying, self.state.accepted_cursor, &receipt)?;
         if receipt.disposition == Disposition::Accepted && receipt.accepted_cursor > self.state.accepted_cursor {
             self.engine.on_decision_receipt(&mut self.state, &receipt);
             self.last_decision_key = Some(receipt.decision_key.clone());
@@ -3713,11 +3963,7 @@ impl WorkerRuntime {
         if let Some(trace) = self.trace.as_ref() {
             trace.record(
                 Json::object()
-                    .set("schema", Json::str("myrmeon-worker-trace/1"))
                     .set("kind", Json::str("RECEIPT"))
-                    .set("run", Json::str(self.run_id.clone()))
-                    .set("strategy", Json::str(self.config.strategy_id.clone()))
-                    .set("pid", Json::int(std::process::id() as i64))
                     .set("decision", Json::str(receipt.decision_key.clone()))
                     .set("disposition", receipt.disposition.to_json())
                     .set("orders", Json::int(receipt.order_refs.len() as i64))
@@ -3804,16 +4050,17 @@ impl WorkerRuntime {
             accepted_cursor: self.state.accepted_cursor,
             raw_state: Vec::new(),
         };
-        private.to_metadata_json()
-        .set("resume", resume)
+        let metadata = private.to_metadata_json();
+        #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        let metadata = match &self.observer {
+            Some(observer) => metadata.set("paused_observer", observer.state.clone()),
+            None => metadata,
+        };
+        metadata.set("resume", resume)
         .set("dedup", self.dedup.checkpoint())
         .set("source_cuts", Json::array(self.source_cuts.iter().map(|((_, product, _),cut)|
             Json::object().set("product", Json::str(product)).set("cut", cut.to_json())).collect()))
-        .set("account", Json::object().set("cash_free", Json::str(Cash::from_raw(account.cash_free).to_canonical()))
-            .set("base_free", Json::str(Cash::from_raw(account.base_free).to_canonical()))
-            .set("position", Json::str(Cash::from_raw(account.position).to_canonical()))
-            .set("projected_position", account.projected_position.map(|p| Json::str(Cash::from_raw(p).to_canonical())).unwrap_or(Json::Null))
-            .set("economic_revision", Json::int(account.economic_revision as i64)))
+        .set("account", checkpoint_account(account))
         .set(
             "quality",
             self.quality.gap_checkpoint(self.installed_manifest_digest),
@@ -3981,7 +4228,8 @@ pub fn run(config_path: &Path) -> Result<()> {
         }
     }
     let run_id = trace_run_id
-        .filter(|value| !value.trim().is_empty())
+        // Managed PAPER pages verify the run against the installation timeline.
+        .filter(|value| !managed_paper && !value.trim().is_empty())
         .unwrap_or_else(|| config.logical_run.clone());
     let boot = boot_namespace(&config.boot_file)
         .map_err(|e| EconError::InvalidInput(format!("boot: {e}")))?;
@@ -4136,14 +4384,26 @@ pub fn run(config_path: &Path) -> Result<()> {
     // UNRECOVERABLE, classified against the installed manifest identity and the Core cursor.
     // A silent cursor-0 fallback is never used.
     let negotiation = installed.get("worker_recovery");
+    let clean_restore = clean_restore_kind(&installed, &config, recovery_policy, resume)?;
     let field = |name: &str| negotiation.and_then(|n| n.get(name));
     let flag = |name: &str| field(name).and_then(Json::as_bool) == Some(true);
     let scope = field("scope").and_then(Json::as_str).unwrap_or_default();
     let epoch = field("service_epoch").and_then(Json::as_i64).unwrap_or_default() as u64;
     let same_epoch = flag("same_epoch");
+    let track_capital = flag("capital_checkpoint_required") && config.mode.uses_native_venue()
+        && capital_dispatch_generation && paper_recovery_policy(&config.manifest) == "DETERMINISTIC_COMPONENTS"
+        && config.program.custom().is_none();
+    let resumed_capital = flag("capital_cross_service_restore") && track_capital && !same_epoch
+        && epoch > 1 && flag("input_coverage")
+        && field("replay_frames").and_then(Json::as_i64) == Some(0)
+        && resume.is_some_and(|r| r.uint_field::<u64>("service_epoch") == Ok(epoch - 1)
+            && r.get("input_cursor") == field("input_head")
+            && r.uint_field::<u64>("accepted_cursor") == Ok(core_accepted_cursor))
+        && saved_envelope.as_ref().is_some_and(|h|
+            crate::worker_checkpoint::verified_pending(h).is_ok_and(|p| p.is_empty()));
     let can_replay = flag("anchor_valid") && flag("receipts_complete")
         && resume.and_then(|r| r.get("scope")).and_then(Json::as_str) == Some(scope)
-        && (same_epoch && flag("input_coverage") || !same_epoch && flag("clean_cross_service_restore")
+        && (resumed_capital || same_epoch && flag("input_coverage") || !same_epoch && flag("clean_cross_service_restore")
             && flag("input_coverage") && resume.and_then(|r| r.get("clean_close")).and_then(Json::as_bool) == Some(true));
     let ambiguous_adoption = async_adoption && resume.is_some_and(|resume| {
         resume.get("clean_close").and_then(Json::as_bool) != Some(true)
@@ -4166,7 +4426,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         flag("first_start") || (negotiation.is_none() && installed.get("first_start_proven").and_then(Json::as_bool) == Some(true)))?;
     let mut restore_status = restore_json(&restore);
     let mut state = restore.state;
-    let trace = TraceWriter::open(trace_dir);
+    let trace = TraceWriter::open(trace_dir, run_id, &config.strategy_id);
     let trace_enabled = trace.is_some();
     let worker_scope = format!("{}-{}", config.venue, config.instrument);
     let initial_generation = if can_replay && restore.kind == RestoreKind::EquivalentRestore {
@@ -4191,6 +4451,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         .map(|binding| (binding.alias.clone(), binding.required_depth))
         .collect();
     if restore.kind == RestoreKind::Unrecoverable
+        || flag("capital_cross_service_restore") && !(resumed_capital && can_replay && restore.kind == RestoreKind::EquivalentRestore)
         || managed_recovery && !(can_replay && (same_epoch || flag("clean_cross_service_restore")) && restore.kind == RestoreKind::EquivalentRestore) {
         // Fail-closed: publish the named outcome and do not start the strategy at all.
         let blocked = Json::object()
@@ -4252,7 +4513,15 @@ pub fn run(config_path: &Path) -> Result<()> {
     if let WorkerEngine::Component(component) = &mut engine {
         quality.apply_to(component);
     }
+    #[cfg(not(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures")))]
+    if saved_envelope.as_ref().is_some_and(|file| file.get("paused_observer").is_some())
+        || installed.get("paused_observer").is_some() || installed.get("observer_batch_digest").is_some()
+    {
+        return Err(EconError::Unsupported("controlled observation checkpoint"));
+    }
     let mut runtime = WorkerRuntime {
+        #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        observer: managed_observer::enroll(&installed, saved_envelope.as_ref(), &config, managed_paper, clean_restore)?,
         config: config.clone(),
         engine,
         state: std::mem::take(&mut state),
@@ -4277,6 +4546,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         paper_recovery_policy: recovery_policy,
         adoption_protocol,
         checkpoint_watermark_enabled: installed.get("checkpoint_watermark").and_then(Json::as_bool) == Some(true),
+        catch_up_queue: None,
         service_epoch: epoch,
         input_cursor: if can_replay { resume.unwrap().int_field("input_cursor")? as u64 }
             else { field("input_head").and_then(Json::as_i64).unwrap_or(0) as u64 },
@@ -4296,6 +4566,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             field("latest_decision_key").and_then(Json::as_str).map(str::to_owned)
         } else { None },
         pending_decisions: BTreeMap::new(),
+        clean_restore,
         original_receipts: BTreeMap::new(),
         replaying: false,
         proposals: 0,
@@ -4314,7 +4585,6 @@ pub fn run(config_path: &Path) -> Result<()> {
         depth_shortfall_events: 0,
         engine_errors: 0,
         carrier_from_boundary: 0,
-        run_id,
     };
     runtime.state.accepted_cursor = restore.cursor;
     if config.mode == Mode::Paper && !can_replay && restore.kind == RestoreKind::EquivalentRestore {
@@ -4330,7 +4600,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             }
         }
     }
-    let clean_restore_only = installed.get("clean_restore_only").and_then(Json::as_bool) == Some(true);
+    let clean_restore_only = clean_restore != CleanRestore::None;
     if can_replay && restore.kind == RestoreKind::EquivalentRestore {
         let resumed = (|| -> Result<()> {
             let saved = saved_envelope.as_ref().unwrap();
@@ -4343,12 +4613,19 @@ pub fn run(config_path: &Path) -> Result<()> {
                 let cut = MarketCut::from_json(row.get("cut").ok_or(EconError::Unsupported("missing saved book"))?)?;
                 runtime.source_cuts.insert((cut.venue.as_str().into(), row.str_field("product")?.into(), cut.instrument.as_str().into()), cut);
             }
-            for (key, value) in resume.get("pending_decisions").and_then(Json::as_object).into_iter().flatten() {
-                runtime.pending_decisions.insert(key.clone(), Digest::parse_hex(value.as_str().unwrap_or(""))?);
+            if managed_recovery {
+                runtime.pending_decisions = crate::worker_checkpoint::verified_pending(saved)?;
+            } else {
+                for (key, value) in resume.get("pending_decisions").and_then(Json::as_object).into_iter().flatten() {
+                    runtime.pending_decisions.insert(key.clone(), Digest::parse_hex(value.as_str().unwrap_or(""))?);
+                }
             }
             for row in field("original_receipts").and_then(Json::as_array).into_iter().flatten() {
                 let receipt = DecisionReceipt::from_json(row.get("receipt").ok_or(EconError::Unsupported("missing original receipt"))?)?;
-                runtime.original_receipts.insert(receipt.decision_key.clone(), (Digest::parse_hex(row.str_field("payload_digest")?)?, receipt));
+                let original = (Digest::parse_hex(row.str_field("payload_digest")?)?, receipt);
+                if runtime.original_receipts.insert(original.1.decision_key.clone(), original).is_some() {
+                    return Err(EconError::Conflict { what: "duplicate original receipt identity" });
+                }
             }
             runtime.replaying = true;
             let count = field("replay_frames").and_then(Json::as_i64).unwrap_or_default();
@@ -4372,7 +4649,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                 .set("replayed_input_cursor", Json::int(runtime.input_cursor as i64))
                 .set("paper_recovery_policy", Json::str(recovery_policy))
                 .set("last_decision_key", runtime.last_decision_key.as_ref().map(Json::str).unwrap_or(Json::Null));
-            if !managed_recovery { runtime.background.save_state(runtime.private_state_envelope(false)); }
+            if !managed_recovery && !track_capital { runtime.background.save_state(runtime.private_state_envelope(false)); }
             Ok(())
         })();
         if let Err(err) = resumed {
@@ -4383,7 +4660,14 @@ pub fn run(config_path: &Path) -> Result<()> {
         }
     }
     if let Some(spec) = config.program.custom().filter(|spec| spec.external()) {
-        crate::python_worker::prepare(spec, config.mode == Mode::Paper)?;
+        let require_history = clean_restore == CleanRestore::PausedPaper && spec.rust_process && spec.paper_replay.is_none();
+        #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        let require_history = require_history && !paused_fills::authorized(&installed, &config);
+        if require_history {
+            crate::python_worker::prepare_bound(spec, config.mode == Mode::Paper, true)?;
+        } else {
+            crate::python_worker::prepare(spec, config.mode == Mode::Paper)?;
+        }
     }
     let ready = Json::object()
         .set("status", Json::str("READY"))
@@ -4402,6 +4686,19 @@ pub fn run(config_path: &Path) -> Result<()> {
             Json::str("bounded-independent-consumer"),
         )
         .set("pid", Json::int(std::process::id() as i64));
+    // Bind the separate launch file to this particular PAPER session. At an
+    // idle handoff, both Workers may have the same input and decision cursors.
+    let ready = if config.mode == Mode::Paper && checkpoint_owner_session > 0 {
+        ready.set("owner_session", Json::int(checkpoint_owner_session as i64))
+            .set("service_epoch", Json::int(runtime.service_epoch as i64))
+            .set("initial_checkpoint_generation", Json::int(initial_generation as i64))
+            .set("manifest_digest", Json::str(installed_manifest_digest.hex()))
+    } else { ready };
+    if track_capital {
+        // Anchor even a wholly idle predecessor. Later snapshots use the
+        // existing background writer and must cover the exact last input.
+        runtime.private_state_envelope(false).encode_generation(initial_generation)?.commit(&runtime.config.state_path)?;
+    }
     if installed.get("managed_ready_required").and_then(Json::as_bool)==Some(true){
         let ready_frame=protocol::message("MANAGED_WORKER_READY").set("generation",Json::int(auth_generation as i64))
             .set("manifest_digest",Json::str(installed_manifest_digest.hex()))
@@ -4434,13 +4731,18 @@ pub fn run(config_path: &Path) -> Result<()> {
     // The socket reader admits into this Worker’s bounded FIFO. Saturation applies
     // transport backpressure only to this Worker session.
     let queue = Arc::new(MessageQueue::new());
+    if managed_recovery && runtime.checkpoint_watermark_enabled && checkpoint_owner_session > 0
+        && installed.get("durable_watermark_required").and_then(Json::as_bool) == Some(true)
+    {
+        runtime.catch_up_queue = Some(queue.clone());
+    }
     let _close_input_queue = CloseInputQueue(Arc::clone(&queue));
     let read_stream = runtime
         .stream
         .try_clone()
         .map_err(|e| EconError::InvalidInput(format!("worker read clone: {e}")))?;
     spawn_message_reader(read_stream, queue.clone());
-    let learning_checkpoint = runtime.engine.asynchronous_learning_checkpoint();
+    let background_checkpoint = runtime.engine.uses_background_checkpoint();
     let mut last_checkpoint = (runtime.events_applied, Instant::now());
     let mut last_requested_cursor = runtime.input_cursor;
     let mut last_requested_at = Instant::now();
@@ -4450,15 +4752,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         // Worker socket writer. No new per-event hop or wait for disk completion.
         if runtime.checkpoint_watermark_enabled && !runtime.replaying {
             if let Some(watermark) = runtime.background.take_committed_state() {
-                let generation = watermark.get("checkpoint_generation").and_then(Json::as_i64)
-                    .unwrap_or(0).max(0) as u64;
-                runtime.last_local_generation = generation;
-                runtime.observe_candidate_commit(&watermark, generation)?;
-                runtime.send_runtime_frame(&watermark, "worker checkpoint watermark")?;
-                runtime.background.note_ack_sent();
-                runtime.checkpoint_pending_ack = Some(PendingCommitAck {
-                    ack: watermark, generation, sent_at: Instant::now(), attempts: 0,
-                });
+                runtime.send_committed_state(watermark)?;
                 history_pressure = false;
             }
             // R9 03: the final boundary checkpoint uses the same single-slot ACK path so a
@@ -4494,9 +4788,9 @@ pub fn run(config_path: &Path) -> Result<()> {
                 last_checkpoint = (runtime.events_applied, Instant::now());
             }
             if let Err(error) = outcome {
-                if runtime.frame_sender.failed || runtime.replaying || crate::python_worker::session_failed()
+                if track_capital || runtime.frame_sender.failed || runtime.replaying || crate::python_worker::session_failed()
                     || (runtime.checkpoint_watermark_enabled && message.get("worker_input_cursor").is_some())
-                    || matches!(&error, EconError::Conflict { what: "worker input prefix gap" })
+                    || matches!(&error, EconError::Conflict { what: "worker input prefix gap" | receipts::UNNUMBERED_RELEASE })
                 {
                     // Do not acknowledge a cursor for a partially applied tagged input.
                     return Err(error);
@@ -4519,7 +4813,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             last_requested_at = Instant::now();
             last_checkpoint = (runtime.events_applied, Instant::now());
         } else if runtime.final_boundary.is_none() && !runtime.coalesced_checkpoint_policy() && !runtime.replaying
-            && learning_checkpoint && runtime.events_applied != last_checkpoint.0
+            && background_checkpoint && runtime.events_applied != last_checkpoint.0
             && (runtime.events_applied.saturating_sub(last_checkpoint.0) >= 32
                 || last_checkpoint.1.elapsed() >= Duration::from_secs(2))
         {
@@ -4551,11 +4845,11 @@ pub fn run(config_path: &Path) -> Result<()> {
     // clean shutdown barrier is required before granting cross-Service clean restore.
     let final_exit = runtime.final_stop_exit();
     let final_clean = matches!(final_exit, Ok(true));
-    let clean_close = !runtime.checkpoint_watermark_enabled;
+    let input_failure = queue.exit_cause(final_clean);
     // A verified final normal-STOP image IS the last durable file; never overwrite it
     // with an additional non-clean checkpoint after the boundary.
     if !final_clean {
-        runtime.background.save_state(runtime.private_state_envelope(clean_close));
+        runtime.background.save_state(runtime.private_state_envelope(false));
     }
     let queue_backlog = queue.backlog();
     let mut report = runtime.report();
@@ -4580,6 +4874,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         .set("quality_checkpoint_failures", Json::int(quality_failures as i64))
         .set("dropped_background_logs", Json::int(dropped as i64))
         .set("input_queue", queue_backlog)
+        .set("input_failure", input_failure.map_or(Json::Null, Json::str))
         .set("final_clean_completion", Json::Bool(final_clean))
         .set("final_checkpoint_generation", runtime.final_generation
             .map_or(Json::Null, |generation| Json::int(generation.min(i64::MAX as u64) as i64)))
@@ -4591,7 +4886,11 @@ pub fn run(config_path: &Path) -> Result<()> {
         .clone()
         .unwrap_or_else(|| config.log_path.with_extension("report.json"));
     let _ = jsonutil::save(&report_path, &report);
-    final_exit.map(|_| ())
+    final_exit?;
+    match input_failure {
+        Some(what) => Err(EconError::Conflict { what }),
+        None => Ok(()),
+    }
 }
 
 /// Rule truth evaluation helper exposed for worker-side diagnostics/fixtures.
@@ -4796,22 +5095,80 @@ mod tests {
         (WorkerRuntime {
             config, engine, state: WorkerState::default(), clock: CutClock::new(), bindings,
             required_depth, source_cuts: BTreeMap::new(), last_account: AccountView::default(),
+            #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            observer: None,
             dedup: OccurrenceDedup::new(64), quality, background, trace: None, lag_sample: None, trace_enabled: false,
             stream, frame_sender: WorkerFrameSender::default(), auth_generation: 1,
             capital_dispatch_generation: false, installed_manifest_digest,
             core_accepted_cursor: 0, recovery_scope: "unit".into(), paper_recovery_policy: "unit", adoption_protocol: ManagedAdoptionProtocol::Legacy,
-            checkpoint_watermark_enabled: false, service_epoch: 1, input_cursor: 0,
+            checkpoint_watermark_enabled: false, catch_up_queue: None, service_epoch: 1, input_cursor: 0,
             checkpoint_program_digest: None, checkpoint_owner_session: 0, checkpoint_auth_generation: 1,
             checkpoint_pending_ack: None, checkpoint_verified_generation: 0,
             publication_dirty: false, last_local_generation: 0, replay_checkpoint_owner: None, model_admissions: Default::default(),
         final_boundary: None, final_generation: None, final_boundary_started: None,
             last_decision_key: None, pending_decisions: BTreeMap::new(),
-            original_receipts: BTreeMap::new(), replaying: false, proposals: 0, skipped_no_decision: 0,
+            original_receipts: BTreeMap::new(), clean_restore: CleanRestore::None, replaying: false, proposals: 0, skipped_no_decision: 0,
             skipped_no_events: 0, receipts: 0, receipt_dispositions: BTreeMap::new(), cut_ordinal: 0,
             typed_ordinal: 0, last_cut_published_utc_ns: None, last_cut_handled_wall_ns: None,
             events_applied: 0, gap_events: 0, partial_events: 0, undeclared_events: 0,
-            depth_shortfall_events: 0, engine_errors: 0, carrier_from_boundary: 0, run_id: "unit".into(),
+            depth_shortfall_events: 0, engine_errors: 0, carrier_from_boundary: 0,
         }, peer)
+    }
+
+    #[test]
+    fn paper_trace_writer_binds_callbacks_admission_gates_and_receipts() {
+        let dir = test_dir("paper-trace");
+        let writer = TraceWriter::open(Some(dir.display().to_string()), "run-a".into(), "alpha").unwrap();
+        let event = Json::object()
+            .set("kind", Json::str("ORDER_INSTALLED"))
+            .set("epoch", Json::int(1))
+            .set("sequence", Json::int(2))
+            .set("time_ns", Json::int(3))
+            .set("order_id", Json::str(Digest::of(b"order").hex()))
+            .set("report", Json::object());
+        writer.record(Json::object()
+            .set("kind", Json::str("STRATEGY_EVENT"))
+            .set("observed_wall_ns", Json::int(4))
+            .set("event", event.clone()));
+        writer.record(Json::object()
+            .set("kind", Json::str("ADOPTION_GATED"))
+            .set("outcome", Json::str("NO_ORDER"))
+            .set("input_cursor", Json::int(5))
+            .set("adoption_ids", Json::array(vec![Json::str(Digest::of(b"candidate").hex())]))
+            .set("suppressed_actions", Json::int(1))
+            .set("state_after", Json::str(Digest::of(b"state").hex())));
+        writer.record(Json::object()
+            .set("kind", Json::str("RECEIPT"))
+            .set("strategy", Json::str("wrong"))
+            .set("run", Json::str("wrong"))
+            .set("decision", Json::str("d1"))
+            .set("disposition", myrmeon_core::event::Disposition::Accepted.to_json())
+            .set("economic_revision", Json::int(8))
+            .set("accepted_cursor", Json::int(1))
+            .set("orders", Json::int(1)));
+        assert_eq!(writer.finish(), (3, 0));
+        let text = std::fs::read_to_string(dir.join(TRACE_FILE)).unwrap();
+        let rows: Vec<_> = text.lines().map(|line| Json::parse(line).unwrap()).collect();
+        assert_eq!(rows.len(), 3);
+        for (row, kind) in rows.iter().zip(["STRATEGY_EVENT", "ADOPTION_GATED", "RECEIPT"]) {
+            assert_eq!(row.str_field("schema").unwrap(), "myrmeon-worker-trace/1");
+            assert_eq!(row.str_field("kind").unwrap(), kind);
+            assert_eq!(row.str_field("strategy").unwrap(), "alpha");
+            assert_eq!(row.str_field("run").unwrap(), "run-a");
+            assert_eq!(row.int_field("pid").unwrap(), std::process::id() as i64);
+        }
+        assert_eq!(rows[0].get("event"), Some(&event));
+        assert_eq!(rows[1].int_field("suppressed_actions").unwrap(), 1);
+        assert_eq!(rows[2].int_field("orders").unwrap(), 1);
+        if let Some(python) = std::env::var_os("MYRMEON_TEST_PYTHON") {
+            let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/paper_trace_page.py");
+            let result = std::process::Command::new(python).args(["-I", "-B", "-X", "utf8"])
+                .arg(script).arg(dir.join(TRACE_FILE)).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        } else {
+            eprintln!("SKIP cross-language trace check requires MYRMEON_TEST_PYTHON");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5054,7 +5411,11 @@ mod tests {
             sibling.alias = "repair-only-snapshot".into();
             sibling.channel = ChannelKind::BookSnapshot;
             let (repair, image) = book(&sibling, 4, 2, true);
-            runtime.step_inner(&image, vec![early, independent, fault, repair], AccountView::default(), true, None, None).unwrap();
+            let mut wrong_schema = repair.clone();
+            wrong_schema.binding.schema_version = "other/1".into();
+            runtime.step_inner(&image, vec![early, independent, fault, wrong_schema, repair],
+                AccountView::default(), true, None, None).unwrap();
+            assert_eq!(runtime.undeclared_events, 1, "only the consistent sibling may repair the delta");
             assert_eq!(runtime.quality.alias_states.get("spot-delta"), Some(&DependencyState::Recovered));
             assert_eq!(runtime.events_applied, 1, "only the independent pending source reaches the engine");
             assert_eq!(runtime.engine_errors, 0);
@@ -5068,6 +5429,45 @@ mod tests {
             let _ = runtime.background.finish();
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn worker_input_failure_is_retained_after_drain_and_cleanup() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+        for (fault, expected) in [
+            ("eof", "WORKER_INPUT_EOF"),
+            ("timeout", "WORKER_INPUT_TIMEOUT"),
+            ("bad_length", "WORKER_INPUT_PROTOCOL"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let frame = Json::object().set("seq", Json::int(1));
+            write_frame(&mut peer, &frame).unwrap();
+            match fault {
+                "eof" => peer.shutdown(Shutdown::Write).unwrap(),
+                "bad_length" => peer.write_all(&[0; 4]).unwrap(),
+                _ => {}
+            }
+            let queue = Arc::new(MessageQueue::new());
+            spawn_message_reader(stream, queue.clone());
+            assert_eq!(queue.pop().unwrap().0, frame);
+            let end = Instant::now() + Duration::from_secs(4);
+            while let Some(tick) = queue.poll(Duration::from_millis(50)) {
+                assert!(tick.is_none() && Instant::now() < end);
+            }
+            assert!(queue.pop().is_none());
+            queue.close();
+            assert_eq!(queue.exit_cause(false), Some(expected));
+            assert_eq!(queue.exit_cause(true), None);
+        }
+        let reset = myrmeon_platform::ipc::IpcError::Io(std::io::ErrorKind::ConnectionReset.into());
+        assert_eq!(read_failure_code(&reset), "WORKER_INPUT_RESET");
+        let queue = MessageQueue::new();
+        queue.close();
+        assert_eq!(queue.exit_cause(false), Some("WORKER_INPUT_ABORTED"));
     }
 
     #[test]
@@ -5142,6 +5542,27 @@ mod tests {
     }
 
     #[test]
+    fn worker_rejects_conflicting_nested_channel_and_schema_before_application() {
+        let dir = test_dir("nested-source-identity");
+        let binding = source_binding("funding", ChannelKind::PerpFunding);
+        let mut config = test_config(&dir);
+        config.source_bindings = vec![binding.clone()];
+        let (mut runtime, _peer) = runtime_fixture(config, legacy_engine());
+        let mut wrong_channel = market_event(&binding, 1, 1, "funding:1");
+        wrong_channel.binding.channel = ChannelKind::Trade;
+        let mut wrong_schema = market_event(&binding, 2, 1, "funding:2");
+        wrong_schema.binding.schema_version = "foreign/1".into();
+        let events = vec![wrong_channel, wrong_schema];
+        let image = carrier_from_events(&events, None, 1_000_000).unwrap();
+        runtime.step_inner(&image, events, AccountView::default(), true, None, None).unwrap();
+        assert_eq!(runtime.undeclared_events, 2);
+        assert_eq!(runtime.events_applied, 0);
+        assert_eq!(runtime.proposals, 0);
+        let _ = runtime.background.finish();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cross_generation_occurrence_is_never_counted_twice() {
         let binding = source_binding("perp-funding", ChannelKind::PerpFunding);
         let mut dedup = OccurrenceDedup::new(64);
@@ -5158,6 +5579,15 @@ mod tests {
         let report = dedup.to_json();
         assert!(report.int_field("duplicate_events").unwrap() >= 2);
         assert!(report.int_field("stale_generation_events").unwrap() >= 1);
+        let saved = dedup.checkpoint();
+        let mut next = OccurrenceDedup::new(64);
+        next.restore(&saved).unwrap();
+        assert_eq!(next.checkpoint(), saved);
+        assert!(!next.accept(&market_event(&binding, 3, 3, "funding:1")));
+        assert_eq!(next.duplicates, dedup.duplicates + 1);
+        assert!(OccurrenceDedup::new(64).restore(&saved.clone().set("duplicate_events", Json::int(-1))).is_err());
+        let pair = saved.get("recent").unwrap().as_array().unwrap()[0].clone();
+        assert!(OccurrenceDedup::new(64).restore(&saved.set("recent", Json::array(vec![pair.clone(), pair]))).is_err());
     }
 
     #[test]
@@ -5499,6 +5929,192 @@ mod tests {
         (runtime, peer, dir)
     }
 
+    fn catch_up_request() -> Json {
+        protocol::message("MANAGED_WORKER_CATCH_UP")
+            .set("input_head", Json::int(0))
+            .set("accepted_cursor", Json::int(0))
+    }
+
+    #[test]
+    fn paused_paper_requires_an_idle_clean_installation() {
+        let mut config = test_config(Path::new("."));
+        let policy = "DETERMINISTIC_COMPONENTS";
+        let saved = Json::object().set("paper_recovery_policy", Json::str(policy))
+            .set("pending_decisions", Json::object());
+        let recovery = Json::object().set("clean_cross_service_restore", Json::Bool(true))
+            .set("same_epoch", Json::Bool(false)).set("replay_frames", Json::int(0))
+            .set("original_receipts", Json::array(vec![]));
+        let installed = Json::object().set("managed_recovery_required", Json::Bool(true))
+            .set("clean_restore_only", Json::Bool(true)).set("worker_recovery", recovery.clone());
+        assert!(matches!(clean_restore_kind(&installed, &config, policy, Some(&saved)), Ok(CleanRestore::Inspection)));
+        let installed = installed.set("paused_paper_resume", Json::Bool(true));
+        let check = |welcome: &Json, saved: &Json| clean_restore_kind(welcome, &config, policy, Some(saved));
+        assert!(matches!(check(&installed, &saved), Ok(CleanRestore::PausedPaper)));
+        for key in ["managed_recovery_required", "clean_restore_only"] {
+            assert!(check(&installed.clone().set(key, Json::Bool(false)), &saved).is_err());
+        }
+        for invalid in [recovery.clone().set("replay_frames", Json::int(1)),
+            recovery.set("original_receipts", Json::array(vec![Json::object()]))] {
+            assert!(check(&installed.clone().set("worker_recovery", invalid), &saved).is_err());
+        }
+        assert!(check(&installed, &saved.clone().set("pending_decisions",
+            Json::object().set("decision", Json::str(Digest::ZERO.hex())))).is_err());
+        assert!(clean_restore_kind(&installed, &config, "CANDLE_CPU_ASYNC_ADOPTION", Some(&saved)).is_err());
+        config.mode = Mode::Live;
+        assert!(clean_restore_kind(&installed, &config, policy, Some(&saved)).is_err());
+    }
+
+    #[test]
+    fn paused_paper_refresh_binds_exact_account_without_advancing_the_worker() {
+        use crate::worker_checkpoint::verify_committed_file;
+        let (mut runtime, mut peer, dir) = negotiated_runtime("paused-paper");
+        runtime.replaying = true;
+        runtime.input_cursor = 17;
+        runtime.state.accepted_cursor = 4;
+        runtime.last_decision_key = Some("decision-4".into());
+        runtime.checkpoint_owner_session = 42;
+        runtime.checkpoint_program_digest = Some(runtime.config.program.digest());
+        let queue = Arc::new(MessageQueue::new());
+        runtime.catch_up_queue = Some(queue.clone());
+        let account = Json::object().set("cash_free", Json::str("7.05")).set("base_free", Json::str("2"))
+            .set("position", Json::str("2")).set("projected_position", Json::str("2")).set("economic_revision", Json::int(33));
+        let barrier = catch_up_request().set("input_head", Json::int(17)).set("accepted_cursor", Json::int(4))
+            .set("require_verified_checkpoint", Json::Bool(true));
+        let request = barrier.clone().set("paused_account", account.clone());
+        assert!(runtime.process_frame(&request).is_err());
+        runtime.clean_restore = CleanRestore::Inspection;
+        assert!(runtime.process_frame(&catch_up_request().set("input_head", Json::int(17)).set("accepted_cursor", Json::int(4))).is_err());
+        runtime.clean_restore = CleanRestore::PausedPaper;
+        assert!(runtime.process_frame(&barrier).is_err());
+        assert!(runtime.process_frame(&request.clone().set("require_verified_checkpoint", Json::Bool(false))).is_err());
+        assert!(runtime.process_frame(&request.clone().set("worker_input_cursor", Json::int(18))).is_err());
+        assert!(runtime.process_frame(&protocol::message(protocol::MARKET_CUT).set("worker_input_cursor", Json::int(18))).is_err());
+        for (key, value) in [("cash_free", Json::str("7.050")), ("base_free", Json::int(2)),
+            ("position", Json::Null), ("projected_position", Json::str("0")),
+            ("economic_revision", Json::int(-1)), ("economic_revision", Json::str("33")), ("extra", Json::Null)] {
+            assert!(runtime.process_frame(&barrier.clone().set("paused_account", account.clone().set(key, value))).is_err());
+        }
+        assert_eq!(runtime.last_account.economic_revision, 0);
+        assert_eq!(runtime.background.requested_state.load(Ordering::Relaxed), 0);
+        let path = runtime.config.state_path.clone();
+        let digest = Digest::of(&runtime.engine.snapshot(&runtime.state));
+        let service = std::thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let proof = read_frame(&mut peer).unwrap();
+            assert_eq!(proof.str_field("state_digest").unwrap(), digest.hex());
+            let commit = read_frame(&mut peer).unwrap();
+            let expected = commit.clone().set("catch_up_state_digest", Json::str(digest.hex()))
+                .set("catch_up_anchor", Json::str("decision-4")).set("paused_account", account.clone());
+            verify_committed_file(&path, &expected).unwrap();
+            assert!(verify_committed_file(&path, &expected.set("paused_account",
+                account.set("economic_revision", Json::int(32)))).is_err());
+            assert!(queue.push(crate::service::checkpoint_reply_verified(&commit), 50));
+        });
+        runtime.process_frame(&request).unwrap();
+        service.join().unwrap();
+        assert!(!runtime.replaying);
+        assert_eq!((runtime.input_cursor, runtime.state.accepted_cursor, runtime.checkpoint_verified_generation), (17, 4, 1));
+        assert_eq!((runtime.proposals, runtime.receipts, runtime.events_applied, runtime.skipped_no_decision, runtime.skipped_no_events), (0, 0, 0, 0, 0));
+        assert_eq!(runtime.last_account.economic_revision, 33);
+        assert!(runtime.process_frame(&request).is_err());
+        assert_eq!(runtime.background.finish().0, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catch_up_checkpoint_requires_negotiation_and_preserves_legacy_path() {
+        let (mut runtime, _peer, dir) = negotiated_runtime("catch-up-negotiation");
+        runtime.replaying = true;
+        for flag in [Json::Bool(true), Json::Null, Json::str("true")] {
+            assert!(runtime.process_frame(&catch_up_request().set("require_verified_checkpoint", flag)).is_err());
+            assert!(runtime.replaying);
+            assert_eq!(runtime.background.requested_state.load(Ordering::Relaxed), 0);
+        }
+        runtime.process_frame(&catch_up_request()).unwrap();
+        assert!(!runtime.replaying);
+        assert_eq!(runtime.background.finish().0, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catch_up_checkpoint_preserves_fifo_until_exact_readback() {
+        let (mut runtime, mut peer, dir) = negotiated_runtime("catch-up-verified");
+        runtime.replaying = true;
+        runtime.checkpoint_owner_session = 42;
+        runtime.checkpoint_program_digest = Some(runtime.config.program.digest());
+        let queue = Arc::new(MessageQueue::new());
+        runtime.catch_up_queue = Some(queue.clone());
+        for cursor in 1..=2 {
+            assert!(queue.push(protocol::message(protocol::MARKET_CUT)
+                .set("worker_input_cursor", Json::int(cursor)), 100));
+        }
+        let path = runtime.config.state_path.clone();
+        let controls = queue.clone();
+        let service = std::thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let proof = read_frame(&mut peer).unwrap();
+            assert_eq!(proof.str_field("type"), Ok("MANAGED_WORKER_CAUGHT_UP"));
+            let commit = read_frame(&mut peer).unwrap();
+            let facts = crate::worker_checkpoint::verify_committed_file(&path, &commit).unwrap();
+            assert_eq!(facts.get("state_digest"), proof.get("state_digest"));
+            let reply = crate::service::checkpoint_reply_verified(&commit);
+            assert!(controls.push(protocol::message("WORKER_CHECKPOINT_REJECTED")
+                .set("reason", Json::str("CHECKPOINT_VERIFICATION_PENDING")), 50));
+            for key in ["scope", "manifest_digest", "service_epoch", "checkpoint_generation"] {
+                assert!(controls.push(reply.clone().set("type", Json::str("WORKER_CHECKPOINT_REJECTED"))
+                    .set("reason", Json::str("CHECKPOINT_FILE_UNVERIFIED")).set(key, Json::Null), 50));
+            }
+            let fields = ["schema", "verified_by", "scope", "strategy", "manifest_digest", "program_digest",
+                "service_epoch", "owner_session", "auth_generation", "checkpoint_generation",
+                "input_cursor", "accepted_cursor", "payload_seal", "file_name", "file_size", "file_digest",
+                "receipt_digest", "pending_digest", "clean_close"];
+            for key in fields {
+                assert!(controls.push(reply.clone().set(key, Json::Null), 50));
+            }
+            assert!(controls.push(reply, 50));
+            fields.len()
+        });
+        runtime.process_frame(&catch_up_request().set("require_verified_checkpoint", Json::Bool(true))).unwrap();
+        assert_eq!(runtime.background.metrics_json().int_field("ack_rejected"), Ok(service.join().unwrap() as i64));
+        assert!(!runtime.replaying);
+        assert_eq!((runtime.input_cursor, runtime.proposals, runtime.checkpoint_verified_generation), (0, 0, 1));
+        assert!(runtime.checkpoint_pending_ack.is_none());
+        assert_eq!(queue.backlog().int_field("queued_wire_bytes"), Ok(200));
+        for cursor in 1..=2 {
+            assert_eq!(queue.pop().unwrap().0.int_field("worker_input_cursor"), Ok(cursor));
+        }
+        assert_eq!(runtime.background.finish().0, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catch_up_checkpoint_fails_closed_on_rejection_disconnect_and_timeout() {
+        let (mut runtime, mut peer, dir) = negotiated_runtime("catch-up-failure");
+        runtime.replaying = true;
+        runtime.checkpoint_owner_session = 42;
+        let queue = Arc::new(MessageQueue::new());
+        runtime.catch_up_queue = Some(queue.clone());
+        let controls = queue.clone();
+        let service = std::thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            assert_eq!(read_frame(&mut peer).unwrap().str_field("type"), Ok("MANAGED_WORKER_CAUGHT_UP"));
+            let commit = read_frame(&mut peer).unwrap();
+            assert!(controls.push(commit.set("type", Json::str("WORKER_CHECKPOINT_REJECTED"))
+                .set("reason", Json::str("CHECKPOINT_FILE_UNVERIFIED")), 50));
+        });
+        let request = catch_up_request().set("require_verified_checkpoint", Json::Bool(true));
+        assert!(runtime.process_frame(&request).unwrap_err().to_string().contains("rejected"));
+        service.join().unwrap();
+        assert!(runtime.wait_for_catch_up_checkpoint(&queue, Instant::now()).unwrap_err().to_string().contains("timed out"));
+        queue.close();
+        assert!(runtime.wait_for_catch_up_checkpoint(&queue, Instant::now() + Duration::from_secs(1))
+            .unwrap_err().to_string().contains("disconnected"));
+        assert!(runtime.replaying);
+        assert_eq!(runtime.checkpoint_verified_generation, 0);
+        assert_eq!(runtime.background.finish().0, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn managed_adoption_protocol_preserves_original_suffix_identity() {
         use ManagedAdoptionProtocol::{Legacy, OrderedV2, OrderedV3};
@@ -5515,6 +6131,52 @@ mod tests {
         let clean = current.set("worker_recovery", Json::object()
             .set("clean_cross_service_restore", Json::Bool(true)).set("replay_frames", Json::int(0)));
         assert_eq!(negotiated_adoption_protocol(&clean, Some(&legacy)).unwrap(), OrderedV3);
+    }
+
+    #[test]
+    fn pending_release_refusal_consumes_one_numbered_private_proposal() {
+        let (mut rt, _peer, _dir) = negotiated_runtime("ordered-refusal");
+        let key = "pending".to_owned();
+        let payload = Digest::of(b"original");
+        let receipt = DecisionReceipt {
+            decision_key: key.clone(),
+            disposition: Disposition::Rejected { code: receipts::UNSENT_COMMIT_PENDING.into() },
+            accepted_cursor: 30,
+            economic_revision: 25,
+            order_refs: Vec::new(),
+        };
+        let frame = |cursor| protocol::receipt_message(&receipt).set("worker_input_cursor", Json::int(cursor));
+        rt.state.accepted_cursor = 28;
+        rt.input_cursor = 7;
+        rt.replaying = true;
+        rt.pending_decisions.insert(key.clone(), payload);
+        assert!(rt.process_frame(&frame(8)).is_err());
+        assert_eq!(rt.input_cursor, 7);
+        rt.original_receipts.insert(key.clone(), (Digest::of(b"other"), receipt.clone()));
+        assert!(rt.process_frame(&frame(8)).is_err());
+        assert_eq!(rt.input_cursor, 7);
+        assert_eq!(rt.pending_decisions.get(&key), Some(&payload));
+        rt.original_receipts.insert(key.clone(), (payload, receipt.clone()));
+        assert!(rt.handle_receipt(&protocol::receipt_message(&receipt)).is_err());
+        assert!(rt.process_frame(&frame(9)).is_err());
+        assert_eq!(rt.receipts, 0);
+        rt.process_frame(&frame(8)).unwrap();
+        assert!(rt.pending_decisions.is_empty() && rt.original_receipts.is_empty());
+        assert!(rt.process_frame(&frame(8)).is_err());
+        assert!(rt.process_frame(&frame(9)).is_err());
+        rt.replaying = false;
+        assert!(rt.process_frame(&frame(9)).is_err());
+        assert_eq!((rt.input_cursor, rt.state.accepted_cursor, rt.receipts), (8, 28, 1));
+        rt.pending_decisions.insert(key.clone(), payload);
+        rt.config.mode = Mode::Live;
+        assert!(rt.process_frame(&frame(9)).is_err());
+        assert_eq!(rt.input_cursor, 8);
+        rt.config.mode = Mode::Paper;
+        rt.process_frame(&frame(9)).unwrap();
+        assert_eq!((rt.input_cursor, rt.state.accepted_cursor, rt.receipts), (9, 28, 2));
+        assert!(rt.pending_decisions.is_empty());
+        let (_, _, failures, _) = rt.background.finish();
+        assert_eq!(failures, 0);
     }
 
     #[test]

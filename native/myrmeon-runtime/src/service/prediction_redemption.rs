@@ -141,6 +141,11 @@ impl ManagedRedemption {
         }))
     }
 
+    pub(super) fn drain_pending(&self) -> bool {
+        self.work.is_some() || self.ready_to_send.is_some()
+            || self.local_receipt.is_some() && !self.finished
+    }
+
     pub(super) fn tick(&mut self, runtime: &mut Runtime) {
         // An authenticated chain receipt can settle an already replayed inventory
         // hold even when general account reconciliation still bars new sends.
@@ -153,6 +158,7 @@ impl ManagedRedemption {
         }
         self.next_poll = Instant::now() + Duration::from_secs(1);
         if let Err(error) = self.advance(runtime) {
+            if runtime.shutdown.active() { runtime.shutdown.delivery.reject(); }
             write_fault(runtime, runtime.faults.observe("GATEWAY", "POLYMARKET_REDEMPTION",
                 "BLOCKED", faults::reason(&error)));
         }
@@ -176,7 +182,8 @@ impl ManagedRedemption {
             self.work = None;
             match observation? {
                 Observation::Resolution(observed) => {
-                    if observed.str_field("status")? == "PAYOUT_DETERMINED" && !runtime.stopped && !runtime.protection.uncertain(runtime) {
+                    if observed.str_field("status")? == "PAYOUT_DETERMINED" && !runtime.stopped && !runtime.protection.uncertain(runtime)
+                        && order_isolation::disposition_dependency(runtime, &self.plan.asset.instrument).is_none() {
                         let mono = runtime.authority.now();
                         let logical = runtime.visible_time(&mono, None);
                         let generation = runtime.core().auth_generation();
@@ -189,8 +196,21 @@ impl ManagedRedemption {
                     }
                 }
                 Observation::Receipt(observed) => {
-                    if observed.str_field("status")? == "FINALIZED_REDEMPTION" {
+                    if Self::finalized(&observed)? {
                         self.local_receipt = Some(observed);
+                    } else if observed.str_field("status")? == "TRANSACTION_REVERTED" {
+                        // No burn, payment to a strategy or release of a reservation.
+                        // An observed transaction alone cannot identify the responsible book.
+                        let reason = if Self::wallet_paid_revert(&observed, self.plan.wallet)? {
+                            self.local_receipt = Some(observed);
+                            "REVERTED_REDEMPTION_FEE_UNATTRIBUTED"
+                        } else {
+                            self.finished = true;
+                            "REDEMPTION_REVERTED"
+                        };
+                        write_fault(runtime, runtime.faults.observe("GATEWAY", "POLYMARKET_REDEMPTION",
+                            "BLOCKED", reason));
+                        if self.finished { return Ok(()); }
                     }
                 }
                 Observation::ProvenUnsent(end, generation) => {
@@ -212,19 +232,25 @@ impl ManagedRedemption {
             }
         }
         if let Some(receipt) = &self.local_receipt {
-            let fact = self.fact(receipt)?;
             let mono = runtime.authority.now();
             let logical = runtime.visible_time(&mono, None);
-            runtime.core_mut().apply_finalized_prediction_redemption(&fact, &logical, &mono)?;
+            if Self::wallet_paid_revert(receipt, self.plan.wallet)? {
+                runtime.core_mut().observe_reverted_redemption_fee(receipt, &logical, &mono)?;
+            } else {
+                let fact = self.fact(receipt)?;
+                runtime.core_mut().apply_finalized_prediction_redemption(&fact, &logical, &mono)?;
+            }
             self.awaiting_durability = Some(runtime.core().seq());
             flush_core_events(runtime);
             return Ok(());
         }
+        if runtime.shutdown.active() { return Ok(()); }
         let plan = self.plan.clone();
         if let Some(observed) = plan.observed_transaction {
             self.launch(move || plan.transport.redemption_receipt(&plan.outcomes, &plan.asset, observed).map(Observation::Receipt))?;
         } else if let Some((end, generation)) = self.ready_to_send {
-            if runtime.protection.uncertain(runtime) || runtime.journal.durable_prefix() < end {
+            if runtime.protection.uncertain(runtime) || runtime.journal.durable_prefix() < end
+                || order_isolation::disposition_dependency(runtime, &plan.asset.instrument).is_some() {
                 return Ok(());
             }
             let deadline = runtime.authority.now().ticks_ns.saturating_add(10_000_000_000);
@@ -261,58 +287,39 @@ impl ManagedRedemption {
         Ok(())
     }
 
+    fn finalized(receipt: &Json) -> Result<bool> {
+        Ok(receipt.str_field("status")? == "FINALIZED_REDEMPTION")
+    }
+
+    fn wallet_paid_revert(receipt: &Json, wallet: Address) -> Result<bool> {
+        if receipt.str_field("status")? != "TRANSACTION_REVERTED" { return Ok(false); }
+        if receipt.str_field("wallet")? != format!("{wallet:#x}") {
+            return Err(invalid_redemption("wrong reverted transaction wallet"));
+        }
+        Ok(receipt.str_field("fee_payer")? == format!("{wallet:#x}") && decimal_u128(receipt, "fee_wei")? > 0)
+    }
+
     fn fact(&self, receipt: &Json) -> Result<Json> {
-        let fee_wei = if receipt.str_field("fee_payer")? == format!("{:#x}", self.plan.wallet) {
-            decimal_u128(receipt, "fee_wei")?
-        } else { 0 };
-        let (rows, collateral) = if let Some(rows) = receipt.get("outcomes").and_then(Json::as_array) {
-            let token = receipt.str_field("collateral_contract")?;
-            let asset = if token.eq_ignore_ascii_case(crate::polymarket::route::COLLATERAL) { "pUSD" }
-                else if token.eq_ignore_ascii_case("0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174") { "USDCe" }
-                else { return Err(invalid_redemption("unrecognized collateral asset")); };
-            (rows.as_slice(), asset)
-        } else { (std::slice::from_ref(receipt), "pUSD") };
-        if fee_wei % 10_000_000_000 != 0 {
-            return Err(invalid_redemption("receipt fee is below the ledger currency granularity"));
-        }
-        let decimal_cash = |amount: u128, factor: i128| {
-            i128::try_from(amount).ok().and_then(|raw| raw.checked_mul(factor))
-                .map(|raw| Json::str(Cash::from_raw(raw).to_canonical())).ok_or_else(|| invalid_redemption("cash range"))
-        };
-        let planned = self.plan.ownership.get("legs").and_then(Json::as_array).expect("authorized legs");
-        let mut total = 0u128;
-        let mut previous_fee = Cash::ZERO;
-        let mut legs = Vec::new();
-        for row in rows {
-            let burned = decimal_u128(row, "burned_1e6")?;
-            if burned == 0 { continue; }
-            let instrument = row.str_field("instrument")?;
-            let leg = planned.iter().find(|leg| leg.str_field("instrument").ok() == Some(instrument))
-                .ok_or_else(|| invalid_redemption("finalized burn outside the supplied ownership scope"))?;
-            total = total.checked_add(burned).ok_or_else(|| invalid_redemption("burn sum overflow"))?;
-            if total > self.plan.amount_1e6 {
-                return Err(invalid_redemption("finalized burn exceeds supplied ownership"));
-            }
-            let fee_cash = Cash::from_raw(i128::try_from(fee_wei / 10_000_000_000)
-                .map_err(|_| invalid_redemption("fee amount outside ledger range"))?);
-            let charged = myrmeon_core::fixed::scale_ratio(fee_cash, total as i128, self.plan.amount_1e6 as i128, false)?;
-            legs.push(leg.clone().set("burned_shares", decimal_cash(burned, 100)?)
-                .set("received", decimal_cash(decimal_u128(row, "received_1e6")?, 100)?)
-                .set("collateral_asset", Json::str(collateral))
-                .set("fee_asset", Json::str("POL"))
-                .set("fee", Json::str(charged.checked_sub(previous_fee)?.to_canonical())));
-            previous_fee = charged;
-        }
-        if total != self.plan.amount_1e6 || legs.len() != planned.len() {
-            return Err(invalid_redemption("receipt does not cover the supplied ownership"));
-        }
-        let fact = Json::object().set("transaction_id", Json::str(receipt.str_field("tx")?.trim_start_matches("0x")))
-            .set("wallet", Json::str(format!("{:#x}", self.plan.wallet)))
-            .set("evidence", receipt.clone())
-            .set("legs", Json::array(legs));
-        Ok(if self.plan.observed_transaction.is_some() {fact} else {fact.set("reservation", Json::str(self.plan.id().hex()))})
+        Self::project_fact(
+            receipt, self.plan.wallet, &self.plan.ownership, self.plan.amount_1e6,
+            self.plan.observed_transaction.is_none().then(|| self.plan.id()),
+        )
+    }
+
+    // Both observed and managed receipts use the same exact unit conversions.
+    fn project_fact(
+        receipt: &Json, wallet: Address, ownership: &Json, amount_1e6: u128,
+        reservation: Option<Digest>,
+    ) -> Result<Json> {
+        myrmeon_core::prediction_receipt::project_fact(
+            receipt, &format!("{wallet:#x}"), ownership, amount_1e6, reservation,
+        )
     }
 }
+
+#[cfg(test)]
+#[path = "ctf_resolution_tests.rs"]
+mod ctf_resolution_tests;
 
 fn decimal_u128(value: &Json, key: &str) -> Result<u128> {
     value.str_field(key)?.parse().map_err(|_| invalid_redemption("invalid integer amount"))

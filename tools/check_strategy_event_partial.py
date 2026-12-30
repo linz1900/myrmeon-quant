@@ -230,11 +230,9 @@ def write_case(out, bins, pg_bin, isolated_python, other_strategy=False):
             assert "VENUE_NATIVE_ORDER" in manifest["authorized_capabilities"]
             other_built = None
             if other_strategy:
-                # The negative-control strategy has no ECONOMIC input. A first cut
-                # racing the primary order must not be rejected by the
-                # ECONOMIC_INPUT_CHANGED guard before its own first leg is placed.
+                # The second Worker has no dependency on the first book's cash.
                 other_rules = make_rules(source_sha256)
-                other_rules[0]["action"]["inputs"].pop("reserved", None)
+                other_rules[0]["action"]["inputs"].pop("reserved")
                 other_built = compose(bins, fixture, source_sha256,
                                       strategy=OTHER_STRATEGY, rules=other_rules)
                 assert other_built["manifest"]["native_program_digest"] == other_built["program_digest"]
@@ -296,7 +294,15 @@ def write_case(out, bins, pg_bin, isolated_python, other_strategy=False):
             worker_specs = [(STRATEGY, lane_out, "worker-ready.json")]
             if other_strategy:
                 worker_specs.append((OTHER_STRATEGY, other_dir, "ready.json"))
+            journal = accept.Journal(db, lane_out)
             for strategy, directory, ready_name in worker_specs:
+                if strategy == OTHER_STRATEGY:
+                    # Even an idle decision can invalidate the first Worker's
+                    # economic revision. Establish the first accepted identity
+                    # before admitting the second Worker. Both stay connected
+                    # through the second partial fill and the forced disconnect.
+                    wait_for(lambda: any(row["event_type"] == "ORDER_INSTALLED"
+                                         for row in journal.events()), bool, seconds=25)
                 log = (directory / "worker.log").open("wb")
                 worker_logs.append(log)
                 workers[strategy] = subprocess.Popen(
@@ -308,9 +314,9 @@ def write_case(out, bins, pg_bin, isolated_python, other_strategy=False):
                 ready = directory / ready_name
                 wait_for(lambda ready=ready: read(ready) if ready.exists() else {},
                          bool, seconds=25)
+                if strategy == STRATEGY:
+                    fixture.start_reader()
             worker = workers[STRATEGY]
-            fixture.start_reader()
-            journal = accept.Journal(db, lane_out)
             trace_path = lane_out / "worker-trace.jsonl"
 
             def fill_rows():
@@ -413,14 +419,21 @@ def write_case(out, bins, pg_bin, isolated_python, other_strategy=False):
             checks["worker_process_match"] = bool(
                 worker_identity.get("observed") and worker_identity.get("build_match"))
             checks["service_process_identity"] = bool(base_identity.get("ok"))
-            checks["worker_exit_zero"] = worker_exit == 0 and bool(report)
+            # Forced Service loss must preserve a diagnostic checkpoint without
+            # claiming the verified STOP required for a clean Worker exit.
+            def lost_input(code, result, checkpoint):
+                return (code == 1 and result.get("input_failure") in {"WORKER_INPUT_EOF", "WORKER_INPUT_RESET"}
+                        and result.get("final_clean_completion") is False
+                        and checkpoint.get("resume", {}).get("clean_close") is False)
+
+            checks["worker_detected_service_loss"] = lost_input(worker_exit, report, state)
             checks["worker_no_engine_error"] = report.get("engine_errors") == 0
             if other_strategy:
                 other_identity = worker_identities[OTHER_STRATEGY]
                 checks["other_worker_process_match"] = bool(
                     other_identity.get("observed") and other_identity.get("build_match"))
-                checks["other_worker_exit_zero"] = (
-                    worker_exits.get(OTHER_STRATEGY) == 0 and bool(other_report))
+                checks["other_worker_detected_service_loss"] = lost_input(
+                    worker_exits.get(OTHER_STRATEGY), other_report, other_state)
                 checks["other_worker_no_engine_error"] = (
                     other_report.get("engine_errors") == 0)
             jobs["worker_exit_code"] = worker_exit

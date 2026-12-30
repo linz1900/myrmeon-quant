@@ -13,6 +13,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
+#[path = "rejection_tests.rs"]
+mod rejection_tests;
+
+#[cfg(feature = "client-range-fixtures")]
+#[path = "rv1_placement_peer.rs"]
+pub(crate) mod rv1_placement_peer;
+
 #[test]
 fn spot_fee_ceiling_combines_role_side_special_and_tax() {
     let fees = Json::parse(r#"{
@@ -108,6 +115,45 @@ fn approved(product: Product) -> ApprovedOrderRef {
         perp_estimate: None,
         close_authority_ref: None,
     }
+}
+
+#[cfg(feature = "client-range-fixtures")]
+#[test]
+fn rc3_placement_marks_only_complete_standalone_controlled_responses() {
+    let mut scope = scope(Product::Spot);
+    let mut order = approved(Product::Spot);
+    order.native_order = Some(myrmeon_core::native_order::NativeOrder {
+        order_type: "LIMIT".into(), time_in_force: Some("GTC".into()), ..Default::default()
+    });
+    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"GTC","executedQty":"0","status":"NEW","transactTime":2000,"orderListId":-1}"#).unwrap();
+    let tracker = || Tracker::new(NativeOrder::parse(
+        &protocol::approved_venue_order(&order, "a"), &scope,
+    ).unwrap());
+    let mut reports = Vec::new();
+    tracker().order_response(&scope, &row, &mut reports).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].provenance, "binance:order");
+    let mut lookup = Vec::new();
+    tracker().order_query_response(&scope, &row.clone().set("updateTime", Json::int(2000)), &mut lookup).unwrap();
+    assert_eq!(lookup[0].provenance, "binance:order");
+    for (key, value) in [
+        ("transactTime", Json::Null), ("orderListId", Json::int(4)),
+        ("timeInForce", Json::str("IOC")), ("orderId", Json::int(31)),
+        ("cummulativeQuoteQty", Json::str("1")), ("cummulativeQuoteQty", Json::Null),
+        ("cumulativeQuoteQty", Json::str("0")), ("code", Json::int(0)),
+        ("origClientOrderId", Json::str("fixture-1")), ("fills", Json::array(vec![Json::object()])),
+    ] {
+        let mut bad = reports.clone();
+        mark_controlled_placement(&scope, &row.clone().set(key, value), &mut bad);
+        assert_eq!(bad, reports, "{key}");
+    }
+    let mut good = reports.clone();
+    mark_controlled_placement(&scope, &row, &mut good);
+    assert_eq!(good[0].provenance, myrmeon_core::oms::CONTROLLED_SPOT_PLACEMENT);
+    assert_ne!(good[0].report_digest(), lookup[0].report_digest());
+    scope.live = true;
+    mark_controlled_placement(&scope, &row, &mut reports);
+    assert_eq!(reports[0].provenance, "binance:order");
 }
 
 #[test]
@@ -223,7 +269,7 @@ fn rejection_provenance_filters_untrusted_details_and_keeps_unknowns_unresolved(
         assert_eq!(reports::rejection_reason(Product::Spot, -2010, &row), None);
     }
     let scope = scope(Product::Spot);
-    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"0","status":"REJECTED","transactTime":2000,"msg":"private"}"#).unwrap();
+    let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"orderListId":-1,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"IOC","executedQty":"0","cummulativeQuoteQty":"0","status":"REJECTED","transactTime":2000,"msg":"private"}"#).unwrap();
     for (code, expected) in [
         (Json::Null, "binance:reject:NONE:ORDER_REJECTED"),
         (Json::str("private"), "binance:reject:NONE:ORDER_REJECTED"),
@@ -490,8 +536,8 @@ fn recovered_spot_trades(
         1,
     );
     order.native_order = Some(core_native);
-    let (trades, terminal, activation) =
-        super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
+    let super::recovery::OrderEvidence { trades, terminal, activation, .. } =
+        super::recovery::recovery_order_evidence(&transport.client, &order, &mut Vec::new()).unwrap();
     assert!(activation.is_none());
     let witness = terminal.unwrap();
     assert_eq!(witness.cumulative_qty, Qty::parse(qty).unwrap());
@@ -548,8 +594,8 @@ fn recovery_order_evidence_reads_usdm_user_trades_without_reclassifying_them() {
         1,
     );
     order.native_order = Some(core_native);
-    let (trades, terminal, activation) =
-        super::recovery::recovery_order_evidence(&transport.client, &order).unwrap();
+    let super::recovery::OrderEvidence { trades, terminal, activation, .. } =
+        super::recovery::recovery_order_evidence(&transport.client, &order, &mut Vec::new()).unwrap();
     assert!(activation.is_none());
     assert_eq!(trades.len(), 1);
     assert_eq!(trades[0].venue_order_id, "29");
@@ -564,11 +610,1204 @@ fn recovery_order_evidence_reads_usdm_user_trades_without_reclassifying_them() {
     peer.join().unwrap();
 }
 
+mod spot_recovery {
+    use super::*;
+    use crate::recovery::RecoveryOrderState::{Conflict, Open, Terminal, Unknown};
+    use myrmeon_core::core::{EconomicCore, ObservedVenueState};
+    use myrmeon_core::oms::{OrderEntry, OrderState};
+    use myrmeon_core::time::{LogicalTime, MonoTime};
+
+    fn entry(n: u64) -> OrderEntry {
+        let a = approved(Product::Spot);
+        let mut order = OrderEntry::install(
+            LogicalOrderId(Digest::of(&n.to_le_bytes())), ClientOrderId::new("fixture", n).unwrap(),
+            a.strategy_instance, a.venue, a.instrument, a.product, a.side, a.price,
+            Cash::from(a.qty), a.reserved_cash, Cash::ZERO, 1, i64::MAX, 1,
+        );
+        order.native_order = Some(myrmeon_core::native_order::NativeOrder {
+            order_type: "LIMIT".into(), time_in_force: Some("GTC".into()), ..Default::default()
+        });
+        order
+    }
+
+    fn lookup(
+        instrument: &'static str, client: &'static str, id: i64, status: &str, executed: &str,
+    ) -> ExchangeDialogue {
+        ("GET", "/api/v3/order", vec![("symbol", instrument), ("origClientOrderId", client)],
+            format!(r#"{{"symbol":"{instrument}","clientOrderId":"{client}","orderId":{id},"orderListId":-1,
+                "price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"GTC",
+                "executedQty":"{executed}","status":"{status}","updateTime":2010}}"#))
+    }
+
+    fn page(instrument: &'static str, id: &'static str, trade: i64, qty: &str) -> ExchangeDialogue {
+        ("GET", "/api/v3/myTrades", vec![("symbol", instrument), ("orderId", id),
+            ("fromId", "0"), ("limit", "1000")],
+            format!(r#"[{{"symbol":"{instrument}","orderId":{id},"id":{trade},"isBuyer":true,
+                "time":2009,"price":"99","qty":"{qty}","commission":"0.01","commissionAsset":"USDT"}}]"#))
+    }
+
+    const BTC: &str = "BTCUSDT";
+    const ETH: &str = "ETHUSDT";
+
+    fn zero_history(instrument: &'static str, id: &'static str, body: &str) -> ExchangeDialogue {
+        ("GET", "/api/v3/myTrades", vec![("symbol", instrument), ("orderId", id),
+            ("fromId", "0"), ("limit", "1000")], body.into())
+    }
+
+    #[test]
+    fn zero_gtc_conflicting_history_quarantines_cold_and_resumed_orders() {
+        for status in ["NEW", "CANCELED"] {
+            let (core, _, _) = replayed_ticket(BTC);
+            let query = lookup(BTC, "fixture-1", 31, status, "0");
+            let mut bound = query.clone();
+            bound.2[1] = ("orderId", "31");
+            let (addr, peer) = scripted_order_peer(vec![
+                query.clone(), page(BTC, "31", 501, "0.1"),
+                query, zero_history(BTC, "31", r#"{"code":-1007,"msg":"TIMEOUT"}"#),
+                bound, page(BTC, "31", 501, "0.1"),
+            ]);
+            let (tx, rx) = mpsc::channel();
+            let adapter = native_client_with_sink(addr, Product::Spot, Arc::new(move |e| tx.send(e).is_ok()));
+            let disputed = recovery::collect_orders(&adapter.client, recovery::recovery_orders(&core));
+            assert_eq!(disputed.orders[0].state, Conflict);
+            assert!(disputed.evidence.trades.is_empty() && disputed.evidence.terminals.is_empty());
+            let mut startup = StartupConstraints::default();
+            let failed = recovery::collect_orders_with_constraints(
+                &adapter.client, recovery::recovery_orders(&core), &mut startup,
+            );
+            assert_eq!(failed.orders[0].state, Unknown);
+            assert!(failed.evidence.trades.is_empty() && failed.evidence.terminals.is_empty());
+            adapter.resume_with_constraints(&core, &BTreeSet::new(), startup).unwrap();
+            let VenueAdapterEvent::Error { code, detail } = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("disputed zero execution must emit only the recovery diagnostic");
+            };
+            assert_eq!((code.as_str(), detail.as_str()), ("BINANCE_RECOVERY_PENDING", "fixture-1"));
+            peer.join().unwrap();
+            assert!(adapter.drain_reports().unwrap().is_empty());
+            assert_eq!(adapter.client.active_monitors.load(Ordering::Acquire), 0);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn zero_gtc_missing_history_preserves_cancel_and_identity_until_empty_page() {
+        let order = entry(1);
+        let query = lookup(BTC, "fixture-1", 31, "CANCELED", "0");
+        let mut bound = query.clone();
+        bound.2[1] = ("orderId", "31");
+        let mut stale = lookup(BTC, "fixture-1", 31, "NEW", "0");
+        stale.2[1] = ("orderId", "31");
+        let (addr, peer) = scripted_order_peer(vec![
+            query, zero_history(BTC, "31", "{}"),
+            stale,
+            bound.clone(), zero_history(BTC, "31", r#"{"code":-1007,"msg":"TIMEOUT"}"#),
+            bound, zero_history(BTC, "31", "[]"),
+        ]);
+        let adapter = native_client(addr);
+        let scope = &adapter.client.scope;
+        let mut startup = StartupConstraints::default();
+        let failed = recovery::collect_orders_with_constraints(&adapter.client, [&order].into_iter(), &mut startup);
+        assert_eq!(failed.orders[0].state, Unknown);
+        assert!(failed.evidence.trades.is_empty() && failed.evidence.terminals.is_empty());
+        let mut tracker = recovery::recovery_tracker(scope, &order).unwrap();
+        let mut read = recovery::InitialSpotRead::for_order(&order, &tracker).unwrap();
+        startup.apply(scope, &order, &mut tracker, Some(&mut read)).unwrap();
+        for _ in 0..2 {
+            assert!(read.poll(&adapter.client, &mut tracker).is_err());
+            read.reset(scope, &mut tracker).unwrap();
+        }
+        let reports = read.poll(&adapter.client, &mut tracker).unwrap().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].kind, Kind::Canceled);
+        assert_eq!(reports[0].venue_order_id, "31");
+        assert!(reports[0].qty.is_zero());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn mixed_signed_gets_keep_good_orders_and_isolate_timeouts_missing_pages_and_conflicts() {
+        let mut orders: Vec<_> = (1..=8).map(entry).collect();
+        orders[0].state = OrderState::Unknown;
+        orders[1].venue_order_id = Some("32".into());
+        orders[4].instrument = InstrumentId::new(ETH).unwrap(); // no route and no GET
+        let mut bound = lookup(BTC, "fixture-2", 32, "PARTIALLY_FILLED", "0.4");
+        bound.2[1] = ("orderId", "32");
+        let mut timeout = lookup(BTC, "fixture-3", 33, "NEW", "0");
+        timeout.3 = r#"{"code":-1007,"msg":"TIMEOUT"}"#.into();
+        let mut different = lookup(BTC, "fixture-6", 36, "NEW", "0");
+        different.3 = different.3.replace(BTC, ETH);
+        let mut duplicate = page(BTC, "32", 501, "0.4");
+        let row = duplicate.3.trim_start_matches('[').trim_end_matches(']');
+        duplicate.3 = format!("[{row},{row}]");
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(BTC, "fixture-1", 31, "NEW", "0"),
+            zero_history(BTC, "31", "[]"),
+            bound, duplicate, timeout,
+            lookup(BTC, "fixture-4", 34, "PARTIALLY_FILLED", "0.7"),
+            page(BTC, "34", 502, "0.1"), // short history
+            different,
+            lookup(BTC, "fixture-7", 37, "PENDING_CANCEL", "0"),
+            lookup(BTC, "fixture-8", 38, "CANCELED", "0.3"),
+            page(BTC, "38", 503, "0.3"),
+        ]);
+        let transport = native_client(addr);
+        let report = recovery::collect_orders(&transport.client, orders.iter());
+        assert!(report.order_coverage_complete);
+        assert_eq!(report.orders.iter().map(|o| o.state).collect::<Vec<_>>(),
+            [Open, Open, Unknown, Unknown, Unknown, Conflict, Unknown, Terminal]);
+        assert!(report.orders[2..7].iter().all(|r| r.issue.is_some() && !r.is_resolved()));
+        assert_eq!(report.orders[0].venue_order_id.as_deref(), Some("31"));
+        assert!(report.orders[0].native_trade_ids.is_empty());
+        assert_eq!(report.orders[1].native_trade_ids, ["501"]);
+        assert_eq!(report.orders[3].venue_order_id.as_deref(), Some("34"));
+        assert_eq!(report.orders[3].native_trade_ids, ["502"]);
+        assert_eq!(report.evidence.trades.iter().map(|t| t.native_trade_id.as_str()).collect::<Vec<_>>(),
+            ["501", "503"]);
+        assert_eq!(report.evidence.terminals.len(), 1);
+        assert_eq!(report.evidence.terminals[0].report.kind, Kind::Canceled);
+        assert_eq!(report.evidence.terminals[0].cumulative_qty, Qty::parse("0.3").unwrap());
+        assert!(report.evidence.account.is_none());
+        peer.join().unwrap();
+    }
+
+    fn collision_dialogue() -> Vec<ExchangeDialogue> {
+        vec![
+            lookup(BTC, "fixture-1", 31, "NEW", "0"),
+            zero_history(BTC, "31", "[]"),
+            lookup(BTC, "fixture-2", 31, "CANCELED", "0"),
+            zero_history(BTC, "31", "[]"),
+            lookup(BTC, "fixture-3", 32, "PARTIALLY_FILLED", "0.4"),
+            page(BTC, "32", 501, "0.4"),
+            lookup(BTC, "fixture-4", 33, "FILLED", "1"),
+            page(BTC, "33", 501, "1"),
+            lookup(ETH, "fixture-5", 32, "PARTIALLY_FILLED", "0.4"),
+            page(ETH, "32", 501, "0.4"),
+        ]
+    }
+
+    #[test]
+    fn duplicate_order_and_trade_bindings_quarantine_both_claimants_per_symbol() {
+        let mut orders: Vec<_> = (1..=5).map(entry).collect();
+        orders[4].instrument = InstrumentId::new(ETH).unwrap();
+        let mut scope = scope(Product::Spot);
+        scope.instruments.insert(orders[4].instrument.clone());
+        let (addr, peer) = scripted_order_peer(collision_dialogue());
+        let transport = native_client_with_scope(addr, scope, Arc::new(|_| true));
+        let report = recovery::collect_orders(&transport.client, orders.iter());
+        assert_eq!(report.orders.iter().map(|o| o.state).collect::<Vec<_>>(),
+            [Conflict, Conflict, Conflict, Conflict, Open]);
+        assert_eq!(report.evidence.trades.len(), 1);
+        assert_eq!(report.evidence.trades[0].instrument.as_ref(), Some(&orders[4].instrument));
+        assert!(report.evidence.terminals.is_empty());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn standalone_open_requires_explicit_membership_but_legacy_terminal_proof_survives() {
+        let orders: Vec<_> = (1..=5).map(entry).collect();
+        let missing = |mut query: ExchangeDialogue| {
+            query.3 = query.3.replace(r#""orderListId":-1,"#, "");
+            assert!(!query.3.contains("orderListId"));
+            query
+        };
+        let mut child = lookup(BTC, "fixture-3", 33, "NEW", "0");
+        child.3 = child.3.replace(":-1", ":100");
+        let (addr, peer) = scripted_order_peer(vec![
+            missing(lookup(BTC, "fixture-1", 31, "NEW", "0")),
+            missing(lookup(BTC, "fixture-2", 32, "PARTIALLY_FILLED", "0.4")),
+            page(BTC, "32", 501, "0.4"),
+            child,
+            lookup(BTC, "fixture-4", 34, "NEW", "0"),
+            zero_history(BTC, "34", "[]"),
+            missing(lookup(BTC, "fixture-5", 35, "CANCELED", "0")),
+            zero_history(BTC, "35", "[]"),
+        ]);
+        let report = recovery::collect_orders(&native_client(addr).client, orders.iter());
+        assert_eq!(report.orders.iter().map(|o| o.state).collect::<Vec<_>>(),
+            [Unknown, Unknown, Conflict, Open, Terminal]);
+        assert!(report.evidence.trades.is_empty());
+        assert_eq!(report.evidence.terminals.len(), 1);
+        assert_eq!(report.evidence.terminals[0].report.client_order_id, "fixture-5");
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn pending_ack_bad_terms_wrong_identity_and_wrong_cumulative_cannot_prove_open() {
+        let mut orders: Vec<_> = (1..=7).map(entry).collect();
+        orders[3].venue_order_id = Some("34".into());
+        let mut wrong_id = lookup(BTC, "fixture-4", 35, "NEW", "0");
+        wrong_id.2[1] = ("orderId", "34");
+        let mut wrong_client = lookup(BTC, "fixture-5", 36, "NEW", "0");
+        wrong_client.3 = wrong_client.3.replace("fixture-5", "outside");
+        let mut wrong_price = lookup(BTC, "fixture-6", 37, "NEW", "0");
+        wrong_price.3 = wrong_price.3.replace("100", "110");
+        let mut leg = lookup(BTC, "fixture-7", 38, "NEW", "0");
+        leg.3 = leg.3.replace(":-1", ":10");
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(BTC, "fixture-1", 31, "PENDING_NEW", "0"),
+            lookup(BTC, "fixture-2", 32, "PARTIALLY_FILLED", "1"),
+            lookup(BTC, "fixture-3", 33, "PARTIALLY_FILLED", "0.1"),
+            page(BTC, "33", 51, "0.2"),
+            wrong_id, wrong_client, wrong_price, leg,
+        ]);
+        let transport = native_client(addr);
+        let report = recovery::collect_orders(&transport.client, orders.iter());
+        assert_eq!(report.orders.iter().map(|o| o.state).collect::<Vec<_>>(),
+            [Unknown, Conflict, Conflict, Conflict, Conflict, Conflict, Conflict]);
+        assert!(report.evidence.trades.is_empty());
+        assert!(report.evidence.terminals.is_empty());
+        peer.join().unwrap();
+    }
+
+    // A real controlled manual ticket gives the collector an installed order
+    // and a replayable market registration. No placement leaves this fixture.
+    fn replayed_ticket(symbol: &str) -> (EconomicCore, LogicalTime, MonoTime) {
+        replayed_tickets(&[symbol])
+    }
+
+    fn replayed_tickets(symbols: &[&str]) -> (EconomicCore, LogicalTime, MonoTime) {
+        replayed_tickets_in_mode(symbols, Mode::LiveControlled, "1")
+    }
+
+    fn replayed_tickets_in_mode(symbols: &[&str], mode: Mode, quantity: &str) -> (EconomicCore, LogicalTime, MonoTime) {
+        use myrmeon_core::core::{descriptor_for, EconomicCoreConfig, POSITION_RISK_VERSION};
+        use myrmeon_core::fixed::Bps;
+        use myrmeon_core::ids::LogicalRunId;
+        use myrmeon_core::risk::{CapitalAuthorization, RiskLimits};
+        let timeline = TimelineId::new("fixture").unwrap();
+        let logical = LogicalTime::new(timeline.clone(), 1);
+        let mono = MonoTime::new("fixture", 1);
+        let funds = Cash::parse("1000").unwrap();
+        let quote = AssetId::new("USDT").unwrap();
+        let desk = StrategyId::new("desk-tickets").unwrap();
+        let cfg = EconomicCoreConfig {
+            descriptor: descriptor_for("fixture", "local-risk", mode, "binance",
+                "local-account", BTC, Product::Spot, &["BTC", "USDT"]).unwrap(),
+            base: AssetId::new("BTC").unwrap(), quote: quote.clone(), fee_bps: Bps(10),
+            limits: RiskLimits::default(), capital: CapitalAuthorization::fixed(funds),
+            client_namespace: "fixture".into(), logical_run: LogicalRunId::new("test-run").unwrap(),
+            next_client_ordinal: 1, order_deadline_ns: 5_000_000_000,
+            risk_contract_version: POSITION_RISK_VERSION.into(),
+        };
+        let mut core = EconomicCore::new(cfg, timeline).unwrap();
+        core.install_balance(&quote, funds).unwrap();
+        core.allocate(&desk, &quote, funds).unwrap();
+        let opening = core.to_state_json();
+        if symbols.contains(&ETH) {
+            let binding = Json::parse(r#"{"base":"ETH","quote":"USDT","fee_upper_bps":10,
+                "owner":"desk-tickets","primary_owner":"desk-tickets"}"#).unwrap();
+            core.register_personal_market(&InstrumentId::new(ETH).unwrap(), &binding, &logical, &mono).unwrap();
+        }
+        for (index, &symbol) in symbols.iter().enumerate() {
+            let request = format!("recovery-{}", index + 1);
+            let terms = Json::parse(&r#"{
+                "schema":"myrmeon-order-request/2","request_id":"recovery","account_scope":"local-account",
+                "book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,
+                "wait_policy":"UNTIL_DEADLINE","deadline_ns":"60000000000",
+                "order":{"venue":"binance","product":"SPOT","instrument":"BTCUSDT","side":"BUY",
+                "order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE","quantity":"1",
+                "price":"100","max_order":"200","fee_upper_bps":10}}"#.replace(BTC, symbol)).unwrap();
+            let order = terms.get("order").unwrap().clone().set("quantity", Json::str(quantity))
+                .set("max_order", Json::str(if quantity == "3" { "400" } else { "200" }));
+            let terms = terms.set("request_id", Json::str(&request)).set("order", order);
+            let confirmation = Json::object().set("request_id", Json::str(&request))
+                .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+            core.submit_personal_request(&terms, &confirmation, &logical, &mono).unwrap();
+            let ticket = core.admit_personal_request(&request, &desk, 1, Price::parse("100").unwrap(),
+                &Default::default(), &logical, &mono).unwrap().unwrap();
+            assert_eq!(ticket.client_order_id.as_str(), format!("fixture-{}", index + 1));
+        }
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&core.drain_events()).unwrap();
+        assert_eq!(core.semantic_digest(), replay.semantic_digest());
+        (replay, logical.checked_add_ns(3_000_000_000).unwrap(), mono)
+    }
+
+    #[test]
+    fn startup_collisions_never_attach_monitors_or_release_either_claimant() {
+        let (core, _, _) = replayed_tickets(&[BTC, BTC, BTC, BTC]);
+        let mut orders = recovery::recovery_orders(&core).collect::<Vec<_>>();
+        orders.sort_by(|a, b| a.client_order_id.cmp(&b.client_order_id));
+        let (addr, peer) = scripted_order_peer(collision_dialogue().into_iter().take(8).collect());
+        let report = recovery::collect_orders(&native_client(addr).client, orders.into_iter());
+        assert_eq!(report.orders.len(), 4);
+        assert!(report.orders.iter().all(|r| r.state == Conflict));
+        assert!(report.evidence.trades.is_empty() && report.evidence.terminals.is_empty());
+        peer.join().unwrap();
+        let conflicts = report.orders.into_iter().map(|o| o.client_order_id).collect();
+        let before = core.semantic_digest();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let transport = native_client_with_sink(listener.local_addr().unwrap(), Product::Spot,
+            Arc::new(move |event| tx.send(event).is_ok()));
+        transport.resume_observations(&core, &conflicts).unwrap();
+        assert_eq!(transport.client.active_monitors.load(Ordering::Acquire), 0);
+        assert!(transport.drain_reports().unwrap().is_empty());
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(core.semantic_digest(), before);
+    }
+
+    #[test]
+    fn incomplete_denial_blocks_another_clients_signed_execution() {
+        let first = entry(1);
+        let second = entry(2);
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(BTC, "fixture-1", 32, "REJECTED", "0.4"),
+            lookup(BTC, "fixture-2", 32, "FILLED", "1"),
+            page(BTC, "32", 501, "1"),
+        ]);
+        let adapter = native_client_with_sink(addr, Product::Spot, Arc::new(|_| true));
+        let report = recovery::collect_orders(&adapter.client, [&first, &second].into_iter());
+        peer.join().unwrap();
+        assert_eq!(report.orders.len(), 2);
+        assert!(report.orders.iter().all(|r| r.state == Conflict));
+        assert_eq!(report.orders[1].native_trade_ids, ["501"]);
+        assert!(report.evidence.trades.is_empty() && report.evidence.terminals.is_empty());
+    }
+
+    #[test]
+    fn startup_collisions_preserve_all_holds_and_only_resume_the_independent_sibling() {
+        let (mut core, logical, mono) = replayed_tickets(&[BTC, BTC, BTC, BTC, ETH]);
+        let mut orders = recovery::recovery_orders(&core).collect::<Vec<_>>();
+        orders.sort_by(|a, b| a.client_order_id.cmp(&b.client_order_id));
+        let registered = || {
+            let mut registered = scope(Product::Spot);
+            registered.instruments.insert(InstrumentId::new(ETH).unwrap());
+            registered
+        };
+        let (addr, peer) = scripted_order_peer(collision_dialogue());
+        let client = native_client_with_scope(addr, registered(), Arc::new(|_| true));
+        let report = recovery::collect_orders(&client.client, orders.into_iter());
+        assert_eq!(report.orders.iter().map(|o| o.state).collect::<Vec<_>>(),
+            [Conflict, Conflict, Conflict, Conflict, Open]);
+        peer.join().unwrap();
+        let conflicts: BTreeSet<_> = report.orders.iter().filter(|r| r.state == Conflict)
+            .map(|r| r.client_order_id.clone()).collect();
+        let held: Vec<_> = conflicts.iter().map(|id| core.order_by_client_id(id).unwrap().clone()).collect();
+        core.reconcile(&ObservedVenueState {
+            trades: report.evidence.trades, open_client_order_ids: vec!["fixture-5".into()],
+        }, &logical, &mono).unwrap();
+        assert_eq!(core.metrics().fills, 1);
+        let mut cancel = lookup(ETH, "fixture-5", 32, "CANCELED", "0.4");
+        cancel.2[1] = ("orderId", "32");
+        let (ready, waiting) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let (addr, peer) = scripted_order_peer_with_hook(vec![cancel, page(ETH, "32", 501, "0.4")],
+            move |_, path| {
+                if path == "/api/v3/order" {
+                    ready.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            });
+        let (tx, rx) = mpsc::channel();
+        let transport = native_client_with_scope(addr, registered(), Arc::new(move |event| tx.send(event).is_ok()));
+        transport.resume_observations(&core, &conflicts).unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(transport.client.active_monitors.load(Ordering::Acquire), 1);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing independent terminal");
+        };
+        assert!(rows.iter().all(|r| r.client_order_id == "fixture-5" && r.instrument.as_str() == ETH));
+        for row in rows {
+            core.apply_report(&row, &logical, &mono).unwrap();
+        }
+        peer.join().unwrap();
+        assert!(transport.drain_reports().unwrap().is_empty());
+        assert_eq!(transport.client.active_monitors.load(Ordering::Acquire), 0);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(core.metrics().fills, 1);
+        let sibling = core.order_by_client_id("fixture-5").unwrap();
+        assert_eq!(sibling.state, OrderState::Canceled);
+        assert_eq!(sibling.reserved_cash, Cash::ZERO);
+        // The settled sibling no longer needs recovery. A new signed order
+        // cannot reuse its venue ID on ETH, even with an unrelated trade.
+        let mut next = entry(6);
+        next.instrument = InstrumentId::new(ETH).unwrap();
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(ETH, "fixture-6", 32, "FILLED", "1"), page(ETH, "32", 502, "1"),
+            lookup(BTC, "fixture-7", 32, "FILLED", "1"), page(BTC, "32", 503, "1"),
+        ]);
+        let client = native_client_with_scope(addr, registered(), Arc::new(|_| true));
+        let other = entry(7);
+        let report = recovery::collect_batch(&client.client, [&next, &other].into_iter(),
+            &mut StartupConstraints::default(), Some(&core));
+        peer.join().unwrap();
+        assert_eq!(report.orders[0].state, Conflict);
+        assert_eq!(report.orders[1].state, Terminal);
+        assert_eq!(report.evidence.trades.len(), 1);
+        assert_eq!(report.evidence.trades[0].native_trade_id, "503");
+        for order in held {
+            assert!(order.venue_order_id.is_none());
+            assert_eq!(order.reserved_cash, Cash::parse("100.10").unwrap());
+            assert_eq!(core.order_by_client_id(order.client_order_id.as_str()), Some(&order));
+        }
+    }
+
+    #[test]
+    fn replayed_dynamic_partial_books_once_and_rejects_substituted_fill_or_stale_order() {
+        let (mut core, logical, mono) = replayed_ticket(ETH);
+        let mut registered = scope(Product::Spot);
+        registered.instruments.extend(core.personal_markets().keys().cloned());
+        let mut by_id = lookup(ETH, "fixture-1", 32, "PARTIALLY_FILLED", "0.4");
+        by_id.2[1] = ("orderId", "32");
+        let mut stale = lookup(ETH, "fixture-1", 32, "NEW", "0");
+        stale.2[1] = ("orderId", "32");
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(ETH, "fixture-1", 32, "PARTIALLY_FILLED", "0.4"),
+            page(ETH, "32", 501, "0.4"),
+            by_id.clone(), page(ETH, "32", 501, "0.4"),
+            by_id, page(ETH, "32", 502, "0.4"),
+            stale,
+        ]);
+        let transport = native_client_with_scope(addr, registered, Arc::new(|_| true));
+        for initial in [true, false] {
+            let report = recovery::collect_orders(&transport.client, recovery::recovery_orders(&core));
+            assert_eq!(report.orders.len(), 1);
+            assert_eq!(report.orders[0].state, Open);
+            let observed = ObservedVenueState {
+                trades: report.evidence.trades, open_client_order_ids: vec!["fixture-1".into()],
+            };
+            let result = core.reconcile(&observed, &logical, &mono).unwrap();
+            assert_eq!(result.installed_fills.len(), usize::from(initial));
+            assert_eq!(core.metrics().fills, 1);
+            let order = core.order_by_client_id("fixture-1").unwrap();
+            assert_eq!(order.state, OrderState::PartiallyFilled);
+            assert_eq!(order.remaining_qty(), Cash::parse("0.6").unwrap());
+            // The original 100.10 reserve loses only the proved 39.60 + 0.01 debit.
+            assert_eq!(order.reserved_cash, Cash::parse("60.49").unwrap());
+            core = EconomicCore::from_state_json(&core.to_state_json()).unwrap();
+        }
+        for _ in 0..2 {
+            let report = recovery::collect_orders(&transport.client, recovery::recovery_orders(&core));
+            assert_eq!(report.orders[0].state, Conflict);
+            assert!(report.evidence.trades.is_empty());
+            assert!(report.evidence.terminals.is_empty());
+        }
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn startup_and_monitor_use_replayed_route_even_when_controlled_account_read_fails() {
+        let (core, _, _) = replayed_ticket(ETH);
+        let (addr, peer) = scripted_order_peer_with_key(vec![
+            lookup(ETH, "fixture-1", 32, "NEW", "0"),
+            zero_history(ETH, "32", "[]"),
+            ("GET", "/api/v3/account", vec![], r#"{"code":-1007,"msg":"TIMEOUT"}"#.into()),
+            lookup(ETH, "fixture-1", 32, "CANCELED", "0"),
+            zero_history(ETH, "32", "[]"),
+        ], "fixture-local", |_, _| {});
+        let dir = std::env::temp_dir().join(format!("binance-route-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("service.json");
+        let fixture = dir.join("fixture.json");
+        std::fs::write(&fixture, br#"{"api_key":"fixture-local","hmac_secret":"local-fixture"}"#).unwrap();
+        let service = serde_json::json!({
+            "mode":"LIVE_CONTROLLED","bind":"127.0.0.1:0","token":"fixture","control_token":"local",
+            "boot_file":dir.join("boot"),"logical_run":"test-run","timeline":"fixture",
+            "domain":{"domain_id":"fixture","risk_domain":"local-risk","account":"local-account",
+                "venue":"binance","product":"SPOT","instrument":BTC},
+            "base":"BTC","quote":"USDT","fee_bps":10,"risk_contract_version":"risk/1",
+            "limits":{"max_order_notional":"1000","min_order_notional":"1",
+                "max_in_flight_notional":"1000","max_open_orders":8,"price_band_bps":10000},
+            "capital":{"policy":"FIXED_CAPITAL","cap":"1000"},
+            "client_namespace":"fixture","order_deadline_ns":5_000_000_000i64,
+            "balances":{"USDT":"1000"},"allocations":[{"strategy":"desk-tickets","asset":"USDT","amount":"1000"}],
+            "venue":{"adapter":"BINANCE_NATIVE_LOOPBACK","addr":addr.to_string(),"fixture_credentials":fixture,
+                "ca_der":PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/binance_fixture/ca.der")},
+            "journal":{"addr":"127.0.0.1:0","token":"unused"},
+            "ready_file":dir.join("ready"),"status_file":dir.join("status"),"stop_file":dir.join("stop")
+        });
+        std::fs::write(&path, service.to_string()).unwrap();
+        let mut cfg = ServiceConfig::load(&path).unwrap();
+        assert!(cfg.binance_routes(&core).is_err()); // no original desk binding
+        cfg.opening_book = Some(crate::service::OpeningBook::DeskTickets);
+        let native = cfg.binance.as_ref().unwrap();
+        let clock = AuthorityClockHandle::new("read-only");
+        let mut wrong = cfg.clone();
+        wrong.account = "other-account".into();
+        assert!(collect_recovery_report(&wrong, native, &core, &clock, &mut StartupConstraints::default()).is_err());
+        let report = collect_recovery_report(&cfg, native, &core, &clock, &mut StartupConstraints::default()).unwrap();
+        assert_eq!(report.orders[0].state, Open);
+        assert_eq!(report.orders[0].venue_order_id.as_deref(), Some("32"));
+        assert!(report.evidence.account.is_none());
+        assert_eq!(report.issues, ["SPOT_ACCOUNT_WITNESS_UNAVAILABLE"]);
+        let expanded = cfg.binance_routes(&core).unwrap();
+        assert_eq!(expanded.spot_instruments[ETH].0, "ETH");
+        assert!(cfg.spot_instruments.is_empty());
+        let (tx, rx) = mpsc::channel();
+        let transport = BinanceTransport::new(&expanded, native, Arc::new(move |e| tx.send(e).is_ok()), true).unwrap();
+        transport.resume_observations(&core, &BTreeSet::new()).unwrap();
+        let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing restored Spot reports");
+        };
+        assert_eq!(rows.last().unwrap().kind, Kind::Canceled);
+        assert!(rows.iter().all(|r| r.instrument.as_str() == ETH && r.venue_order_id == "32"));
+        peer.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(fixture).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_spot_crosses_a_full_trade_page_on_the_same_signed_order() {
+        let mut first = page(BTC, "32", 1, "0.0001");
+        let rows: Vec<_> = (1..=1_000).map(|id| {
+            format!(r#"{{"symbol":"BTCUSDT","orderId":32,"id":{id},"isBuyer":true,"time":2009,
+                "price":"99","qty":"0.0001","commission":"0","commissionAsset":"USDT"}}"#)
+        }).collect();
+        first.3 = format!("[{}]", rows.join(","));
+        let mut next = page(BTC, "32", 1_001, "0.0001");
+        next.2[2] = ("fromId", "1001");
+        let order = lookup(BTC, "fixture-1", 32, "PARTIALLY_FILLED", "0.1001");
+        let mut bound = order.clone();
+        bound.2[1] = ("orderId", "32");
+        let (addr, peer) = scripted_order_peer(vec![order, first, bound, next]);
+        let transport = native_client(addr);
+        let report = recovery::collect_orders(&transport.client, std::iter::once(&entry(1)));
+        assert_eq!(report.orders[0].state, Open);
+        assert_eq!(report.orders[0].native_trade_ids.len(), 1_001);
+        assert_eq!(report.evidence.trades.len(), 1_001);
+        assert_eq!(report.evidence.trades[1_000].native_trade_id, "1001");
+        assert!(report.evidence.terminals.is_empty());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn pending_usdm_algo_parent_cannot_supply_standalone_spot_open_proof() {
+        let approved = approved_close_usdm();
+        let mut order = entry(1);
+        order.product = Product::Perpetual;
+        order.side = approved.side;
+        order.native_order = approved.native_order;
+        order.reduce_only = approved.perp_options.reduce_only;
+        order.close_only = approved.perp_options.close_only;
+        order.close_authority_ref = approved.close_authority_ref;
+        order.venue_order_id = Some("algo:88".into());
+        let (addr, peer) = scripted_order_peer(vec![
+            ("GET", ALGO_PATH, vec![("clientAlgoId", "fixture-1")], CLOSE_PARENT.into()),
+        ]);
+        let transport = native_client_with_sink(addr, Product::Perpetual, Arc::new(|_| true));
+        let report = recovery::collect_orders(&transport.client, std::iter::once(&order));
+        assert_eq!(report.orders[0].state, Unknown);
+        assert_eq!(report.orders[0].venue_order_id.as_deref(), Some("algo:88"));
+        assert!(report.evidence.trades.is_empty());
+        assert!(report.evidence.terminals.is_empty());
+        assert!(report.evidence.close_activations.is_empty());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn terminal_fee_hold_remains_selected_and_a_missing_monitor_route_is_visible() {
+        let (core, _, _) = replayed_ticket(ETH);
+        let mut order = core.order_by_client_id("fixture-1").unwrap().clone();
+        order.state = OrderState::Canceled;
+        order.terminal_cumulative_qty = Some(Cash::ZERO);
+        order.reserved_cash = Cash::ZERO;
+        assert!(!crate::recovery::order_needs_recovery_observation(&core, &order));
+        order.reserved_fee = Cash::parse("0.1").unwrap();
+        assert!(crate::recovery::order_needs_recovery_observation(&core, &order));
+        let (addr, peer) = scripted_order_peer(vec![lookup(ETH, "fixture-1", 31, "NEW", "0")]);
+        let (tx, rx) = mpsc::channel();
+        let missing = native_client_with_sink(addr, Product::Spot, Arc::new(move |e| tx.send(e).is_ok()));
+        missing.resume_observations(&core, &BTreeSet::new()).unwrap();
+        let VenueAdapterEvent::Error { code, detail } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("missing unresolved monitor diagnostic");
+        };
+        assert_eq!((code.as_str(), detail.as_str()), ("BINANCE_RECOVERY_PENDING", "fixture-1"));
+        assert_eq!(missing.client.active_monitors.load(Ordering::Acquire), 0);
+        let mut registered = scope(Product::Spot);
+        registered.instruments.insert(order.instrument.clone());
+        let transport = native_client_with_scope(addr, registered, Arc::new(|_| true));
+        let report = recovery::collect_orders(&transport.client, std::iter::once(&order));
+        assert_eq!(report.orders[0].state, Conflict);
+        assert!(report.evidence.terminals.is_empty());
+        assert_eq!(order.reserved_fee, Cash::parse("0.1").unwrap());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn incomplete_order_still_claims_its_ids_and_cancel_cannot_contradict_a_full_execution() {
+        let orders: Vec<_> = (1..=4).map(entry).collect();
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(BTC, "fixture-1", 31, "PARTIALLY_FILLED", "0.5"),
+            page(BTC, "31", 501, "0.2"),
+            lookup(BTC, "fixture-2", 31, "NEW", "0"),
+            zero_history(BTC, "31", "[]"),
+            lookup(BTC, "fixture-3", 33, "PARTIALLY_FILLED", "0.2"),
+            page(BTC, "33", 501, "0.2"),
+            lookup(BTC, "fixture-4", 34, "CANCELED", "1"),
+            page(BTC, "34", 502, "1"),
+        ]);
+        let transport = native_client(addr);
+        let report = recovery::collect_orders(&transport.client, orders.iter());
+        assert!(report.orders.iter().all(|r| r.state == Conflict));
+        assert!(report.evidence.trades.is_empty());
+        assert!(report.evidence.terminals.is_empty());
+        peer.join().unwrap();
+    }
+
+    fn three_unit_lookup(status: &str, qty: &str, bound: bool) -> ExchangeDialogue {
+        let mut response = lookup(BTC, "fixture-1", 32, status, qty);
+        response.3 = response.3.replace(r#""origQty":"1""#, r#""origQty":"3""#);
+        if bound { response.2[1] = ("orderId", "32"); }
+        response
+    }
+
+    fn one_unit_trades(trades: &[i64]) -> ExchangeDialogue {
+        let mut response = page(BTC, "32", 501, "1");
+        let rows = trades.iter().map(|id| format!(
+            r#"{{"symbol":"BTCUSDT","orderId":32,"id":{id},"isBuyer":true,"time":{id},"price":"99","qty":"1","quoteQty":"99","commission":"0.01","commissionAsset":"USDT"}}"#
+        )).collect::<Vec<_>>();
+        response.3 = format!("[{}]", rows.join(","));
+        response
+    }
+
+    #[test]
+    fn interrupted_partial_spot_lifecycle_controlled() {
+        check_interrupted_partial_spot(Mode::LiveControlled);
+    }
+
+    #[test]
+    fn interrupted_partial_spot_lifecycle_live_rules_on_loopback() {
+        check_interrupted_partial_spot(Mode::Live);
+    }
+
+    fn check_interrupted_partial_spot(mode: Mode) {
+        let (mut core, logical, mono) = replayed_tickets_in_mode(&[BTC], mode, "3");
+        let mut replay = core.clone();
+        let mut timeout = three_unit_lookup("PARTIALLY_FILLED", "1", true);
+        timeout.3 = r#"{"code":-1007,"msg":"TIMEOUT"}"#.into();
+        let (addr, peer) = scripted_order_peer(vec![
+            three_unit_lookup("PARTIALLY_FILLED", "1", false), one_unit_trades(&[501]),
+            timeout,
+            three_unit_lookup("PARTIALLY_FILLED", "1", true), one_unit_trades(&[502]),
+            three_unit_lookup("PARTIALLY_FILLED", "1", true), one_unit_trades(&[501]),
+            three_unit_lookup("PARTIALLY_FILLED", "2", true), one_unit_trades(&[501, 502]),
+            three_unit_lookup("CANCELED", "2", true),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let mut settings = scope(Product::Spot);
+        settings.live = mode == Mode::Live;
+        let transport = native_client_with_scope(addr, settings, Arc::new(move |event| tx.send(event).is_ok()));
+        transport.resume_observations(&core, &BTreeSet::new()).unwrap();
+        let mut checkpoint: Option<EconomicCore> = None;
+        for (n, (state, qty, remaining, fees, hold)) in [
+            (OrderState::PartiallyFilled, "1", "2", "0.01", "201.29"),
+            (OrderState::Unknown, "1", "2", "0.01", "201.29"),
+            (OrderState::PartiallyFilled, "1", "2", "0.01", "201.29"),
+            (OrderState::PartiallyFilled, "2", "1", "0.02", "102.28"),
+            (OrderState::Canceled, "2", "1", "0.02", "0"),
+        ].into_iter().enumerate() {
+            let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(12)).unwrap() else {
+                panic!("missing interrupted order evidence at step {n}");
+            };
+            let kinds = rows.iter().map(|r| r.kind).collect::<Vec<_>>();
+            match n {
+                0 => assert_eq!(kinds, [Kind::Accepted, Kind::PartiallyFilled]),
+                1 => assert_eq!(kinds, [Kind::Unknown]),
+                2 => {
+                    assert_eq!(kinds, [Kind::Accepted]);
+                    assert_eq!(rows[0].provenance, myrmeon_core::oms::RECOVERED_PARTIAL_OPEN);
+                    assert_eq!(rows[0].price, Price::ZERO);
+                }
+                3 => assert_eq!(kinds, [Kind::PartiallyFilled]),
+                _ => assert_eq!(kinds, [Kind::Canceled]),
+            }
+            for row in rows {
+                assert_eq!(row.venue_order_id, "32");
+                assert_eq!(row.client_order_id, "fixture-1");
+                core.apply_report(&row, &logical, &mono).unwrap();
+            }
+            let events = core.drain_events();
+            replay.replay_events(&events).unwrap();
+            assert_eq!(core.semantic_digest(), replay.semantic_digest());
+            if let Some(ref mut recovered) = checkpoint {
+                recovered.replay_events(&events).unwrap();
+                assert_eq!(core.semantic_digest(), recovered.semantic_digest());
+            } else if n == 1 {
+                checkpoint = Some(EconomicCore::from_recovery_image(core.compact_recovery_image().unwrap()).unwrap());
+            }
+            let order = core.order_by_client_id("fixture-1").unwrap();
+            assert_eq!(order.state, state);
+            assert_eq!(order.filled_qty, Cash::parse(qty).unwrap());
+            assert_eq!(order.remaining_qty(), Cash::parse(remaining).unwrap());
+            assert_eq!(order.fees, Cash::parse(fees).unwrap());
+            assert_eq!(order.reserved_cash, Cash::parse(hold).unwrap());
+            assert_eq!(order.reserved_qty, Cash::ZERO);
+            assert_eq!(order.fills[0].native_trade_id, "501");
+            assert_eq!(order.fills[0].gross_quote, (mode == Mode::Live).then(|| Cash::parse("99").unwrap()));
+            assert_eq!(core.metrics().fills, if n < 3 { 1 } else { 2 });
+            if n >= 3 { assert_eq!(order.fills[1].native_trade_id, "502"); }
+            let status = core.personal_request("recovery-1").unwrap();
+            assert_eq!(status.str_field("order"), Ok(state.as_str()));
+            assert_eq!(status.str_field("write"), Ok(if n == 1 { "POSSIBLY_SENT" } else { "CONFIRMED" }));
+            assert_eq!(status.str_field("liability"), Ok(if n == 4 { "NONE" } else { "PARTIAL_AND_RESERVED" }));
+            assert_eq!(order.terminal_cumulative_qty, (n == 4).then(|| Cash::parse("2").unwrap()));
+        }
+        assert_eq!(recovery::recovery_orders(&core).count(), 0);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn interrupted_partial_spot_rejects_lower_totals_changed_history_and_false_reopen() {
+        let (core, _, _) = replayed_tickets_in_mode(&[BTC], Mode::LiveControlled, "3");
+        let mut changed = one_unit_trades(&[501]);
+        changed.3 = changed.3.replace("0.01", "0.02");
+        let mut ack_only = three_unit_lookup("PARTIALLY_FILLED", "1", true);
+        ack_only.3 = r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":32,"updateTime":2010}"#.into();
+        let (addr, peer) = scripted_order_peer(vec![
+            three_unit_lookup("PARTIALLY_FILLED", "1", false), one_unit_trades(&[501]),
+            ack_only,
+            three_unit_lookup("PARTIALLY_FILLED", "1", true), changed,
+            three_unit_lookup("PARTIALLY_FILLED", "2", true), one_unit_trades(&[501]),
+            three_unit_lookup("PARTIALLY_FILLED", "1", true), one_unit_trades(&[501]),
+            three_unit_lookup("CANCELED", "2", true), one_unit_trades(&[501]),
+            three_unit_lookup("PARTIALLY_FILLED", "2", true), one_unit_trades(&[501, 502]),
+            three_unit_lookup("CANCELED", "2", true), one_unit_trades(&[501, 502]),
+        ]);
+        let transport = native_client(addr);
+        let client = &transport.client;
+        let mut old = recovery::recovery_tracker(&client.scope, core.order_by_client_id("fixture-1").unwrap()).unwrap();
+        client.poll(&mut old, &mut Vec::new()).unwrap();
+        old.unknown_reported = true;
+        let mut unproved = Vec::new();
+        old.confirm_recovered_status(&client.scope, &mut unproved);
+        assert!(unproved.is_empty());
+        let mut probe = reports::InterruptedSpotRead::new(&old);
+        for _ in 0..6 {
+            assert!(probe.poll(client, &mut old).is_err());
+            assert!(old.unknown_reported);
+            assert_eq!(old.accounted, Qty::parse("1").unwrap());
+            probe.reset();
+        }
+        let rows = probe.poll(client, &mut old).unwrap().unwrap();
+        assert_eq!(rows.iter().map(|r| r.kind).collect::<Vec<_>>(), [Kind::Canceled, Kind::PartiallyFilled]);
+        assert_eq!(rows[1].native_trade_id.as_deref(), Some("502"));
+        assert!(old.complete());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn resumed_partial_open_restores_unknown_only_after_exact_signed_history() {
+        check_resumed_partial_open(false);
+    }
+
+    #[test]
+    fn resumed_partial_open_repairs_a_historical_ack_with_exact_signed_history() {
+        check_resumed_partial_open(true);
+    }
+
+    fn check_resumed_partial_open(legacy: bool) {
+        let (mut core, logical, mono) = replayed_ticket(BTC);
+        let mut replay = core.clone();
+        let bound = |status| {
+            let mut query = lookup(BTC, "fixture-1", 32, status, "0.4");
+            query.2[1] = ("orderId", "32");
+            query
+        };
+        let mut timeout = bound("PARTIALLY_FILLED");
+        timeout.3 = r#"{"code":-1007,"msg":"TIMEOUT"}"#.into();
+        let mut script = vec![
+            lookup(BTC, "fixture-1", 32, "PARTIALLY_FILLED", "0.4"), page(BTC, "32", 501, "0.4"),
+            timeout,
+        ];
+        if !legacy {
+            script.extend([bound("PARTIALLY_FILLED"), page(BTC, "32", 502, "0.4")]);
+        }
+        script.extend([bound("PARTIALLY_FILLED"), page(BTC, "32", 501, "0.4"), bound("CANCELED")]);
+        let (addr, peer) = scripted_order_peer(script);
+        let (tx, rx) = mpsc::channel();
+        let transport = native_client_with_sink(addr, Product::Spot, Arc::new(move |event| {
+            tx.send(event).is_ok()
+        }));
+        let report = recovery::collect_orders(&transport.client, recovery::recovery_orders(&core));
+        assert_eq!(report.orders[0].state, Open);
+        core.reconcile(&ObservedVenueState {
+            trades: report.evidence.trades, open_client_order_ids: vec!["fixture-1".into()],
+        }, &logical, &mono).unwrap();
+        let partial = core.order_by_client_id("fixture-1").unwrap().clone();
+        assert_eq!(partial.state, OrderState::PartiallyFilled);
+        assert_eq!(partial.reserved_cash, Cash::parse("60.49").unwrap());
+        let scope = &transport.client.scope;
+        let lost = recovery::recovery_tracker(scope, &partial).unwrap()
+            .report(scope, Kind::Unknown, logical.ticks_ns, "fixture-unknown");
+        core.apply_report(&lost, &logical, &mono).unwrap();
+        if legacy {
+            let old = recovery::recovery_tracker(scope, &partial).unwrap()
+                .report(scope, Kind::Accepted, logical.ticks_ns + 1, "binance:reconciled-open");
+            core.apply_report(&old, &logical, &mono).unwrap();
+        }
+        replay.replay_events(&core.drain_events()).unwrap();
+        assert_eq!(replay.order_by_client_id("fixture-1").unwrap().state,
+            if legacy { OrderState::Acked } else { OrderState::Unknown });
+        let failed = recovery::collect_orders(&transport.client, recovery::recovery_orders(&replay));
+        assert_eq!(failed.orders[0].state, Unknown);
+        assert!(failed.evidence.trades.is_empty());
+        transport.resume_observations(&replay, &BTreeSet::new()).unwrap();
+        let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing verified OPEN");
+        };
+        assert_eq!(rows.iter().filter(|r| r.kind == Kind::Accepted).count(), 1);
+        for row in rows {
+            if row.kind == Kind::Accepted {
+                assert_eq!(row.provenance, myrmeon_core::oms::RECOVERED_PARTIAL_OPEN);
+                assert_eq!(row.price, Price::ZERO);
+            } else {
+                assert_eq!(row.native_trade_id.as_deref(), Some("501"));
+            }
+            replay.apply_report(&row, &logical, &mono).unwrap();
+        }
+        core.replay_events(&replay.drain_events()).unwrap();
+        // The observation used to seed the fixture lacked a separate signed
+        // trade time. The deduplicated /myTrades row supplies only that fact.
+        let mut expected = partial;
+        assert_eq!(expected.fills[0].trade_occurrence_ns, None);
+        expected.fills[0].trade_occurrence_ns = Some(2_009_000_000);
+        assert_eq!(core.order_by_client_id("fixture-1").unwrap(), &expected);
+        assert_eq!(core.metrics().fills, 1);
+        let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing terminal");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, Kind::Canceled);
+        core.apply_report(&rows[0], &logical, &mono).unwrap();
+        assert_eq!(core.order_by_client_id("fixture-1").unwrap().reserved_cash, Cash::ZERO);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn resumed_spot_preserves_terminal_after_a_missing_trade_page() {
+        check_resumed_terminal(false, None);
+    }
+
+    #[test]
+    fn resumed_spot_preserves_terminal_after_a_failed_cursor() {
+        check_resumed_terminal(true, None);
+    }
+
+    #[test]
+    fn resumed_spot_preserves_terminal_across_cold_collector_handoff() {
+        check_resumed_terminal(true, Some("CANCELED"));
+    }
+
+    #[test]
+    fn resumed_spot_preserves_higher_open_across_cold_collector_handoff() {
+        check_resumed_terminal(false, Some("PARTIALLY_FILLED"));
+    }
+
+    fn check_resumed_terminal(cursor: bool, cold: Option<&str>) {
+        let (mut core, logical, mono) = replayed_tickets_in_mode(&[BTC], Mode::LiveControlled, "3");
+        let mut script = vec![
+            three_unit_lookup("PARTIALLY_FILLED", "1", false), one_unit_trades(&[501]),
+            three_unit_lookup(cold.unwrap_or("CANCELED"), "2", true),
+        ];
+        let mut timeout = one_unit_trades(&[]);
+        if cursor {
+            // A full page of duplicates advances fromId without introducing
+            // any new economics. Fail the next request at that exact cursor.
+            script.push(one_unit_trades(&[501; 1000]));
+            timeout.2[2] = ("fromId", "502");
+        }
+        timeout.3 = r#"{"code":-1007,"msg":"TIMEOUT"}"#.into();
+        script.extend([timeout, three_unit_lookup("CANCELED", "1", true), one_unit_trades(&[501])]);
+        if cold != Some("PARTIALLY_FILLED") {
+            script.extend([three_unit_lookup("EXPIRED", "2", true), one_unit_trades(&[501, 502])]);
+        }
+        script.extend([three_unit_lookup("CANCELED", "2", true), one_unit_trades(&[501, 502])]);
+        let (addr, peer) = scripted_order_peer(script);
+        let (tx, rx) = mpsc::channel();
+        let transport = native_client_with_sink(addr, Product::Spot, Arc::new(move |event| tx.send(event).is_ok()));
+        let observed = recovery::collect_orders(&transport.client, recovery::recovery_orders(&core));
+        assert_eq!(observed.orders[0].state, Open);
+        core.reconcile(&ObservedVenueState {
+            trades: observed.evidence.trades, open_client_order_ids: vec!["fixture-1".into()],
+        }, &logical, &mono).unwrap();
+        core.drain_events();
+        let mut replay = core.clone();
+        let mut startup = StartupConstraints::default();
+        if cold.is_some() {
+            let collector = native_client(addr);
+            let failed = recovery::collect_orders_with_constraints(
+                &collector.client, recovery::recovery_orders(&core), &mut startup,
+            );
+            assert_eq!(failed.orders[0].state, Unknown);
+            assert!(failed.evidence.trades.is_empty() && failed.evidence.terminals.is_empty());
+            assert_eq!(core.semantic_digest(), replay.semantic_digest());
+        }
+        transport.resume_with_constraints(&core, &BTreeSet::new(), startup).unwrap();
+        let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("missing incomplete-history observation");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, Kind::Unknown);
+        core.apply_report(&rows[0], &logical, &mono).unwrap();
+        let order = core.order_by_client_id("fixture-1").unwrap();
+        assert_eq!(order.state, OrderState::Unknown);
+        assert_eq!(order.filled_qty, Cash::parse("1").unwrap());
+        assert_eq!(order.reserved_cash, Cash::parse("201.29").unwrap());
+        assert_eq!(order.terminal_cumulative_qty, None);
+        let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(8)).unwrap() else {
+            panic!("missing complete signed cancellation");
+        };
+        assert_eq!(rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [Kind::Canceled, Kind::PartiallyFilled, Kind::PartiallyFilled]);
+        assert_eq!(rows[0].qty, Qty::parse("2").unwrap());
+        assert_eq!(rows[1].native_trade_id.as_deref(), Some("501"));
+        assert_eq!(rows[2].native_trade_id.as_deref(), Some("502"));
+        for (i, row) in rows.iter().enumerate() {
+            core.apply_report(row, &logical, &mono).unwrap();
+            if i < 2 {
+                let order = core.order_by_client_id("fixture-1").unwrap();
+                assert_eq!(order.reserved_cash, Cash::parse("201.29").unwrap());
+                assert_eq!(order.released, Cash::ZERO);
+            }
+        }
+        let order = core.order_by_client_id("fixture-1").unwrap();
+        assert_eq!(order.state, OrderState::Canceled);
+        assert_eq!(order.terminal_cumulative_qty, Some(Cash::parse("2").unwrap()));
+        assert_eq!(order.filled_qty, Cash::parse("2").unwrap());
+        assert_eq!(order.fees, Cash::parse("0.02").unwrap());
+        assert_eq!(order.released, Cash::parse("102.28").unwrap());
+        assert_eq!(order.reserved_cash, Cash::ZERO);
+        assert_eq!(core.metrics().fills, 2);
+        replay.replay_events(&core.drain_events()).unwrap();
+        assert_eq!(replay.semantic_digest(), core.semantic_digest());
+        peer.join().unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn resumed_spot_cold_rejection_and_opposing_execution_survive_reset() {
+        let order = entry(1);
+        let mut incomplete = lookup(BTC, "fixture-1", 77, "REJECTED", "0");
+        incomplete.3 = incomplete.3.replace(r#""updateTime":2010"#, r#""cummulativeQuoteQty":"99""#);
+        let (addr, peer) = scripted_order_peer(vec![incomplete]);
+        let adapter = native_client(addr);
+        let scope = &adapter.client.scope;
+        let mut startup = StartupConstraints::default();
+        let failed = recovery::collect_orders_with_constraints(&adapter.client, [&order].into_iter(), &mut startup);
+        assert_eq!(failed.orders[0].state, Unknown);
+        assert!(failed.evidence.terminals.is_empty());
+        let mut tracker = recovery::recovery_tracker(scope, &order).unwrap();
+        let mut first = recovery::InitialSpotRead::for_order(&order, &tracker).unwrap();
+        startup.apply(scope, &order, &mut tracker, Some(&mut first)).unwrap();
+        first.reset(scope, &mut tracker).unwrap();
+        let mut reports = Vec::new();
+        for (id, qty) in [(77, "0"), (78, "0.5")] {
+            let body = Json::parse(&lookup(BTC, "fixture-1", id, "CANCELED", qty).3).unwrap();
+            assert!(tracker.order_query_response(scope, &body, &mut reports).is_err());
+            assert!(reports.is_empty() && tracker.native_id.is_none());
+        }
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn resumed_spot_quote_terminal_keeps_native_base_total_across_a_missing_page() {
+        let mut order = entry(1);
+        order.state = OrderState::Unknown;
+        order.qty = Cash::ZERO;
+        order.native_order = Some(myrmeon_core::native_order::NativeOrder {
+            order_type: "MARKET".into(), quote_order_qty: Some(Cash::parse("60").unwrap()), ..Default::default()
+        });
+        let lookup_quote = |status: &str, first: bool| {
+            let mut query = lookup(BTC, "fixture-1", 32, status, "0.75");
+            if !first { query.2[1] = ("orderId", "32"); }
+            query.3 = query.3.replace(r#""type":"LIMIT""#, r#""type":"MARKET""#)
+                .replace(r#""origQty":"1""#, r#""origQty":"0","origQuoteOrderQty":"60""#);
+            query
+        };
+        let mut trades = page(BTC, "32", 501, "0.75");
+        trades.3 = trades.3.replace(r#""price":"99""#, r#""price":"80","quoteQty":"60""#);
+        let mut missing = trades.clone();
+        missing.3 = r#"{"code":-1007,"msg":"TIMEOUT"}"#.into();
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup_quote("FILLED", true), missing,
+            lookup_quote("EXPIRED", false), trades.clone(),
+            lookup_quote("FILLED", false), trades,
+        ]);
+        let adapter = native_client(addr);
+        let client = &adapter.client;
+        let mut tracker = recovery::recovery_tracker(&client.scope, &order).unwrap();
+        let mut first = recovery::InitialSpotRead::for_order(&order, &tracker).unwrap();
+        for _ in 0..2 {
+            assert!(first.poll(client, &mut tracker).is_err());
+            first.reset(&client.scope, &mut tracker).unwrap();
+        }
+        let rows = first.poll(client, &mut tracker).unwrap().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, Kind::Filled);
+        assert_eq!(rows[0].qty, Qty::parse("0.75").unwrap());
+        assert_eq!(rows[0].gross_quote, Some(Cash::parse("60").unwrap()));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn cold_trigger_handoff_requires_the_original_signed_parent_and_child() {
+        let mut order = entry(1);
+        order.product = Product::Perpetual;
+        order.native_order = Some(myrmeon_core::native_order::NativeOrder {
+            order_type: "STOP".into(), time_in_force: Some("GTC".into()), working_type: Some("MARK_PRICE".into()),
+            trigger_price: Some(Price::parse("99").unwrap()), ..Default::default()
+        });
+        let row = Json::parse(r#"{"algoId":77,"clientAlgoId":"fixture-1","algoType":"CONDITIONAL","orderType":"STOP",
+            "symbol":"BTCUSDT","side":"BUY","positionSide":"BOTH","timeInForce":"GTC","quantity":"1",
+            "algoStatus":"TRIGGERED","actualOrderId":"29","triggerTime":2009,"triggerPrice":"99","price":"100",
+            "closePosition":false,"reduceOnly":false,"workingType":"MARK_PRICE","updateTime":2010}"#).unwrap();
+        let (addr, peer) = scripted_order_peer(vec![
+            ("GET", ALGO_PATH, vec![("clientAlgoId", "fixture-1")], row.canonical_string()),
+            ("GET", "/fapi/v1/order", vec![("symbol", BTC), ("orderId", "29")],
+                r#"{"code":-1007,"msg":"TIMEOUT"}"#.into()),
+        ]);
+        let adapter = native_client_with_sink(addr, Product::Perpetual, Arc::new(|_| true));
+        let scope = &adapter.client.scope;
+        let mut startup = StartupConstraints::default();
+        let failed = recovery::collect_orders_with_constraints(&adapter.client, [&order].into_iter(), &mut startup);
+        assert_eq!(failed.orders[0].state, Unknown);
+        assert!(failed.evidence.terminals.is_empty() && failed.evidence.trades.is_empty());
+        let mut tracker = recovery::recovery_tracker(scope, &order).unwrap();
+        startup.apply(scope, &order, &mut tracker, None).unwrap();
+        assert_eq!(tracker.algo_id, Some(77));
+        assert_eq!(tracker.native_id, None);
+        for bad in [
+            row.clone().set("algoId", Json::int(78)),
+            row.clone().set("actualOrderId", Json::str("30")),
+            row.clone().set("actualOrderId", Json::str("")).set("algoStatus", Json::str("CANCELED")),
+        ] {
+            assert!(tracker.algo_response(scope, &bad, &mut vec![], true).is_err());
+            assert!(!tracker.complete() && tracker.native_id.is_none());
+        }
+        tracker.algo_response(scope, &row, &mut vec![], true).unwrap();
+        assert_eq!(tracker.native_id, Some(29));
+        peer.join().unwrap();
+
+        // Even before status validation completes, a qualified parent and
+        // child pair constrains another order. It grants no route to child 29.
+        let incomplete = row.clone().set("algoStatus", Json::str("UNRESOLVED"));
+        let mut rival = entry(2);
+        rival.product = Product::Perpetual;
+        rival.venue_order_id = Some("29".into());
+        let (addr, peer) = scripted_order_peer(vec![
+            ("GET", ALGO_PATH, vec![("clientAlgoId", "fixture-1")], incomplete.canonical_string()),
+            ("GET", "/fapi/v1/order", vec![("symbol", BTC), ("orderId", "29")],
+                r#"{"code":-1007,"msg":"TIMEOUT"}"#.into()),
+        ]);
+        let adapter = native_client_with_sink(addr, Product::Perpetual, Arc::new(|_| true));
+        let disputed = recovery::collect_orders(&adapter.client, [&order, &rival].into_iter());
+        peer.join().unwrap();
+        assert_eq!(disputed.orders.len(), 2);
+        assert!(disputed.orders.iter().all(|r| r.state == Conflict));
+        assert!(disputed.evidence.close_activations.is_empty());
+        assert!(disputed.evidence.trades.is_empty() && disputed.evidence.terminals.is_empty());
+
+        // The algorithm ID and execution order ID have distinct scopes.
+        // A failed child read still claims 29 against another logical order.
+        let mut direct = entry(2);
+        direct.product = Product::Perpetual;
+        direct.venue_order_id = Some("29".into());
+        let (addr, peer) = scripted_order_peer(vec![
+            ("GET", ALGO_PATH, vec![("clientAlgoId", "fixture-1")], row.canonical_string()),
+            ("GET", "/fapi/v1/order", vec![("symbol", BTC), ("orderId", "29")],
+                r#"{"code":-1007,"msg":"TIMEOUT"}"#.into()),
+            ("GET", "/fapi/v1/order", vec![("symbol", BTC), ("orderId", "29")],
+                r#"{"code":-1007,"msg":"TIMEOUT"}"#.into()),
+        ]);
+        let client = native_client_with_sink(addr, Product::Perpetual, Arc::new(|_| true));
+        let disputed = recovery::collect_orders(&client.client, [&order, &direct].into_iter());
+        peer.join().unwrap();
+        assert_eq!(disputed.orders.len(), 2);
+        assert!(disputed.orders.iter().all(|r| r.state == Conflict));
+        assert!(disputed.evidence.close_activations.is_empty());
+        assert!(disputed.evidence.trades.is_empty() && disputed.evidence.terminals.is_empty());
+    }
+
+    #[test]
+    fn resumed_partial_rejects_stale_new_and_short_history_before_the_verified_cancel() {
+        let (mut core, logical, mono) = replayed_ticket(BTC);
+        let bound = |status, qty| {
+            let mut query = lookup(BTC, "fixture-1", 32, status, qty);
+            query.2[1] = ("orderId", "32");
+            query
+        };
+        let (addr, peer) = scripted_order_peer(vec![
+            lookup(BTC, "fixture-1", 32, "PARTIALLY_FILLED", "0.4"),
+            page(BTC, "32", 501, "0.4"),
+            bound("NEW", "0"),
+            bound("CANCELED", "0.4"), page(BTC, "32", 502, "0.1"),
+            bound("CANCELED", "0.4"), page(BTC, "32", 501, "0.4"),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let transport = native_client_with_sink(addr, Product::Spot, Arc::new(move |event| {
+            tx.send(event).is_ok()
+        }));
+        let report = recovery::collect_orders(&transport.client, recovery::recovery_orders(&core));
+        assert_eq!(report.orders[0].state, Open);
+        core.reconcile(&ObservedVenueState {
+            trades: report.evidence.trades, open_client_order_ids: vec!["fixture-1".into()],
+        }, &logical, &mono).unwrap();
+        transport.resume_observations(&core, &BTreeSet::new()).unwrap();
+        for terminal in [false, true] {
+            let VenueAdapterEvent::Reports(rows) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("missing status after signed lookup");
+            };
+            if terminal {
+                assert_eq!(rows.iter().map(|r| r.kind).collect::<Vec<_>>(), [Kind::Canceled, Kind::PartiallyFilled]);
+                assert_eq!(rows[1].native_trade_id.as_deref(), Some("501"));
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].kind, Kind::Unknown);
+            }
+            for row in rows {
+                core.apply_report(&row, &logical, &mono).unwrap();
+            }
+            let order = core.order_by_client_id("fixture-1").unwrap();
+            assert_eq!(order.filled_qty, Cash::parse("0.4").unwrap());
+            assert_eq!(order.reserved_cash, if terminal { Cash::ZERO } else { Cash::parse("60.49").unwrap() });
+            assert_eq!(core.metrics().fills, 1);
+        }
+        assert_eq!(core.order_by_client_id("fixture-1").unwrap().state, OrderState::Canceled);
+        assert_eq!(recovery::recovery_orders(&core).count(), 0);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn resumed_monitor_retries_the_read_and_keeps_the_original_identity_through_terminal() {
+        let (core, _, _) = replayed_ticket(BTC);
+        let mut timeout = lookup(BTC, "fixture-1", 31, "NEW", "0");
+        timeout.3 = r#"{"code":-1007,"msg":"TIMEOUT"}"#.into();
+        let mut terminal = lookup(BTC, "fixture-1", 31, "CANCELED", "0");
+        terminal.2[1] = ("orderId", "31");
+        let (addr, peer) = scripted_order_peer(vec![
+            timeout, lookup(BTC, "fixture-1", 31, "NEW", "0"), zero_history(BTC, "31", "[]"), terminal,
+        ]);
+        let (tx, rx) = mpsc::channel();
+        let transport = native_client_with_sink(addr, Product::Spot, Arc::new(move |event| {
+            if let VenueAdapterEvent::Reports(reports) = event {
+                tx.send(reports).is_ok()
+            } else { false }
+        }));
+        transport.resume_observations(&core, &BTreeSet::new()).unwrap();
+        for expected in [Kind::Unknown, Kind::Accepted, Kind::Canceled] {
+            let reports = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].client_order_id, "fixture-1");
+            assert_eq!(reports[0].kind, expected);
+            if expected != Kind::Unknown {
+                assert_eq!(reports[0].venue_order_id, "31");
+            }
+        }
+        peer.join().unwrap();
+    }
+}
+
 fn native_client(address: SocketAddr) -> Arc<BinanceTransport> {
     native_client_with_sink(address, Product::Spot, Arc::new(|_| true))
 }
 
-fn native_client_with_sink(address: SocketAddr, product: Product, sink: Sink) -> Arc<BinanceTransport> {
+pub(super) fn native_client_with_sink(address: SocketAddr, product: Product, sink: Sink) -> Arc<BinanceTransport> {
     native_client_with_scope(address, scope(product), sink)
 }
 
@@ -603,6 +1842,8 @@ fn native_client_with_scope(address: SocketAddr, scope: Scope, sink: Sink) -> Ar
         scheduler: crate::reconciliation::Scheduler::new().unwrap(),
         capability: "fixture-session".into(),
         client: Arc::new(Client {
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            receipt_writer: false,
             portfolio_http: None,
             credential: None,
             http,
@@ -1014,21 +2255,35 @@ fn native_cancel_reset_after_one_byte_is_possibly_sent() {
 }
 
 
-type ExchangeDialogue = (
+type ExchangeDialogue<V = &'static str> = (
     &'static str,
     &'static str,
-    Vec<(&'static str, &'static str)>,
+    Vec<(&'static str, V)>,
     String,
 );
 
-fn scripted_order_peer(dialogue: Vec<ExchangeDialogue>) -> (SocketAddr, std::thread::JoinHandle<()>) {
+pub(super) fn scripted_order_peer(dialogue: Vec<ExchangeDialogue>) -> (SocketAddr, std::thread::JoinHandle<()>) {
     scripted_order_peer_with_hook(dialogue, |_, _| {})
 }
 
 fn scripted_order_peer_with_hook(
     dialogue: Vec<ExchangeDialogue>, before_reply: impl Fn(&str, &str) + Send + 'static,
 ) -> (SocketAddr, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    scripted_order_peer_with_key(dialogue, "local", before_reply)
+}
+
+fn scripted_order_peer_with_key(
+    dialogue: Vec<ExchangeDialogue>, key: &'static str, before_reply: impl Fn(&str, &str) + Send + 'static,
+) -> (SocketAddr, std::thread::JoinHandle<()>) {
+    scripted_order_listener(TcpListener::bind("127.0.0.1:0").unwrap(), dialogue, key, before_reply)
+}
+
+fn scripted_order_listener<V: AsRef<str> + Send + 'static>(
+    listener: TcpListener, dialogue: Vec<ExchangeDialogue<V>>, key: &'static str,
+    before_reply: impl Fn(&str, &str) + Send + 'static,
+) -> (SocketAddr, std::thread::JoinHandle<()>) {
+    let expected_header = format!("x-mbx-apikey: {key}");
+    let fixture_secret: &[u8] = if key == "fixture-rv1-writer" { b"fixture-rv1-test-only" } else { b"local-fixture" };
     let addr = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || {
         let ca = CertificateDer::from_pem_slice(include_bytes!(
@@ -1098,14 +2353,15 @@ fn scripted_order_peer_with_hook(
             let (actual_path, query) = uri.split_once('?').unwrap();
             assert_eq!((verb, actual_path), (method, path));
             let (payload, signature) = query.rsplit_once("&signature=").unwrap();
-            assert_eq!(signature, sign(b"local-fixture", payload.as_bytes()));
+            assert_eq!(signature, sign(fixture_secret, payload.as_bytes()));
             let mut fields: BTreeMap<_, _> = payload
                 .split('&')
                 .map(|item| item.split_once('=').unwrap())
                 .collect();
+            assert_eq!(fields.len(), payload.split('&').count(), "duplicate query key");
             assert!(fields.remove("timestamp").unwrap().parse::<i64>().unwrap() > 0);
             assert_eq!(fields.remove("recvWindow"), Some("5000"));
-            assert_eq!(fields, BTreeMap::from_iter(expected));
+            assert_eq!(fields, BTreeMap::from_iter(expected.iter().map(|(k, v)| (*k, v.as_ref()))));
             let mut key_seen = false;
             let mut header = String::new();
             loop {
@@ -1114,7 +2370,7 @@ fn scripted_order_peer_with_hook(
                 if header == "\r\n" {
                     break;
                 }
-                key_seen |= header.trim().eq_ignore_ascii_case("x-mbx-apikey: local");
+                key_seen |= header.trim().eq_ignore_ascii_case(&expected_header);
             }
             assert!(key_seen);
             let status = match Json::parse(&response).ok().and_then(|body| body.int_field("code").ok()) {
@@ -1178,6 +2434,27 @@ fn observe_native_reports(
     }
     peer.join().unwrap();
     result
+}
+
+#[cfg(feature = "client-range-fixtures")]
+#[test]
+fn rc3_placement_signed_loopback_never_promotes_a_duplicate_native_id() {
+    let mut order = approved(Product::Spot);
+    order.native_order = Some(myrmeon_core::native_order::NativeOrder {
+        order_type: "LIMIT".into(), time_in_force: Some("GTC".into()), ..Default::default()
+    });
+    let row = r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,"price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"GTC","executedQty":"0","cummulativeQuoteQty":"0.00","status":"NEW","transactTime":2000,"orderListId":-1}"#;
+    let peer = |body| scripted_order_peer(vec![("POST", "/api/v3/order", vec![
+        ("symbol","BTCUSDT"), ("side","BUY"), ("quantity","1"), ("type","LIMIT"),
+        ("price","100"), ("timeInForce","GTC"), ("newClientOrderId","fixture-1"),
+        ("newOrderRespType","FULL"),
+    ],body)]);
+    let clean = observe_native_reports(order.clone(), peer(row.into()), &[Kind::Accepted]);
+    assert_eq!(clean.len(),1);
+    assert_eq!(clean[0].provenance, myrmeon_core::oms::CONTROLLED_SPOT_PLACEMENT);
+    let duplicate = row.replacen('{', r#"{"orderId":28,"#, 1);
+    let rejected = observe_native_reports(order, peer(duplicate), &[Kind::Unknown]);
+    assert!(rejected.iter().all(|r| r.kind == Kind::Unknown && r.venue_order_id.is_empty()));
 }
 
 #[test]
@@ -1351,8 +2628,10 @@ fn spot_fixed_quantity_market_buy_carries_quote_cap_and_accounts_partial_expiry(
 
 const ABOVE_CLIENT: &str = "oleab2143f69fa0f4c4510f468278a5c";
 const BELOW_CLIENT: &str = "ol2744bf9d5715fdaabac77de52c184b";
+#[path = "order_list_tests.rs"]
+mod list_checks;
 
-fn approved_sell_oco() -> ApprovedOrderRef {
+pub(super) fn approved_sell_oco() -> ApprovedOrderRef {
     use myrmeon_core::native_order::{NativeOrder as Terms, OcoLeg};
     let mut order = approved(Product::Spot);
     order.side = Side::Sell;
@@ -1693,11 +2972,11 @@ fn offline_close_recovery_keeps_verified_child_quantity_separate_from_parent_and
                 r#"[{"symbol":"BTCUSDT","orderId":53,"id":203,"price":"96","qty":"1.1","commission":"0.07","commissionAsset":"USDT","time":2009,"side":"SELL","positionSide":"BOTH"}]"#.into()),
         ]);
         let transport = native_client_with_scope(addr, scope(Product::Perpetual), Arc::new(|_| true));
-        let result = super::recovery::recovery_order_evidence(&transport.client, order);
+        let result = super::recovery::recovery_order_evidence(&transport.client, order, &mut Vec::new());
         peer.join().unwrap();
         result
     };
-    let (trades, terminal, activation) = read(&order).unwrap();
+    let super::recovery::OrderEvidence { trades, terminal, activation, .. } = read(&order).unwrap();
     let child = activation.unwrap();
     assert_eq!(child.venue_order_id, "algo:88");
     assert_eq!(child.qty, Qty::parse("1.4").unwrap());
@@ -1732,6 +3011,74 @@ fn usdm_execution_close_position_keeps_its_parent_and_waits_for_late_child_fills
     ]);
     assert_eq!(observed[1].provenance, "binance:close-child");
     assert!(observed.iter().skip(1).all(|r| r.venue_order_id == "algo:88"));
+}
+
+#[test]
+fn usdm_cancel_checks_parent_transition_and_installed_child_before_any_delete() {
+    use myrmeon_core::cancel::CancelExecution;
+    let frame = protocol::approved_venue_order(&approved_close_usdm(), "attempt");
+    let new_probe = || {
+        let mut t = Tracker::new(NativeOrder::parse(&frame, &scope(Product::Perpetual)).unwrap());
+        t.restore_identity("algo:88").unwrap();
+        t
+    };
+    let empty = CancelExecution {
+        filled: Cash::ZERO, close_activation: None, working_price: None, terminal: None,
+    };
+    let live = CancelExecution {
+        filled: Cash::parse("1.1").unwrap(), close_activation: Some(Cash::parse("1.4").unwrap()), ..empty
+    };
+    for bad in [
+        CancelExecution { terminal: Some(Cash::ZERO), ..empty },
+        CancelExecution { close_activation: Some(live.filled), ..live },
+        CancelExecution { working_price: Some(Price::parse("1").unwrap()), ..live },
+    ] {
+        assert!(new_probe().bind_algo_cancel(bad).is_err());
+    }
+    let active = CLOSE_CHILD.replace("CANCELED", "PARTIALLY_FILLED");
+    let extra = |pair: &str| CLOSE_PARENT.replace("\"updateTime\"", &format!("{pair},\"updateTime\""));
+    let parent = |body: String| ("GET", ALGO_PATH, vec![("clientAlgoId", "fixture-1")], body);
+    let child = |body: String| ("GET", "/fapi/v1/order", vec![("symbol", "BTCUSDT"), ("orderId", "53")], body);
+    let mut dialogue = Vec::new();
+    let probes = [
+        (empty, triggered_close().replace("TRIGGERED", "NEW"), None),
+        (empty, triggered_close().replace("TRIGGERED", "UNKNOWN"), None),
+        (empty, extra(r#""triggerTime":2000"#), None),
+        (empty, extra(r#""executedQty":"0.1""#), None),
+        (live, CLOSE_PARENT.into(), None),
+        (live, triggered_close(), Some(active.replace("1.1", "1.0"))),
+        (live, triggered_close(), Some(active.replace("1.4", "1.5"))),
+        (empty, triggered_close().replace("\"updateTime\"", "\"executedQty\":\"1.2\",\"updateTime\""), Some(active.clone())),
+    ];
+    for (_, body, order) in &probes {
+        dialogue.push(parent(body.clone()));
+        if let Some(value) = order { dialogue.push(child(value.clone())); }
+    }
+    // Keep the peer listening through every veto. An unintended DELETE
+    // would displace the next signed read, including this positive control.
+    dialogue.push(parent(triggered_close()));
+    dialogue.push(child(active));
+    dialogue.push(("DELETE", "/fapi/v1/order", vec![("symbol", "BTCUSDT"), ("orderId", "53")], CLOSE_CHILD.into()));
+    let (addr, thread) = scripted_order_peer(dialogue);
+    let adapter = native_client_with_sink(addr, Product::Perpetual, Arc::new(|_| true));
+    for (facts, _, _) in probes {
+        let mut tracked = new_probe();
+        tracked.bind_algo_cancel(facts).unwrap();
+        let err = adapter.client.cancel_algo(&mut tracked, &mut |_| panic!("unproven cancel")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+    }
+    let mut tracked = new_probe();
+    tracked.bind_algo_cancel(live).unwrap();
+    let mut bytes = 0;
+    adapter.client.cancel_algo(&mut tracked, &mut |write| {
+        let count = write()?;
+        bytes += count;
+        Ok(count)
+    }).unwrap();
+    assert!(bytes > 0);
+    assert_eq!(tracked.accounted, Qty::ZERO);
+    assert_eq!(tracked.native_id, Some(53));
+    thread.join().unwrap();
 }
 
 #[test]

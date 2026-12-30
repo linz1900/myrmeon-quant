@@ -107,6 +107,7 @@ impl Policy {
         faults: &crate::faults::Context,
         stop: &Path,
         shutdown: bool,
+        worker_allowed: impl Fn(&Json, &Json) -> Option<bool>,
     ) -> bool {
         let mut changed = false;
         for name in ["service", "reader", "worker"] {
@@ -166,13 +167,24 @@ impl Policy {
             }
             slot.due = None;
             changed = true;
-            if jsonutil::load(&child.spec.config)
-                .map(|v| Digest::of_json(&v))
-                .ok()
-                != Some(slot.digest)
-            {
+            let current = jsonutil::load(&child.spec.config).ok();
+            if current.as_ref().map(Digest::of_json) != Some(slot.digest) {
                 mark(rows, name, "CONFIG_CHANGED", slot.attempts);
                 continue;
+            }
+            if name == "worker" {
+                match rows.get("service").and_then(|ready| worker_allowed(current.as_ref()?, ready)) {
+                    Some(true) if !stop.try_exists().unwrap_or(true) => {}
+                    Some(_) => {
+                        mark(rows, name, "STOPPED_OR_TERMINAL", slot.attempts);
+                        continue;
+                    }
+                    None => {
+                        slot.due = Some(Instant::now() + Duration::from_secs(1));
+                        mark(rows, name, "AWAITING_SERVICE_STATUS", slot.attempts);
+                        continue;
+                    }
+                }
             }
             slot.attempts += 1;
             match launch_component(name, &child.spec, placement, slot.attempts) {
@@ -297,13 +309,13 @@ mod tests {
             let mut p = policy();
             let mut rows = Json::object();
             p.slots.get_mut("worker").unwrap().due = Some(Instant::now());
-            assert!(p.poll(&mut managed, &mut rows, None, &faults, stop, shutdown));
+            assert!(p.poll(&mut managed, &mut rows, None, &faults, stop, shutdown, |_, _| Some(true)));
             assert_eq!(
                 rows.get("worker").unwrap().str_field("restart_state"),
                 Ok(expected)
             );
             assert_eq!(p.slots["worker"].attempts, 0);
-            assert!(!p.poll(&mut managed, &mut rows, None, &faults, &missing, false));
+            assert!(!p.poll(&mut managed, &mut rows, None, &faults, &missing, false, |_, _| Some(true)));
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(folder).unwrap();

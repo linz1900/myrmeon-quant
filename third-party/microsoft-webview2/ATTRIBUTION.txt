@@ -7,4 +7,4 @@ Source: https://github.com/wravery/webview2-rs
 Package: https://learn.microsoft.com/microsoft-edge/webview2/
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

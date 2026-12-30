@@ -1,5 +1,7 @@
 # Native fault observations and Paper Worker recovery
 
+In the desktop trading records, expand **Fault diagnostics for the current prepared run**. This reads a snapshot for the authorized prepared lane even when a saved installation is selected below. Refresh to load later events. Compare the displayed mode, scope and logical run before attributing a fault. Records without a logical run appear separately as shared evidence. A missing selector, foreign principal or changed service configuration prevents a run-specific result. Partial means a file was unavailable, truncated, malformed, conflicted or exceeded the display bounds. Each of the four standard files contributes at most 128 KiB. The desktop shows at most 30 records per group and never uses a fault observation to authorize recovery.
+
 Each component appends redacted JSONL near an operator-configured runtime path. The diagnostic records observations and progress. Economic responsibility belongs to the native Service/Core, Gateway, trusted venue outcomes and independent Journal. [Operations and storage](capabilities/Modes-and-operations.md)
 
 | Source | Path base for `.faults.jsonl` |

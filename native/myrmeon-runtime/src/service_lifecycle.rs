@@ -4,6 +4,22 @@ use super::*;
 use myrmeon_core::strategy::{ExecutionAuthorization, Program, StrategyManifest};
 use std::process::{Child, Command, Stdio};
 
+#[cfg(test)]
+#[path = "paper_overlap.rs"]
+pub(super) mod overlap;
+#[path = "paper_event_window.rs"]
+pub(super) mod event_window;
+#[path = "paper_review.rs"]
+mod paper_review;
+#[path = "paper_pause.rs"]
+pub(super) mod pause;
+#[path = "paper_cycle.rs"]
+mod cycle;
+#[path = "paper_resume.rs"]
+pub(super) mod resume;
+#[path = "paper_shared.rs"]
+mod shared;
+
 const VERSION: &str = "myrmeon-strategy-control/1";
 fn invalid(reason: &str) -> EconError {
     EconError::InvalidInput(reason.into())
@@ -59,6 +75,11 @@ pub(super) struct Manager {
     offline: BTreeMap<StrategyId, OfflineWorker>,
     recoveries: BTreeMap<StrategyId, WorkerRecovery>,
     retired_inputs: BTreeSet<(StrategyId, Digest)>,
+    opening: Option<resume::Opening>,
+    first_order: Option<resume::Opening>,
+    event_window: Option<event_window::Capture>,
+    receipt_recovery: BTreeMap<StrategyId, (Digest, Json)>,
+    interruption_recovery: BTreeMap<StrategyId, (Digest, Json)>,
     pub(super) latest: BTreeMap<String, NormalizedMarketEvent>,
 }
 impl Manager {
@@ -136,13 +157,26 @@ impl Manager {
             offline: BTreeMap::new(),
             recoveries: BTreeMap::new(),
             retired_inputs: BTreeSet::new(),
+            opening: None,
+            first_order: None,
+            event_window: None,
+            receipt_recovery: BTreeMap::new(),
+            interruption_recovery: BTreeMap::new(),
             latest: BTreeMap::new(),
         }))
+    }
+    pub(super) fn stop_evidence(&self) -> &Json {
+        &self.store
     }
     fn row(&self, id: &str) -> Option<&Json> {
         self.store.get("entries")?.get(id)
     }
     fn save(&mut self, store: Json) -> Result<()> {
+        if self.store.get("entries").and_then(Json::as_object).is_some_and(|entries|
+            entries.values().any(|row| matches!(field(row,"stage"), Some("PAUSED" | "RESUMING_PAUSE"))))
+            && jsonutil::load(&self.path)? != self.store {
+            return Err(invalid("PAUSED_REGISTRY_CHANGED"));
+        }
         jsonutil::save_durable(&self.path, &store)?;
         self.store = store;
         Ok(())
@@ -152,31 +186,55 @@ impl Manager {
     }
 
     fn approved_action(&self, reference: &str, scope: &str, action: &str) -> Result<Json> {
+        let doc = self.approvals()?;
+        self.approved_from(&doc, reference, scope, action)
+    }
+
+    fn approvals(&self) -> Result<Json> {
         let doc = jsonutil::load(Path::new(self.config.str_field("approvals_file")?))?;
         if doc.str_field("schema")? != "myrmeon-mcp-approvals/1" {
             return Err(invalid("APPROVAL_STORE_INVALID"));
         }
-        let rows = object(&doc, "approvals")?
-            .as_array()
-            .ok_or_else(|| invalid("APPROVAL_STORE_INVALID"))?;
-        let mut matches = rows
-            .iter()
-            .filter(|r| field(r, "approval_ref") == Some(reference));
-        let row = matches.next().ok_or_else(|| invalid("APPROVAL_UNKNOWN"))?;
-        if matches.next().is_some()
-            || row.get("used").and_then(Json::as_bool) == Some(true)
-            || row.int_field("expires_at_ns")? <= jsonutil::now_ns()
-            || field(row, "scope") != Some(scope)
-            || field(row, "action") != Some(action)
-            || field(row, "mode") != Some("PAPER")
-            || field(row, "principal") != field(&self.config, "principal")
-            || field(row, "approved_by")
-                .is_none_or(|v| v.is_empty() || ["self", "mcp"].contains(&v))
-        {
-            return Err(invalid("APPROVAL_REJECTED"));
-        }
-        Ok(row.clone())
+        Ok(doc)
     }
+
+    fn approved_from(&self, doc:&Json, reference: &str, scope: &str, action: &str) -> Result<Json> {
+        approved_row(doc, reference, scope, action, field(&self.config, "principal"))
+    }
+}
+
+#[path = "service/covered_paper.rs"]
+pub mod covered_paper;
+
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+pub(crate) fn cash_fixture_review(doc: &Json, reference: &str, scope: &str, action: &str) -> Result<Json> {
+    approved_row(doc, reference, scope, action, Some("fixture-owner"))
+}
+
+fn approved_row(doc: &Json, reference: &str, scope: &str, action: &str, principal: Option<&str>) -> Result<Json> {
+    let rows = object(doc, "approvals")?
+        .as_array()
+        .ok_or_else(|| invalid("APPROVAL_STORE_INVALID"))?;
+    let mut matches = rows
+        .iter()
+        .filter(|r| field(r, "approval_ref") == Some(reference));
+    let row = matches.next().ok_or_else(|| invalid("APPROVAL_UNKNOWN"))?;
+    if matches.next().is_some()
+        // Legacy approvals may omit this field. A present flag must be
+        // explicitly unused, including on every resume recheck.
+        || !matches!(row.get("used"), None | Some(Json::Bool(false)))
+        || row.int_field("expires_at_ns")? <= jsonutil::now_ns()
+        || field(row, "scope") != Some(scope)
+        || field(row, "action") != Some(action)
+        || field(row, "mode") != Some("PAPER")
+        || field(row, "principal") != principal
+        || field(row, "approved_by")
+            .map(str::trim)
+            .is_none_or(|v| v.is_empty() || ["self", "mcp"].contains(&v))
+    {
+        return Err(invalid("APPROVAL_REJECTED"));
+    }
+    Ok(row.clone())
 }
 impl Drop for Manager {
     fn drop(&mut self) {
@@ -203,6 +261,20 @@ pub(super) fn execution_authorization(
     )
     .ok()
 }
+// A pending resume retains the previous pause proof on disk. It cannot
+// certify the candidate Worker, even when a new Service sees a STOP fence.
+fn current_stop_view(row: &Json) -> Json {
+    if field(row, "stage") == Some("RESUMING_PAUSE") {
+        row.clone()
+            .set("clean_completion", Json::Bool(false))
+            .set("cross_service_restore_allowed", Json::Bool(false))
+            .set("final_stop_proof_digest", Json::Null)
+            .set("final_stop_states", Json::Null)
+    } else {
+        row.clone()
+    }
+}
+
 fn current(rt: &Runtime, id: &str) -> Option<Json> {
     let manager = rt.lifecycle.as_ref()?;
     let row = manager.row(id)?;
@@ -216,7 +288,13 @@ fn current(rt: &Runtime, id: &str) -> Option<Json> {
     let pending_replacement = field(row, "stage") == Some("INSTALLED")
         && release.is_some()
         && stop_id.as_deref() == release;
-    let stopped = rt.stopped_strategies.contains(&strategy) && !pending_replacement;
+    // Global restart STOP is independent of per-strategy revocation. An
+    // interrupted installation has neither a new lease nor a clean pause.
+    let interruption = manager.interruption_recovery.get(&strategy)
+        .filter(|(anchor, _)| !attached && rt.stopped && rt.gateway.is_stopped()
+            && field(row, "stage") == Some("ACTIVE") && *anchor == Digest::of_json(row));
+    let stopped = interruption.is_some()
+        || (rt.stopped_strategies.contains(&strategy) && !pending_replacement);
     let expired = row.int_field("expires_at_ns").unwrap_or(0) <= jsonutil::now_ns();
     let permitted = manager.allowed.contains(id)
         && !rt.stopped
@@ -231,6 +309,9 @@ fn current(rt: &Runtime, id: &str) -> Option<Json> {
     let clean_attached = attached && !expired && field(row, "stage") == Some("RESTORED_CLEAN");
     let stage = if clean_attached {
         "RESTORED_CLEAN"
+    } else if stopped && !expired && field(row, "stage") == Some("PAUSED")
+        && pause::intact(rt, &strategy, row, stop_id.as_deref()).is_ok() {
+        "PAUSED"
     } else if stopped {
         "STOPPED"
     } else if field(row, "stage") == Some("REJECTED") {
@@ -244,9 +325,36 @@ fn current(rt: &Runtime, id: &str) -> Option<Json> {
     } else {
         "INSTALLED"
     };
+    // Startup observations belong to the exact persisted installation. Never
+    // carry them into another lease or into the registry's command receipts.
+    let mut view = current_stop_view(row);
+    if let Json::Object(fields) = &mut view {
+        fields.remove("receipt_recovery");
+        fields.remove("interruption_recovery");
+    }
+    if let Some((_, report)) = interruption {
+        let visible = if rt.economic_restore_complete && rt.restore.restore_complete
+            && rt.journal.durable_prefix() >= rt.restore.correction_end
+            && rt.journal_integrity_fault.is_none() && !rt.journal_invalid_batch
+        {
+            report.clone()
+        } else {
+            Json::object()
+                .set("schema", Json::str("myrmeon-paper-interruption/1"))
+                .set("strategy_id", Json::str(id))
+                .set("status", Json::str("BLOCKED"))
+                .set("reason", Json::str("RECOVERY_NOT_DURABLE"))
+                .set("send_authority", Json::Bool(false))
+        };
+        view = view.set("interruption_recovery", visible);
+    }
+    if let Some((anchor, report)) = manager.receipt_recovery.get(&strategy) {
+        if stage == "STOPPED" && !attached && *anchor == Digest::of_json(row) {
+            view = view.set("receipt_recovery", report.clone());
+        }
+    }
     Some(
-        row.clone()
-            .set("stage", Json::str(stage))
+        view.set("stage", Json::str(stage))
             .set("status", Json::str(stage))
             .set("active", Json::Bool(active))
             .set("worker_ready", Json::Bool(attached && (!stopped || clean_attached)))
@@ -345,12 +453,16 @@ pub(super) fn ready(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
             .and_then(|supervisor| supervisor.lock().ok()?.clean_restore_facts.clone()) else { return false; };
         if actual != &verified
             || field(msg, "outcome") != Some("EQUIVALENT_RESTORE")
-            || msg.get("generation") != expected.get("generation")
             || msg.get("manifest_digest") != expected.get("manifest_digest")
             || msg.get("input_cursor") != verified.get("input_cursor")
             || msg.get("accepted_cursor") != verified.get("accepted_cursor") {
             return false;
         }
+        if resume::pending(rt,&id).is_some() {
+            return resume::ready(rt,&id,sid,msg,&verified)
+                .map_or_else(|e| resume::blocked(rt,&id,e), |_| true);
+        }
+        if msg.get("generation") != expected.get("generation") { return false; }
         let row = expected.clone().set("stage", Json::str("RESTORED_CLEAN"))
             .set("clean_restore_verified", verified);
         let m = rt.lifecycle.as_mut().unwrap();
@@ -419,6 +531,9 @@ struct WorkerRecovery {
     phase: RecoveryPhase,
     old_pid: u32,
     new_pid: Option<u32>,
+    // The child socket and the launch thread use independent senders.
+    // An early READY belongs to exactly one replacement on this book.
+    early_ready: Option<u64>,
     old_session: Option<u64>,
     started: Instant,
     observed_at_ns: i64,
@@ -426,6 +541,25 @@ struct WorkerRecovery {
 }
 
 impl WorkerRecovery {
+    fn defer_ready(&mut self, sid: u64) -> Option<bool> {
+        if !matches!(self.phase, RecoveryPhase::Replaying { .. })
+            || self.early_ready.is_some() || self.old_session == Some(sid)
+        {
+            return None;
+        }
+        if self.new_pid.is_some() { return Some(false); }
+        self.early_ready = Some(sid);
+        Some(true)
+    }
+
+    fn launched(&mut self, pid: u32) -> Option<(u64, u64)> {
+        self.new_pid = Some(pid);
+        match (self.phase, self.early_ready.take()) {
+            (RecoveryPhase::Replaying { accepted, .. }, Some(sid)) => Some((sid, accepted)),
+            _ => None,
+        }
+    }
+
     fn public(&self) -> Json {
         let (phase, reason) = match self.phase {
             RecoveryPhase::Launching => ("LAUNCHING", None),
@@ -447,6 +581,8 @@ impl WorkerRecovery {
 fn may_recover(rt: &Runtime, id: &StrategyId) -> bool {
     let Some(m) = rt.lifecycle.as_ref() else { return false; };
     rt.config.mode == Mode::Paper && m.allowed.contains(id.as_str())
+        && m.opening.is_none()
+        && !rt.shutdown.active() && !rt.durable_fences.contains_key(id)
         && !rt.stopped && !rt.core().is_stopped() && !rt.gateway.is_stopped()
         && !rt.stopped_strategies.contains(id) && !rt.gateway.is_strategy_stopped(id)
         && !rt.gateway.identity_conflicted(id) && rt.economic_restore_complete
@@ -568,7 +704,7 @@ pub(super) fn poll_workers(rt: &mut Runtime, tx: &mpsc::Sender<Event>) {
         let m = rt.lifecycle.as_mut().unwrap();
         let old_session = m.offline.get(&id).map(|offline| offline.session.id);
         let recovery = WorkerRecovery {
-            phase: RecoveryPhase::Launching, old_pid: pid, old_session, new_pid: None,
+            phase: RecoveryPhase::Launching, old_pid: pid, old_session, new_pid: None, early_ready: None,
             started: Instant::now(), observed_at_ns: jsonutil::now_ns(), proof: None,
         };
         m.recoveries.insert(id.clone(), recovery);
@@ -595,17 +731,18 @@ fn launch_replacement(rt: &mut Runtime, id: &StrategyId, tx: &mpsc::Sender<Event
         return;
     }
     let m = rt.lifecycle.as_mut().unwrap();
-    let Some(validation) = m.row(id.as_str()).and_then(|row| field(row, "validation_digest")) else {
+    let Some(root) = m.worker_state_root(id.as_str()) else {
         block_recovery(rt, id, "INSTALLED_ARTIFACT_UNAVAILABLE");
         return;
     };
-    let path = m.path.with_extension("workers").join(validation).join("worker.json");
+    let path = root.join("worker.json");
+    let trace = paper_trace_dir(m, id.as_str(), &rt.config);
     let ticket = myrmeon_core::sha256::hex(&nonce);
     m.tickets.insert(id.as_str().into(), ticket.clone());
     let id = id.clone();
     let sender = tx.clone();
     std::thread::spawn(move || {
-        let child = spawn_worker(&path, &ticket);
+        let child = spawn_worker(&path, &ticket, None, trace.as_deref());
         if let Err(mpsc::SendError(Event::ManagedWorkerLaunched(_, _, Ok(mut child)))) =
             sender.send(Event::ManagedWorkerLaunched(id, ticket, child))
         {
@@ -616,18 +753,31 @@ fn launch_replacement(rt: &mut Runtime, id: &StrategyId, tx: &mpsc::Sender<Event
 }
 
 pub(super) fn launched(rt: &mut Runtime, id: StrategyId, ticket: String, result: std::io::Result<Child>) {
-    let expected = rt.lifecycle.as_ref().and_then(|m| m.tickets.get(id.as_str())) == Some(&ticket);
-    match result {
-        Ok(child) if expected && may_recover(rt, &id) => {
-            let m = rt.lifecycle.as_mut().unwrap();
-            m.recoveries.get_mut(&id).unwrap().new_pid = Some(child.id());
-            m.children.insert(id.as_str().into(), child);
-            if m.ready.contains_key(id.as_str()) { m.tickets.remove(id.as_str()); }
-            recovery_event(rt, &id, "ACTION_TAKEN", "OWNED_REPLACEMENT_LAUNCHED", None);
-        }
-        Ok(child) => reap(child),
-        Err(_) if expected => block_recovery(rt, &id, "REPLACEMENT_LAUNCH_FAILED"),
-        Err(_) => {}
+    let expected = rt.lifecycle.as_ref().is_some_and(|m| {
+        m.tickets.get(id.as_str()) == Some(&ticket)
+            && !m.children.contains_key(id.as_str())
+            && m.recoveries.get(&id).is_some_and(|r| r.new_pid.is_none()
+                && matches!(r.phase, RecoveryPhase::Launching | RecoveryPhase::Replaying { .. }))
+    });
+    if !expected {
+        if let Ok(child) = result { reap(child); }
+        return;
+    }
+    let Ok(mut child) = result else {
+        block_recovery(rt, &id, "REPLACEMENT_LAUNCH_FAILED");
+        return;
+    };
+    if !may_recover(rt, &id) || !matches!(child.try_wait(), Ok(None)) {
+        reap(child);
+        block_recovery(rt, &id, "REPLACEMENT_PROCESS_OR_AUTHORITY_LOST");
+        return;
+    }
+    let m = rt.lifecycle.as_mut().unwrap();
+    let early = m.recoveries.get_mut(&id).unwrap().launched(child.id());
+    m.children.insert(id.as_str().into(), child);
+    recovery_event(rt, &id, "ACTION_TAKEN", "OWNED_REPLACEMENT_LAUNCHED", None);
+    if let Some((sid, accepted)) = early {
+        start_catch_up(rt, &id, sid, accepted);
     }
 }
 
@@ -655,11 +805,35 @@ fn recovery_barrier(rt: &mut Runtime, id: StrategyId, sid: u64, msg: &Json, inpu
         block_recovery(rt, &id, "EQUIVALENT_RESTORE_PROOF_REJECTED");
         return false;
     }
+    match rt.lifecycle.as_mut().unwrap().recoveries.get_mut(&id).unwrap().defer_ready(sid) {
+        Some(true) => true,
+        Some(false) => start_catch_up(rt, &id, sid, accepted),
+        None => {
+            block_recovery(rt, &id, "REPLACEMENT_READY_IDENTITY_MISMATCH");
+            false
+        }
+    }
+}
+
+fn start_catch_up(rt: &mut Runtime, id: &StrategyId, sid: u64, accepted: u64) -> bool {
+    // A sibling launch, a late result from an old attempt or a scoped STOP
+    // must never provide this installation's process or release its input FIFO.
+    let current = rt.lifecycle.as_ref().is_some_and(|m| m.recoveries.get(id).is_some_and(|r|
+        r.new_pid.is_some() && r.new_pid == m.worker_pid(id.as_str())
+            && r.started.elapsed() < Duration::from_secs(30)
+            && matches!(r.phase, RecoveryPhase::Replaying { accepted: a, .. } if a == accepted)));
+    if !current || !may_recover(rt, id) || rt.worker_by_strategy.get(id) != Some(&sid)
+        || !rt.sessions.get(&sid).is_some_and(|s| s.strategy.as_ref() == Some(id)
+            && !s.reader_closed.load(Ordering::Acquire))
+    {
+        block_recovery(rt, id, "REPLACEMENT_OWNER_CHANGED");
+        return false;
+    }
     let head = match queue_recovery_barrier(rt, sid, accepted) {
         Ok(head) => head,
-        Err(reason) => { block_recovery(rt, &id, reason); return false; }
+        Err(reason) => { block_recovery(rt, id, reason); return false; }
     };
-    rt.lifecycle.as_mut().unwrap().recoveries.get_mut(&id).unwrap().phase =
+    rt.lifecycle.as_mut().unwrap().recoveries.get_mut(id).unwrap().phase =
         RecoveryPhase::Draining { input_head: head, accepted };
     true
 }
@@ -670,13 +844,26 @@ pub(super) fn queue_recovery_barrier(rt: &Runtime, sid: u64, accepted: u64) -> s
     // The acknowledgement shares the input FIFO without claiming an input cursor.
     let barrier = protocol::message("MANAGED_WORKER_CATCH_UP")
         .set("input_head", Json::int(head as i64)).set("accepted_cursor", Json::int(accepted as i64));
-    if !session.writer.enqueue(encode_frame(&barrier), true, false) { return Err("RECOVERY_BARRIER_DELIVERY_FAILED"); }
+    let barrier = if session.durable_accepted_cursor.is_some() {
+        let supervisor = durable_supervisor_for_session(rt, sid).ok_or("CATCH_UP_SUPERVISOR_UNAVAILABLE")?;
+        let supervisor = supervisor.lock().map_err(|_| "CATCH_UP_SUPERVISOR_UNAVAILABLE")?;
+        if matches!(supervisor.catch_up, Some(CatchUpCheckpoint::AwaitingReport)) {
+            barrier.set("require_verified_checkpoint", Json::Bool(true))
+        } else { barrier }
+    } else { barrier };
+    let hold = barrier.get("require_verified_checkpoint") == Some(&Json::Bool(true));
+    if !session.writer.enqueue_encoded(encode_frame(&barrier).into(), true, false, None, hold) {
+        return Err("RECOVERY_BARRIER_DELIVERY_FAILED");
+    }
     Ok(head)
 }
 
 pub(super) fn caught_up(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
     let Some(id) = rt.sessions.get(&sid).and_then(|session| session.strategy.clone()) else { return false; };
     if rt.worker_by_strategy.get(&id) != Some(&sid) { return false; }
+    if resume::pending(rt,&id).is_some() {
+        return resume::reported(rt,&id,sid,msg).map_or_else(|e| resume::blocked(rt,&id,e), |_| true);
+    }
     let Some(recovery) = rt.lifecycle.as_ref().and_then(|m| m.recoveries.get(&id)) else { return false; };
     let RecoveryPhase::Draining { input_head, accepted } = recovery.phase else { return false; };
     let state_digest = field(msg, "state_digest").and_then(|value| Digest::parse_hex(value).ok());
@@ -684,22 +871,80 @@ pub(super) fn caught_up(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
         block_recovery(rt, &id, "CATCH_UP_PROOF_REJECTED");
         return false;
     }
+    let digest = state_digest.unwrap();
+    if rt.sessions[&sid].durable_accepted_cursor.is_some() {
+        let Some(supervisor) = durable_supervisor_for_session(rt, sid) else { return false; };
+        let Ok(mut supervisor) = supervisor.lock() else { return false; };
+        if supervisor.catch_up.is_some() {
+            if !matches!(supervisor.catch_up, Some(CatchUpCheckpoint::AwaitingReport)) { return false; }
+            supervisor.catch_up = Some(CatchUpCheckpoint::Reported { input: input_head, accepted, digest });
+            // Keep Draining and leave the readiness map empty until real-file verification.
+            return true;
+        }
+    }
+    confirm_catch_up(rt, &id, sid, input_head, accepted, digest, None);
+    true
+}
+
+pub(super) fn catch_up_authorized(rt: &Runtime, id: &StrategyId, sid: u64, input: u64, accepted: u64) -> bool {
+    rt.worker_by_strategy.get(id) == Some(&sid) && may_recover(rt, id)
+        && !rt.shutdown.active() && !rt.durable_fences.contains_key(id)
+        && rt.sessions.get(&sid).is_some_and(|s| s.strategy.as_ref() == Some(id)
+            && !s.reader_closed.load(Ordering::Acquire)
+            && s.installed_auth_generation == Some(rt.core().auth_generation())
+            && s.durable_accepted_cursor == Some(accepted))
+        && rt.lifecycle.as_ref().and_then(|m| m.recoveries.get(id)).is_some_and(|r|
+            r.started.elapsed() < Duration::from_secs(30)
+            && matches!(r.phase, RecoveryPhase::Draining { input_head, accepted: a }
+                if (input_head, a) == (input, accepted)))
+}
+
+pub(super) fn confirm_catch_up(rt: &mut Runtime, id: &StrategyId, sid: u64, input_head: u64,
+    accepted: u64, digest: Digest, verified: Option<&Json>) {
     let m = rt.lifecycle.as_mut().unwrap();
     m.ready.insert(id.as_str().into(), sid);
-    // Retain the ticket until the launch result arrived, then consume it.
-    if m.children.contains_key(id.as_str()) { m.tickets.remove(id.as_str()); }
+    // Both the launch and the input checkpoint are now confirmed.
+    m.tickets.remove(id.as_str());
     let proof = Json::object()
         .set("worker_session", Json::int(sid as i64))
         .set("input_cursor", Json::int(input_head as i64))
         .set("accepted_cursor", Json::int(accepted as i64))
-        .set("state_digest", Json::str(state_digest.unwrap().hex()))
+        .set("state_digest", Json::str(digest.hex()))
         .set("at_ns", Json::int(jsonutil::now_ns()));
-    let recovery = m.recoveries.get_mut(&id).unwrap();
+    let proof = if let Some(reply) = verified {
+        proof.set("checkpoint_generation", reply.get("checkpoint_generation").unwrap().clone())
+            .set("file_digest", reply.get("file_digest").unwrap().clone())
+    } else { proof };
+    let recovery = m.recoveries.get_mut(id).unwrap();
     recovery.phase = RecoveryPhase::Recovered;
     recovery.proof = Some(proof);
-    recovery_event(rt, &id, "PROGRESS_CONFIRMED", "EQUIVALENT_WORKER_CAUGHT_UP", None);
-    true
+    recovery_event(rt, id, "PROGRESS_CONFIRMED", "EQUIVALENT_WORKER_CAUGHT_UP", None);
 }
+// A reservation belongs to the strategy book. It cannot identify which
+// installation placed an order. Never attach it to a saved version or a
+// registry entry. Read one selected book only on an incomplete PAPER restart.
+fn stopped_book_recovery(rt: &Runtime, tag: &str) -> Option<Json> {
+    if rt.config.mode != Mode::Paper || rt.restore.epoch <= 1 || rt.economic_restore_complete
+        || !rt.stopped || !rt.gateway.is_stopped()
+    {
+        return None;
+    }
+    rt.lifecycle.as_ref()?.row(tag)?;
+    let owner = StrategyId::new(tag).ok()?;
+    rt.core().ledger().strategy(&owner)?;
+    let status = responsibility::view(rt, Some(&owner), None);
+    Some(Json::object()
+        .set("schema", Json::str("myrmeon-paper-book-recovery/1"))
+        .set("strategy_id", Json::str(tag))
+        .set("restore_epoch", Json::int(rt.restore.epoch as i64))
+        .set("sending_stopped", Json::Bool(true))
+        .set("economic_restore_complete", Json::Bool(false))
+        .set("order_count", status.get("order_count")?.clone())
+        .set("reserved", status.get("reserved")?.clone())
+        .set("journal_durable", status.get("journal_durable")?.clone())
+        .set("economic_sequence", status.get("economic_sequence")?.clone()))
+}
+
 pub(super) fn list(rt: &Runtime, tag: Option<&str>) -> Json {
     let rows = rt
         .lifecycle
@@ -710,7 +955,7 @@ pub(super) fn list(rt: &Runtime, tag: Option<&str>) -> Json {
         .filter(|(id, _)| tag.is_none_or(|v| v == id.as_str()))
         .filter_map(|(id, _)| current(rt, id))
         .collect();
-    Json::object()
+    let response = Json::object()
         .set("protocol", Json::str(VERSION))
         .set("status", Json::str("OK"))
         .set("strategies", Json::array(rows))
@@ -726,11 +971,25 @@ pub(super) fn list(rt: &Runtime, tag: Option<&str>) -> Json {
                     .map(|(_, v)| v.clone())
                     .collect(),
             ),
-        )
+        );
+    match tag.and_then(|id| stopped_book_recovery(rt, id)) {
+        Some(book) => response.set("book_recovery", book),
+        None => response,
+    }
 }
 
 /// Resolve a UI run against the current registry and runtime in the same dispatch as the read.
 pub(super) fn bound_run<'a>(rt: &'a Runtime, id: &str, run: &Json) -> Result<&'a Json> {
+    let row = bound_installation(rt, id, run)?;
+    if !resume::current_timeline(rt, row, object(row, "order_timeline")?) {
+        return Err(invalid("RUN_IDENTITY_MISMATCH"));
+    }
+    Ok(row)
+}
+
+// A paused installation retains its original book across a writer change.
+// Only the resume review may use that identity after checking its STOP seal.
+fn bound_installation<'a>(rt: &'a Runtime, id: &str, run: &Json) -> Result<&'a Json> {
     let row = rt.lifecycle.as_ref().and_then(|manager| manager.row(id));
     let mismatch = || invalid("RUN_IDENTITY_MISMATCH");
     let row = row.ok_or_else(mismatch)?;
@@ -748,7 +1007,6 @@ pub(super) fn bound_run<'a>(rt: &'a Runtime, id: &str, run: &Json) -> Result<&'a
         || field(timeline, "scope") != Some(rt.config.scope.as_str())
         || field(timeline, "logical_run") != Some(&rt.config.logical_run)
         || field(timeline, "stream_id") != Some(rt.journal.stream_id())
-        || timeline.int_field("epoch").ok() != Some(rt.journal.epoch() as i64)
         || field(timeline, "quote_asset") != Some(&rt.config.quote)
     {
         return Err(mismatch());
@@ -767,16 +1025,99 @@ pub(super) fn has_exclusive_ledger(rt: &Runtime, id: &str, row: &Json) -> bool {
         _ => row.get("order_timeline").and_then(|timeline| timeline.int_field("after_sequence").ok()) == Some(0),
     }
 }
-pub(super) fn trace_source(rt:&Runtime, id:&str, version:Option<&str>)->Result<Json>{
-    let m=rt.lifecycle.as_ref().ok_or_else(||invalid("STRATEGY_MANAGEMENT_DISABLED"))?;
-    let row=m.row(id).filter(|r|version.is_none_or(|v|field(r,"strategy_version")==Some(v))).or_else(||{
-        m.store.get("history")?.as_object()?.values().find(|r|field(r,"strategy_id")==Some(id) && field(r,"strategy_version")==version)
-    }).ok_or_else(||invalid("VERSION_NOT_FOUND"))?;
-    let digest=row.str_field("validation_digest")?;
-    let path=m.path.with_extension("workers").join(digest).join("decisions").join(crate::worker::TRACE_FILE);
-    Ok(Json::object().set("status",Json::str("OK")).set("strategy_id",Json::str(id)).set("strategy_version",Json::str(row.str_field("strategy_version")?))
-       .set("manifest_digest",Json::str(row.str_field("manifest_digest")?)).set("program_digest",Json::str(row.str_field("program_digest")?))
-       .set("trace_file",Json::str(path.to_string_lossy().to_string())))
+
+const INSTALLATION_TRACE: &str = "INSTALLATION_V1";
+
+pub(super) fn trace_source(rt: &Runtime, id: &str, version: Option<&str>) -> Result<Json> {
+    let m = rt.lifecycle.as_ref().ok_or_else(|| invalid("STRATEGY_MANAGEMENT_DISABLED"))?;
+    let (meta, dir) = resolve_trace(&m.store, &m.path, id, version, rt.config.scope.as_str(), &rt.config.account)?;
+    let path = dir.join(crate::worker::TRACE_FILE);
+    Ok(meta.set("trace_file", Json::str(path.to_string_lossy().to_string())))
+}
+
+fn paper_trace_dir(m: &Manager, id: &str, config: &ServiceConfig) -> Option<PathBuf> {
+    // An unprovable diagnostic path must neither mix traces nor block economic recovery.
+    resolve_trace(&m.store, &m.path, id, None, config.scope.as_str(), &config.account)
+        .ok().map(|(_, dir)| dir)
+}
+
+fn resolve_trace(store: &Json, registry: &Path, id: &str, version: Option<&str>, scope: &str, account: &str)
+    -> Result<(Json, PathBuf)>
+{
+    let mismatch = || invalid("TRACE_IDENTITY_MISMATCH");
+    let entries = store.get("entries").and_then(Json::as_object).ok_or_else(mismatch)?;
+    let history = store.get("history").map(|h| h.as_object().ok_or_else(mismatch)).transpose()?;
+    let archived = || history.into_iter().flat_map(|map| map.iter());
+    let row = match entries.get(id) {
+        Some(row) if version.is_none_or(|v| field(row, "strategy_version") == Some(v)) => row,
+        _ => {
+            let version = version.ok_or_else(|| invalid("VERSION_NOT_FOUND"))?;
+            let mut candidates = archived().filter(|(_, row)| {
+                field(row, "strategy_id") == Some(id) && field(row, "strategy_version") == Some(version)
+            });
+            let (key, row) = candidates.next().ok_or_else(|| invalid("VERSION_NOT_FOUND"))?;
+            if candidates.next().is_some() { return Err(invalid("TRACE_VERSION_AMBIGUOUS")); }
+            if field(row, "install_id") != Some(key.as_str()) { return Err(mismatch()); }
+            row
+        }
+    };
+    let meta = trace_metadata(row, id, scope, account)?;
+    let install = meta.str_field("install_id")?;
+    let digest = meta.str_field("validation_digest")?;
+    let isolated = field(&meta, "trace_layout") == Some(INSTALLATION_TRACE);
+    for other in entries.values().chain(archived().map(|(_, row)| row)) {
+        if std::ptr::eq(row, other) { continue; }
+        if field(other, "install_id") == Some(install) { return Err(mismatch()); }
+        if !isolated && field(other, "validation_digest") == Some(digest)
+            && field(other, "trace_layout") != Some(INSTALLATION_TRACE)
+        {
+            return Err(invalid("TRACE_LEGACY_AMBIGUOUS"));
+        }
+    }
+    let mut dir = registry.with_extension("workers").join(digest).join("decisions");
+    if isolated { dir.push(install); }
+    Ok((meta, dir))
+}
+
+fn trace_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// The reader runs outside the Service loop. Give it the selected installation's
+// identity, including for historical versions, before it opens the JSONL file.
+fn trace_metadata(row: &Json, id: &str, scope: &str, account: &str) -> Result<Json> {
+    let timeline = object(row, "order_timeline")?;
+    let run = timeline.str_field("logical_run")?;
+    let digest = row.str_field("validation_digest")?;
+    let install = row.str_field("install_id")?;
+    let layout = match row.get("trace_layout") {
+        None => "LEGACY",
+        Some(value) if value.as_str() == Some(INSTALLATION_TRACE) => INSTALLATION_TRACE,
+        _ => return Err(invalid("TRACE_IDENTITY_MISMATCH")),
+    };
+    if field(row, "strategy_id") != Some(id)
+        || field(timeline, "scope") != Some(scope)
+        || field(timeline, "account") != Some(account)
+        || run.trim().is_empty()
+        || row.str_field("strategy_version")?.trim().is_empty()
+        || !trace_digest(digest)
+        || !trace_digest(row.str_field("manifest_digest")?)
+        || !trace_digest(row.str_field("program_digest")?)
+        || !install.strip_prefix("paper-").is_some_and(trace_digest)
+    {
+        return Err(invalid("TRACE_IDENTITY_MISMATCH"));
+    }
+    Ok(Json::object()
+        .set("status", Json::str("OK"))
+        .set("strategy_id", Json::str(id))
+        .set("strategy_version", Json::str(row.str_field("strategy_version")?))
+        .set("manifest_digest", Json::str(row.str_field("manifest_digest")?))
+        .set("program_digest", Json::str(row.str_field("program_digest")?))
+        .set("validation_digest", Json::str(digest))
+        .set("install_id", Json::str(install))
+        .set("trace_layout", Json::str(layout))
+        .set("scope", Json::str(scope))
+        .set("logical_run", Json::str(run)))
 }
 fn receipt(store: &Json, key: &str, digest: &str, reply: &Json) -> Json {
     tagged(
@@ -963,6 +1304,7 @@ fn install(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Result<Json
             Json::str(&manifest.state_schema_version),
         )
         .set("install_id", Json::str(&install_id))
+        .set("trace_layout", Json::str(INSTALLATION_TRACE))
         .set("stage", Json::str("INSTALLED"))
         .set("deadline_authorization", grant.to_json())
         .set("generation", Json::int(generation as i64))
@@ -1061,7 +1403,8 @@ fn install(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Result<Json
     }
     release_settled_inputs(rt, &strategy);
     let m = rt.lifecycle.as_mut().unwrap();
-    match spawn_worker(config_path.as_path(), &ticket) {
+    let trace = paper_trace_dir(m, id, &rt.config);
+    match spawn_worker(config_path.as_path(), &ticket, None, trace.as_deref()) {
         Ok(child) => {
             m.children.insert(id.into(), child);
             m.tickets.insert(id.into(), ticket);
@@ -1077,11 +1420,20 @@ fn install(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Result<Json
     }
 }
 
-pub(super) fn spawn_worker(config_path: &Path, ticket: &str) -> std::io::Result<Child> {
-    spawn_worker_with_profile(config_path, ticket, None)
+pub(super) fn spawn_worker_with_profile(config_path: &Path, ticket: &str, profile: Option<&Path>) -> std::io::Result<Child> {
+    let dir = config_path.parent().ok_or_else(|| std::io::Error::other("missing worker config directory"))?;
+    spawn_worker(config_path, ticket, profile, Some(&dir.join("decisions")))
 }
 
-pub(super) fn spawn_worker_with_profile(config_path: &Path, ticket: &str, profile: Option<&Path>) -> std::io::Result<Child> {
+fn set_trace_env(process: &mut Command, trace: Option<&Path>) {
+    if let Some(dir) = trace {
+        process.env(crate::worker::TRACE_ENV, dir);
+    } else {
+        process.env_remove(crate::worker::TRACE_ENV).env_remove(crate::product_env::TRACE_RUN_ID);
+    }
+}
+
+fn spawn_worker(config_path: &Path, ticket: &str, profile: Option<&Path>, trace: Option<&Path>) -> std::io::Result<Child> {
     let dir = config_path.parent().ok_or_else(|| std::io::Error::other("missing worker config directory"))?;
     let binary = std::env::current_exe()?
         .with_file_name(format!(
@@ -1096,11 +1448,11 @@ pub(super) fn spawn_worker_with_profile(config_path: &Path, ticket: &str, profil
     if let Some(root) = profile {
         process.env("MYRMEON_OPERATOR_ROOT", root);
     }
+    set_trace_env(&mut process, trace);
     process
         .arg("--config")
         .arg(config_path)
         .env(crate::product_env::WORKER_TICKET, ticket)
-        .env(crate::worker::TRACE_ENV, dir.join("decisions"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
@@ -1115,16 +1467,36 @@ pub(super) fn spawn_worker_with_profile(config_path: &Path, ticket: &str, profil
 /// strategy STOP continues to fence all input and financial admission.
 pub(super) fn pending_clean_restore<'a>(rt: &'a Runtime, strategy: &StrategyId) -> Option<&'a Json> {
     let row = rt.lifecycle.as_ref()?.row(strategy.as_str())?;
-    (field(row, "stage") == Some("RESTORING_CLEAN")
-        && row.uint_field("clean_restore_epoch") == Ok(rt.restore.epoch)).then_some(row)
+    ((field(row, "stage") == Some("RESTORING_CLEAN")
+        && row.uint_field("clean_restore_epoch") == Ok(rt.restore.epoch))
+        || resume::pending(rt,strategy).is_some()).then_some(row)
 }
 
 fn clean_restore_expected<'a>(rt: &'a Runtime, strategy: &StrategyId) -> Option<&'a Json> {
     let row = pending_clean_restore(rt, strategy)?;
+    if let Some(attempt) = resume::pending(rt, strategy) {
+        return (attempt.int_field("expires_at_ns").ok()? > jsonutil::now_ns()
+            && rt.stopped_strategies.contains(strategy)
+            && rt.gateway.is_strategy_stopped(strategy)).then_some(row);
+    }
     (row.uint_field("generation") == Ok(rt.core().auth_generation())
         && row.int_field("expires_at_ns").ok()? > jsonutil::now_ns()
         && rt.stopped_strategies.contains(strategy)
         && rt.gateway.strategy_lease_active(strategy)).then_some(row)
+}
+
+// A verified attachment belongs to its Service epoch. Only a later PAPER owner
+// may request a new read-only attachment against the original sealed STOP.
+fn clean_restore_candidate(row: &Json, mode: Mode, epoch: u64) -> bool {
+    match field(row, "stage") {
+        Some("STOPPED" | "RESTORING_CLEAN") => true,
+        Some("RESTORED_CLEAN") if mode == Mode::Paper => {
+            row.uint_field::<u64>("clean_restore_epoch")
+                .is_ok_and(|prior| prior > 1 && prior < epoch)
+                && row.get("clean_restore_verified").and_then(Json::as_object).is_some()
+        }
+        _ => false,
+    }
 }
 
 fn restore_clean(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Result<Json> {
@@ -1154,7 +1526,7 @@ fn restore_clean(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Resul
         || journal_admission_blocked(rt) || rt.send_control != "AWAITING_SEND_GRANT"
         || !rt.stopped_strategies.contains(&strategy) || !rt.gateway.is_strategy_stopped(&strategy)
         || rt.worker_by_strategy.contains_key(&strategy) || m.children.contains_key(id)
-        || !matches!(field(row, "stage"), Some("STOPPED" | "RESTORING_CLEAN"))
+        || !clean_restore_candidate(row, rt.config.mode, rt.restore.epoch)
         || row.get("cross_service_restore_allowed").and_then(Json::as_bool) != Some(true) {
         return Err(invalid("CLEAN_RESTORE_LANE_OR_WORKER_UNAVAILABLE"));
     }
@@ -1200,6 +1572,7 @@ fn restore_clean(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Resul
     let updated = row.clone().set("stage", Json::str("RESTORING_CLEAN"))
         .set("generation", Json::int(generation as i64)).set("expires_at_ns", Json::int(expiry))
         .set("deadline_authorization", grant.to_json())
+        .set("clean_restore_verified", Json::Null)
         .set("clean_restore_epoch", Json::int(rt.restore.epoch as i64));
     let reply = control_result(cmd, "RESTORE_LAUNCHED", "SCOPED_STOP_REMAINS_EFFECTIVE")
         .set("strategy", Json::str(id)).set("service_epoch", Json::int(rt.restore.epoch as i64));
@@ -1207,7 +1580,8 @@ fn restore_clean(rt: &mut Runtime, msg: &Json, cmd: &str, digest: &str) -> Resul
     let updated = tagged(&tagged(&m.store, "used", &ref_hash, Json::str(cmd)), "entries", id, updated);
     let m = rt.lifecycle.as_mut().unwrap();
     m.save(receipt(&updated, cmd, digest, &reply))?;
-    let child = spawn_worker(&path, &ticket).map_err(|_| invalid("WORKER_START_FAILED"))?;
+    let trace = paper_trace_dir(m, id, &rt.config);
+    let child = spawn_worker(&path, &ticket, None, trace.as_deref()).map_err(|_| invalid("WORKER_START_FAILED"))?;
     rt.gateway.bind_strategy_lease(&strategy, approval_digest, expiry);
     m.children.insert(id.into(), child);
     m.tickets.insert(id.into(), ticket);
@@ -1335,6 +1709,9 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
         if cmd.is_empty() || cmd.len() > 128 {
             return Err(invalid("INVALID_COMMAND_ID"));
         }
+        if action == "strategy-review" {
+            return paper_review::inspect(rt, m, msg, cmd);
+        }
         let digest = Digest::of_json(msg).hex();
         if let Some(saved) = m.store.get("receipts").and_then(|v| v.get(cmd)) {
             if field(saved, "digest") != Some(&digest) {
@@ -1342,8 +1719,16 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
             }
             return Ok(object(saved, "reply")?.clone());
         }
+        // A second installation or inspection cannot join the partial
+        // reopening. STOP is handled separately and remains unconditional.
+        if shared::owns_epoch(m, rt.restore.epoch)
+            && !(action == "pause-strategy" && shared::may_pause_again(m, msg, rt.restore.epoch)) {
+            return Err(invalid("SHARED_PAPER_RESTART_SCOPE_LOCKED"));
+        }
         let result = match action {
             "install-strategy" => install(rt, msg, cmd, &digest),
+            "pause-strategy" => pause::request(rt, msg, cmd, &digest),
+            "resume-paused-strategy" => resume::request(rt, msg, cmd, &digest),
             "restore-clean-strategy" => restore_clean(rt, msg, cmd, &digest),
             "activate-strategy" => activate(rt, msg, cmd, &digest),
             _ => Err(invalid("UNKNOWN_ACTION")),
@@ -1417,6 +1802,7 @@ pub(super) fn stopped(rt: &mut Runtime, id: &str) {
     if let Some(m) = rt.lifecycle.as_mut() {
         m.tickets.remove(id);
         m.ready.remove(id);
+        if m.row(id).is_some_and(|row|row.get("resume_attempt").is_some()) { m.opening = None; m.first_order = None; }
         m.offline.remove(&strategy);
         m.recoveries.remove(&strategy);
         if let Some(manifest) = m.row(id).and_then(|row| field(row, "manifest_digest"))
@@ -1435,10 +1821,19 @@ impl Manager {
     /// R9 02a: the Service-owned trusted root of one managed Worker installation. It is
     /// derived from the management registry (the same directory the Service itself used
     /// to write the Worker config/state path), never from a Worker message.
+    fn installation_root(&self, row: &Json) -> Option<PathBuf> {
+        let validation = field(row, "validation_digest")?;
+        if !trace_digest(validation) { return None; }
+        Some(self.path.with_extension("workers").join(validation))
+    }
+
     pub(super) fn worker_state_root(&self, id: &str) -> Option<PathBuf> {
         let row = self.row(id)?;
-        let validation = field(row, "validation_digest")?;
-        Some(self.path.with_extension("workers").join(validation))
+        let root = self.installation_root(row)?;
+        match row.get("worker_resume_epoch") {
+            None => Some(root),
+            Some(_) => Some(root.join(format!("resume-{}",row.uint_field::<u64>("worker_resume_epoch").ok()?))),
+        }
     }
 
     pub(super) fn worker_pid(&self, id: &str) -> Option<u32> {
@@ -1473,6 +1868,7 @@ impl Manager {
         id: &str,
         proof: &Json,
         states: &Json,
+        pause: Option<Json>,
     ) -> Result<()> {
         let Some(row) = self.row(id).cloned() else { return Ok(()); };
         let updated = row
@@ -1486,6 +1882,14 @@ impl Manager {
                 proof.get("seal").cloned().unwrap_or(Json::Null),
             )
             .set("final_stop_states", states.clone());
+        let updated = match pause {
+            Some(record) => updated.set("stage", Json::str("PAUSED"))
+                .set("pause_intent", Json::Null).set("pause", record),
+            None if updated.get("pause_intent").and_then(Json::as_object).is_some() =>
+                updated.set("pause_intent", Json::Null)
+                    .set("pause_refusal",Json::str("UNADMITTED_WORKER_PROPOSAL")),
+            None => updated,
+        };
         let store = tagged(&self.store, "entries", id, updated);
         self.save(store)
     }
@@ -1508,15 +1912,251 @@ pub(super) fn try_wait_final_worker(
     manager.observe_worker_exit(id, pid)
 }
 
-pub(super) fn record_clean_stop(rt: &mut Runtime, strategy: &StrategyId, proof: &Json, states: &Json) {
-    if let Some(manager) = rt.lifecycle.as_mut() {
-        let _ = manager.record_clean_stop(strategy.as_str(), proof, states);
+#[cfg(test)]
+impl Manager {
+    fn paper_fixture() -> Self {
+        Self {
+            config: Json::object().set("principal", Json::str("fixture")),
+            path: Default::default(),
+            allowed: Default::default(),
+            store: Json::object(),
+            addr: String::new(),
+            children: Default::default(),
+            tickets: Default::default(),
+            ready: Default::default(),
+            offline: Default::default(),
+            recoveries: Default::default(),
+            retired_inputs: Default::default(),
+            opening: None,
+            first_order: None,
+            event_window: None,
+            receipt_recovery: Default::default(),
+            interruption_recovery: Default::default(),
+            latest: Default::default(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_paper_approval_flags_and_approvers_fail_closed_across_actions() {
+        let manager = Manager::paper_fixture();
+        for (scope, action) in [
+            ("deploy", "submit_strategy_plan"),
+            ("restore", "restore_clean_strategy"),
+            ("resume", "resume_paused_strategy"),
+            ("gateway", "resume_shared_paper_strategy"),
+        ] {
+            let row = Json::object()
+                .set("scope", Json::str(scope))
+                .set("action", Json::str(action))
+                .set("approval_ref", Json::str("fixture-ref"))
+                .set("principal", Json::str("fixture"))
+                .set("mode", Json::str("PAPER"))
+                .set("expires_at_ns", Json::int(i64::MAX))
+                .set("approved_by", Json::str(" owner "));
+            let check = |grant| {
+                let doc = Json::object().set("approvals", Json::array(vec![grant]));
+                manager.approved_from(&doc, "fixture-ref", scope, action)
+            };
+            // Preserve the original bytes for approval digest comparisons.
+            assert_eq!(check(row.clone()).unwrap(), row);
+            let unused = row.clone().set("used", Json::Bool(false));
+            assert_eq!(check(unused.clone()).unwrap(), unused);
+            for (key, value) in [
+                ("used", Json::Bool(true)),
+                ("used", Json::Null),
+                ("used", Json::int(0)),
+                ("used", Json::int(1)),
+                ("used", Json::str("true")),
+                ("used", Json::str("false")),
+                ("used", Json::object()),
+                ("used", Json::array(vec![])),
+                ("approved_by", Json::Null),
+                ("approved_by", Json::str(" \t\n\u{3000}")),
+                ("approved_by", Json::str(" self ")),
+                ("approved_by", Json::str("\tmcp\n")),
+            ] {
+                assert!(
+                    matches!(check(row.clone().set(key, value.clone())),
+                        Err(EconError::InvalidInput(reason)) if reason == "APPROVAL_REJECTED"),
+                    "{action} {key} {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_worker_recovery_waits_for_each_owned_launch() {
+        let attempt = |old, accepted| WorkerRecovery {
+            phase: RecoveryPhase::Replaying { input_head: 35, accepted },
+            old_pid: 1, old_session: Some(old), new_pid: None, early_ready: None,
+            started: Instant::now(), observed_at_ns: 1, proof: None,
+        };
+        let mut a = attempt(1, 23);
+        let mut b = attempt(2, 24);
+        assert_eq!(a.defer_ready(1), None);
+        assert_eq!(a.defer_ready(9), Some(true));
+        assert_eq!(a.defer_ready(10), None);
+        assert_eq!(b.launched(300), None);
+        assert_eq!(b.defer_ready(10), Some(false));
+        assert_eq!(a.launched(200), Some((9, 23)));
+        assert_eq!((a.new_pid, b.new_pid), (Some(200), Some(300)));
+        let mut revoked = attempt(4, 25);
+        assert_eq!(revoked.defer_ready(11), Some(true));
+        revoked.phase = RecoveryPhase::Blocked("STOP");
+        assert_eq!(revoked.launched(400), None);
+    }
+
+    #[test]
+    fn pending_resume_never_reports_the_prior_pause_as_a_new_clean_stop() {
+        let row = Json::object()
+            .set("clean_completion", Json::Bool(true))
+            .set("cross_service_restore_allowed", Json::Bool(true))
+            .set("final_stop_proof_digest", Json::str("previous"))
+            .set("final_stop_states", Json::object())
+            .set("pause", Json::object().set("proof_digest", Json::str("previous")));
+        for stage in ["PAUSED", "STOPPED", "RESTORED_CLEAN"] {
+            let completed = row.clone().set("stage", Json::str(stage));
+            assert_eq!(current_stop_view(&completed), completed);
+        }
+        let pending = row.set("stage", Json::str("RESUMING_PAUSE"));
+        let view = current_stop_view(&pending);
+        assert!(!clean_restore_candidate(&pending, Mode::Paper, 4));
+        assert_eq!(view.bool_field("clean_completion"), Ok(false));
+        assert_eq!(view.bool_field("cross_service_restore_allowed"), Ok(false));
+        assert_eq!(view.get("final_stop_proof_digest"), Some(&Json::Null));
+        assert_eq!(view.get("final_stop_states"), Some(&Json::Null));
+        assert_eq!(view.get("pause"), pending.get("pause"));
+        assert_eq!(field(&pending, "final_stop_proof_digest"), Some("previous"));
+    }
+
+    #[test]
+    fn clean_restore_candidate_needs_a_previous_paper_attachment() {
+        let row = Json::object().set("stage", Json::str("RESTORED_CLEAN"));
+        assert!(!clean_restore_candidate(&row, Mode::Paper, 4));
+        let row = row.set("clean_restore_epoch", Json::int(3));
+        assert!(!clean_restore_candidate(&row, Mode::Paper, 4));
+        let row = row.set("clean_restore_verified", Json::object().set("input_cursor", Json::int(28)));
+        assert!(clean_restore_candidate(&row, Mode::Paper, 4));
+        for epoch in [2, 3] {
+            assert!(!clean_restore_candidate(&row, Mode::Paper, epoch));
+        }
+        assert!(!clean_restore_candidate(&row, Mode::Live, 4));
+        assert!(!clean_restore_candidate(&row.set("stage", Json::str("ACTIVE")), Mode::Paper, 4));
+    }
+
+    fn trace_row(version: &str, command: &str) -> Json {
+        Json::object()
+            .set("strategy_id", Json::str("alpha"))
+            .set("strategy_version", Json::str(version))
+            .set("install_id", Json::str(format!("paper-{}", hash(command))))
+            .set("manifest_digest", Json::str(Digest::of(b"manifest").hex()))
+            .set("program_digest", Json::str(Digest::of(b"program").hex()))
+            .set("validation_digest", Json::str(hash(version)))
+            .set("order_timeline", Json::object()
+                .set("scope", Json::str("scope-a"))
+                .set("account", Json::str("account-a"))
+                .set("logical_run", Json::str("historical-run")))
+    }
+
+    fn trace_store(current: &Json, previous: &[&Json]) -> Json {
+        let mut store = tagged(&Json::object(), "entries", "alpha", current.clone());
+        for &row in previous {
+            store = tagged(&store, "history", row.str_field("install_id").unwrap(), row.clone());
+        }
+        store
+    }
+
+    fn trace_selection(store: &Json, version: Option<&str>) -> Result<(Json, PathBuf)> {
+        resolve_trace(store, Path::new("registry.json"), "alpha", version, "scope-a", "account-a")
+    }
+
+    #[test]
+    fn paper_trace_reinstall_isolates_current_and_refuses_ambiguous_history() {
+        let install = |v, cmd| trace_row(v, cmd).set("trace_layout", Json::str(INSTALLATION_TRACE));
+        let first = install("A", "first");
+        let b = install("B", "second");
+        let second = install("A", "third");
+        let c = install("C", "fourth");
+        let (_, first_path) = trace_selection(&trace_store(&first, &[]), None).unwrap();
+        let current = trace_store(&second, &[&first, &b]);
+        let (meta, second_path) = trace_selection(&current, None).unwrap();
+        assert_ne!(first_path, second_path);
+        assert_eq!(trace_selection(&current, Some("A")).unwrap().1, second_path);
+        assert_eq!(field(&meta, "install_id"), field(&second, "install_id"));
+        assert_eq!(field(&meta, "trace_layout"), Some(INSTALLATION_TRACE));
+        assert_eq!(second_path, Path::new("registry.workers").join(hash("A"))
+            .join("decisions").join(second.str_field("install_id").unwrap()));
+        let archived = trace_store(&c, &[&first, &b, &second]);
+        assert!(matches!(trace_selection(&archived, Some("A")),
+            Err(EconError::InvalidInput(reason)) if reason == "TRACE_VERSION_AMBIGUOUS"));
+        assert_eq!(trace_selection(&archived, Some("B")).unwrap().1,
+            trace_selection(&current, Some("B")).unwrap().1);
+        assert_eq!(trace_selection(&archived, None).unwrap().0.get("install_id"), c.get("install_id"));
+    }
+
+    #[test]
+    fn paper_trace_launch_overrides_inherited_directory_or_disables_ambiguous_trace() {
+        use crate::product_env::{TRACE_DIR, TRACE_RUN_ID};
+        let mut command = Command::new("worker");
+        command.env(TRACE_DIR, "wrong").env(TRACE_RUN_ID, "wrong");
+        let row = trace_row("A", "first").set("trace_layout", Json::str(INSTALLATION_TRACE));
+        let (_, dir) = trace_selection(&trace_store(&row, &[]), None).unwrap();
+        set_trace_env(&mut command, Some(&dir));
+        assert!(command.get_envs().any(|(k, v)| k == TRACE_DIR && v == Some(dir.as_os_str())));
+        set_trace_env(&mut command, None);
+        for key in [TRACE_DIR, TRACE_RUN_ID] {
+            assert!(command.get_envs().any(|(k, v)| k == key && v.is_none()));
+        }
+    }
+
+    #[test]
+    fn paper_trace_legacy_requires_one_owner_even_when_current_matches() {
+        let old = trace_row("A", "old");
+        let other = trace_row("A", "other");
+        let shared = trace_store(&other, &[&old]);
+        for version in [None, Some("A")] {
+            assert!(matches!(trace_selection(&shared, version),
+                Err(EconError::InvalidInput(reason)) if reason == "TRACE_LEGACY_AMBIGUOUS"));
+        }
+        let (legacy, old_dir) = trace_selection(&trace_store(&old, &[]), None).unwrap();
+        assert_eq!(field(&legacy, "trace_layout"), Some("LEGACY"));
+        assert_eq!(old_dir, Path::new("registry.workers").join(hash("A")).join("decisions"));
+        let current = other.set("trace_layout", Json::str(INSTALLATION_TRACE));
+        let separate = trace_store(&current, &[&old]);
+        assert_eq!(trace_selection(&separate, None).unwrap().1,
+            old_dir.join(current.str_field("install_id").unwrap()));
+        let unique_history = trace_store(&trace_row("B", "latest"), &[&old]);
+        assert_eq!(trace_selection(&unique_history, Some("A")).unwrap().1, old_dir);
+    }
+
+    #[test]
+    fn paper_trace_metadata_requires_the_selected_installation_identity() {
+        let row = trace_row("A", "first");
+        let digest = hash("A");
+        let meta = trace_metadata(&row, "alpha", "scope-a", "account-a").unwrap();
+        assert_eq!(meta.str_field("logical_run").unwrap(), "historical-run");
+        assert_eq!(meta.str_field("scope").unwrap(), "scope-a");
+        assert_eq!(meta.str_field("validation_digest").unwrap(), digest.as_str());
+        assert!(trace_metadata(&row, "beta", "scope-a", "account-a").is_err());
+        assert!(trace_metadata(&row, "alpha", "other", "account-a").is_err());
+        assert!(trace_metadata(&row, "alpha", "scope-a", "other").is_err());
+        for (key, value) in [("install_id", "paper-../other"), ("trace_layout", "LEGACY"),
+            ("trace_layout", "future"), ("manifest_digest", ""), ("strategy_version", "")] {
+            let bad = row.clone().set(key, Json::str(value));
+            assert!(trace_selection(&trace_store(&bad, &[]), None).is_err());
+        }
+        let duplicate = trace_store(&row, &[&trace_row("B", "first")]);
+        assert!(trace_selection(&duplicate, None).is_err());
+        let mismatched_key = tagged(&trace_store(&row, &[]), "history", "wrong", trace_row("B", "second"));
+        assert!(trace_selection(&mismatched_key, Some("B")).is_err());
+        let bad = row.set("validation_digest", Json::str("../other"));
+        assert!(trace_metadata(&bad, "alpha", "scope-a", "account-a").is_err());
+    }
 
     #[test]
     fn only_settled_retired_manifest_history_is_released() {

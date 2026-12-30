@@ -1,0 +1,111 @@
+.capture-page {
+  --capture-pad: clamp(16px, 2vw, 28px);
+  container: capture / inline-size;
+  overflow-wrap: anywhere;
+}
+
+.capture-page .page-head { margin-bottom: 18px; }
+.capture-refresh,
+.capture-access button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.capture-page summary {
+  width: fit-content;
+  color: var(--secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.capture-page summary:hover { color: var(--accent-strong); }
+.capture-page summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+.capture-sources { margin-top: 16px; color: var(--muted); }
+.capture-sources p { max-width: 66ch; font-size: 13px; line-height: 1.6; }
+
+.capture-empty {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  min-height: clamp(300px, 59vh, 640px);
+  padding: 40px var(--capture-pad);
+  text-align: center;
+}
+.capture-empty svg { color: var(--muted); margin-bottom: 14px; }
+.capture-empty h2 { font-weight: 600; font-size: 20px; line-height: 1.35; }
+.capture-empty > p { color: var(--secondary); max-width: 44ch; line-height: 1.6; }
+.capture-empty .capture-sources { border: 0; padding: 0; }
+.capture-empty summary,
+.capture-empty .capture-sources p { margin-inline: auto; }
+.capture-empty summary { color: var(--accent-strong); }
+
+.capture-list {
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--card-radius);
+}
+.capture-item + .capture-item { border-top: 1px solid var(--border-soft); }
+.capture-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto minmax(230px, 1.2fr) minmax(135px, auto);
+  gap: 12px clamp(18px, 2.2vw, 36px);
+  padding: 18px var(--capture-pad);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.capture-name header,
+.capture-tools,
+.capture-notes { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.capture-name h2 { margin: 0; }
+.capture-name .secondary { margin: 3px 0; }
+.capture-row dl { display: grid; gap: 5px; margin: 0; }
+.capture-row dl > div { display: flex; justify-content: space-between; gap: 12px; }
+.capture-row dt { font-size: 12px; color: var(--muted); }
+.capture-row dd { margin: 0; text-align: end; }
+.capture-times dd { white-space: nowrap; }
+.capture-row .capture-counts { grid-template-columns: 1fr 1fr; column-gap: 20px; }
+.capture-counts > div { flex-direction: column; }
+.capture-row .capture-counts > div { gap: 1px; }
+.capture-counts dd { font-weight: 600; text-align: start; }
+.capture-access { display: grid; justify-items: end; gap: 8px; font-size: 12px; }
+.capture-access button[aria-expanded="true"] svg { transform: rotate(180deg); }
+.capture-row .error { grid-column: 1 / -1; margin: 0; }
+
+#capture-history { padding: 0 var(--capture-pad) 18px; }
+.capture-tools { padding: 16px 0 10px; border-top: 1px solid var(--border-soft); font-size: 13px; }
+.capture-tools .segmented { margin-inline-end: 4px; }
+.capture-tools .segmented button { padding: 5px 12px; }
+.capture-tools .segmented .on { color: var(--accent-strong); background: var(--accent-soft); font-weight: 600; }
+.capture-channel {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.capture-channel dd { margin: 0; color: var(--secondary); }
+.capture-tools .badge { margin-inline-start: auto; }
+.capture-notes { justify-content: space-between; }
+.capture-provenance { margin-top: 14px; }
+.capture-page .chart { background: var(--bg); border-color: var(--border-soft); }
+.capture-page .table-wrap { max-width: 100%; font-size: 13px; }
+.capture-page :is(th, td):nth-last-child(-n+2) { text-align: end; }
+.capture-page tbody tr:hover { background: var(--raised); }
+.capture-page .chart-meta .readout { font-variant-numeric: tabular-nums; }
+
+@container capture (max-width: 960px) {
+  .capture-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .capture-row .capture-counts { grid-column: 1 / -1; grid-template-columns: repeat(4, 1fr); }
+  .capture-access { grid-column: 3; grid-row: 1; }
+}
+
+@container capture (max-width: 680px) {
+  .capture-row { grid-template-columns: minmax(0, 1fr) minmax(100px, 35%); }
+  .capture-access { grid-column: 2; text-align: end; }
+  .capture-times { grid-column: 1 / -1; }
+  .capture-row .capture-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .capture-tools { gap: 10px; }
+  .capture-tools .badge { margin-inline-start: 0; }
+}

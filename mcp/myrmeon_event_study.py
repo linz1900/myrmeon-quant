@@ -177,28 +177,25 @@ def prediction(data, lock, rows, source, module, args):
                 raise ValueError("source context does not match market")
             gaps = [(slot + timestamp(a) - origin, slot + timestamp(b) - origin) for a, b in rec["gaps"]]
             # Only the chosen side's own bid/ask. Never infer its book from the other side.
-            limit = min(
-                [
-                    timestamp(v)
-                    for v in (
-                        rec.get("close"),
-                        rec.get("expiry"),
-                        rules["split"][-1] if rules.get("split") else None,
-                    )
-                    if v is not None
-                ],
-                default=10**25,
-            )
+            cutoff, _ = module.quote_cutoff(rec, rules)
+            limit = timestamp(cutoff) if cutoff is not None else None
             if mode == "TRADE_PROXY":
-                for t, s, p, size in rec.get("trades", []):
-                    if s == side and slot + timestamp(t) < limit and 0 < num(p) < 1 and num(size) > 0:
-                        frames.append((slot + timestamp(t) - origin, num(p)))
-                frames.sort(key=lambda f: f[0])
+                for t, trades, ambiguous in rec["proxy_groups"][side]:
+                    at = slot + timestamp(t)
+                    if limit is not None and at >= limit:
+                        break
+                    if ambiguous:
+                        invalid += len(trades)
+                        gaps.append((at - origin, at - origin))
+                        continue
+                    for price, size, _ in trades:
+                        if 0 < price < 1 and size > 0:
+                            frames.append((at - origin, price))
             else:
                 for f in rec["frames"]:
                     at = slot + timestamp(f[0])
-                    if at >= limit:
-                        continue
+                    if limit is not None and at >= limit:
+                        break
                     bid, ask, size = f[1:4] if side else f[4:7]
                     if not bid or not ask or not 0 < bid < ask < 1 or size is None or size < 0:
                         invalid += 1
@@ -259,13 +256,17 @@ def prediction(data, lock, rows, source, module, args):
                 ),
                 price=x.get("price") if x else None,
                 reason=x.get("reason") if x else None,
+                quote_checks=x.get("quote_checks") if x else None,
             )
         )
     marks = []
     if selected:
         t = timestamp(selected["signal_at"])
         marks.append(mark("TARGET", timestamp(selected["target"]) - t))
-        if selected.get("sample") is not None:
+        checks = selected.get("quote_checks") or []
+        if checks and checks[0] in ("AMBIGUOUS_TRADE", "EXPIRED", "CLOSED", "OUTSIDE_HOLDOUT"):
+            marks.append(mark(checks[0], timestamp(selected["resolution_at"]) - t))
+        elif selected.get("sample") is not None:
             marks.append(
                 mark(
                     "ESTIMATE" if selected["reason"] == "ESTIMATED" else "SKIPPED",

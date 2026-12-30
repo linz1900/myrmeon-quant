@@ -90,6 +90,16 @@ class OutcomeClassificationTest(unittest.TestCase):
         self.assertIsNotNone(outcome["logical_time"])
         self.assertEqual(outcome["partial"]["outcome"]["detail"]["aborted_runs"][0]["run"], 0)
 
+    def test_unknown_coverage_survives_classification(self):
+        for quality in (None, {}, {"result_may_be_presented_as_complete": 1},
+                        {"result_may_be_presented_as_complete": "false"}):
+            with self.subTest(quality=quality):
+                outcome = classify_backtest_outcome(complete_report(data_quality=quality), 0)
+                self.assertEqual(outcome["state"], TASK_SUCCEEDED)
+                self.assertIsNone(outcome["result_may_be_presented_as_complete"])
+                self.assertIsNone(outcome["data_quality"]["result_may_be_presented_as_complete"])
+                self.assertIn("without verifiable coverage", outcome["detail"])
+
     def test_non_deterministic_complete_is_not_success(self):
         report = complete_report(deterministic=False)
         outcome = classify_backtest_outcome(report, 3)

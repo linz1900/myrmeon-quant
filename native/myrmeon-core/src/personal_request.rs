@@ -120,7 +120,7 @@ impl EconomicCore {
             && limits.price_band_bps.is_none() && !needs_mark)
     }
 
-    fn personal_deadline(&self, r: &Json) -> Result<i64> {
+    pub(super) fn personal_deadline(&self, r: &Json) -> Result<i64> {
         let d = &self.config.descriptor;
         if r.str_field("schema")? != "myrmeon-order-request/2" {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible manual order request"));
@@ -365,8 +365,12 @@ impl EconomicCore {
     }
 
     pub(super) fn replay_personal_request(&mut self, event: &DomainEvent) -> Result<()> {
-        let rec = self.decode_personal(&event.payload)?;
+        let mut row = event.payload.clone();
+        if let Json::Object(fields) = &mut row { fields.remove("shared_sources"); }
+        let rec = self.decode_personal(&row)?;
+        if rec.approved.is_none() && event.payload.get("shared_sources").is_some() { return Err(invalid()); }
         let id = rec.request.str_field("request_id")?.to_owned();
+        if self.empty_spot_prefix_active() { return Err(invalid()); }
         if event.strategy_instance.is_some()
             || event.order_ref.is_some()
             || event.attempt_ref.is_some()
@@ -394,17 +398,17 @@ impl EconomicCore {
             if self.stopped
                 || r.auth_generation != self.auth_generation
                 || r.economic_revision != self.financial_revision + 1
-                || r.client_order_id
-                    != ClientOrderId::new(&self.config.client_namespace, self.next_client_ordinal)?
             {
                 return Err(invalid());
             }
+            let next = self.replay_client_batch(std::slice::from_ref(r), None)?;
+            self.replay_draw(std::slice::from_ref(r), &event.payload)?;
             self.reserve_for_order_ref(r)?;
             self.pending_installs.insert(r.logical_order_id);
             self.replay_order_behavior(r, None)?;
             self.personal_book = Some(r.strategy_instance.clone());
             self.financial_revision += 1;
-            self.next_client_ordinal += 1;
+            self.next_client_ordinal = next;
         }
         self.store_personal(id, rec);
         Ok(())
@@ -437,9 +441,18 @@ impl EconomicCore {
         Ok(status)
     }
 
-    /// The original order can be terminal while a fill still needs settlement.
+    /// Read-side equivalent of recovery membership for one selected order.
+    /// A legacy terminal can carry a hold even after its final fill is settled.
+    pub fn order_liability_unresolved(&self, order: &OrderEntry) -> bool {
+        !order.reserved_cash.is_zero()
+            || !order.reserved_qty.is_zero()
+            || !order.reserved_fee.is_zero()
+            || self.order_obligation_open(order)
+    }
+
+    /// The original order can be terminal while a fill or hold needs settlement.
     pub fn order_liability(&self, order: &OrderEntry) -> &'static str {
-        if !self.order_obligation_open(order) {
+        if !self.order_liability_unresolved(order) {
             // A terminal fill can consume more fees than were reserved.
             // The shortfall belongs to the book, not necessarily this order.
             match self.ledger.strategy(&order.strategy) {
@@ -517,6 +530,14 @@ impl EconomicCore {
             || confirmation.str_field("terms_sha256")? != digest.hex()
         {
             return Err(invalid());
+        }
+        if self.archived_spot_request(id)? {
+            return Err(EconError::DuplicateConflict { key: id.into() });
+        }
+        // Archive delivery can lag the first verified account observation.
+        // Never let an early retry occupy a lost request's ID in that window.
+        if self.empty_spot_prefix_active() {
+            return Err(EconError::Conflict { what: "manual request during lost Spot prefix recovery" });
         }
         if let Some(old) = self.personal_requests.get(id) {
             if old.digest != digest {
@@ -627,10 +648,7 @@ impl EconomicCore {
             _ => return Ok(None),
         };
         let instrument = InstrumentId::new(o.str_field("instrument")?)?;
-        let rate = match self.personal_markets.get(&instrument) {
-            Some(row) => Bps::new(row.int_field("fee_upper_bps")?)?,
-            None => self.config.fee_bps,
-        };
+        let rate = self.instrument_fee_bps(&instrument)?;
         let (fee, total) = self.spot_buy_hold(principal, rate)?;
         Ok(Some((principal, fee, total)))
     }
@@ -710,6 +728,19 @@ impl EconomicCore {
         Ok(claimed <= position.qty.abs()?)
     }
 
+    /// Validate exactly the same native terms used for personal admission.
+    pub fn personal_placement_dependency(
+        &self,
+        owner: &StrategyId,
+        terms: &Json,
+        missing: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<&'static str>> {
+        let Action::PlaceNative { instrument, side, price, native_order, .. } =
+            Self::personal_action(terms.get("order").ok_or_else(invalid)?, None)?
+        else { return Err(invalid()) };
+        Ok(self.placement_dependency(owner, &instrument, side, price, Some(&native_order), missing))
+    }
+
     fn personal_action(o: &Json, reference: Option<Price>) -> Result<Action> {
         let venue = VenueId::new(o.str_field("venue")?)?;
         let product = Product::parse(o.str_field("product")?)?;
@@ -779,6 +810,10 @@ impl EconomicCore {
     }
 
     pub(super) fn personal_order_id(&self, rec: &Record) -> LogicalOrderId {
+        self.personal_order_id_for(rec.digest)
+    }
+
+    pub(super) fn personal_order_id_for(&self, digest: Digest) -> LogicalOrderId {
         LogicalOrderId(Digest::of_json(
             &Json::object()
                 .set("schema", Json::str("personal-order/1"))
@@ -786,7 +821,7 @@ impl EconomicCore {
                     "domain",
                     Json::str(self.config.descriptor.risk_domain.as_str()),
                 )
-                .set("digest", Json::str(rec.digest.hex())),
+                .set("digest", Json::str(digest.hex())),
         ))
     }
 
@@ -824,6 +859,7 @@ impl EconomicCore {
         &mut self,
         old: &Record,
         r: &ApprovedOrderRef,
+        funding: Json,
         logical: &LogicalTime,
         mono: &MonoTime,
     ) {
@@ -833,9 +869,13 @@ impl EconomicCore {
         rec.seq = self.seq;
         rec.approved = Some(r.clone());
         self.personal_book = Some(r.strategy_instance.clone());
+        let mut row = rec.row();
+        if let Some(sources) = funding.get("shared_sources") {
+            row = row.set("shared_sources", sources.clone());
+        }
         let event = self.issue_event(
             DomainEventType::PersonalRequestChanged,
-            rec.row(),
+            row,
             None,
             None,
             None,
@@ -938,10 +978,7 @@ impl EconomicCore {
             return Ok(None);
         }
         let instrument = InstrumentId::new(o.str_field("instrument")?)?;
-        let fee = match self.personal_markets.get(&instrument) {
-            Some(m) => m.int_field("fee_upper_bps")?,
-            None => self.config.fee_bps.0,
-        };
+        let fee = self.instrument_fee_bps(&instrument)?.0;
         let reason = if self.stopped {
             Some("STOP_EFFECTIVE")
         } else if rec.request.uint_field::<u64>("authorization_generation")? != self.auth_generation

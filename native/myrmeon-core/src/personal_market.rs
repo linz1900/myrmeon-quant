@@ -22,13 +22,21 @@ impl EconomicCore {
                     || tick.raw() >= 100_000_000
                     || row.str_field("asset_id")?.is_empty()
                     || row.get("market").and_then(Json::as_object).is_none()
-                    || self.additional_spot_bases.len() >= 575
                     || self
                         .personal_markets
                         .values()
                         .any(|m| m.get("asset_id") == row.get("asset_id"))
                 {
                     return Err(bad());
+                }
+                // The primary claim and this candidate both count.
+                let total = self.additional_spot_bases.len() + 2;
+                if total > 576 {
+                    return Err(EconError::LimitExceeded {
+                        rule: "polymarket_combined_claims",
+                        limit: "576".into(),
+                        observed: total.to_string(),
+                    });
                 }
                 AssetId::new(id.as_str())?
             }
@@ -167,6 +175,26 @@ impl EconomicCore {
         }
         self.additional_spot_bases.insert(id.clone(), base.clone());
         self.config.descriptor.settlement_assets.push(base);
+        self.record_market_binding(id, proof).expect("validated market fee");
+    }
+
+    /// Reserve basis for this instrument, independent of the submitted ceiling.
+    pub fn instrument_fee_bps(&self, id: &InstrumentId) -> Result<Bps> {
+        match self.personal_markets.get(id) {
+            Some(row) => Bps::new(row.int_field("fee_upper_bps")?),
+            None => Ok(self.config.fee_bps),
+        }
+    }
+
+    // Registration, replay and restore bind each claim before its first order.
+    pub(super) fn record_market_binding(&mut self, id: InstrumentId, proof: Json) -> Result<()> {
+        let fee = Bps::new(proof.int_field("fee_upper_bps")?)?;
+        if self.config.descriptor.product == Product::PredictionClaim {
+            if let Some(index) = self.orders.exposure.as_mut() {
+                index.claim_fees.insert(id.clone(), fee);
+            }
+        }
         self.personal_markets.insert(id, proof);
+        Ok(())
     }
 }

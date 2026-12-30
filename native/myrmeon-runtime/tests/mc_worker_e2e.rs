@@ -1634,7 +1634,6 @@ fn real_worker_restores_candle_trainer_and_ignores_replayed_market_occurrences()
     assert_eq!(restored_model.str_field("model_digest"), uninterrupted_model.str_field("model_digest"));
 }
 
-#[cfg(feature = "candle")]
 mod ordered_model_adoption {
     use super::*;
     use myrmeon_core::event::{Action, DecisionProposal, DecisionReceipt, Disposition};
@@ -1666,16 +1665,14 @@ mod ordered_model_adoption {
         dir: PathBuf,
         state: PathBuf,
         install: Json,
+        session: i64,
+        pid: u32,
+        manifest_digest: Option<String>,
     }
 
     impl WorkerPeer {
+        #[cfg(feature = "candle")]
         fn start(part: &str, checkpoint: Option<&[u8]>) -> Self {
-            let dir = work_dir(part);
-            let state = dir.join("adoption-state");
-            if let Some(bytes) = checkpoint {
-                std::fs::write(&state, bytes).unwrap();
-            }
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let params = Json::object()
                 .set("training", Json::str("window"))
                 .set("deterministic_worker_recovery", Json::Bool(true))
@@ -1685,9 +1682,19 @@ mod ordered_model_adoption {
                 .set("window_size", Json::int(16))
                 .set("train_every_events", Json::int(8))
                 .set("seed", Json::int(37));
+            Self::launch(part, checkpoint, "online.candle@2", params, "CANDLE_CPU_ASYNC_ADOPTION")
+        }
+
+        fn launch(part: &str, checkpoint: Option<&[u8]>, model: &str, params: Json, policy: &str) -> Self {
+            let dir = work_dir(part);
+            let state = dir.join("adoption-state");
+            if let Some(bytes) = checkpoint {
+                std::fs::write(&state, bytes).unwrap();
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let config = component_worker_config(
                 &dir, &listener.local_addr().unwrap().to_string(), BOOT, TOKEN, &state,
-                "online.candle@2", params, "-1",
+                model, params, "-1",
             );
             let mut child = Command::new(bin())
                 .arg("--config").arg(config)
@@ -1717,11 +1724,12 @@ mod ordered_model_adoption {
             write_frame(&mut socket, &protocol::message("WELCOME")).unwrap();
             let install = read_frame(&mut socket).unwrap();
             assert_eq!(install.str_field("type"), Ok(protocol::WORKER_INSTALL));
-            assert_eq!(install.str_field("paper_recovery_policy"), Ok("CANDLE_CPU_ASYNC_ADOPTION"));
-            Self { child: Some(child), socket, dir, state, install }
+            assert_eq!(install.str_field("paper_recovery_policy"), Ok(policy));
+            Self { pid: child.id(), child: Some(child), socket, dir, state, install, session: 0, manifest_digest: None }
         }
 
         fn install_protocol(&mut self, session: i64, accepted: i64, head: i64, replay: &[Json], receipts: Vec<Json>, ordered: bool) {
+            self.session = session;
             let recovering = self.install.get("resume_checkpoint") != Some(&Json::Null);
             let mut message = protocol::message(protocol::WORKER_INSTALLED)
                 .set("auth_generation", Json::int(1))
@@ -1754,9 +1762,13 @@ mod ordered_model_adoption {
         }
 
         fn next(&mut self) -> Json {
-            read_frame(&mut self.socket).unwrap_or_else(|error| {
+            let frame = read_frame(&mut self.socket).unwrap_or_else(|error| {
                 panic!("{}: Worker read: {error}", self.dir.display())
-            })
+            });
+            if frame.str_field("type") == Ok(READY) {
+                self.manifest_digest = Some(frame.str_field("manifest_digest").unwrap().to_owned());
+            }
+            frame
         }
 
         fn proposal(&mut self) -> (Json, DecisionProposal) {
@@ -1790,7 +1802,41 @@ mod ordered_model_adoption {
             }
         }
 
-        fn finish(&mut self) -> Output {
+        // A managed Worker treats socket EOF as an input failure. Finish at
+        // the actual receipt boundary and read back the sealed final image.
+        fn finish(&mut self, cursor: i64, accepted: i64) -> Output {
+            let digest = self.manifest_digest.clone().expect("Worker ready");
+            self.send(&protocol::message("FINAL_INPUT_BOUNDARY")
+                .set("scope", Json::str(SCOPE))
+                .set("service_epoch", Json::int(1))
+                .set("owner_session", Json::int(self.session))
+                .set("auth_generation", Json::int(1))
+                .set("manifest_digest", Json::str(&digest))
+                .set("input_cursor", Json::int(cursor))
+                .set("accepted_cursor", Json::int(accepted)));
+            loop {
+                let frame = self.next();
+                if frame.str_field("type") == Ok(COMMITTED) {
+                    assert_ne!(frame.bool_field("final_boundary"), Ok(true));
+                    continue;
+                }
+                assert_eq!(frame.str_field("type"), Ok("FINAL_INPUT_BOUNDARY_ACK"), "{frame:?}");
+                assert_eq!(frame.int_field("input_cursor"), Ok(cursor));
+                assert_eq!(frame.int_field("accepted_cursor"), Ok(accepted));
+                break;
+            }
+            let image = self.commit(cursor, "final_boundary");
+            assert_eq!(image.ack.bool_field("final_boundary"), Ok(true));
+            assert_eq!(image.ack.str_field("manifest_digest"), Ok(digest.as_str()));
+            assert_eq!(image.ack.int_field("owner_session"), Ok(self.session));
+            assert_eq!(image.ack.int_field("accepted_cursor"), Ok(accepted));
+            self.send(&image.ack.set("type", Json::str("WORKER_CHECKPOINT_VERIFIED"))
+                .set("schema", Json::str("myrmeon-worker-checkpoint-verified/2"))
+                .set("verified_by", Json::str("SERVICE_TRUSTED_ROOT_REAL_FILE_READBACK")));
+            self.child.take().unwrap().wait_with_output().unwrap()
+        }
+
+        fn disconnect(&mut self) -> Output {
             let _ = self.socket.shutdown(Shutdown::Both);
             self.child.take().unwrap().wait_with_output().unwrap()
         }
@@ -1845,10 +1891,121 @@ mod ordered_model_adoption {
         }
     }
 
-    fn gated_rows(peer: &WorkerPeer) -> Vec<Json> {
-        peer.trace().into_iter().filter(|row| row.str_field("kind") == Ok("ADOPTION_GATED")).collect()
+    #[test]
+    fn ordinary_rolling_keeps_background_saves_without_model_authority() {
+        use myrmeon_core::ids::Product;
+        let mut trade = spot_trade(0);
+        trade.required_depth = 0;
+        trade.required_fields = vec!["trade_notional".into(), "aggressor_side".into()];
+        let plan = plan(vec![instance(
+            "window", "rolling",
+            Json::object().set("window_ns", Json::int(10_000_000_000))
+                .set("capacity", Json::int(16)).set("operation", Json::str("COUNT"))
+                .set("aggressor", Json::str("ANY")),
+            vec![("in".into(), "spot-trade", "trade_notional")],
+        )], vec![]);
+        let channel = trade.channel;
+        let manifest = component_manifest(plan.clone(), vec![trade],
+            vec![channel], Product::Spot, vec!["READ_MARKET"]);
+        assert!(!manifest.mode_compat.iter().any(|mode| mode == "LIVE"));
+        assert!(!manifest.requires_managed_ordered_candle());
+        let strategy = program(vec![no_order_rule("observe", Json::object().set("kind", Json::str("ALWAYS")))]);
+        let mut ordinary = engine(strategy, &manifest, &plan);
+        assert!(ordinary.uses_background_checkpoint());
+        assert!(!ordinary.has_managed_learning());
+        assert!(!ordinary.take_candidate_checkpoint_request());
+        assert!(!ordinary.adoption_blocks(1));
+        assert!(!ordinary.on_candidate_durable("window", 1, "unrelated"));
+        assert!(ordinary.confirm_adoption("window", "unrelated", 1, 1).is_err());
+        assert_eq!(ordinary.candidate_identities(), Json::array(vec![]));
+        assert_eq!(ordinary.adoption_state(), Json::object());
     }
 
+    #[test]
+    fn ordinary_ema_restores_without_learning_or_adoption() {
+        let start = |part: &str, image: Option<&[u8]>| {
+            let peer = WorkerPeer::launch(part, image, "ema.standard",
+                Json::object().set("period", Json::int(3)), "DETERMINISTIC_COMPONENTS");
+            assert!(peer.install.get("preferred_model_adoption_protocol").is_none());
+            peer
+        };
+        let step = |peer: &mut WorkerPeer, seq: u64| {
+            peer.send(&market(seq, 2 * seq as i64 - 1));
+            let (frame, proposal) = peer.proposal();
+            for key in ["model_adoptions", "model_input_cursor", "model_candidates"] {
+                assert!(frame.get(key).is_none(), "unexpected {key}");
+            }
+            let receipt = protocol::receipt_message(&accepted(&proposal, seq));
+            let mut reply = sequenced(receipt, 2 * seq as i64);
+            if seq == 4 {
+                reply = reply.set("worker_checkpoint_pressure", Json::Bool(true));
+            }
+            peer.send(&reply);
+            proposal.payload_digest()
+        };
+        let mut live = start("ordinary-ema-live", None);
+        live.install_protocol(1, 0, 0, &[], vec![], false);
+        assert_eq!(live.next().str_field("type"), Ok(READY));
+        for seq in 1..=4 { step(&mut live, seq); }
+        let image = live.commit(8, "checkpoint_generation");
+        let resume = image.header.get("resume").unwrap();
+        for key in ["model_adoption_protocol", "model_adoptions", "model_candidates", "adoption_confirmations"] {
+            assert!(resume.get(key).is_none(), "unexpected {key}");
+        }
+        let replay = |peer: &mut WorkerPeer| {
+            let mut decisions = Vec::new();
+            let mut elapsed = Vec::new();
+            for seq in 5..=260 {
+                let begin = Instant::now();
+                decisions.push(Json::str(step(peer, seq).hex()));
+                elapsed.push(begin.elapsed().as_micros());
+            }
+            elapsed.sort_unstable();
+            let digest = Digest::of_json(&Json::array(decisions));
+            let output = peer.finish(520, 260);
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let report = read_json(&peer.dir.join("worker-report.json"));
+            assert_eq!(report.int_field("adoption_gated_decisions"), Ok(0));
+            assert!(report.get("component_diagnostics").is_none());
+            eprintln!("ordinary candle={} pid={} state={} decisions={} ipc_p50_us={} ipc_p95_us={}",
+                cfg!(feature = "candle"), peer.pid, Digest::of(&image.bytes).hex(), digest.hex(),
+                elapsed[127], elapsed[243]);
+            digest
+        };
+        let expected = replay(&mut live);
+        let mut cold = start("ordinary-ema-restored", Some(&image.bytes));
+        cold.install_protocol(2, 4, 8, &[], vec![], false);
+        let ready = cold.next();
+        assert_eq!(ready.str_field("outcome"), Ok("EQUIVALENT_RESTORE"));
+        assert_eq!(ready.int_field("input_cursor"), Ok(8));
+        assert_eq!(ready.int_field("accepted_cursor"), Ok(4));
+        assert_eq!(replay(&mut cold), expected);
+    }
+
+    #[cfg(feature = "candle")]
+    fn gated_rows(peer: &WorkerPeer) -> Vec<Json> {
+        peer.trace().into_iter()
+            .filter(|row| row.str_field("kind") == Ok("ADOPTION_GATED"))
+            .map(|mut row| {
+                // A cold Worker must have its own PID. Compare the complete
+                // logical trace after checking process provenance separately.
+                assert_eq!(row.int_field("pid"), Ok(peer.pid as i64));
+                if let Json::Object(fields) = &mut row { fields.remove("pid"); }
+                row
+            }).collect()
+    }
+
+    #[cfg(feature = "candle")]
+    fn confirmation(publication: &Commit, cursor: i64) -> Json {
+        let facts = publication.header.get("resume").unwrap().get("model_adoptions").unwrap();
+        sequenced(publication.ack.clone()
+            .set("type", Json::str("WORKER_CHECKPOINT_VERIFIED"))
+            .set("schema", Json::str("myrmeon-worker-checkpoint-verified/2"))
+            .set("verified_by", Json::str("SERVICE_TRUSTED_ROOT_REAL_FILE_READBACK"))
+            .set("model_adoptions", facts.clone()), cursor)
+    }
+
+    #[cfg(feature = "candle")]
     fn run_to_candidate(peer: &mut WorkerPeer, ordered: bool) -> Commit {
         peer.install_protocol(1, 0, 0, &[], vec![], ordered);
         let ready = peer.next();
@@ -1873,6 +2030,7 @@ mod ordered_model_adoption {
         committed
     }
 
+    #[cfg(feature = "candle")]
     #[cfg(windows)]
     #[test]
     fn negotiated_window_recovers_exactly_or_blocks_at_unpublished_boundaries() {
@@ -1968,7 +2126,7 @@ mod ordered_model_adoption {
                 let tail = [suffix.last().unwrap().clone(), market(last + 1, a)];
                 let original = vec![receipts.last().unwrap().clone()];
                 fresh.install_protocol(2, last as i64, a, &tail, original, true);
-                assert!(!fresh.finish().status.success());
+                assert!(!fresh.disconnect().status.success());
                 let status = read_json(&fresh.dir.join("worker-ready.json"));
                 assert_eq!(status.str_field("status"), Ok("BLOCKED"));
                 assert_eq!(status.get("restore").unwrap().str_field("reason"), Ok("MODEL_ADOPTION_UNRECORDED"));
@@ -1980,7 +2138,7 @@ mod ordered_model_adoption {
                 assert_eq!(ready.str_field("outcome"), Ok("EQUIVALENT_RESTORE"));
                 assert_eq!(ready.int_field("input_cursor"), Ok(2 * last as i64));
                 assert_eq!(ready.int_field("accepted_cursor"), Ok(last as i64));
-                assert!(fresh.finish().status.success());
+                assert!(fresh.finish(2 * last as i64, last as i64).status.success());
                 let report = read_json(&fresh.dir.join("worker-report.json"));
                 let restored = report.get("restore").unwrap();
                 assert_eq!(restored.int_field("original_receipts_applied"), Ok(receipt_count as i64));
@@ -1996,16 +2154,130 @@ mod ordered_model_adoption {
         }
     }
 
+    #[cfg(feature = "candle")]
     #[test]
     fn round9_final_model_adoption_replays_exact_decision_and_receipt() {
         adoption_replays_exact_decision_and_receipt("compatible", false);
     }
 
+    #[cfg(feature = "candle")]
     #[test]
     fn ordered_v3_restores_published_a_and_blocks_candidate_only_after_worker_kill() {
         adoption_replays_exact_decision_and_receipt("v3", true);
     }
 
+    #[cfg(feature = "candle")]
+    #[test]
+    fn s09_ordered_window_gap_checkpoint_revokes_second_fit_before_poll() {
+        use myrmeon_core::{ids::Product, market::{ChannelKind, QualityStatus}, strategy::cut_events};
+        use myrmeon_runtime::recovery::StrategyPrivateState;
+
+        // Read this small fixture's sealed engine image, independent of the trace
+        // and of whether the trainer thread has already returned to its caller.
+        fn learner_image(commit: &Commit) -> (serde_json::Value, serde_json::Value) {
+            let private = StrategyPrivateState::from_envelope_json(&commit.header).unwrap();
+            let engine: serde_json::Value = serde_json::from_slice(&private.raw_state).unwrap();
+            let instance = &engine["plan"]["instances"][0];
+            assert_eq!(instance["instance_id"], "ema");
+            let field = |key: &str| serde_json::from_str(instance["state"][key].as_str().unwrap()).unwrap();
+            (field("checkpoint"), field("async"))
+        }
+
+        let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let mut live = WorkerPeer::start(&format!("s09-{run}-live"), None);
+        run_to_candidate(&mut live, true);
+        live.send(&market(10, 19));
+        let publication = live.commit(19, "model_adoptions_digest");
+        live.send(&confirmation(&publication, 20));
+        let facts = publication.header.get("resume").unwrap().get("model_adoptions").unwrap();
+        let fact = &facts.as_array().unwrap()[0];
+        let digest = fact.str_field("model_digest").unwrap();
+        // Event 16 schedules fit two. Pressure on its receipt captures the job
+        // without advancing to another learner poll, even on a fast CPU.
+        for sequence in 11..=16 {
+            live.send(&market(sequence, 2 * sequence as i64 - 1));
+            let (wire, proposal) = live.proposal();
+            let identity = &wire.get("model_adoptions").unwrap().as_array().unwrap()[0];
+            assert_eq!(identity.str_field("model_digest"), Ok(digest));
+            assert_eq!(identity.int_field("confirmed_input_cursor"), Ok(20));
+            let receipt = protocol::receipt_message(&accepted(&proposal, sequence - 1));
+            live.send(&sequenced(receipt, 2 * sequence as i64)
+                .set("worker_checkpoint_pressure", Json::Bool(sequence == 16)));
+        }
+        let before = live.commit(32, "checkpoint_generation");
+        let source = binding("spot-obs", SPOT, Product::Spot, ChannelKind::Observation,
+            &["close"], 0, "data:spot:read");
+        let gap_cut = cut(17_000_000_000, "100", "101", Some("134"), 17);
+        let mut gap = cut_events(&gap_cut, &[source]).unwrap().pop().unwrap();
+        gap.continuity.status = QualityStatus::Gap;
+        gap.continuity.reason = "missing observation".into();
+        let boundary = market(17, 33).set("events", Json::array(vec![gap.to_json()]));
+        live.send(&boundary);
+        let immediate = live.commit(33, "checkpoint_generation");
+        assert_eq!(immediate.header.get("quality").unwrap().get("gaps"),
+            Some(&Json::array(vec![gap.to_json()])));
+
+        let (old, pending) = learner_image(&before);
+        let (blocked, invalidated) = learner_image(&immediate);
+        assert_eq!(pending["job"]["base_version"], 1);
+        assert_eq!(pending["job"]["base_model_digest"], digest);
+        assert_eq!(pending["job"]["epoch"], old["epoch"]);
+        assert_eq!(blocked["epoch"].as_u64().unwrap(), old["epoch"].as_u64().unwrap() + 1);
+        assert_eq!(blocked["blocked"], true);
+        assert_eq!(blocked["needs_new_model"], true);
+        assert_eq!(blocked["model_digest"], digest);
+        assert_eq!(blocked["model"], old["model"]);
+        assert_eq!(invalidated["boundary"], pending["boundary"]);
+        assert_eq!(invalidated.get("job"), Some(&serde_json::Value::Null));
+        assert_eq!(invalidated.get("candidate"), Some(&serde_json::Value::Null));
+        assert_eq!(invalidated["adoption"], pending["adoption"]);
+        assert_eq!(invalidated["adoption"]["confirmed_input_cursor"], 20);
+        assert_eq!(invalidated["late_results"], 0);
+
+        // The uninterrupted process keeps its local thread. Both cold starts
+        // receive only committed bytes and the exact suffix to the same head.
+        let next = market(18, 34);
+        live.send(&next);
+        let (reference_wire, reference) = live.proposal();
+        assert!(matches!(reference.actions.as_slice(), [Action::NoOrder]));
+        let receipt = sequenced(protocol::receipt_message(&accepted(&reference, 16)), 35);
+        live.send(&receipt);
+        assert!(live.finish(35, 16).status.success());
+        let report = read_json(&live.dir.join("worker-report.json"));
+        let expected = report.get("component_diagnostics").unwrap().get("ema").unwrap();
+        for (phase, image, suffix) in [
+            ("before", &before, std::slice::from_ref(&boundary)),
+            ("immediate", &immediate, &[][..]),
+        ] {
+            let mut cold = WorkerPeer::start(&format!("s09-{run}-{phase}"), Some(&image.bytes));
+            assert_eq!(cold.install.get("resume_checkpoint"), image.header.get("resume"));
+            cold.install_protocol(2, 15, 33, suffix, vec![], true);
+            let ready = cold.next();
+            assert_eq!(ready.str_field("type"), Ok(READY));
+            assert_eq!(ready.str_field("outcome"), Ok("EQUIVALENT_RESTORE"));
+            assert_eq!(ready.int_field("input_cursor"), Ok(33));
+            assert_eq!(ready.int_field("accepted_cursor"), Ok(15));
+            cold.send(&next);
+            let (wire, decision) = cold.proposal();
+            assert_eq!(decision.payload_digest(), reference.payload_digest(), "{phase}");
+            assert_eq!(wire.get("model_adoptions"), reference_wire.get("model_adoptions"));
+            cold.send(&receipt);
+            assert!(cold.finish(35, 16).status.success());
+            let report = read_json(&cold.dir.join("worker-report.json"));
+            let restored = report.get("component_diagnostics").unwrap().get("ema").unwrap();
+            assert_eq!(restored.int_field("fit_count_this_process"), Ok(0));
+            assert_eq!(restored.bool_field("background_pending"), Ok(false));
+            assert_eq!(restored.bool_field("candidate_ready"), Ok(false));
+            assert_eq!(restored.int_field("adoptions"), Ok(1));
+            assert_eq!(restored.int_field("model_version"), Ok(1));
+            assert_eq!(restored.str_field("model_digest"), Ok(digest));
+            for key in ["adoption", "quality_resets", "optimizer_step", "consumed_through", "label_rows_trained"] {
+                assert_eq!(restored.get(key).unwrap(), expected.get(key).unwrap(), "{phase} {key}");
+            }
+        }
+    }
+
+    #[cfg(feature = "candle")]
     fn adoption_replays_exact_decision_and_receipt(label: &str, ordered: bool) {
         let mut original = WorkerPeer::start(&format!("{label}-adoption-original"), None);
         let candidate = run_to_candidate(&mut original, ordered);
@@ -2027,12 +2299,7 @@ mod ordered_model_adoption {
 
         let d = a + 5;
         let mut suffix: Vec<_> = (11..=14).zip(a + 1..d).map(|(seq, cursor)| market(seq, cursor)).collect();
-        let verified = publication.ack
-            .set("type", Json::str("WORKER_CHECKPOINT_VERIFIED"))
-            .set("schema", Json::str("myrmeon-worker-checkpoint-verified/2"))
-            .set("verified_by", Json::str("SERVICE_TRUSTED_ROOT_REAL_FILE_READBACK"))
-            .set("model_adoptions", facts.clone());
-        suffix.push(sequenced(verified, d));
+        suffix.push(confirmation(&publication, d));
         suffix.push(market(15, d + 1));
         for frame in &suffix { original.send(frame); }
         let (first_wire, first) = original.proposal();
@@ -2052,7 +2319,7 @@ mod ordered_model_adoption {
         let (expected_wire, expected) = original.proposal();
         let next_receipt = sequenced(protocol::receipt_message(&accepted(&expected, 11)), d + 4);
         original.send(&next_receipt);
-        let output = original.finish();
+        let output = original.finish(d + 4, 11);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let original_rows = gated_rows(&original);
         assert_eq!(original_rows.iter().map(|row| row.int_field("input_cursor").unwrap()).collect::<Vec<_>>(), (a..d).collect::<Vec<_>>());
@@ -2087,7 +2354,7 @@ mod ordered_model_adoption {
         assert_eq!(reproduced.payload_digest(), expected.payload_digest());
         assert_eq!(restored_wire.get("model_adoptions"), expected_wire.get("model_adoptions"));
         restored.send(&next_receipt);
-        let output = restored.finish();
+        let output = restored.finish(d + 4, 11);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(gated_rows(&restored).as_slice(), &original_rows[1..]);
 
@@ -2110,7 +2377,7 @@ mod ordered_model_adoption {
         let refused_pid = unrecorded.child.as_ref().unwrap().id();
         assert_ne!(candidate_pid, refused_pid);
         unrecorded.install_protocol(2, 9, a - 1, &[], vec![], ordered);
-        assert!(!unrecorded.finish().status.success());
+        assert!(!unrecorded.disconnect().status.success());
         let blocked = read_json(&unrecorded.dir.join("worker-ready.json"));
         assert_eq!(blocked.str_field("status"), Ok("BLOCKED"));
         assert_eq!(blocked.get("restore").unwrap().str_field("reason"), Ok("MODEL_ADOPTION_UNRECORDED"));

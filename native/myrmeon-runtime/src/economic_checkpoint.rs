@@ -28,6 +28,21 @@ pub(crate) fn reject_legacy(doc: &Json) -> Result<()> {
     Ok(())
 }
 
+fn check_checkpoint_schema(doc: &Json, expected: &str) -> Result<()> {
+    reject_legacy(doc)?;
+    let unsupported = || EconError::Unsupported(
+        "FORWARD_REPAIR_REQUIRED: retain the economic checkpoint and use a compatible reader",
+    );
+    if doc.str_field("schema")? != expected {
+        return Err(unsupported());
+    }
+    if expected != POINTER {
+        let image = doc.get("image").ok_or_else(unsupported)?;
+        EconomicCore::check_recovery_schema(image).map_err(|_| unsupported())?;
+    }
+    Ok(())
+}
+
 // A leftover image cannot become an empty opening or be overwritten by a
 // checkpoint publisher. Inspect both slots, even the one not selected for
 // restore. A torn slot is handled by the pinned previous-generation proof.
@@ -44,10 +59,7 @@ pub(crate) fn preflight(status: &Path, epoch: u64) -> Result<()> {
         let document = std::str::from_utf8(&bytes).map_err(|_| invalid())
             .and_then(Json::parse_persisted_economic_state);
         match document {
-            Ok(doc) => {
-                reject_legacy(&doc)?;
-                if doc.str_field("schema")? != schema { return Err(invalid()); }
-            }
+            Ok(doc) => check_checkpoint_schema(&doc, schema)?,
             Err(_) if schema == IMAGE => {}
             Err(error) => return Err(error),
         }
@@ -56,6 +68,26 @@ pub(crate) fn preflight(status: &Path, epoch: u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn m14_inactive_slot_needs_a_compatible_image_and_state_before_writes() {
+    let outer = Json::object().set("schema", Json::str(IMAGE));
+    let doc = |image: &str, state: &str| {
+        outer.clone().set(
+            "image",
+            Json::object().set("schema", Json::str(image))
+                .set("state", Json::object().set("schema", Json::str(state))),
+        )
+    };
+    for version in ["myrmeon-economic-recovery-image/3", "myrmeon-economic-recovery-image/4"] {
+        check_checkpoint_schema(&doc(version, myrmeon_core::CORE_STATE_SCHEMA), IMAGE).unwrap();
+        let future = doc(version, "myrmeon-core-state/999");
+        assert!(check_checkpoint_schema(&future, IMAGE).unwrap_err().to_string().contains("FORWARD_REPAIR_REQUIRED"));
+    }
+    let future = doc("myrmeon-economic-recovery-image/5", myrmeon_core::CORE_STATE_SCHEMA);
+    assert!(check_checkpoint_schema(&future, IMAGE).is_err());
+    assert!(check_checkpoint_schema(&outer, IMAGE).is_err());
 }
 
 #[derive(Clone, Copy)]
@@ -194,7 +226,18 @@ impl Options {
     }
 }
 
+// One owner moves from restore to the private publisher under the service writer lock.
+// Absence before the first commit is a witnessed state too.
+#[derive(Clone, Copy, Default)]
+enum PointerWitness {
+    #[default]
+    Unseen,
+    Known(Option<Digest>),
+    Changed,
+}
+
 pub(crate) struct Store {
+    witness: std::cell::Cell<PointerWitness>,
     pub recovery: RecoveryConfig,
     pub pin: Pin,
     options: Options,
@@ -434,6 +477,7 @@ impl Store {
             options,
             scope,
             status_path,
+            witness: Default::default(),
             approved: Default::default(),
         })
     }
@@ -452,8 +496,20 @@ impl Store {
             .with_extension(format!("economic-checkpoint.{slot}.json"))
     }
 
+    fn check_pointer(&self) -> Result<Option<Vec<u8>>> {
+        let bytes = read(&self.pointer_path(), POINTER_BYTES)?;
+        match self.witness.get() {
+            PointerWitness::Unseen => Ok(bytes),
+            PointerWitness::Known(expected) if bytes.as_deref().map(Digest::of) == expected => Ok(bytes),
+            _ => {
+                self.witness.set(PointerWitness::Changed);
+                Err(invalid())
+            }
+        }
+    }
+
     fn load_pointer(&self) -> Result<Option<Pointer>> {
-        let Some(bytes) = read(&self.pointer_path(), POINTER_BYTES)? else {
+        let Some(bytes) = self.check_pointer()? else {
             for index in [0, 1] {
                 if self
                     .slot_path(index)
@@ -463,6 +519,7 @@ impl Store {
                     return Err(invalid());
                 }
             }
+            self.witness.set(PointerWitness::Known(None));
             return Ok(None);
         };
         let doc = unseal(Json::parse(
@@ -489,6 +546,7 @@ impl Store {
         }) {
             return Err(invalid());
         }
+        self.witness.set(PointerWitness::Known(Some(Digest::of(&bytes))));
         Ok(Some(Pointer { current, previous }))
     }
 
@@ -503,7 +561,17 @@ impl Store {
                     pointer.previous.map_or(Json::Null, Slot::to_json),
                 ),
         );
-        jsonutil::save_durable(&self.pointer_path(), &doc)
+        let bytes = doc.canonical_bytes();
+        if bytes.len() > POINTER_BYTES { return Err(invalid()); }
+        self.check_pointer()?;
+        jsonutil::save_bytes_durable(&self.pointer_path(), &bytes)?;
+        // A rename alone never advances the owner's witness.
+        self.witness.set(PointerWitness::Changed);
+        if read(&self.pointer_path(), POINTER_BYTES)?.as_deref() != Some(bytes.as_slice()) {
+            return Err(invalid());
+        }
+        self.witness.set(PointerWitness::Known(Some(Digest::of(&bytes))));
+        Ok(())
     }
 
     fn load_slot(&self, slot: Slot) -> Result<Option<Base>> {
@@ -745,6 +813,7 @@ impl Store {
         } else {
             Json::Null
         };
+        self.check_pointer()?;
         Ok(Recovered {
             core: base.core,
             range,
@@ -771,10 +840,14 @@ impl Store {
             None => {
                 let pointer = self.load_pointer()?;
                 let current = pointer.as_ref().and_then(|p| p.current);
-                if current.is_some_and(|slot| {
-                    let delta = observed.position.sequence.saturating_sub(slot.anchor.position.sequence);
-                    delta == 0 || (!final_wake && delta < self.options.min_events as u64)
-                }) { return Ok(None); }
+                if let Some(slot) = current {
+                    let delta = observed.position.sequence.checked_sub(slot.anchor.position.sequence)
+                        .ok_or_else(invalid)?;
+                    if delta == 0 && observed != slot.anchor { return Err(invalid()); }
+                    if delta == 0 || (!final_wake && delta < self.options.min_events as u64) {
+                        return Ok(None);
+                    }
+                }
                 let (base, from) = self.base(pointer.as_ref().unwrap_or(&Pointer::default()), opening)?;
                 let start = base.anchor.map_or(0, |a| a.position.sequence);
                 // Only this process's private chain may hold a pre-admission prefix.
@@ -864,12 +937,22 @@ impl Store {
             digest: Digest::of(&bytes),
             anchor: range.anchor,
         };
+        // A private catch-up can span many wakes. Preserve the verified predecessor,
+        // including when recovery had to use the previous slot.
+        if let Some(old) = from {
+            let prior = read(&self.slot_path(old.index), old.bytes)?.ok_or_else(invalid)?;
+            if prior.len() != old.bytes || Digest::of(&prior) != old.digest { return Err(invalid()); }
+        }
+        self.check_pointer()?;
         if pointer.is_none() {
             // A generation-zero pointer distinguishes an orphan first slot from
             // disappearance of an already published pointer.
             self.save_pointer(&Pointer::default())?;
         }
         jsonutil::save_bytes_durable(&self.slot_path(slot.index), &bytes)?;
+        if read(&self.slot_path(slot.index), slot.bytes)?.as_deref() != Some(bytes.as_slice()) {
+            return Err(invalid());
+        }
         self.save_pointer(&Pointer {
             current: Some(slot),
             previous: from,
@@ -975,6 +1058,8 @@ impl Store {
                         }
                         Ok(None) => idle_at = Some(observed),
                         Err(error) => {
+                            staging = None;
+                            if let Ok(mut pending) = self.approved.lock() { pending.clear(); }
                             idle_at = None;
                             connection = None;
                             *latest = Json::object()

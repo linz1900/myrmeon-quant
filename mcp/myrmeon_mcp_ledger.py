@@ -317,6 +317,41 @@ def read_json(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+@dataclass(frozen=True)
+class NativeReport:
+    document: dict[str, Any]
+    sha256: str
+    size_bytes: int
+    index_sha256: str
+
+    def proof(self) -> dict[str, Any]:
+        return {"report_sha256": self.sha256, "report_size_bytes": self.size_bytes,
+                "report_index_sha256": self.index_sha256}
+
+
+def read_native_report(path: Path) -> NativeReport | None:
+    """Take one immutable snapshot for classification and both identity checks."""
+    # The page reader in turn uses the ledger's atomic file utilities.
+    from myrmeon_mcp_reports import report_index
+
+    try:
+        source = _shared_file_io(path.read_bytes, crt_read=True)
+        document = json.loads(source.decode("utf-8-sig"))
+        if not isinstance(document, dict):
+            return None
+        digest = sha256_bytes(source)
+        index = report_index(source, digest)
+    except (FileNotFoundError, IndexError, ValueError, RecursionError):
+        return None
+    return NativeReport(document, digest, len(source), sha256_text(canonical_json(index)))
+
+
+def has_report_proof(task: dict[str, Any]) -> bool:
+    return (_is_sha256_hex(task.get("report_sha256"))
+            and _is_sha256_hex(task.get("report_index_sha256"))
+            and type(task.get("report_size_bytes")) is int and task["report_size_bytes"] > 0)
+
+
 @contextmanager
 def file_lock(path: Path, *, wait: bool = True):
     """Cross-process advisory lock. The OS releases it when the owner exits."""
@@ -489,7 +524,7 @@ class DurableLedger:
                 or task.get("backtest_service_owned")):
             return task
         path=task.get("result_path")
-        report=read_json(Path(path)) if path else None
+        report = read_native_report(Path(path)) if path else None
         pid=task.get("runner_pid") or task.get("pid")
         owner=task.get("watcher_pid")
         if report is None and any(isinstance(process,int) and process>0 and _pid_alive(process) for process in (pid,owner)):
@@ -2219,7 +2254,7 @@ class DurableLedger:
                         self.startup["running_tasks"] += 1
                         continue
                     result_path = task.get("result_path")
-                    result = read_json(Path(result_path)) if result_path else None
+                    result = read_native_report(Path(result_path)) if result_path else None
                     finalized = self.finalize_backtest_task(task, result, None)
                     if finalized.get("state") == TASK_SUCCEEDED:
                         self.startup["recovered_receipts"] += 1
@@ -2600,7 +2635,7 @@ class DurableLedger:
     def finalize_backtest_task(
         self,
         task: dict[str, Any] | str,
-        report: dict[str, Any] | None,
+        report: NativeReport | dict[str, Any] | None,
         exit_code: int | None,
     ) -> dict[str, Any]:
         """Finalize a backtest task from the real outcome semantics of its report.
@@ -2614,7 +2649,9 @@ class DurableLedger:
             if loaded is None:
                 raise KeyError(task)
             task = loaded
-        classification = classify_backtest_outcome(report, exit_code)
+        # A parsed dictionary alone carries no evidence of the original byte stream.
+        native = report if isinstance(report, NativeReport) else None
+        classification = classify_backtest_outcome(native.document if native else report, exit_code)
         fields: dict[str, Any] = {
             "state": classification["state"],
             "outcome_status": classification["outcome_status"],
@@ -2633,6 +2670,8 @@ class DurableLedger:
             and exit_code is None,
             "detail": classification["detail"],
         }
+        if native is not None:
+            fields.update(native.proof())
         if classification["partial"] is not None:
             fields["result"] = classification["partial"]
             fields["result_digest"] = sha256_text(
@@ -2648,6 +2687,9 @@ class DurableLedger:
             fields["refusal"] = classification["refusal"]
         with self.transaction():
             current = self.get_task(task["task_id"]) or task
+            # Late finalizers must neither replace a pin nor bless a legacy terminal task.
+            if current.get("state") in BACKTEST_TERMINAL_STATES:
+                return current
             merged = {**current, **fields}
             self._write_task_locked(merged, current)
             return merged
@@ -2932,6 +2974,22 @@ def _bounded_report(report: dict[str, Any]) -> dict[str, Any]:
     return bounded
 
 
+def backtest_presentation(task: dict[str, Any]) -> dict[str, Any]:
+    """Keep task state and raw outcome separate from the publishable result."""
+    status = task.get("outcome_status")
+    coverage = task.get("result_may_be_presented_as_complete")
+    if type(coverage) is not bool:
+        coverage = None
+    verdict = status
+    if status == "COMPLETE":
+        if coverage is False:
+            verdict = "INCOMPLETE_COVERAGE"
+        elif coverage is not True or task.get("state") != "SUCCEEDED":
+            verdict = "COVERAGE_UNKNOWN"
+    return {"outcome_status": status, "result_may_be_presented_as_complete": coverage,
+            "result_verdict": verdict}
+
+
 def classify_backtest_outcome(
     report: dict[str, Any] | None, exit_code: int | None
 ) -> dict[str, Any]:
@@ -3000,7 +3058,9 @@ def classify_backtest_outcome(
     deterministic = report.get("deterministic") is True
     data_quality = report.get("data_quality")
     quality = data_quality if isinstance(data_quality, dict) else {}
-    quality_complete = quality.get("result_may_be_presented_as_complete") is True
+    quality_complete = quality.get("result_may_be_presented_as_complete")
+    if type(quality_complete) is not bool:
+        quality_complete = None
     partial = _bounded_report(report)
     common = {
         **base,
@@ -3013,9 +3073,7 @@ def classify_backtest_outcome(
         "data_quality": _bounded(
             {
                 "acceptance": quality.get("acceptance"),
-                "result_may_be_presented_as_complete": quality.get(
-                    "result_may_be_presented_as_complete"
-                ),
+                "result_may_be_presented_as_complete": quality_complete,
                 "issues": quality.get("issues"),
             }
         ),
@@ -3025,11 +3083,13 @@ def classify_backtest_outcome(
             **common,
             "state": TASK_SUCCEEDED,
             "complete": True,
-            "result_may_be_presented_as_complete": bool(quality_complete),
+            "result_may_be_presented_as_complete": quality_complete,
             "detail": (
                 "complete deterministic run"
-                if quality_complete
-                else "run finished with incomplete coverage or recorded data-quality issues; inspect the research window and input quality before using the result"
+                if quality_complete is True
+                else "run finished with incomplete coverage or recorded data-quality issues. Inspect the research window and input quality before using the result"
+                if quality_complete is False
+                else "run finished without verifiable coverage evidence"
             ),
         }
     if status == "ABORTED":

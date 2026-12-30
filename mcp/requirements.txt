@@ -4,5 +4,7 @@
 # Full transitive closure is recorded in requirements.lock.txt (generated from
 # the provisioned environment).
 mcp==2.3.0
+# PostgreSQL verification in the Windows package.
+psycopg[binary]==3.3.9
 
 zstandard==0.25.0; python_version < "3.14"

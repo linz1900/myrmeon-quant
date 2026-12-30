@@ -42,6 +42,44 @@ class HistoricalContractTests(unittest.TestCase):
             self.assertIsNone(result["restored"])
             self.assertEqual(result["decision"], "UNKNOWN")
 
+    def test_live_status_preserves_missing_empty_and_truncated_counts(self):
+        cli.write(self.folder / "current.review.json", {})
+        class Bridge:
+            def manage(self, request):
+                if request["operation"] != "STATUS":
+                    raise AssertionError(request)
+                return dict(status, id="current", continuous=True, order_scope="ACTIVE_AND_SELECTED")
+        for orders, total in ((None, None), ([], 0), ([dict(id="a", filled="0.5", internal="private",
+                writer_started=True, handed_off=False, liability="PARTIAL_AND_RESERVED")], 65)):
+            metrics = None if total is None else dict(orders=total, unknown_orders=int(total == 65))
+            status = dict(orders=orders, restored=orders is not None, execution_metrics=metrics, truncated=total==65)
+            result = cli.read_contract_receipt(Bridge(), self.folder, "current")
+            self.assertEqual(result["execution_metrics"], metrics)
+            self.assertEqual(result["order_scope"], "ACTIVE_AND_SELECTED")
+            if total != 65:
+                self.assertEqual(result["orders"], orders)
+            else:
+                self.assertTrue(result["truncated"])
+                self.assertEqual(result["orders"], [dict(id="a", filled_qty="0.5", writer_started=True,
+                    handed_off=False, liability="PARTIAL_AND_RESERVED")])
+
+    def test_journal_fallback_preserves_totals_but_never_claims_a_current_read(self):
+        evidence = dict(source="journal", contract_id="old", order_scope="LIVE_CONTRACT",
+                        durable_prefix=109, durable_digest="a"*64, execution_metrics=dict(orders=26, unknown_orders=1))
+        class Bridge:
+            def manage(self, request):
+                if request.get("section") != "orders":
+                    raise OSError("offline")
+                return dict(evidence, data=[dict(state="ACKED", filled_qty="0", reserved_cash="100.1",
+                            cancel_state="CANCEL_HISTORY_UNVERIFIED", cancelable=True)], next_offset=25)
+        result = cli.read_contract_receipt(Bridge(), self.folder, "old")
+        self.assertEqual({key:result[key] for key in evidence}, evidence)
+        self.assertEqual(result["orders_state"], "UNKNOWN")
+        self.assertIsNone(result["restored"])
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["orders"], [dict(state="ACKED", filled_qty="0", reserved_cash="100.1",
+                                                cancel_state="CANCEL_HISTORY_UNVERIFIED")])
+
     def test_unverifiable_history_is_not_a_fallback_identity(self):
         class Bridge:
             def manage(self, request):

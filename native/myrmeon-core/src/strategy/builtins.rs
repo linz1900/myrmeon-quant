@@ -706,7 +706,6 @@ impl CalculationComponent for RawFieldComponent {
 struct SpreadComponent {
     descriptor: ComponentDescriptor,
     ports: BTreeMap<String, ResolvedPort>,
-    last: Option<ComponentValue>,
     instance_id: String,
 }
 
@@ -757,7 +756,6 @@ impl ComponentFactory for SpreadFactory {
         Ok(Box::new(SpreadComponent {
             descriptor,
             ports,
-            last: None,
             instance_id: instance.instance_id.clone(),
         }))
     }
@@ -772,14 +770,12 @@ impl CalculationComponent for SpreadComponent {
         &self.descriptor
     }
 
+    fn accepts_trigger(&self, event: &NormalizedMarketEvent) -> bool {
+        event_matches_declared_source(&self.ports, event)
+    }
+
     fn update(&mut self, input: &ComponentInput<'_>) -> Result<ComponentValue> {
         let unit = self.descriptor.output_unit;
-        if !event_matches_declared_source(&self.ports, input.event) {
-            return Ok(match self.last.clone() {
-                Some(previous) => previous,
-                None => unavailable(input.event, unit, "event is not a declared spread input"),
-            });
-        }
         let Some(bid) = resolve_port(&self.ports["bid"], input.event, input.upstream, ComponentUnit::Price)?
         else {
             return Ok(unavailable(input.event, unit, "best bid is not visible"));
@@ -797,7 +793,6 @@ impl CalculationComponent for SpreadComponent {
             ),
             None => invalid(input.event, unit, "spread overflow"),
         };
-        self.last = Some(value.clone());
         Ok(value)
     }
 
@@ -1157,7 +1152,6 @@ impl CalculationComponent for EmaStandardComponent {
 struct SpreadRatioComponent {
     descriptor: ComponentDescriptor,
     ports: BTreeMap<String, ResolvedPort>,
-    last: Option<ComponentValue>,
     instance_id: String,
 }
 
@@ -1212,7 +1206,6 @@ impl ComponentFactory for SpreadRatioFactory {
         Ok(Box::new(SpreadRatioComponent {
             descriptor,
             ports,
-            last: None,
             instance_id: instance.instance_id.clone(),
         }))
     }
@@ -1227,18 +1220,12 @@ impl CalculationComponent for SpreadRatioComponent {
         &self.descriptor
     }
 
+    fn accepts_trigger(&self, event: &NormalizedMarketEvent) -> bool {
+        event_matches_declared_source(&self.ports, event)
+    }
+
     fn update(&mut self, input: &ComponentInput<'_>) -> Result<ComponentValue> {
         let unit = self.descriptor.output_unit;
-        if !event_matches_declared_source(&self.ports, input.event) {
-            return Ok(match self.last.clone() {
-                Some(previous) => previous,
-                None => unavailable(
-                    input.event,
-                    unit,
-                    "event is not a declared spread_ratio input",
-                ),
-            });
-        }
         let Some(bid) = resolve_port(&self.ports["bid"], input.event, input.upstream, ComponentUnit::Price)?
         else {
             return Ok(unavailable(input.event, unit, "best bid is not visible"));
@@ -1265,7 +1252,6 @@ impl CalculationComponent for SpreadRatioComponent {
             ),
             None => invalid(input.event, unit, "ratio overflow"),
         };
-        self.last = Some(value.clone());
         Ok(value)
     }
 

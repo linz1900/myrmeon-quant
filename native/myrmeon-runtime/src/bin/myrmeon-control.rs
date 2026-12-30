@@ -1,7 +1,7 @@
 //! Local authenticated management client. The trading service owns every effect.
 use myrmeon_core::error::{EconError, Result};
 use myrmeon_core::event::{ControlAction, ControlCommand};
-use myrmeon_core::ids::ScopeId;
+use myrmeon_core::ids::{Digest, ScopeId};
 use myrmeon_core::json::Json;
 use myrmeon_platform::clock::boot_namespace;
 use myrmeon_platform::ipc::{read_frame, write_frame};
@@ -11,6 +11,136 @@ use myrmeon_runtime::{
 };
 use std::collections::BTreeMap;
 use std::path::Path;
+
+#[path = "myrmeon-control/archive.rs"]
+mod archive;
+#[path = "myrmeon-control/transfer.rs"]
+mod transfer;
+
+// The desktop has re-read the registered account. Pin its control document
+// in this process too, so an endpoint substitution cannot redirect STOP.
+fn bind_account_stop(mut message: Json, config: &Json, boot: &str, expected: &Json) -> Result<Json> {
+    let invalid = EconError::Unsupported("ACCOUNT_STOP_BINDING_DIFFERS");
+    if config.str_field("principal")? != "private-operator"
+        || config.str_field("mode")? != "LIVE"
+        || expected.str_field("mode")? != "LIVE"
+        || expected.str_field("scope")? != config.str_field("scope")?
+        || expected.str_field("control_sha256")? != Digest::of_json(config).hex()
+        || expected.str_field("account_id")?.is_empty()
+        || expected.str_field("risk_domain")?.is_empty()
+    {
+        return Err(invalid);
+    }
+    message = message
+        .set("account_id", Json::str(expected.str_field("account_id")?))
+        .set("risk_domain", Json::str(expected.str_field("risk_domain")?));
+    // A registered service may be reachable for STOP during a STATUS outage.
+    // If there was a writer observation, all three fields must still match.
+    if ["writer_instance_id", "boot_namespace", "writer_epoch"]
+        .iter().any(|key| expected.get(key).is_some())
+    {
+        let writer = expected.str_field("writer_instance_id")?;
+        let epoch = expected.int_field("writer_epoch")?;
+        if writer.is_empty() || expected.str_field("boot_namespace")? != boot || epoch < 0 {
+            return Err(invalid);
+        }
+        message = message
+            .set("writer_instance_id", Json::str(writer))
+            .set("boot_namespace", Json::str(boot))
+            .set("writer_epoch", Json::int(epoch));
+    }
+    Ok(message)
+}
+
+// The Service remains the account authority. Keep identity-checked STOP,
+// withdrawal, cancellation and status available during a pending switch.
+fn requires_selected_writer(action: &str, request: Option<&Json>) -> bool {
+    let field = |key: &str| request.and_then(|v| v.get(key)).and_then(Json::as_str);
+    match action {
+        "status" | "stop" | "strategy-status" | "strategy-view" | "strategy-review" => false,
+        "capital" | "capital-scoped" | "risk" => !matches!(field("action"), Some("STATUS" | "RISK_STATUS")),
+        "personal-order" => !matches!(field("operation"),
+            Some("STATUS" | "ACCOUNT_ACTIVITY" | "PREVIEW" | "CANCEL" | "WITHDRAW")),
+        "operator-contract" => !matches!(field("operation"), Some("STATUS" | "CANCEL" | "EMERGENCY_STOP")),
+        _ => true,
+    }
+}
+
+fn select_writer(action: &str, request: Option<&Json>) {
+    if requires_selected_writer(action, request) {
+        myrmeon_runtime::installed_selection::require_writer();
+    }
+}
+
+#[test]
+fn installed_writer_preserves_emergency_and_diagnostic_paths() {
+    for action in ["stop", "status", "strategy-status", "strategy-review"] {
+        assert!(!requires_selected_writer(action, None));
+    }
+    for action in ["activate-strategy", "resume-paused-strategy", "recover", "start-recovered-paper", "start-recovered-controlled", "start-recovered-live"] {
+        assert!(requires_selected_writer(action, None));
+    }
+    for (action, operation, writer) in [
+        ("operator-contract", "EMERGENCY_STOP", false),
+        ("operator-contract", "CANCEL", false),
+        ("operator-contract", "CLOSE_AND_STOP", true),
+        ("personal-order", "WITHDRAW", false),
+        ("personal-order", "ACCOUNT_ACTIVITY", false),
+        ("personal-order", "SUBMIT", true),
+        ("personal-order", "RESUME_ACCOUNT", true),
+    ] {
+        let request = Json::object().set("operation", Json::str(operation));
+        assert_eq!(requires_selected_writer(action, Some(&request)), writer);
+    }
+    let status = Json::object().set("action", Json::str("STATUS"));
+    assert!(!requires_selected_writer("capital", Some(&status)));
+    assert!(requires_selected_writer("capital-scoped", None));
+    assert!(requires_selected_writer("risk", Some(&Json::object().set("action", Json::str("RISK_RESUME")))));
+}
+
+fn restart_mode(action: &str, mode: myrmeon_core::ids::Mode) -> bool {
+    use myrmeon_core::ids::Mode;
+    matches!((action, mode),
+        ("start-recovered-paper", Mode::Paper)
+        | ("start-recovered-controlled", Mode::LiveControlled)
+        | ("start-recovered-live", Mode::Live))
+}
+
+#[test]
+fn recovered_control_action_pins_mode() {
+    use myrmeon_core::ids::Mode;
+    for (action, expected) in [
+        ("start-recovered-paper", Mode::Paper),
+        ("start-recovered-controlled", Mode::LiveControlled),
+        ("start-recovered-live", Mode::Live),
+    ] {
+        for mode in [Mode::Live, Mode::LiveControlled, Mode::Paper] {
+            assert_eq!(restart_mode(action, mode), expected == mode);
+        }
+    }
+}
+
+fn client_tag_query(action: &str, fields: [Option<&str>; 4]) -> Result<Option<Json>> {
+    if fields.iter().all(Option::is_none) { return Ok(None); }
+    if action != "status" || fields.iter().any(|x| x.is_none_or(|v| v.is_empty() || v.len() > 128)) {
+        return Err(EconError::Unsupported("expected --action status --account --venue --product --client-order-id"));
+    }
+    let mut query = Json::object();
+    for (key, value) in ["account", "venue", "product", "client_order_id"].into_iter().zip(fields) {
+        query = query.set(key, Json::str(value.unwrap()));
+    }
+    Ok(Some(query))
+}
+
+#[test]
+fn status_client_tag_requires_explicit_scope() {
+    let mut fields = [Some("a"), Some("binance"), Some("SPOT"), Some("x-S010000001")];
+    assert!(client_tag_query("status", fields).unwrap().is_some());
+    assert!(client_tag_query("stop", fields).is_err());
+    fields[0] = None;
+    assert!(client_tag_query("status", fields).is_err());
+    assert!(client_tag_query("status", [None; 4]).unwrap().is_none());
+}
 
 fn run() -> Result<Json> {
     let mut args = std::env::args().skip(1);
@@ -24,10 +154,12 @@ fn run() -> Result<Json> {
             "--strategy",
             "--expected-generation",
             "--command-id",
+            "--account-stop-binding",
             "--reason",
             "--principal",
             "--capability",
             "--performance",
+            "--account", "--venue", "--product", "--client-order-id",
         ]
         .contains(&key.as_str())
         {
@@ -41,6 +173,15 @@ fn run() -> Result<Json> {
         }
     }
     let get = |key: &str| options.get(key).map(String::as_str);
+    let account_stop = get("--account-stop-binding");
+    if account_stop.is_some() || get("--reason") == Some("ACCOUNT_EMERGENCY_STOP") {
+        if account_stop.is_none() || get("--action") != Some("stop")
+            || get("--reason") != Some("ACCOUNT_EMERGENCY_STOP")
+            || get("--command-id").is_none() || get("--config").is_none() || options.len() != 5
+        {
+            return Err(EconError::Unsupported("ACCOUNT_STOP_BINDING_REQUIRED"));
+        }
+    }
     if let Some(detail) = get("--performance") {
         if get("--action") != Some("status") || detail != "historical" {
             return Err(EconError::Unsupported("expected --action status --performance historical"));
@@ -64,6 +205,7 @@ fn run() -> Result<Json> {
         {
             return Err(EconError::Unsupported("LIVE_PROPOSAL_REQUIRED"));
         }
+        select_writer("capital-scoped", Some(&request));
         return control_client::scoped_capital(&capability, &request);
     }
     let path = Path::new(get("--config").ok_or(EconError::Unsupported("missing --config"))?);
@@ -90,13 +232,19 @@ fn run() -> Result<Json> {
         .map(str::to_owned)
         .unwrap_or_else(|| format!("control-{}", jsonutil::now_ns()));
     let scope = ScopeId::new(&config.scope)?;
+    let query = client_tag_query(action, [
+        get("--account"), get("--venue"), get("--product"), get("--client-order-id"),
+    ])?;
     let message = match action {
-        "status" => return control_client::status_report(&config, &boot, get("--performance").is_some()),
+        "account-refresh" => return control_client::account_refresh(&config, &boot,
+            get("--command-id").ok_or(EconError::Unsupported("original writer required"))?),
+        "status" => return control_client::status_with_client_tag(&config, &boot, get("--performance").is_some(), query),
         "risk" => {
             let path=Path::new(get("--request").ok_or(EconError::Unsupported("missing risk --request"))?);
             if std::fs::metadata(path).map_err(|e|EconError::InvalidInput(e.to_string()))?.len()>8192{return Err(EconError::Unsupported("risk command too large"));}
             let request=jsonutil::load(path)?;
             if !request.str_field("action")?.starts_with("RISK_"){return Err(EconError::Unsupported("risk operation required"));}
+            select_writer(action, Some(&request));
             return control_client::capital(&config,&boot,"local-operator",&request);
         }
         "capital" => {
@@ -107,13 +255,12 @@ fn run() -> Result<Json> {
                 return Err(EconError::InvalidInput("capital request too large".into()));
             }
             let request = jsonutil::load(request)?;
-            if matches!(request.str_field("action")?, "AUTHORIZE" | "REVOKE" | "EXIT_PRINCIPAL") {
-                return Err(EconError::Unsupported("use the matching local capital operator command"));
-            }
+            require_general_capital_action(&request)?;
             if agent && config.mode == myrmeon_core::ids::Mode::Paper
                 && matches!(request.str_field("action")?, "ALLOCATE" | "PREFLIGHT" | "ACTIVATE_CONTRACT") {
                 return Err(EconError::Unsupported("Paper capital requires local operator review"));
             }
+            select_writer(action, Some(&request));
             return control_client::capital(&config, &boot, principal, &request);
         }
         "recover" => {
@@ -124,7 +271,10 @@ fn run() -> Result<Json> {
             )?;
             protocol::control_message(&command)
         }
-        "start-recovered-paper" => {
+        "start-recovered-paper" | "start-recovered-controlled" | "start-recovered-live" => {
+            if !restart_mode(action, config.mode) {
+                return Err(EconError::Unsupported("RESTART_MODE_MISMATCH"));
+            }
             let strategy = myrmeon_core::ids::StrategyId::new(get("--strategy").ok_or(EconError::Unsupported("missing --strategy"))?)?;
             let approval = get("--approval").ok_or(EconError::Unsupported("missing --approval"))?;
             let command = ControlCommand::new("control-client", command_id, config.mode, scope.clone(), 0, None,
@@ -145,6 +295,9 @@ fn run() -> Result<Json> {
                 },
             )?;
             let mut msg = protocol::control_message(&command);
+            if let Some(expected) = account_stop {
+                msg = bind_account_stop(msg, &config_doc, &boot, &Json::parse(expected)?)?;
+            }
             if let Some(tag) = get("--strategy") {
                 myrmeon_core::ids::StrategyId::new(tag)?;
                 msg = msg.set("strategy", Json::str(tag));
@@ -160,7 +313,7 @@ fn run() -> Result<Json> {
             }
             msg
         }
-        "install-strategy" | "activate-strategy" | "restore-clean-strategy" | "strategy-status" | "strategy-view" | "arm-single-execution" | "operator-contract" | "personal-order" => {
+        "install-strategy" | "activate-strategy" | "pause-strategy" | "resume-paused-strategy" | "restore-clean-strategy" | "strategy-status" | "strategy-view" | "strategy-review" | "arm-single-execution" | "operator-contract" | "personal-order" => {
             let request = if let Some(file) = get("--request") {
                 let bytes = std::fs::metadata(file)
                     .map_err(|e| EconError::InvalidInput(e.to_string()))?
@@ -209,17 +362,146 @@ fn run() -> Result<Json> {
         _ => return Err(EconError::InvalidInput(format!("unknown action {action}"))),
     }
     .set("control_token", Json::str(&config.control_token));
+    select_writer(action, message.get("request"));
     let mut stream = control_client::connect(&config, &boot)?;
     write_frame(&mut stream, &message)
         .and_then(|()| read_frame(&mut stream))
         .map_err(|e| EconError::InvalidInput(format!("control IPC: {e}")))
 }
+
+fn require_general_capital_action(request: &Json) -> Result<()> {
+    if matches!(request.str_field("action")?, "AUTHORIZE" | "REVOKE" | "EXIT_PRINCIPAL" | "EXIT_POSITION" | "EXTEND_GRANT") {
+        return Err(EconError::Unsupported("use the matching local capital operator command"));
+    }
+    Ok(())
+}
+
+#[test]
+fn general_capital_excludes_local_operator_actions() {
+    for action in ["AUTHORIZE", "REVOKE", "EXIT_PRINCIPAL", "EXIT_POSITION", "EXTEND_GRANT"] {
+        assert!(require_general_capital_action(&Json::object().set("action", Json::str(action))).is_err());
+    }
+    assert!(require_general_capital_action(&Json::object().set("action", Json::str("STATUS"))).is_ok());
+}
+
+#[test]
+fn account_stop_pins_control_and_observed_writer() {
+    let config = Json::object()
+        .set("principal", Json::str("private-operator"))
+        .set("mode", Json::str("LIVE"))
+        .set("scope", Json::str("test-pair"));
+    let expected = Json::object()
+        .set("scope", Json::str("test-pair"))
+        .set("mode", Json::str("LIVE"))
+        .set("account_id", Json::str("demo"))
+        .set("risk_domain", Json::str("original"))
+        .set("control_sha256", Json::str(Digest::of_json(&config).hex()));
+    let bind = |binding: &Json| bind_account_stop(Json::object(), &config, "boot", binding);
+    let offline = bind(&expected).unwrap();
+    assert_eq!(offline.str_field("risk_domain").unwrap(), "original");
+    assert_eq!(offline.str_field("account_id").unwrap(), "demo");
+    assert!(offline.get("writer_instance_id").is_none());
+    for field in ["mode", "scope", "control_sha256", "writer_instance_id", "boot_namespace"] {
+        assert!(bind(&expected.clone().set(field, Json::str("wrong"))).is_err());
+    }
+    let replaced = config.clone().set("control_addr", Json::str("other"));
+    assert!(bind_account_stop(Json::object(), &replaced, "boot", &expected).is_err());
+    let observed = expected
+        .set("writer_instance_id", Json::str("writer"))
+        .set("boot_namespace", Json::str("boot"))
+        .set("writer_epoch", Json::int(7));
+    let message = bind(&observed).unwrap();
+    assert_eq!(message.str_field("writer_instance_id").unwrap(), "writer");
+    assert_eq!(message.int_field("writer_epoch").unwrap(), 7);
+    assert_eq!(message.str_field("boot_namespace").unwrap(), "boot");
+    assert!(bind(&observed.set("boot_namespace", Json::str("other"))).is_err());
+}
+
 fn main() {
+    let action = std::env::args().nth(1);
+    if action.as_deref() == Some("verify-spot-transfer") {
+        use std::io::Read;
+        let check = || -> Result<Json> {
+            let mut args = std::env::args().skip(2);
+            let invalid = || EconError::Unsupported("expected three parent digests");
+            let mut pin = || Digest::parse_hex(&args.next().ok_or_else(invalid)?);
+            let (original, purchase, moved) = (pin()?, pin()?, pin()?);
+            if args.next().is_some() { return Err(invalid()); }
+            let mut data = Vec::new();
+            std::io::stdin().lock().take((1 << 20) + 1).read_to_end(&mut data).map_err(|_| invalid())?;
+            transfer::verify(&data, original, purchase, moved)
+        };
+        match check() {
+            Ok(report) => println!("{}", report.canonical_string()),
+            Err(_) => {
+                eprintln!("TRANSFER_ORIGIN_UNVERIFIED: retain original evidence");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    if matches!(action.as_deref(), Some("verify-closed-copy" | "rebuild-closed-copy" | "verify-closed-archive" | "export-closed-comparison" | "recheck-closed-archive" | "repair-closed-archive")) {
+        use std::io::Read;
+        let repair = action.as_deref() == Some("repair-closed-archive");
+        let later_capture = repair || action.as_deref() == Some("recheck-closed-archive");
+        // This branch has no Service config, credential provider or socket.
+        let check = || -> Result<Json> {
+            let mut args = std::env::args().skip(2);
+            let invalid = || EconError::Unsupported("expected one original copy digest");
+            let pin = Digest::parse_hex(&args.next().ok_or_else(invalid)?)?;
+            let root = if later_capture || matches!(action.as_deref(), Some("verify-closed-archive" | "export-closed-comparison")) {
+                Some(args.next().ok_or_else(invalid)?)
+            } else { None };
+            let later = if later_capture {
+                Some((Digest::parse_hex(&args.next().ok_or_else(invalid)?)?, args.next().ok_or_else(invalid)?))
+            } else { None };
+            if args.next().is_some() { return Err(invalid()); }
+            let mut data = Vec::new();
+            std::io::stdin().lock().take(myrmeon_core::migration::CLOSED_COPY_LIMIT + 1)
+                .read_to_end(&mut data).map_err(|_| invalid())?;
+            if let Some(directory) = root {
+                let directory = Path::new(&directory);
+                if let Some((observed, second)) = later {
+                    return archive::recheck(&data, pin, directory, observed, Path::new(&second), repair);
+                }
+                let (report, comparison) = archive::inspect(&data, pin, directory)?;
+                if action.as_deref() == Some("export-closed-comparison") {
+                    let bytes = comparison.report().canonical_bytes();
+                    if bytes.len() as u64 > myrmeon_core::migration::CLOSED_COPY_LIMIT { return Err(invalid()); }
+                    return Ok(comparison.report().clone());
+                }
+                Ok(report)
+            } else if action.as_deref() == Some("rebuild-closed-copy") {
+                myrmeon_core::migration::rebuild_closed_copy(&data, pin)
+            } else {
+                myrmeon_core::migration::verify_closed_copy(&data, pin)
+            }
+        };
+        match check() {
+            Ok(report) if repair || action.as_deref() == Some("export-closed-comparison") => {
+                use std::io::Write;
+                if std::io::stdout().lock().write_all(&report.canonical_bytes()).is_err() {
+                    std::process::exit(2);
+                }
+            }
+            Ok(report) => println!("{}", report.canonical_string()),
+            Err(_) => {
+                if later_capture {
+                    eprintln!("FORWARD_REPAIR_REQUIRED: retain both captures");
+                } else {
+                    eprintln!("CLOSED_COPY_UNVERIFIED: retain originals for forward review");
+                }
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("capital") {
+        myrmeon_runtime::installed_selection::require_writer();
         let arguments: Vec<_> = std::env::args().skip(2).collect();
         let result = match arguments.as_slice() {
             [action] => myrmeon_runtime::credentials::capital_operator_command(action, std::io::stdin().lock()),
-            _ => Err(EconError::Unsupported("capital grant|revoke|delegate reads a reviewed JSON request from stdin")),
+            _ => Err(EconError::Unsupported("capital grant|revoke|extend|exit-principal|exit-position|delegate reads a reviewed JSON request from stdin")),
         };
         match result {
             Ok(reply) => println!("{}", reply.canonical_string()),
@@ -300,6 +582,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("credentials") {
         let mut args = std::env::args().skip(2);
         let action = args.next().unwrap_or_default();
+        if matches!(action.as_str(), "apply" | "verify" | "authorize-live" | "observe" | "setup-window") {
+            myrmeon_runtime::installed_selection::require_writer();
+        }
         if action == "observe" {
             let arguments: Vec<_> = args.collect();
             let result = match arguments.as_slice() {
@@ -407,14 +692,19 @@ fn main() {
         return;
     }
 
-    if std::env::args().nth(1).as_deref() == Some("history-live") {
+    let history_view = std::env::args().nth(1).as_deref() == Some("history-live-view");
+    if history_view || std::env::args().nth(1).as_deref() == Some("history-live") {
         let arguments: Vec<_> = std::env::args().skip(2).collect();
         let result = match arguments.as_slice() {
-            [lane, section, offset, limit, extra @ ..] if extra.len() <= 1 => match (offset.parse(), limit.parse()) {
+            [lane, section, offset, limit, extra @ ..] if extra.is_empty() || (!history_view && extra.len() == 1) => match (offset.parse(), limit.parse()) {
+                (Ok(offset), Ok(limit)) if history_view => myrmeon_runtime::history::read_live_view(
+                    std::path::Path::new(lane), section, offset, limit),
                 (Ok(offset), Ok(limit)) => myrmeon_runtime::history::read_live_contract(
                     std::path::Path::new(lane), section, offset, limit, extra.first().map(String::as_str)),
                 _ => Err(EconError::InvalidInput("HISTORY_PAGE_INVALID".into())),
             },
+            _ if history_view => Err(EconError::InvalidInput(
+                "usage: myrmeon-control history-live-view ABSOLUTE_LANE SECTION OFFSET LIMIT".into())),
             _ => Err(EconError::InvalidInput(
                 "usage: myrmeon-control history-live ABSOLUTE_LANE SECTION OFFSET LIMIT [CONTRACT]".into())),
         };
@@ -443,10 +733,10 @@ fn main() {
         }
         return;
     }
-    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "history ABSOLUTE_LANE INSTALL_ID SECTION OFFSET LIMIT | validate-lane SERVICE [READER] | inspect-live-worker WORKER | credentials setup | credentials status | credentials read ACCOUNT [--config SERVICE] | credentials fees ACCOUNT REVISION SYMBOL | capital grant|revoke|delegate | --config FILE --action ACTION | --action capital-scoped --capability FILE --request FILE") {
+    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "history ABSOLUTE_LANE INSTALL_ID SECTION OFFSET LIMIT | validate-lane SERVICE [READER] | inspect-live-worker WORKER | credentials setup | credentials status | credentials read ACCOUNT [--config SERVICE] | credentials fees ACCOUNT REVISION SYMBOL | capital grant|revoke|extend|delegate | --config FILE --action ACTION | --action capital-scoped --capability FILE --request FILE") {
         return;
     }
-    if std::env::args().len()==1 { eprintln!("usage: myrmeon-control --config FILE --action status|stop|recover|strategy-status|install-strategy|activate-strategy|restore-clean-strategy|strategy-view");std::process::exit(2);}
+    if std::env::args().len()==1 { eprintln!("usage: myrmeon-control --config FILE --action status|stop|recover|strategy-status|install-strategy|activate-strategy|pause-strategy|resume-paused-strategy|restore-clean-strategy|strategy-view|strategy-review");std::process::exit(2);}
     match run() {
         Ok(reply) => println!("{}", reply.canonical_string()),
         Err(e) => {

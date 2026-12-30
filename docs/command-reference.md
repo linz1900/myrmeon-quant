@@ -1,5 +1,57 @@
 # Myrmeon command reference
 
+## Select a read path
+
+For public market discovery use the research projection described in [the MCP guide](../mcp/README.md#selecting-a-public-market). For a retained export follow [dataset registration](../mcp/README.md#register-a-local-research-dataset). Reading coverage starts neither a subscription nor a trading process. The native market catalog identifies wire capabilities. A running subscription, an archived interval and account permissions each need their own evidence.
+
+For an unresolved order use the original request ID. A Service status read reports the current process. A resume or shutdown is a separate operation. See [lane operations](lane-operations.md).
+
+## Private development · Ownership and history
+
+Use matching local PAPER Service and Journal builds. Preserve the original status directory, Journal and simulator histories together. A namespace conflict or unavailable writer session requires the original assignment and compatible peers. Do not rename an account, remove a marker or retry with an empty database. After a PAPER resume, wait for the verified Worker and its first accepted input before reviewing another pause. Request fresh consent on each subsequent resume. The original deadline remains in force.
+
+For verified research statements, `read_research_experiment` accepts `portfolio` with the zero-based `evidence` index from the registered experiment. Select one evidence view per request. See [portfolio instructions](portfolio-returns.md).
+
+For `repair-closed-archive`, the version 2 observation permits an executable change on two independently retained, stopped controlled copies. Supply the complete new inventory with the second observation. The original event prefix, historical rules and outside histories are still required. The result is a private copy with no send authority.
+
+## Selection during operator review
+
+If the installed program changes while a confirmation is open, reopen the selected program and review the current request. Cancellation and read-only inspection remain available. The existing confirmation is sufficient while the same installation stays selected.
+
+## 29 December 2026 UTC · Reviewed private development paths
+
+### Review a single PAPER installation
+
+In Trading Records, select the current local PAPER Spot installation and review pause or resume. A pause closes admission while prior orders may still fill. Wait for `PAUSED`. A resume requires the original sealed state, independent account evidence, the prescribed stopped restarts and an unexpired grant. Select the current run again after a verified resume. A stale run identity from before the resume cannot start another cycle. For shared Spot purchases, retain all evidence required by the [settlement rules](lane-operations.md#reconciling-a-later-paper-purchase).
+
+The control client takes `--config FILE --action strategy-review --strategy ID --command-id CMD --request FILE` and an optional `--approval REF`. The JSON request names `operation` (`pause-strategy` or `resume-paused-strategy`) and the installation's five-field `run` with `strategy_version`, `install_id`, `manifest_digest`, `order_timeline` and `execution_scope`. For a shared resume include a distinct `gateway_approval_ref`. The review returns a request digest. It consumes neither the command nor an approval. `READY` covers review only. Submission rechecks eligibility, authorization, input history and the Worker.
+
+For a resume use the displayed operator command with the same command ID and reviewed digest. Its form is `Myrmeon.py approve-paper --lane DIR --resume-paused-strategy --strategy ID --command-id CMD --digest SHA256`. For shared operation include `--gateway-approval-ref REF` and confirm both roles. The original expiration remains in force. Issuing approval does not start a Worker. Enter the references, review again and explicitly confirm the operation. Check `strategy-status` after `PAUSE_PENDING` or `RESUME_LAUNCHED`. A missing response warrants checking the original command and installation before further action.
+
+### Local sessions and archives
+
+- `service.recovery.paper_client_range` is a boolean for an isolated loopback Spot simulator with `ordinary_paper_restart` enabled and closed local account evidence. It defaults off. A confirmed range belongs to one writer. A missing bound, unsupported history or exhausted range blocks new client IDs. Keep the same configuration and evidence on restart. The separate account-witness resume flow uses the original configuration.
+- `myrmeon-control repair-closed-archive ORIGINAL_PIN ORIGINAL_OBJECTS OBSERVATION_PIN OBSERVATION_ROOT` reads the original sealed copy on standard input and emits a separate rebuilt copy for a proven later prefix. Keep both observations. Recheck the output with `verify-closed-copy SHA256`. No active state is replaced and the copy grants no send authority.
+- The local Reader and Service interfaces are documented in the local cash guide. Their input digests identify exact documents. They provide no external execution authority.
+
+## Adverse prices in local Replay
+
+In a direct `--simulate-local-depth` request for `local-covered-session/1`, `local-covered-program/1` or `local-covered-program/2`, the `model` value may be `{"schema":"levels-ioc/2","slippage_ticks":1}`. This adds one listing tick to an executable buy and subtracts one from a sale. Costs and fees use the shifted price. The order limit still applies. The original level supplies the volume. Use synthetic BACKTEST or PAPER data only.
+
+Use a fresh request digest for a different tick count. `--resume-local-depth` requires a prior result from the same request. Use the existing `levels-ioc/1` string for historical reports or registered dataset profiles. The complete input framing is in `LOCAL-CASH.md` in the development checkout.
+
+## 29 December 2026 · Reserved funds on an interrupted PAPER lane
+
+On an incomplete stopped PAPER replacement, `strategy-status` with `--strategy` may return [`book_recovery`](../../plans/2.5.0/evidence/engine/paper-book-recovery.md) next to `strategies`. It describes the current ledger book, independent of installation history. Compare `economic_sequence` with `journal_durable` before using the amounts. A missing field alone proves neither settlement nor send authority. The filtered `get_strategy_versions` read passes this status through.
+
+## Returning revoked Spot inventory
+
+The funding page maps `exit_position` to this same private command. The preview only accepts the allocation, instrument, base asset, quantity and financial revision. The bridge fixes the original operator and the destination. See [funding checks](../../plans/2.5.0/evidence/engine/inventory-exit.md#funding-page-follow-up).
+
+The private controlled build accepts `myrmeon-control.exe capital exit-position`. It reads one reviewed member document on standard input through the local operator interface used by `capital exit-principal`. It is restricted to an explicitly revoked `LIVE_CONTROLLED` Spot grant.
+
+Keep the original service, control, principal and account binding, including the outer quote `asset`. In `request`, set `action` to `EXIT_POSITION` and supply `command_id`, `grant_id`, `grant_generation`, `allocation_id`, `instrument`, the base `asset`, a positive `quantity`, current `financial_revision` and `expires_at_ms` no more than 60 seconds ahead. The destination is fixed. Reuse the exact request when checking an uncertain reply. [Controlled example and limits](../../plans/2.5.0/evidence/engine/inventory-exit.md).
+
 The native Worker provides `--interval-series SPEC DIRECTORY SECONDS` and `--interval-series-plan LANE`. See [interval series](interval-series.md).
 
 The source candidate adds `myrmeon-paper-exit CONFIG.json DIRECTORY` for
@@ -115,7 +167,7 @@ Use the executable in the installation’s `bin/` directory or its full path in 
 | `myrmeon-trading-service` | `--config FILE` | Start the configured Economic Core and Gateway. |
 | `myrmeon-journal` | `--config FILE` | Run economic Journal persistence. |
 | `myrmeon-sim-venue` | `--config FILE` | Run the independent simulated venue for configured Paper execution. |
-| `myrmeon-supervisor` | `--config FILE`, `--cpu-topology`, `--cpu-plan FILE`, `--cpu-ui FILE PYTHON DASHBOARD PORT` | Supervise configured local processes or inspect/apply their CPU configuration. |
+| `myrmeon-supervisor` | `--config FILE`, `--cpu-topology`, `--cpu-plan FILE`, `--cpu-bridge FILE PYTHON BRIDGE` | Supervise configured local processes or inspect/apply their CPU configuration. |
 
 Other operator commands on `myrmeon-control` include `credentials apply`, `credentials verify`, `credentials inspect-live`, `credentials authorize-live` and `inspect-live-worker FILE`. Credential entry, authenticated read verification and enabling real sending are three distinct operations. For request fields, see [local operator instructions](credentials.md).
 

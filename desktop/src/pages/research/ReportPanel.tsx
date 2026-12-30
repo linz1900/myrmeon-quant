@@ -2,7 +2,7 @@ import { EventStudy } from "./EventStudy";
 import { useEffect, useRef, useState } from "react";
 import { Picker, Step } from "./EntryContext";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FaultError, researchCancel, researchReport } from "../../api";
+import { FaultError, researchCancel, researchReport, researchResultExport } from "../../api";
 import { useAutoQuery } from "../../refresh";
 import { CandleChart } from "../../CandleChart";
 import { Metric, StatusBadge } from "../../components/Primitives";
@@ -60,6 +60,21 @@ function CancelBacktest({taskId, task, zh}: {
   </>;
 }
 
+function reportErrorMessage(error: Error, language: Language) {
+  if (error instanceof FaultError) {
+    switch (error.code) {
+      case "NATIVE_REPORT_UNVERIFIED": return t(language, "reportUnverified");
+      case "NATIVE_REPORT_UNAVAILABLE": return t(language, "reportUnavailable");
+      case "NATIVE_REPORT_CHANGED": return t(language, "reportChanged");
+      case "NATIVE_REPORT_INDEX_MISMATCH": return t(language, "reportIndexMismatch");
+      case "TASK_NOT_FOUND": return language === "zh"
+        ? "任务不存在或不属于当前用户，无法在此取消。"
+        : "Task not found or unavailable to this user. Cancellation unavailable.";
+    }
+  }
+  return String(error);
+}
+
 export function ReportPanel({
   language,
   taskId,
@@ -99,7 +114,11 @@ export function ReportPanel({
   const zh=language==="zh";
   const summary = report.data?.report?.equity_summary;
   const outcome = report.data?.report?.study_outcome;
-  const showReturn = outcome === "FILLED" && report.data?.task.result_may_be_presented_as_complete === true;
+  const verdict = report.data?.task.result_verdict;
+  const digest = report.data?.report?.report_sha256;
+  const saveSummary = useMutation({ mutationFn: researchResultExport });
+  const showReturn = outcome === "FILLED" && verdict === "COMPLETE" &&
+    report.data?.task.result_may_be_presented_as_complete === true;
   const asset = summary?.quote_asset ? String(summary.quote_asset) : "";
   const money = (value: unknown) => (value === null || value === undefined ? "—" : `${String(value)} ${asset}`.trim());
   const sources = report.data?.report?.data_quality?.sources ?? [];
@@ -119,19 +138,26 @@ export function ReportPanel({
           {t(language, "loading")}
         </p>
       ) : null}
-      {report.error ? <p role="alert" className="error">{report.error instanceof FaultError && report.error.code==="TASK_NOT_FOUND"
-        ? (zh?"任务不存在或不属于当前用户，无法在此取消。":"Task not found or unavailable to this user. Cancellation unavailable.")
-        : String(report.error)}</p> : null}
-      {report.data && <p role="status">{String(report.data.task.state)} · {String(report.data.task.detail ?? "")}</p>}
+      {report.error ? <p role="alert" className="error">{reportErrorMessage(report.error, language)}</p> : null}
+      {!report.error && report.data && <p role="status">{[report.data.task.state, report.data.task.detail].filter(Boolean).map(String).join(" · ")}</p>}
       {!report.error && report.data?.task.task_id===taskId && report.data.task.task_type==="BACKTEST"
         && (["QUEUED","RUNNING"].includes(String(report.data.task.state))
           ? <CancelBacktest key={taskId} taskId={taskId} task={report.data.task} zh={zh}/>
           : <p className="muted small">{zh?"仅排队中或运行中的回测可以请求取消。":"Only queued or running backtests can be canceled."}</p>)}
-      {report.data?.report ? (
+      {!report.error && report.data?.report ? (
         <>
-          <p>{outcome} · {report.data.report.venue_dispositions?.join(" · ")}</p>
+          <p>{[outcome, ...(report.data.report.venue_dispositions ?? [])].filter(Boolean).join(" · ")}</p>
           {report.data.task.result_may_be_presented_as_complete !== true &&
-            <p className="error">{t(language, "incompleteStudy")}</p>}
+            <p className="error">{t(language, report.data.task.result_may_be_presented_as_complete === false
+              ? "incompleteStudy" : "coverageUnknown")}</p>}
+          {digest && typeof verdict === "string" && (
+            <button disabled={saveSummary.isPending || report.isError}
+                    onClick={() => saveSummary.mutate({ taskId, sha256: digest, verdict })}>
+              {t(language, "exportResultSummary")}
+            </button>
+          )}
+          {saveSummary.error && <p role="alert" className="error">{String(saveSummary.error)}</p>}
+          {saveSummary.data?.saved && <p role="status">{saveSummary.data.path}</p>}
           <div className="metrics">
             <Metric label={t(language, "studyFees")} value={money(report.data.report.fees)} />
             <Metric label={t(language, "openingEquity")} value={money(summary?.opening_equity)} />
@@ -179,8 +205,8 @@ export function ReportPanel({
                 <option value={900000}>15m</option>
               </select>
             </label> : null}
-            <StatusBadge tone={report.data.report.outcome?.status === "COMPLETE" ? "ok" : "warn"}>
-              {String(report.data.report.outcome?.status ?? "UNKNOWN")}
+            <StatusBadge tone={verdict === "COMPLETE" ? "ok" : "warn"}>
+              {String(verdict ?? "UNKNOWN")}
             </StatusBadge>
           </div>
           {report.data.report.chart_error ? <p className="warn-text">{report.data.report.chart_error}</p> : null}
@@ -198,10 +224,10 @@ export function ReportPanel({
               <caption className="visually-hidden">{t(language, "sources")}</caption>
               <thead>
                 <tr>
-                  <th scope="col">alias</th>
-                  <th scope="col">channel</th>
-                  <th scope="col">status</th>
-                  <th scope="col">input sha256</th>
+                  <th scope="col">{zh ? "数据源别名" : "Source alias"}</th>
+                  <th scope="col">{zh ? "行情频道" : "Channel"}</th>
+                  <th scope="col">{t(language, "experimentState")}</th>
+                  <th scope="col">{zh ? "输入 SHA-256" : "Input SHA-256"}</th>
                 </tr>
               </thead>
               <tbody>

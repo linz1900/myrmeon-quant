@@ -185,7 +185,7 @@ fn shared_claim_fee_and_payout_survive_reserved_checkpoint_and_replay() {
             assert_eq!(receipt.disposition, Disposition::Accepted);
             if id == "A" {
                 // 200 remains authorized. This refusal must not rely on exhausted grant room.
-                assert_eq!(f.core.capital().remaining_principal(), cash("200"));
+                assert_eq!(f.core.capital().remaining_principal(), Some(cash("200")));
                 deny_at(
                     &mut f,
                     transfer("inflight", "ADD_PRINCIPAL", "A", "10"),

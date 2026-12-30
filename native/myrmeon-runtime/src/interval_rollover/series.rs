@@ -449,11 +449,13 @@ fn subscribe(
     compressed: bool,
     reset_ns: Option<i64>,
     end: i64,
+    max_reconnects: u32,
     tx: SyncSender<Msg>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let until = end.min(c.market.end_ns);
-        while now_ns() < until {
+        let mut attempts = crate::reader::ManagedAttempts::new(max_reconnects);
+        while now_ns() < until && attempts.begin() {
             let reason = feed(
                 &c,
                 &labels,
@@ -471,6 +473,11 @@ fn subscribe(
                 panic!("incomplete public book archive");
             }
             if now_ns() >= until {
+                break;
+            }
+            if !attempts.available() {
+                let _ = tx.send(Msg::Note(json!({"type":"reader_retry_exhausted",
+                    "start_ns":c.market.start_ns,"max_reconnects":max_reconnects})));
                 break;
             }
             thread::sleep(Duration::from_secs(1));
@@ -591,6 +598,10 @@ pub fn run_series() -> Result<()> {
     }
     let mut cursors = BTreeMap::<String, Cursor>::new();
     let mut selections = BTreeMap::<&str, u64>::new();
+    let max_reconnects = spec.get("max_reconnects")
+        .map(|value| value.as_u64().and_then(|n| u32::try_from(n).ok())
+             .ok_or("invalid series max_reconnects"))
+        .transpose()?.unwrap_or(u32::MAX);
     let reset_ns = spec
         .get("reconnect_after_lag_ns")
         .map(|v| {
@@ -604,6 +615,9 @@ pub fn run_series() -> Result<()> {
         Some(Some("jsonl.zst")) => true,
         _ => return Err("expected book_archive jsonl or jsonl.zst".into()),
     };
+    if spec["mode"] == "PAPER" {
+        crate::installed_selection::require_writer();
+    }
     let root = PathBuf::from(dir);
     std::fs::create_dir_all(&root)?;
     let lock = std::fs::OpenOptions::new()
@@ -926,6 +940,7 @@ pub fn run_series() -> Result<()> {
                             compressed,
                             reset_ns,
                             end,
+                            max_reconnects,
                             tx.clone(),
                         ));
                     }

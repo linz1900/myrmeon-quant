@@ -89,6 +89,8 @@ pub const VENUE_ORDER: &str = "VENUE_ORDER";
 pub const VENUE_REPORTS: &str = "VENUE_REPORTS";
 pub const VENUE_ERROR: &str = "VENUE_ERROR";
 pub const JOURNAL_STREAM_HEAD: &str = "JOURNAL_STREAM_HEAD";
+pub const JOURNAL_PAPER_WRITER: &str = "JOURNAL_PAPER_WRITER";
+pub const JOURNAL_PAPER_NAMESPACE: &str = "JOURNAL_PAPER_NAMESPACE";
 pub const JOURNAL_ADOPT_CHAIN: &str = "JOURNAL_ADOPT_CHAIN";
 pub const JOURNAL_APPEND: &str = "JOURNAL_APPEND";
 pub const JOURNAL_ACK: &str = "JOURNAL_ACK";
@@ -350,6 +352,20 @@ pub fn journal_append_from(value: &Json) -> Result<(String, u64, Vec<DomainEvent
         .iter()
         .map(DomainEvent::from_json)
         .collect::<Result<Vec<_>>>()?;
+    // A feature-unified Core dependency can decode this research event.
+    // Only an opt-in library test may append one, in its own disposable stream.
+    let fixture = cfg!(all(test, feature = "capital-controlled-fixtures", feature = "local-covered-journal"))
+        && stream_id == "domain:dated";
+    if fixture && events.is_empty() {
+        return Err(EconError::Unsupported("empty local delivery epoch"));
+    }
+    for event in &events {
+        let dated = event.event_type.as_str() == "LOCAL_COVERED_TRANSITION_V1";
+        if dated != fixture || (dated && (event.domain_id.as_str() != "dated"
+            || event.stream_epoch != epoch || event.auth_generation != 0)) {
+            return Err(EconError::Unsupported("local delivery Journal isolation"));
+        }
+    }
     Ok((stream_id, epoch, events))
 }
 

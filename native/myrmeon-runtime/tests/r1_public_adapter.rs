@@ -496,8 +496,8 @@ fn bin() -> &'static str {
 }
 
 fn work_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
+    let dir = std::env::var_os("MYRMEON_R1_TEST_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
         .join("r1-public-adapter")
         .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -663,11 +663,12 @@ fn real_reader_public_ws_fixture_e2e_reports_controlled_transport() {
     }
     let report = read_json(&dir.join("raw").join("reader-report.json"));
     assert_eq!(report.str_field("mode").unwrap(), "wire-public-ws");
-    assert_eq!(report.str_field("status").unwrap(), "READY");
-    assert_eq!(
-        report.str_field("dataset_quality").unwrap(),
-        "COMPLETE"
-    );
+    // Both sessions yielded usable data. No explicit limit or shutdown
+    // ended the Reader, so the second close exhausted the single retry.
+    assert!(report.bool_field("execution_ok").unwrap());
+    assert!(report.bool_field("data_ready").unwrap());
+    assert_eq!(report.str_field("status").unwrap(), "DEGRADED");
+    assert_eq!(report.str_field("dataset_quality").unwrap(), "RETRY_EXHAUSTED");
     let qualification = report.get("qualification").expect("qualification");
     assert_eq!(
         qualification.str_field("status").unwrap(),
@@ -699,11 +700,9 @@ fn real_reader_public_ws_fixture_e2e_reports_controlled_transport() {
         false
     );
     // Evidence capture.
-    let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("evidence")
-        .join("r1-market");
+    let evidence = std::env::var_os("MYRMEON_R1_TEST_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
+        .join("evidence").join("r1-market");
     std::fs::create_dir_all(&evidence).unwrap();
     let _ = std::fs::copy(
         dir.join("raw").join("reader-report.json"),

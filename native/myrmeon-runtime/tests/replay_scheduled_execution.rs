@@ -154,6 +154,36 @@ fn adaptive_stop_finishes_partial_after_rebound_without_duplicate_exit() {
     assert_eq!(report["orders_log"].as_array().unwrap().len(),3);
 }
 
+#[test]
+fn f4_replay_spot_splits_preserve_order_principal_and_fee() {
+    for legacy in [false, true] {
+        let mut f = Fixture::new("SPOT", &[(100, 1, 2)]);
+        if legacy {
+            f.legacy();
+        }
+        f.config["fee_bps"] = json!(10);
+        f.config["risk"] = json!({"capital":"500","limits":{
+            "max_order_notional":"500","min_order_notional":"0","max_in_flight_notional":"500",
+            "max_open_orders":8,"price_band_bps":10000}});
+        f.config["strategy"]["program"]["rules"][0]["action"]["price_offset_bps"] = json!(1);
+        let book = json!({"ts_ns":100,"bids":[{"price":"0.99","qty":"1"}],
+            "asks":[{"price":"0.99999999","qty":"0.50000002"},{"price":"1","qty":"0.49999998"}]});
+        // Supply the legacy EMA's two required samples. Keep only the
+        // opening rule so the extra observation cannot initiate a sale.
+        f.config["strategy"]["program"]["rules"].as_array_mut().unwrap().truncate(1);
+        let mut second = book.clone();
+        second["ts_ns"] = json!(110);
+        fs::write(f.dir.join("book.jsonl"), format!("{book}\n{second}\n")).unwrap();
+        let report = f.run();
+        let fills = report["fills_log"].as_array().unwrap();
+        assert_eq!(fills.len(), 2, "legacy={legacy} {fills:?}");
+        assert_eq!(fills[0]["gross_quote"], "0.50000002");
+        assert_eq!(fills[1]["gross_quote"], "0.49999998");
+        assert_eq!(fills[0]["fee"], "0.00050001");
+        assert_eq!(fills[1]["fee"], "0.00049999");
+    }
+}
+
 fn prediction_budget() -> Fixture {
     let mut f = Fixture::new("PREDICTION_CLAIM", &[]);
     f.config["base"] = json!("BTCUSDT");
@@ -171,6 +201,76 @@ fn prediction_budget() -> Fixture {
         "bids":[{"price":"0.68","qty":"10"}],"asks":[{"price":"0.7","qty":"5"}]}).to_string());
     fs::write(f.dir.join("book.jsonl"), books.join("\n")).unwrap();
     f
+}
+
+#[test]
+fn f2_prediction_budget_formatting_does_not_replenish_consumed_depth() {
+    let f = prediction_budget();
+    let path = f.dir.join("book.jsonl");
+    let input = fs::read_to_string(&path).unwrap();
+    let rows = input.lines().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    let baseline = f.run();
+    assert_eq!(baseline["fills_log"].as_array().unwrap().len(), 1);
+    assert_eq!(baseline["fills_log"][0]["qty"], "5");
+    assert_eq!(baseline["fills_log"][0]["price"], "0.7");
+    for separator in ["\n\n", "\n# unchanged depth\n", " \t\r\n \t\r\n\t ", "\n  # quote\r\n\r\n"] {
+        fs::write(&path, rows.join(separator)).unwrap();
+        let report = f.run();
+        assert_eq!(report["fills_log"], baseline["fills_log"], "{separator:?}");
+        assert_eq!(report["orders_log"], baseline["orders_log"], "{separator:?}");
+        assert_eq!(report["ledger"]["totals"], baseline["ledger"]["totals"]);
+    }
+}
+
+#[test]
+fn f2_synthetic_projections_count_records_but_diagnose_physical_lines() {
+    use backtest::historical_adapter::{HistoricalFeedConfig, LoadedHistoricalAdapter};
+    use myrmeon_core::market::MarketPayload;
+    use myrmeon_core::time::TimelineId;
+
+    let f = Fixture::new("SPOT", &[(100, 99, 101), (110, 99, 101), (130, 99, 101)]);
+    let path = f.dir.join("book.jsonl");
+    let rows = fs::read_to_string(&path).unwrap().lines().map(|line| {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        row["last_price"] = json!("100");
+        row.to_string()
+    }).collect::<Vec<_>>();
+    let clock = TimelineId::new("research").unwrap();
+    for (alias, channel, format) in [
+        ("book", "BOOK_SNAPSHOT", "SYNTHETIC_SPOT_BOOK_JSONL"),
+        ("last", "OBSERVATION", "SYNTHETIC_SPOT_OBSERVATION_JSONL"),
+    ] {
+        let mut source = binding(alias, "SPOT", channel, "sim");
+        if channel == "OBSERVATION" {
+            source["required_depth"] = json!(0);
+            source["required_fields"] = json!(["close"]);
+        }
+        let config = json!({"binding":source, "format":format, "path":path,
+                            "provenance":"synthetic", "rules_version":"test/1"});
+        let feed = HistoricalFeedConfig::from_json(&Json::parse(&config.to_string()).unwrap()).unwrap();
+        let load = || LoadedHistoricalAdapter::load(feed.clone(), &clock, 0);
+        fs::write(&path, rows.join("\n")).unwrap();
+        let plain = load().unwrap();
+        fs::write(&path, format!("# header\n{}", rows.join("\n \t\n  # comment\n"))).unwrap();
+        let formatted = load().unwrap();
+        assert_eq!(formatted.quality().input_rows_total, 3);
+        assert_eq!(formatted.quality().skipped_blank_lines, 5);
+        assert_ne!(formatted.quality().input_sha256, plain.quality().input_sha256);
+        assert_eq!(formatted.source_digest(), plain.source_digest());
+        assert_eq!(formatted.events().len(), 3);
+        for (i, event) in formatted.events().iter().enumerate() {
+            let sequence = i as u64 + 1;
+            assert_eq!(event.source_sequence, sequence);
+            assert_eq!(event.native_occurrence_id, format!("{alias}:1:{sequence}"));
+            if let MarketPayload::Book { update_id, .. } = &event.payload {
+                assert_eq!(*update_id, Some(sequence));
+            }
+        }
+        fs::write(&path, format!("# header\n{}\n\n# comment\n{{", rows[0])).unwrap();
+        let error = load().err().expect("malformed row must fail").to_string();
+        assert!(error.contains("historical feed row 5 is invalid"), "{error}");
+    }
 }
 
 #[test]
@@ -260,6 +360,85 @@ fn prediction_limits_minimum_and_improvement() {
     assert_eq!(r["fills_log"][1]["gross_quote"], "2.950495");
     assert_eq!(r["orders_log"][0]["state"], "FILLED");
     assert_eq!(r["fills"], 2);
+}
+
+#[test]
+fn f5_modeled_visibility_moves_decision_arrival_and_fill_receipt_once() {
+    let mut f = Fixture::new("SPOT", &[
+        (100, 99, 100), (112, 89, 90), (122, 109, 110),
+        (135, 120, 121), (155, 129, 130), (170, 129, 130),
+    ]);
+    f.config["include_semantic_trace"] = json!(true);
+    f.config["send_delay_ns"] = json!(15);
+    f.config["fill_visibility_ns"] = json!(20);
+    for delay in [0, 50] {
+        f.config["historical_feeds"][0]["archive_visibility_delay_ns"] = json!(delay);
+        let report = f.run();
+        let visibility = &report["data_quality"]["sources"][0]["visibility"];
+        assert_eq!(visibility["requested_delay_ns"], delay);
+        assert_eq!(visibility["applied_delay_ns"], delay);
+        assert_eq!(visibility["first_visible_event"], json!({
+            "occurred_at_ns":100, "received_at_ns":100+delay, "available_at_ns":100+delay,
+        }));
+        assert_eq!(report["logical_time"]["rebase"][0]["summary"], "MODELED_RECEIPT_AND_AVAILABILITY");
+        assert_eq!(report["component_trace"][0]["logical_ns"], 100 + delay);
+        assert_eq!(report["orders_log"][0]["created_at_ns"], 100 + delay);
+        assert_eq!(report["fills_log"][0]["at_ns"], 115 + delay);
+        assert_eq!(report["fills_log"][0]["visible_at_ns"], 135 + delay);
+        assert_eq!(report["fills_log"][0]["price"], "90");
+    }
+}
+
+#[test]
+fn f5_mixed_sources_model_only_the_synthetic_feed() {
+    let mut f = Fixture::new("PERP", &[(100, 99, 100), (120, 99, 100)]);
+    f.marks(&[(90, 100)]);
+    f.config["historical_feeds"][0]["archive_visibility_delay_ns"] = json!(50);
+    f.config["historical_feeds"][1]["archive_visibility_delay_ns"] = json!(0);
+    let report = f.run();
+    let sources = report["data_quality"]["sources"].as_array().unwrap();
+    let visible = |name: &str| sources.iter().find(|s| s["alias"] == name).unwrap()
+        ["visibility"]["first_visible_event"]["available_at_ns"].as_i64().unwrap();
+    assert_eq!(visible("book"), 150);
+    assert_eq!(visible("mark"), 90);
+    f.config["historical_feeds"][1]["archive_visibility_delay_ns"] = json!(50);
+    let path = f.dir.join("invalid.json");
+    fs::write(&path, f.config.to_string()).unwrap();
+    let error = backtest::run(&path, None).unwrap_err().to_string();
+    assert!(error.contains("NORMALIZED_MARKET_EVENT_JSONL") && error.contains("archive_visibility_delay_ns"), "{error}");
+}
+
+#[cfg(feature = "interval")]
+#[test]
+fn f5_interval_inclusive_grid_waits_for_visibility_and_rejects_a_second_delay() {
+    let f = Fixture::new("SPOT", &[(100, 99, 100)]);
+    let mut request = json!({
+        "plan": {
+            "schema":"myrmeon-interval/1", "session":"visibility",
+            "clock":{"start_ns":100,"end_ns":200,"period_ns":50,"phase_ns":0,"visibility":"le","late_budget_ns":0},
+            "sources":{"x":{"binding":"sim/SPOT/BTCUSDT/BOOK_SNAPSHOT","unit":"USD","axis":"available",
+                "role":"read_only","max_age_ns":100,"retention_ns":1000,"late_ns":100,"capacity":8,"skew_ns":0}},
+            "nodes":[{"id":"ask","op":"asof","input":"x","bound":"le"}], "outputs":["ask"], "actions":[]
+        },
+        "feeds":{"x":{"feed":{"binding":f.config["source_bindings"][0],"format":"SYNTHETIC_SPOT_BOOK_JSONL",
+            "path":f.dir.join("book.jsonl"),"provenance":"synthetic","rules_version":"test/1"}}}
+    });
+    let run = |request: &Value| backtest::interval::run(&Json::parse(&request.to_string()).unwrap());
+    for delay in [0, 50] {
+        request["feeds"]["x"]["archive_visibility_delay_ns"] = json!(delay);
+        let report: Value = serde_json::from_str(&run(&request).unwrap().canonical_string()).unwrap();
+        assert_eq!(report["quality"], "COMPLETE");
+        assert_eq!(report["visibility"]["book"]["source"], "x");
+        assert_eq!(report["visibility"]["book"]["applied_delay_ns"], delay);
+        assert_eq!(report["trace"][0]["outputs"]["ask"], if delay == 0 { json!("100") } else { json!({"error":"MISSING"}) });
+        assert_eq!(report["trace"][1]["outputs"]["ask"], "100");
+        let point = &report["trace"][1]["observations"]["ask"]["point"];
+        assert_eq!(point["occurred_at_ns"], 100);
+        assert_eq!(point["received_at_ns"], 100 + delay);
+        assert_eq!(point["available_at_ns"], 100 + delay);
+    }
+    request["plan"]["sources"]["x"]["synthetic_delay_ns"] = json!(50);
+    assert!(run(&request).unwrap_err().to_string().contains("synthetic_delay_ns"));
 }
 
 #[test]
@@ -432,6 +611,49 @@ fn fill_limit_bounds_the_venue_tape_before_reports_or_a_second_price_level() {
             "MATCH_INTERRUPTED_AT_FILL_LIMIT"
         );
     }
+}
+
+#[test]
+fn perpetual_margin_uses_the_same_policy_in_both_config_locations() {
+    let mut f = Fixture::new("PERP", &[(100, 99, 100), (140, 120, 121)]);
+    f.collateral("10");
+    f.marks(&[(90, 100), (110, 95), (120, 120)]);
+    let policy = json!({"initial_margin_bps":2000,"maintenance_margin_bps":500});
+    assert_eq!(f.run()["fills"], 2);
+    f.config["domain"]["perp"] = policy.clone();
+    let nested = f.run();
+    assert_eq!(nested["fills"], 0);
+    let assumed = &nested["simulation_assumptions"]["perp"];
+    assert_eq!(assumed["initial_margin_bps"], 2000);
+    assert_eq!(assumed["quantity_unit"], "BASE_ASSET");
+    assert_eq!(assumed["contract_multiplier"], "1");
+    f.config["perp"] = policy;
+    assert_eq!(f.run()["fills"], 0);
+
+    let path = f.dir.join("config.json");
+    let rejects = |config: &Value, reason: &str| {
+        fs::write(&path, config.to_string()).unwrap();
+        let error = backtest::run(&path, None).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    };
+    f.config["perp"]["initial_margin_bps"] = json!(1000);
+    rejects(&f.config, "conflicting domain");
+    f.config.as_object_mut().unwrap().remove("perp");
+    for key in ["contract_multiplier", "contract_size", "multiplier"] {
+        let mut cfg = f.config.clone();
+        cfg["domain"][key] = json!("10");
+        rejects(&cfg, key);
+        let mut cfg = f.config.clone();
+        cfg["domain"]["perp"][key] = json!("10");
+        rejects(&cfg, key);
+    }
+    f.config["domain"]["spot_instruments"] = json!([{"instrument":"ETHUSDT"}]);
+    rejects(&f.config, "single instrument");
+    f.config["domain"]["spot_instruments"][0]["perp"] = json!({});
+    rejects(&f.config, "share one margin policy");
+    let mut spot = Fixture::new("SPOT", &[(100, 99, 100)]);
+    spot.config["domain"]["perp"] = f.config["domain"]["perp"].clone();
+    rejects(&spot.config, "require a perpetual product");
 }
 
 #[test]
@@ -882,4 +1104,132 @@ fn prediction_partial_fak_sells_only_the_residual_or_redeems_it_at_cutoff() {
     assert_eq!(partial["prediction_settlement"]["shares"], "3");
     assert_eq!(partial["prediction_settlement"]["received"], "3");
     check_balances(&partial, "101.46", "0");
+}
+
+mod f1_generation {
+    use super::*;
+
+    // Keep the occurrence identity and sequence of every control row fixed.
+    fn write(f: &Fixture, mark: bool, rows: &[(i64, i64, i64, i64)]) {
+        let alias = if mark { "mark" } else { "book" };
+        let b = &f.config["source_bindings"][usize::from(mark)];
+        let data = rows.iter().map(|&(time, generation, sequence, price)| {
+            let payload = if mark {
+                json!({"kind":"PERP_MARK","price":price.to_string()})
+            } else {
+                json!({"kind":"BOOK","is_snapshot":true,
+                    "bids":[{"price":(price - 1).to_string(),"qty":"10"}],
+                    "asks":[{"price":price.to_string(),"qty":"10"}]})
+            };
+            let raw = json!({"binding":b,"channel":b["channel"],"schema_version":"fixture/1",
+                "occurrence":format!("{alias}-{time}"),"source_sequence":sequence,"source_generation":generation,
+                "logical_time":{"timeline":"recorded","ticks_ns":time},"occurred_at_ns":time,"received_at_ns":time,
+                "available_at_ns":time,"provenance":"synthetic","rules_version":"test/1","continuity":"COMPLETE",
+                "payload":payload});
+            NormalizedMarketEvent::from_json(&Json::parse(&raw.to_string()).unwrap())
+                .unwrap().to_json().canonical_string()
+        }).collect::<Vec<_>>().join("\n");
+        fs::write(
+            f.dir.join(if mark { "marks.jsonl" } else { "book.jsonl" }),
+            data,
+        )
+        .unwrap();
+    }
+
+    fn same_trading(control: &Value, late: &Value, alias: &str) {
+        let accounting = &late["data_quality"]["accounting"];
+        assert_eq!(accounting["stale_generation_events_dropped"], 1);
+        assert_eq!(accounting["stale_generation_events_by_source"][alias], 1);
+        assert_eq!(
+            accounting["consumed_events"].as_u64().unwrap(),
+            accounting["visible_events"].as_u64().unwrap() + 1
+        );
+        for key in [
+            "visible_event_stream_digest",
+            "market_events",
+            "decisions",
+            "intent_digest",
+            "fills_log",
+            "orders_log",
+            "execution_summary",
+            "ledger_digest",
+            "equity_summary",
+            "equity_curve",
+            "liquidity_rebases_after_discontinuity",
+        ] {
+            assert!(control.get(key).is_some(), "{key}");
+            assert_eq!(late[key], control[key], "{key}");
+        }
+    }
+
+    #[test]
+    fn f1_late_snapshot_cannot_reprice_an_inflight_order_but_a_new_baseline_can() {
+        let mut f = Fixture::new("SPOT", &[]);
+        f.config["historical_feeds"][0]["format"] = json!("NORMALIZED_MARKET_EVENT_JSONL");
+        f.config["send_delay_ns"] = json!(10);
+        write(
+            &f,
+            false,
+            &[(100, 2, 1, 100), (120, 2, 2, 120), (140, 2, 3, 120)],
+        );
+        let control = f.run();
+        assert_eq!(control["fills_log"][0]["at_ns"], 110);
+        assert_eq!(control["fills_log"][0]["price"], "100");
+        write(
+            &f,
+            false,
+            &[
+                (100, 2, 1, 100),
+                (105, 1, 8, 80),
+                (120, 2, 2, 120),
+                (140, 2, 3, 120),
+            ],
+        );
+        same_trading(&control, &f.run(), "book");
+        write(
+            &f,
+            false,
+            &[
+                (100, 2, 1, 100),
+                (105, 3, 1, 80),
+                (120, 3, 2, 120),
+                (140, 3, 3, 120),
+            ],
+        );
+        let current = f.run();
+        assert_eq!(current["fills_log"][0]["at_ns"], 110);
+        assert_eq!(current["fills_log"][0]["price"], "80");
+    }
+
+    #[test]
+    fn f1_late_mark_cannot_trigger_margin_during_report_delay() {
+        let mut f = Fixture::new("PERP", &[(100, 99, 100), (140, 120, 121)]);
+        f.collateral("10");
+        f.marks(&[]);
+        f.config["perp"] = json!({"initial_margin_bps":1000,"maintenance_margin_bps":1000});
+        f.config["fill_visibility_ns"] = json!(30);
+        write(&f, true, &[(90, 2, 1, 100), (120, 2, 2, 120)]);
+        let control = f.run();
+        assert_eq!(control["fills_log"][0]["price"], "100");
+        write(
+            &f,
+            true,
+            &[(90, 2, 1, 100), (110, 1, 8, 95), (120, 2, 2, 120)],
+        );
+        same_trading(&control, &f.run(), "mark");
+        write(
+            &f,
+            true,
+            &[(90, 2, 1, 100), (110, 3, 1, 95), (120, 3, 2, 120)],
+        );
+        let current = f.run();
+        assert_eq!(
+            current["outcome"]["reason"],
+            "PERP_MAINTENANCE_MARGIN_BREACH"
+        );
+        assert_eq!(
+            current["execution_summary"]["perp_maintenance"]["first_breach"]["at_ns"],
+            110
+        );
+    }
 }

@@ -116,7 +116,7 @@ export function AiPermissionsPanel({ language }: { language: Language }) {
   return (
     <article className="ai-permissions">
       <h2>{t(language, "aiAccessTab")}</h2>
-      <p>{t(language, "aiAccessIntro")}</p>
+      <p className="secondary">{t(language, "aiAccessIntro")}</p>
       {error ? <p role="alert" className="error">{t(language, errorKey)}{error}</p> : null}
       {loading ? <p role="status" className="muted">{t(language, "loading")}</p> : null}
       {!loading && state === null ? (
@@ -133,22 +133,23 @@ export function AiPermissionsPanel({ language }: { language: Language }) {
                   checked={draft[key]}
                   disabled={saving}
                   aria-label={t(language, title)}
+                  aria-describedby={`access-${key}`}
                   onChange={() => toggle(key)}
                 />
                 <span>
                   <strong>{t(language, title)}</strong>
-                  <small>{t(language, hint)}</small>
+                  <small id={`access-${key}`}>{t(language, hint)}</small>
                 </span>
               </label>
             ))}
           </div>
-          <p className="muted" role="status">
-            {allOff || activeNames.length === 0
-              ? t(language, "aiAccessNone")
-              : `${t(language, "aiAccessAllowed")}${activeNames.join(separator)}`}
-          </p>
-          <div className="toolbar">
-            <button type="button" onClick={() => void save(EMPTY)} disabled={saving}>{t(language, "aiAccessAllOff")}</button>
+          <div className="ai-access-summary">
+            <p className="secondary small" role="status">
+              {saving ? (language === "zh" ? "正在保存…" : "Saving…")
+                : allOff || activeNames.length === 0 ? t(language, "aiAccessNone")
+                : `${t(language, "aiAccessAllowed")}${activeNames.join(separator)}`}
+            </p>
+            <button type="button" className="ghost" onClick={() => void save(EMPTY)} disabled={saving}>{t(language, "aiAccessAllOff")}</button>
           </div>
           {applied ? <p role="status" className="ok-text small">{t(language, "aiAccessApplied")}</p> : null}
         </>

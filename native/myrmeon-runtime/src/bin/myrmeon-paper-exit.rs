@@ -287,6 +287,7 @@ fn run() -> Result<()> {
     if argv.len() != 2 {
         return Err("expected CONFIG.json DIRECTORY".into());
     }
+    myrmeon_runtime::installed_selection::require_writer();
     let cfg = Json::parse(&std::fs::read_to_string(&argv[0])?)?;
     let plan = field(&cfg, "plan")?;
     let dir = Path::new(&argv[1]);

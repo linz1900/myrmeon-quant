@@ -205,6 +205,45 @@ def _contracts(cli, cap, workers, now_ms):
     return bound
 
 
+def _committed(cash, cap):
+    allocated = cash(cap["allocated_principal"])
+    if allocated != sum(cash(value) for value in cap["task_committed"].values()):
+        raise ValueError("UNVERIFIED_SCOPE")
+    return allocated
+
+
+def _allocation_capacity(cash, cap, balance, shared_bounds, eligible, funded, limit_disabled):
+    """New allocations only. Each Task shares one ceiling across all its recipients."""
+    grant = cap["grant"]
+    rules = grant["task_limits"]
+    if (funded.keys() != rules.keys() or not isinstance(cap.get("task_remaining"), dict)
+            or cap["task_remaining"].keys() != rules.keys() or balance["financial_revision"] < 0):
+        return {}
+    with localcontext() as context:
+        context.prec = 40
+        if not limit_disabled:
+            if cash(cap["remaining_principal"]) != cash(grant["principal_limit"]) - _committed(cash, cap):
+                return {}
+        committed = {task: Decimal(0) for task in rules}
+        for row in cap["allocations"]:
+            if (type(row.get("financial_revision")) is not int
+                    or row["financial_revision"] != balance["financial_revision"]):
+                return {}
+            committed[row["task_id"]] += cash(row["principal"])
+        headroom = {}
+        for task, rule in rules.items():
+            used = committed[task]
+            left = cash(cap["task_remaining"][task])
+            if (used != cash(cap["task_committed"].get(task, "0"))
+                    or left != cash(rule["max_principal"]) - used):
+                return {}
+            headroom[task] = left
+        shared = min(map(cash, shared_bounds))
+        total = min(shared, sum((headroom[task] for task in eligible), Decimal(0)))
+        return dict(aggregate_allocatable=format(total, "f") if total else "0",
+                    allocatable_by_task={task: format(min(shared, headroom[task]), "f") for task in eligible})
+
+
 def _desk_actions(ctx, view, cap, balance, clear):
     cli = ctx["cli"]
     controlled = ctx["svc"]["mode"] == "LIVE_CONTROLLED"
@@ -221,10 +260,17 @@ def _desk_actions(ctx, view, cap, balance, clear):
             actions.append("revoke")
         view["blocked_reasons"].append("RECONCILE_REQUIRED")
         return
-    active = not grant["revoked"] and not cap["grant_expired"] and ctx["now_ms"] < grant["expires_at_ms"]
+    active = not cap["grant_expired"] and cli._desk_current(grant, ctx["now_ms"])
+    limit_disabled = cli._desk_off(grant["principal_limit"])
     if not grant["revoked"]:
-        if clear and grant["grant_generation"] < 2**63 - 1:
+        # A disabled total allows only a reviewed extension of an active term.
+        from funding_actions import extension_proof
+        extend = active and extension_proof(cli, ctx["status"]) is not None
+        if (clear and not cli._desk_off(grant["expires_at_ms"]) and grant["grant_generation"] < 2**63 - 1
+                and (not limit_disabled or extend)):
             actions.append("renew")
+            if extend:
+                view["grant"]["extension_available"] = True
         actions.append("revoke")
     if controlled and active and clear:
         # No allocation_id here. The operator can check a plan, never start it.
@@ -239,11 +285,34 @@ def _desk_actions(ctx, view, cap, balance, clear):
         view["blocked_reasons"].append("RECONCILE_REQUIRED")
         return
     draw = balance.get("funding_limit") if prediction else balance.get("free")
-    available = (active and clear and _positive(draw) and _positive(balance.get("free"))
-                 and _positive(cap.get("remaining_principal")))
+    if limit_disabled:
+        try:
+            # A disabled Grant total leaves the account ceiling and losses in force.
+            with localcontext() as context:
+                context.prec = 40
+                account = cli.decimal_cash(ctx["svc"]["capital"]["cap"])
+                remaining = format(max(Decimal(0), account - _committed(cli.decimal_cash, cap)), "f")
+        except (KeyError, ValueError, TypeError):
+            # Preserve independently evidenced returns even if draws cannot be calculated.
+            remaining = None
+            view["blocked_reasons"].append("RECONCILE_REQUIRED")
+    else:
+        remaining = cap["remaining_principal"]
+    shared_bounds = (balance.get("free"), draw, remaining)
+    available = active and clear and all(map(_positive, shared_bounds))
+
+    def task_capacity(task):
+        bounds = shared_bounds + (cap["task_remaining"][task], grant["task_limits"][task]["max_principal"])
+        return min(bounds, key=cli.decimal_cash)
+
     eligible = []
+    funded = {}
     for task, rule in grant["task_limits"].items():
-        known = task in cap["task_committed"]
+        try:
+            known = funded[task] = cli._desk_task_funded(cap, task)
+        except (KeyError, ValueError, TypeError):
+            view["blocked_reasons"].append("RECONCILE_REQUIRED")
+            continue
         if (available and targets[task] and _positive(cap["task_remaining"].get(task))
                 and (not known or (rule["allow_additional_principal"] and task in source["rotation_tasks"]))):
             eligible.append(task)
@@ -253,10 +322,14 @@ def _desk_actions(ctx, view, cap, balance, clear):
     if len(eligible) == 1:
         # The one eligible task has a single ceiling across all its approved
         # strategies. Select an existing bound. Never infer cash from positions.
-        task = eligible[0]
-        bounds = (balance["free"], draw, cap["remaining_principal"], cap["task_remaining"][task],
-                  grant["task_limits"][task]["max_principal"])
-        view["allocatable"] = min(bounds, key=cli.decimal_cash)
+        view["allocatable"] = task_capacity(eligible[0])
+    if active and clear and remaining is not None:
+        try:
+            view.update(_allocation_capacity(cli.decimal_cash, cap, balance, shared_bounds, eligible, funded,
+                                             limit_disabled))
+        except (KeyError, TypeError, ValueError):
+            # Missing totals must not change any existing action or return path.
+            pass
     # Same-task destinations include previously funded books, even when the
     # Manual draw limit is exhausted. A transfer does not increase that limit.
     destinations = {task: set(ids) for task, ids in targets.items()}
@@ -266,25 +339,38 @@ def _desk_actions(ctx, view, cap, balance, clear):
         if "contract" in book:
             book["blocked_reasons"].append("CONTRACT_BOUND")
             continue
-        if (row.get("financial_revision") != balance["financial_revision"]
-                or row.get("financial_view_unavailable_reason") or _amount(row.get("net_realized_profit")) is None
-                or row.get("deployed_capital") != "0" or row["revolving"].get("deficit") != "0"):
+        if (task not in funded or row.get("financial_revision") != balance["financial_revision"]
+                or row.get("financial_view_unavailable_reason") or row["revolving"].get("deficit") != "0"):
             book["blocked_reasons"].append("RECONCILE_REQUIRED")
             continue
+        if controlled and grant["revoked"] and source["product"] == "SPOT":
+            try:
+                position = cli.desk_exit_position_available(ctx["svc"], ctx["status"], row["allocation_id"])
+            except (KeyError, TypeError, ValueError):
+                pass  # Missing inventory never changes flat-cash eligibility.
+            else:
+                book["exit_position"] = position
+                options.append("exit_position")
+        initial = not funded[task] and row.get("first_inventory_funding") is True
+        flat = row.get("deployed_capital") == "0" and _amount(row.get("net_realized_profit")) is not None
+        if not initial and not flat:
+            if "exit_position" not in options:
+                book["blocked_reasons"].append("RECONCILE_REQUIRED")
+            continue
         try:
-            limit = cli._desk_return_limit(cap, task, row)
+            limit = cli._desk_return_limit(cap, task, row) if flat else None
         except (KeyError, ValueError, TypeError):
             book["blocked_reasons"].append("RECONCILE_REQUIRED")
             continue
         increase = clear and _strategy_clear(book)
         if active and increase:
-            if (available and row.get("allow_additional_principal") is True
-                    and grant["task_limits"][task]["allow_additional_principal"] is True
+            if (available and (initial or row.get("allow_additional_principal") is True
+                               and grant["task_limits"][task]["allow_additional_principal"] is True)
                     and _positive(book.get("task_remaining"))):
-                bounds = (balance["free"], draw, cap["remaining_principal"], cap["task_remaining"][task],
-                          grant["task_limits"][task]["max_principal"])
-                book["top_up_limit"] = min(bounds, key=cli.decimal_cash)
+                book["top_up_limit"] = task_capacity(task)
                 options.append("add")
+        if limit is None:
+            continue
         book["returnable"] = format(limit, "f")
         if limit > 0:
             options.append("return" if active else "exit")
@@ -366,16 +452,26 @@ def _project(ctx, view):
             view["stage"] = "READY"
         return
     if status["status"] == "OK":
+        limit_disabled = cli._desk_off(grant["principal_limit"])
+        deadline_disabled = cli._desk_off(grant["expires_at_ms"])
         # A task capability reply omits the owner grant. Never use its rows as an account.
         if ("task_id" in cap or cap.get("truncated", False) is not False or status.get("truncated", False) is not False
                 or grant.get("principal") != ctx["principal"]
-                or type(grant["expires_at_ms"]) is not int or type(grant["revoked"]) is not bool
+                or not limit_disabled and not _positive(grant["principal_limit"])
+                or not deadline_disabled and (type(grant["expires_at_ms"]) is not int
+                                               or not 0 < grant["expires_at_ms"] < 2**63)
+                or limit_disabled != cli._desk_off(cap.get("remaining_principal"))
+                or type(grant["revoked"]) is not bool
                 or not isinstance(grant["grant_id"], str)
                 or not isinstance(cap["allocations"], list)):
+            raise ValueError("UNVERIFIED_SCOPE")
+        if (limit_disabled or deadline_disabled) and (not live or not cli._desk_limit_scope(source)):
             raise ValueError("UNVERIFIED_SCOPE")
         if live:
             if grant["credential_binding"] != cli._desk_binding(svc, status):
                 raise ValueError("UNVERIFIED_SCOPE")
+            if not limit_disabled:
+                cli.decimal_cash(cap["remaining_principal"])
             cli._desk_check_terms(svc, source, grant)
         if cap.get("projection") != "DURABLE" or cap.get("pending", True) is not None:
             view.update(stage="PENDING", blocked_reasons=["PENDING_JOURNAL"],
@@ -425,25 +521,33 @@ def _project(ctx, view):
     if not grant:
         if live and clear:
             actions.append("authorize")
+            if cli._desk_limit_scope(source):
+                view["grant_switches_available"] = True
     else:
-        view["grant"] = dict(grant_id=grant["grant_id"], expires_at_ms=grant["expires_at_ms"],
-                             revoked=grant["revoked"],
-                             remaining=_amount(cap.get("remaining_principal")))
-        if _amount(grant.get("principal_limit")):
-            view["grant"]["principal_limit"] = grant["principal_limit"]
+        view["grant"] = dict(grant_id=grant["grant_id"], grant_generation=str(grant["grant_generation"]),
+                             principal_limit_disabled=limit_disabled, deadline_disabled=deadline_disabled,
+                             revoked=grant["revoked"])
+        if not deadline_disabled:
+            view["grant"]["expires_at_ms"] = grant["expires_at_ms"]
+        if not limit_disabled:
+            view["grant"].update(principal_limit=grant["principal_limit"],
+                                 remaining=_amount(cap.get("remaining_principal")))
         view["tasks"] = list(grant["task_limits"])
         if live:
             names = grant["principal_source"]
-            limits_match = len(view["tasks"]) == 1 and cli.decimal_cash(
+            limits_match = not limit_disabled and len(view["tasks"]) == 1 and cli.decimal_cash(
                 grant["task_limits"][view["tasks"][0]]["max_principal"]) == cli.decimal_cash(grant["principal_limit"])
+            expired = cap["grant_expired"] or (not deadline_disabled and ctx["now_ms"] >= grant["expires_at_ms"])
             view["grant"].update(committed=_amount(cap.get("allocated_principal")), shared_budget=limits_match,
-                                 expired=cap["grant_expired"] or ctx["now_ms"] >= grant["expires_at_ms"],
+                                 expired=expired,
                                  instruments=grant["instruments"],
                                  groups={task: dict(strategies=names["strategies_by_task"][task],
                                                     allow_rotation=task in names["rotation_tasks"],
                                                     allow_additional_principal=rule["allow_additional_principal"],
                                                     committed=_amount(cap["task_committed"].get(task, "0")),
-                                                    max_principal=rule["max_principal"])
+                                                    max_principal=rule["max_principal"],
+                                                    **({"max_cumulative_notional": rule["max_cumulative_notional"]}
+                                                       if "max_cumulative_notional" in rule else {}))
                                          for task, rule in grant["task_limits"].items()})
         else:
             contracts = {item["allocation_id"]: item["contract_id"] for item in cap.get("contracts", [])
@@ -486,7 +590,11 @@ def _project(ctx, view):
                     book["risk"]["configured"] = True
     if view["managed_principal"] is None or view["manual_free"] is None:
         view["missing_evidence"].append("MISSING_TOTALS")
-    if view["allocatable"] is None:
+    # A verified inactive grant intentionally has no new draw capacity.
+    # Keep reconciliation and missing totals separate from this status.
+    if (view["allocatable"] is None and "aggregate_allocatable" not in view
+            and not ("GRANT_INACTIVE" in view["blocked_reasons"]
+                     and (view["grant"]["revoked"] or view["grant"].get("expired")))):
         view["missing_evidence"].append("MISSING_LIMIT")
     if actions or any(b["allowed_actions"] for b in view["books"]):
         view["stage"] = "READY"

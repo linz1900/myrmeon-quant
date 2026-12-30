@@ -23,6 +23,8 @@ type Props = {
 const fmt=(n:number|null|undefined,d=5)=>n==null?"—":Number(n.toFixed(d)).toString();
 const time=(n:number)=> (n>0?"+":"")+fmt(n,9)+" s";
 const desc:Record<string,[string,string]>={
+  AMBIGUOUS_TRADE:["同刻成交顺序不明","Ambiguous trade order"], EXPIRED:["已到期","Expired"],
+  CLOSED:["已关闭","Closed"], OUTSIDE_HOLDOUT:["超出验证区间","Outside holdout"],
   EVENT:["研究事件","Research event"], SIGNAL:["信号","Signal"], ORDER:["委托创建","Order created"], TARGET:["计划到达","Target"],
   ESTIMATE:["估价","Estimate"], SKIPPED:["跳过","Skipped"], FILL:["模拟成交","Replay fill"],
   VISIBLE:["回报可见","Report visible"], ARRIVAL:["到达","Arrival"], SIGNAL_MID:["信号参考中价","Signal reference mid"],

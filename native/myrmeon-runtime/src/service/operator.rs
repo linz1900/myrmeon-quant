@@ -117,10 +117,11 @@ fn cancel_gate(rt: &Runtime, owner: &StrategyId) -> bool {
 // An explicit, revision-bound personal cancellation has its own journaled deadline.
 // Never use this authority for strategy cancellations or automatic wind-down.
 pub(super) fn cancellation_allowed(rt: &Runtime, owner: &StrategyId, personal: bool) -> bool {
-    rt.economic_restore_complete
+    (rt.economic_restore_complete || (personal && rt.restore.personal_review_ready && rt.config.manual_orders_authorized() && owner.as_str() == "desk-tickets"))
         && !rt.stopped
         && !rt.core().is_stopped()
-        && !rt.gateway.is_stopped()
+        && !rt.gateway.is_strategy_stopped(owner)
+        && !rt.gateway.identity_conflicted(owner)
         && !rt.stopped_strategies.contains(owner)
         && !rt.core().strategy_identity_conflicted(owner)
         && !rt.backpressure
@@ -135,29 +136,86 @@ pub(super) fn cancellation_allowed(rt: &Runtime, owner: &StrategyId, personal: b
             && rt.core().capital().contract(owner).is_none()))
 }
 
+// A ticket has one durable execution receipt. Subscriptions use the
+// independently indexed native strategy approval for the selected order.
+fn approval_cursor(rt: &Runtime, order: &OrderEntry, execution: Option<&str>) -> Option<u64> {
+    let core = rt.core();
+    let active = core.confirmed_order_approval(&order.id);
+    let Some(execution) = execution else { return active; };
+    let key = core.capital().execution_consumed_by(execution)?;
+    let record = core.decision(key)?;
+    let receipt = &record.receipt;
+    let [approved] = receipt.order_refs.as_slice() else { return None; };
+    if receipt.disposition != myrmeon_core::event::Disposition::Accepted
+        || receipt.decision_key != key || approved.logical_order_id != order.id
+        || approved.strategy_instance != order.strategy || approved.client_order_id != order.client_order_id
+        || approved.venue != order.venue || approved.instrument != order.instrument
+        || approved.product != order.product || approved.auth_generation != order.auth_generation
+        || approved.mode != rt.config.mode || approved.domain != rt.risk_domain
+        || approved.logical_payload_digest != record.payload_digest || approved.native_order != order.native_order
+        || approved.side != order.side || approved.price != order.price || Cash::from(approved.qty) != order.qty
+        || order.is_open() && active != Some(receipt.accepted_cursor)
+    {
+        return None;
+    }
+    Some(receipt.accepted_cursor)
+}
+
 fn cancel_window(rt: &Runtime, owner: &StrategyId, id: &str, key: &LogicalOrderId) -> Result<i64> {
+    checked_order_window(rt, owner, id, key, false)
+}
+
+fn checked_order_window(rt: &Runtime, owner: &StrategyId, id: &str, key: &LogicalOrderId,
+                        status_only: bool) -> Result<i64> {
     let config = &rt.config;
-    let capital = rt.core().capital();
+    let core = rt.core();
+    // This lookup also authenticates historical STATUS and receipt replay.
+    // Apply the lost-tail veto only to requests for a new dispatch.
+    let capital = core.capital();
     if let Some(contract) = capital.contract(owner) {
+        let order = core.order(key).ok_or_else(denied)?;
         let bound = capital.order_owner(key).ok_or_else(denied)?;
-        if &bound.strategy != owner || bound.contract_id != id
-            || bound.allocation_id != contract.allocation_id
-            || (contract.contract_id == id && bound.generation != contract.generation)
+        let scope = &core.config().descriptor;
+        let grant = capital.grant().ok_or_else(denied)?;
+        let historical = contract.contract_id != id;
+        if &bound.strategy != owner || &order.strategy != owner || bound.contract_id != id
+            || scope.account.as_str() != config.account || scope.mode != config.mode
+            || scope.risk_domain != rt.risk_domain || scope.risk_domain.as_str() != config.risk_domain
+            || scope.venue.as_str() != config.venue_name || scope.product != config.product
+            || order.venue != scope.venue || order.product != scope.product
+            || order.is_open() && !matches!(order.state,
+                myrmeon_core::oms::OrderState::Acked | myrmeon_core::oms::OrderState::PartiallyFilled)
+            || grant.principal != "private-operator"
+            || !super::capital::manual_cancel_owner_ready(rt, grant.credential_binding)
+            || core.pending_capital_receipt().is_some()
         {
             return Err(denied());
         }
+        let approval = if status_only && historical && config.has_manual_book()
+            && bound.execution_id.is_none() && order.state.is_terminal()
+        {
+            core.terminal_contract_approval(key)
+        } else {
+            approval_cursor(rt, order, bound.execution_id.as_deref())
+        }.ok_or_else(denied)?;
+        capital.cancellation_owner(key, &order.instrument, approval, rt.journal.durable_prefix())
+            .ok_or_else(denied)?;
         if config.has_manual_book() {
-            let grant = capital.grant().ok_or_else(denied)?;
             if !config.execution_authorizations.is_empty() || !config.accepts_principal_grant(grant)
-                || capital.cancellation_grant(owner) != Some(&bound.grant)
-                || bound.contract_id != contract.contract_id
-                || bound.execution_id != contract.execution_id
+                || bound.execution_id.is_some()
             {
                 return Err(denied());
             }
             return Ok(config.order_deadline_ns);
         }
-    } else if config.has_manual_book() {
+        // Preserve the old, narrower authenticated single-ticket exception.
+        // A non-desk subscription cannot inherit it by changing its label.
+        if historical && (!config.personal_books() || bound.execution_id.is_none()
+            || capital.confirmed_contract(owner).is_none() || grant.grant != bound.grant)
+        {
+            return Err(denied());
+        }
+    } else if config.has_manual_book() || capital.order_owner(key).is_some() {
         return Err(denied());
     }
     let grant = config.sole_execution_grant().ok_or_else(denied)?;
@@ -560,6 +618,15 @@ fn retire_working(rt: &mut Runtime, owner: &StrategyId, contract: &str) -> Resul
     }
     let generation = rt.core().auth_generation();
     let Some(o) = rt.core().active_orders().find(|o| {
+        if rt.core().cancel_tail_uncertain(&o.id) {
+            return false;
+        }
+        let capital = rt.core().capital();
+        if capital.contract(owner).is_some_and(|current| capital.order_owner(&o.id)
+            .is_none_or(|bound| bound.contract_id != contract || bound.generation != current.generation))
+        {
+            return false;
+        }
         if transfer && pinned(rt, o) && prior_exit(rt, owner, o) {
             return true;
         }
@@ -728,8 +795,7 @@ pub(super) fn cancellable(o: &OrderEntry, generation: u64) -> bool {
     if !o.is_open()
         || o.auth_generation != generation
         || id.is_empty()
-        || o.cancel_attempt.is_some()
-            && o.cancel_transport != Some(TransportKind::CancelProvenNotSent)
+        || !o.can_start_cancel_attempt()
     {
         return false;
     }
@@ -761,7 +827,7 @@ pub(super) fn cancellable(o: &OrderEntry, generation: u64) -> bool {
 }
 
 pub(super) fn order_view(core: &EconomicCore, o: &OrderEntry, can_cancel: bool) -> Json {
-    Json::object()
+    let row = Json::object()
         .set("id", Json::str(o.id.hex()))
         .set(
             "revision",
@@ -794,7 +860,6 @@ pub(super) fn order_view(core: &EconomicCore, o: &OrderEntry, can_cancel: bool) 
         )
         .set("state", Json::str(o.state.as_str()))
         .set("price", Json::str(o.price.to_canonical()))
-        .set("liability", Json::str(core.order_liability(o)))
         .set("reserved_cash", Json::str(o.reserved_cash.to_canonical()))
         .set("reserved_qty", Json::str(o.reserved_qty.to_canonical()))
         .set("reserved_fee", Json::str(o.reserved_fee.to_canonical()))
@@ -811,16 +876,70 @@ pub(super) fn order_view(core: &EconomicCore, o: &OrderEntry, can_cancel: bool) 
         )
         .set(
             "cancelable",
-            Json::Bool(can_cancel && cancellable(o, core.auth_generation())),
-        )
-        .set(
-            "cancel_state",
-            if o.cancel_attempt.is_none() {
-                Json::Null
-            } else {
-                Json::str(o.cancel_transport.map_or("PENDING", |kind| kind.as_str()))
-            },
-        )
+            Json::Bool(can_cancel && !core.cancel_tail_uncertain(&o.id) && cancellable(o, core.auth_generation())),
+        );
+    crate::history::with_order_facts(row, core, o)
+}
+
+// Keep rendering (and cancellation checks) bounded. Totals cover the entire
+// filtered iterator, including orders beyond the detail limit.
+fn status_orders<'a>(
+    core: &EconomicCore,
+    ready: bool,
+    orders: impl Iterator<Item = &'a OrderEntry>,
+    mut render: impl FnMut(&OrderEntry) -> Json,
+) -> (Json, Json, bool) {
+    if !ready {
+        return (Json::Null, Json::Null, false);
+    }
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let totals = crate::history::execution_metrics(core, orders.inspect(|order| {
+        if rows.len() < 64 {
+            rows.push(render(order));
+        } else {
+            truncated = true;
+        }
+    }));
+    (Json::array(rows), totals, truncated)
+}
+
+#[test]
+fn e3_status_counts_hidden_unknown_and_distinguishes_missing_from_empty() {
+    use crate::history::order_metrics_tests::{fixture_core, fixture_order};
+    use myrmeon_core::oms::OrderState;
+
+    let core = fixture_core();
+    let orders = (1..=64).map(|i| fixture_order(i, OrderState::Acked))
+        .chain(std::iter::once(fixture_order(65, OrderState::Unknown)))
+        .collect::<Vec<_>>();
+    let (rows, totals, truncated) = status_orders(&core, true, orders.iter(), |order| {
+        assert_eq!(order.state, OrderState::Acked, "rendered beyond detail limit");
+        Json::str(order.id.hex())
+    });
+    assert!(truncated);
+    assert_eq!(rows.as_array().unwrap().len(), 64);
+    assert_eq!(totals.int_field("orders"), Ok(65));
+    assert_eq!(totals.int_field("unknown_orders"), Ok(1));
+    let mut selected = fixture_order(66, OrderState::Canceled);
+    selected.reserved_fee = myrmeon_core::fixed::Cash::from_raw(1);
+    let (rows, totals, _) = status_orders(&core, true, std::iter::once(&selected), |order| {
+        order_view(&core, order, false)
+    });
+    let row = &rows.as_array().unwrap()[0];
+    assert_eq!(row.str_field("state"), Ok("CANCELED"));
+    assert_eq!(row.str_field("liability"), Ok("SETTLEMENT_PENDING"));
+    assert_eq!(row.get("cancelable"), Some(&Json::Bool(false)));
+    assert_eq!(totals.int_field("unresolved_orders"), Ok(1));
+
+    let missing = status_orders(&core, false, orders.iter(), |_| unreachable!());
+    assert_eq!(missing, (Json::Null, Json::Null, false));
+    let (rows, totals, truncated) =
+        status_orders(&core, true, std::iter::empty(), |_| unreachable!());
+    assert_eq!(rows, Json::array(vec![]));
+    assert_eq!(totals.int_field("orders"), Ok(0));
+    assert_eq!(totals.int_field("unknown_orders"), Ok(0));
+    assert!(!truncated);
 }
 
 fn view(
@@ -830,28 +949,41 @@ fn view(
     selected: Option<LogicalOrderId>,
 ) -> Result<Json> {
     let c = rt.core();
-    let ready = rt.economic_restore_complete;
-    let stopped = rt.stopped
+    let contract = c.capital().contract(owner);
+    let historical = contract.is_some_and(|current| current.contract_id != id);
+    let scoped = !historical && super::capital::restart::allowed(rt, owner);
+    let ready = rt.economic_restore_complete || scoped;
+    let stopped = rt.stopped && !scoped
         || c.is_stopped()
-        || rt.gateway.is_stopped()
+        || !scoped && rt.gateway.is_strategy_stopped(owner)
         || rt.stopped_strategies.contains(owner);
     let can_cancel =
         cancellation_allowed(rt, owner, true) && rt.operator_cancel.is_none() && risk_dispatch::available(rt);
-    let seq: u64 = c
-        .risk_record(&book_key(c,owner,SCOPE))
-        .map(|v| v.uint_field("sequence"))
-        .transpose()?
-        .unwrap_or(0);
+    let seq: u64 = if historical { 0 } else {
+        c.risk_record(&book_key(c,owner,SCOPE))
+            .map(|v| v.uint_field("sequence")).transpose()?.unwrap_or(0)
+    };
     let generation = c.auth_generation();
-    let revision = Digest::of_json(&Json::array(vec![
+    let mut revision_fields = vec![
         Json::str(id),
         Json::str(owner.as_str()),
         Json::str(generation.to_string()),
         Json::str(rt.restore.epoch.to_string()),
         Json::str(seq.to_string()),
-    ]));
-    let mut rows = Vec::new();
-    let mut truncated = false;
+    ];
+    if let Some(current) = contract {
+        let grant = c.capital().grant().ok_or_else(denied)?;
+        revision_fields.extend([
+            Json::str(&current.contract_id), Json::str(current.generation.to_string()),
+            Json::str(&grant.grant_id), Json::str(grant.generation.to_string()),
+        ]);
+        if historical {
+            let key = selected.ok_or_else(denied)?;
+            let bound = c.capital().order_owner(&key).ok_or_else(denied)?;
+            revision_fields.extend([Json::str(key.hex()), bound.to_json()]);
+        }
+    }
+    let revision = Digest::of_json(&Json::array(revision_fields));
     let single = rt
         .single_execution
         .as_ref()
@@ -866,29 +998,25 @@ fn view(
         .map(|o| o.logical_order_id)
         .filter(|key| c.order(key).is_some_and(|o| &o.strategy == owner));
     let belongs = |key: &LogicalOrderId| {
-        c.capital().contract(owner).is_none()
-            || c.capital().order_owner(key).is_some_and(|binding| binding.contract_id == id)
+        contract.is_none_or(|current| c.capital().order_owner(key).is_some_and(|bound| {
+            bound.contract_id == id && &bound.strategy == owner
+                && (historical || bound.generation == current.generation && bound.execution_id == current.execution_id)
+        }))
     };
-    if ready {
-        if let Some(key) = selected.or(single).filter(belongs) {
-            if let Some(o) = c.order(&key).filter(|o| &o.strategy == owner) {
-                rows.push(order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok()));
-            }
-        }
-        for o in c
-            .active_orders()
-            .filter(|o| &o.strategy == owner && Some(o.id) != selected.or(single) && belongs(&o.id))
-        {
-            if rows.len() >= 64 {
-                truncated = true;
-                break;
-            }
-            rows.push(order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok()));
-        }
+    if contract.is_some() && selected.is_some_and(|key| !belongs(&key)) {
+        return Err(denied());
     }
-    let reducing = rt.protection.reducing(owner);
+    let first = selected.or(single);
+    let pinned = first.iter().filter(|key| belongs(key))
+        .filter_map(|key| c.order(key)).filter(|o| &o.strategy == owner);
+    let active = c.active_orders().take_while(|_| !historical)
+        .filter(|o| &o.strategy == owner && Some(o.id) != first && belongs(&o.id));
+    let (rows, totals, truncated) = status_orders(c, ready, pinned.chain(active), |o| {
+        order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok())
+    });
+    let reducing = !historical && rt.protection.reducing(owner);
     let responsibility = responsibility::view(rt, Some(owner), rt.stop_durability);
-    let supported = policy(rt,owner).is_some();
+    let supported = !historical && policy(rt,owner).is_some();
     let is_draining = supported && draining(rt,owner);
     let reduction_durable = reducing && seq > 0 && seq <= rt.journal.durable_prefix();
     let matched = rt.protection.restart_matched(rt);
@@ -928,17 +1056,25 @@ fn view(
             None => &rt.config.instrument,
         }))
         .set("revision", Json::str(revision.hex()))
+        .set("capital_stop_generation", contract.filter(|_| !historical)
+            .map_or(Json::Null, |current| Json::int(current.generation as i64)))
+        .set("capital_stop_target", if historical {
+            Json::Null
+        } else {
+            super::capital_stop_target(rt, owner).map_or(Json::Null, |target| Json::str(target.hex()))
+        })
         .set(
             "observed_at_ns",
             Json::str(rt.authority.utc_now_ns().to_string()),
         )
         .set("ticket_wait", super::capital::ticket_wait(rt,owner,id).map_or(Json::Null, Json::str))
         .set("restored", Json::Bool(ready))
+        .set("scoped_worker_ready", Json::Bool(scoped))
         .set("stopped", Json::Bool(stopped))
         .set("send_control", Json::str(rt.send_control))
         .set(
             "lease_active",
-            Json::Bool(operator_lease(rt, owner)),
+            Json::Bool(!historical && operator_lease(rt, owner)),
         )
         .set("reducing", Json::Bool(reducing))
         .set("draining", Json::Bool(is_draining))
@@ -964,7 +1100,7 @@ fn view(
                     && responsibility.int_field("unknown_count") == Ok(0),
             ),
         )
-        .set("handoff_protection", Json::Bool(handoff(rt,owner)))
+        .set("handoff_protection", Json::Bool(!historical && handoff(rt,owner)))
         .set(
             "orders_state",
             responsibility
@@ -994,10 +1130,12 @@ fn view(
                 .unwrap_or(Json::Null),
         )
         .set("reduction_durable", Json::Bool(reduction_durable))
-        .set("orders", if ready { Json::array(rows) } else { Json::Null })
+        .set("orders", rows)
+        .set("order_scope", Json::str(if historical { "SELECTED_ORDER" } else { "ACTIVE_AND_SELECTED" }))
+        .set("execution_metrics", totals)
         .set(
             "positions",
-            if ready {
+            if ready && !historical {
                 responsibility
                     .get("positions")
                     .cloned()
@@ -1008,7 +1146,7 @@ fn view(
         )
         .set(
             "position_count",
-            if ready {
+            if ready && !historical {
                 responsibility
                     .get("position_count")
                     .cloned()
@@ -1020,7 +1158,7 @@ fn view(
         .set("truncated", Json::Bool(truncated))
         .set(
             "balances",
-            if ready {
+            if ready && !historical {
                 c.ledger()
                     .strategy(owner)
                     .and_then(|b| b.assets.to_state_json().get("balances").cloned())
@@ -1064,20 +1202,13 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
         let owner = if let Some(current) = capital.contracts().find(|c| c.contract_id == requested) {
             current.strategy.clone()
         } else {
-            // A superseded ticket can only inspect/cancel its exact original order.
+            // A superseded contract has no unscoped management endpoint.
             if !matches!(req.str_field("operation")?, "STATUS" | "CANCEL") {
                 return Err(denied());
             }
             let key = LogicalOrderId(Digest::parse_hex(req.str_field("order")?)?);
             let bound = capital.order_owner(&key).ok_or_else(denied)?;
-            let current = capital.confirmed_contract(&bound.strategy).ok_or_else(denied)?;
-            if bound.contract_id != requested || bound.execution_id.is_none()
-                || current.execution_id.is_none() || bound.generation >= current.generation
-                || current.allocation_id != bound.allocation_id
-                || !capital.grant().is_some_and(|grant| grant.grant == bound.grant)
-            {
-                return Err(denied());
-            }
+            checked_order_window(rt, &bound.strategy, requested, &key, req.str_field("operation")? == "STATUS")?;
             bound.strategy.clone()
         };
         (owner, requested.to_owned())
@@ -1204,6 +1335,9 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             )?;
             let target = selected.ok_or_else(denied)?;
             let generation = rt.core().auth_generation();
+            if rt.core().cancel_tail_uncertain(&target) {
+                return Err(EconError::Unsupported("CANCEL_HISTORY_UNVERIFIED"));
+            }
             if !cancellation_allowed(rt, &owner, true)
                 || !risk_dispatch::available(rt)
                 || rt.operator_cancel.is_some()
@@ -1326,7 +1460,15 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
     let send = cancellation_allowed(rt, &target.strategy_instance, personal)
         && now < target.deadline_mono_ns
         && rt.core().order(&target.logical_order_id).is_some_and(|o| {
-            o.is_open()
+            let capital = rt.core().capital();
+            let authority = match capital.order_owner(&o.id) {
+                Some(bound) => (personal || capital.contract(&o.strategy).is_some_and(|current|
+                    current.contract_id == bound.contract_id && current.generation == bound.generation))
+                    && cancel_window(rt, &o.strategy, &bound.contract_id, &o.id).is_ok(),
+                None => capital.allocation_for_strategy(&o.strategy).is_none(),
+            };
+            authority && o.is_open()
+                && !super::order_isolation::retained(rt, o.client_order_id.as_str())
                 && (!pinned(rt, o)
                     || (handoff(rt,&o.strategy)
                         && !rt.protection.uncertain(rt)
@@ -1349,7 +1491,7 @@ pub(super) fn queue_cancel(rt: &mut Runtime, intent: &CancelIntent, now: i64, se
 }
 
 fn queue_bound_cancel(rt: &mut Runtime, intent: &CancelIntent, now: i64, send: bool, personal: bool) {
-    let reason = if send {
+    let reason = if send && !rt.core().cancel_tail_uncertain(&intent.target().logical_order_id) {
         let outcome = if personal { rt.gateway.submit_personal_cancel(intent.clone(), now) }
             else { rt.gateway.submit_cancel(intent.clone(), now) };
         if matches!(outcome, gateway::SubmitAttemptOutcome::PendingHandoff) {

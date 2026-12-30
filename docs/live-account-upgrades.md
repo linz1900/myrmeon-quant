@@ -2,6 +2,10 @@
 
 # Trading account reset
 
+## Separate an upgrade from an account reset
+
+An installer refusal while the selected Service is running protects the selected program directory. Preserve the profile, database, original STOP, order identity and reservation. Use the documented maintenance shutdown and verify its receipt. If an offline handoff is required, record the absence of a clean exit and verify the durable prefix and holds before opening the new desktop. Changing the desktop selection does not resume a trading account. A missing historical order does not justify deleting the account or initializing another database.
+
 The desktop reports an unreachable local PostgreSQL endpoint separately from `REINITIALIZE_REQUIRED`. Starting the original database cannot convert an old service. For an unused Polymarket binding see [ADR-0013](adr/0013-polymarket-handoff.md). An empty current order list alone cannot establish the absence of outstanding obligations.
 
 **Breaking change. Reconcile actual exchange state before reinitializing.** Start with a new, isolated account profile, an empty database and fresh approvals. There is no supported import of prior account configuration, balances, contracts, receipts, snapshots or events. When a legacy approval, an unsupported record or `REINITIALIZE_REQUIRED` blocks startup, retain the original data and stop.

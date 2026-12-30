@@ -66,14 +66,25 @@ pub struct Feed {
     cursor: super::nex::Cursor,
     have_baseline: bool,
     reconnect_attempt: u32,
+    connection_attempts: u64,
+    retry_exhausted: bool,
+    claim_sha256: String,
     rules: String,
     pending: VecDeque<NormalizedMarketEvent>,
-    raw: RawInput,
+    raw: Option<RawInput>,
     capture_end: Option<Instant>,
 }
 
 impl Feed {
     pub fn new(c: &ReaderConfig, archive: &RawArchive) -> Result<Self> {
+        Self::open(c, Some(archive.input()))
+    }
+
+    pub(crate) fn observe(c: &ReaderConfig) -> Result<Self> {
+        Self::open(c, None)
+    }
+
+    fn open(c: &ReaderConfig, raw: Option<RawInput>) -> Result<Self> {
         let market = c
             .polymarket_market
             .as_ref()
@@ -117,6 +128,7 @@ impl Feed {
             }
             _ => return Err(invalid("unsupported market transport")),
         };
+        let claim_sha256 = Digest::of_json(market).hex();
         Ok(Self {
             pair: None,
             claim,
@@ -130,9 +142,12 @@ impl Feed {
             cursor: Default::default(),
             have_baseline: false,
             reconnect_attempt: 0,
-            rules: Digest::of_json(market).hex(),
+            connection_attempts: 0,
+            retry_exhausted: false,
+            rules: claim_sha256.clone(),
+            claim_sha256,
             pending: VecDeque::new(),
-            raw: archive.input(),
+            raw,
             capture_end: c.capture_duration_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
         })
     }
@@ -143,6 +158,7 @@ impl Feed {
             return Ok(false);
         };
         if *reconnects_left == 0 {
+            self.retry_exhausted = true;
             return Ok(false);
         }
         self.generation = self.generation.checked_add(1)
@@ -171,6 +187,8 @@ impl Feed {
     pub(crate) fn metrics(&self) -> Json {
         Json::object()
             .set("transport", Json::str(self.transport()))
+            .set("connection_attempts", Json::int(self.connection_attempts as i64))
+            .set("retry_exhausted", Json::Bool(self.retry_exhausted))
             .set("condition_id", Json::str(&self.claim.condition))
             .set("asset_id", Json::str(&self.claim.asset_id))
             .set("generation", Json::int(self.generation as i64))
@@ -519,6 +537,7 @@ impl Feed {
                     return Ok(None);
                 }
                 if socket.is_none() {
+                    self.connection_attempts += 1;
                     let mut ws = crate::exchange_network::websocket(url.as_str(), connect_timeout).map_err(|e| invalid(&e.to_string()))?;
                     match ws.get_mut() {
                         MaybeTlsStream::Plain(s) => {
@@ -631,8 +650,8 @@ impl MarketDataAdapter for Feed {
                 return Ok(Some(event));
             }
             let input = match self.pair.as_ref() {
-                None | Some(PairInput { link: PairLink::Single, .. }) => self.next_input(None)?,
                 Some(link) if link.done() => return Ok(None),
+                None | Some(PairInput { link: PairLink::Single, .. }) => self.next_input(None)?,
                 Some(PairInput { link: PairLink::Mirror(rx), .. }) => rx.recv().ok(),
                 Some(PairInput { link: PairLink::Socket(ids, tx), .. }) => {
                     let (ids,tx) = (ids.clone(),tx.clone());
@@ -666,10 +685,13 @@ impl MarketDataAdapter for Feed {
 
 impl Feed {
     fn archive(&mut self,text:&str,received:i64)->Result<()> {
-            self.raw.append(
+            let Some(raw) = &self.raw else { return Ok(()) };
+            raw.append(
                 &Json::object()
                     .set("schema", Json::str("myrmeon-raw-wire/1"))
                     .set("protocol", Json::str("polymarket"))
+                    .set("claim_sha256", Json::str(&self.claim_sha256))
+                    .set("asset_id", Json::str(&self.claim.asset_id))
                     .set("source", Json::str(self.transport()))
                     .set("instrument", Json::str(self.claim.instrument.as_str()))
                     .set("generation", Json::int(self.generation as i64))
@@ -759,6 +781,49 @@ mod reconnect_tests {
     use super::*;
     use std::net::TcpListener;
     use std::path::Path;
+
+    #[test]
+    fn phase6_managed_single_and_pair_share_no_nested_retries() {
+        for paired in [false, true] {
+            let market = Json::object()
+                .set("id", Json::str("109"))
+                .set("conditionId", Json::str(format!("0x{:064x}", 512)))
+                .set("version", Json::str("v2"))
+                .set("outcomes", Json::str(r#"["Yes","No"]"#))
+                .set("positionIds", Json::array(vec![Json::str("512"), Json::str("513")]));
+            let asset = market_outcomes(&market).unwrap().remove(0);
+            let mut config = crate::reader::test_config(Path::new(""), "polymarket", asset.instrument.as_str());
+            config.polymarket_market = Some(market);
+            config.max_reconnects = 3;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            config.wire_public_ws = Some(format!("ws://{}", listener.local_addr().unwrap()));
+            let server = std::thread::spawn(move || {
+                let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                let subscription = Json::parse(socket.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(subscription.get("assets_ids").unwrap().as_array().unwrap().len(),
+                           if paired { 2 } else { 1 });
+                socket.send(Message::Text("PONG".into())).unwrap();
+                socket.close(None).unwrap();
+            });
+            let archive = RawArchive::spawn_with_sink(|_| Ok(())).unwrap();
+            let mut feed = Feed::new(&config, &archive).unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            drop(rx); // a failed mirror must retire the whole subscription
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            feed.pair = Some(PairInput {
+                link: if paired { PairLink::Socket(["512".into(), "513".into()], tx) } else { PairLink::Single },
+                refresh: Default::default(), generation: 0, cancel: cancel.clone(), end_ns: i64::MAX,
+            });
+            assert!(feed.next_event().is_err());
+            assert_eq!(feed.connection_attempts, 1);
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            assert!(feed.next_event().unwrap().is_none());
+            assert_eq!(feed.connection_attempts, 1);
+            server.join().unwrap();
+            drop(feed);
+            archive.finish();
+        }
+    }
 
     #[test]
     fn connection_refused_then_rebuild_from_snapshot() {

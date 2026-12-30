@@ -23,6 +23,8 @@ pub use crate::market_adapter;
 #[path = "reader_capture.rs"]
 mod capture;
 mod custom;
+mod public;
+pub use public::public_stream;
 pub use custom::custom_binding;
 
 use crate::jsonutil;
@@ -97,6 +99,7 @@ pub struct ReaderConfig {
     pub wire_subscribe: Option<String>,
     /// Maximum loopback/public reconnect budget.
     pub max_reconnects: u32,
+    pub retry_origin: &'static str,
     /// Compact publication depth (bounded by the 20-level compact contract).
     pub publish_depth: u32,
     /// Initial REST book depth used for internal reconstruction (Binance public WS only).
@@ -132,10 +135,21 @@ pub struct ReaderConfig {
 }
 
 impl ReaderConfig {
+    fn retry_policy(&self) -> Json {
+        Json::object()
+            .set("origin", Json::str(self.retry_origin))
+            .set("mode", Json::str(if self.max_reconnects == u32::MAX { "ONGOING" } else { "FINITE" }))
+            .set("max_reconnects", Json::int(self.max_reconnects as i64))
+    }
+
     pub fn load(path: &Path) -> Result<ReaderConfig> {
         Self::from_settings(jsonutil::load(path)?)
     }
     pub(crate) fn from_settings(value: Json) -> Result<ReaderConfig> {
+        Self::parse_settings(value, false)
+    }
+
+    fn parse_settings(value: Json, public_stream: bool) -> Result<ReaderConfig> {
         let integer = |key: &str, default: i64| -> Result<i64> {
             value.get(key).map(|_| value.int_field(key)).transpose().map(|v| v.unwrap_or(default))
         };
@@ -243,7 +257,7 @@ impl ReaderConfig {
             || value.config_str("wire_public_addr")?.is_some() || value.config_str("wire_loopback_addr")?.is_some()) {
             return Err(EconError::Unsupported("custom_source requires isolated feed_mode custom"));
         }
-        let (service_addr, token, boot_file) = if archive_only || custom::archive_only(custom_source.as_ref())? {
+        let (service_addr, token, boot_file) = if public_stream || archive_only || custom::archive_only(custom_source.as_ref())? {
             (String::new(), String::new(), PathBuf::new())
         } else {
             (
@@ -292,6 +306,13 @@ impl ReaderConfig {
                 .map(str::to_string),
             wire_subscribe: value.config_str("wire_subscribe")?
                 .map(str::to_string),
+            retry_origin: if value.get("max_reconnects").is_some() {
+                "EXPLICIT"
+            } else if persistent_feed {
+                "PERSISTENT_OFFICIAL_DEFAULT"
+            } else {
+                "FINITE_DEFAULT"
+            },
             max_reconnects: u32::try_from(unsigned("max_reconnects", if persistent_feed { u32::MAX.into() } else { 3 })?).map_err(|_| EconError::InvalidInput("invalid max_reconnects".into()))?,
             publish_depth,
             snapshot_depth,
@@ -469,7 +490,14 @@ impl PublishStats {
     }
 
     fn note_gap(&mut self, event: &NormalizedMarketEvent, kind: &str) {
-        self.gaps += 1;
+        // A failed reconnect snapshot and the delivery gap on that same
+        // boundary are two causes of one break. Keep both facts for diagnosis.
+        let same_boundary = self.gap_records.last().is_some_and(|last|
+            last.str_field("alias") == Ok(&event.binding.alias)
+            && last.str_field("occurrence") == Ok(&event.native_occurrence_id)
+            && last.int_field("generation") == Ok(event.source_generation as i64)
+            && last.int_field("sequence") == Ok(event.source_sequence as i64));
+        if !same_boundary { self.gaps += 1; }
         if self.gap_records.len() >= GAP_RECORDS_KEPT {
             self.gap_records.remove(0);
         }
@@ -1228,7 +1256,7 @@ fn wire_adapter(config: &ReaderConfig) -> Result<BinanceWireAdapter> {
             config.snapshot_depth,
             config.wire_public_ws.as_deref().filter(|url|*url!="OFFICIAL"),
             config.wire_rest_base.as_deref(),
-            config.max_reconnects.max(1),
+            config.max_reconnects,
             config.wire_subscribe.clone(),
         );
     }
@@ -1241,7 +1269,7 @@ fn wire_adapter(config: &ReaderConfig) -> Result<BinanceWireAdapter> {
             &config.authorized_scope,
             config.publish_depth,
             addr,
-            config.max_reconnects.max(1),
+            config.max_reconnects,
             0,
             config.wire_subscribe.clone(),
         );
@@ -2239,7 +2267,9 @@ fn run_wire(
         feed.pair = pair;
         Box::new(feed)
     } else {
-        let mut binance = wire_adapter(config)?;
+        let mut transport = config.clone();
+        if managed_pair { transport.max_reconnects = 0; }
+        let mut binance = wire_adapter(&transport)?;
         binance.set_timeline(TimelineId::new(config.timeline.clone())?);
         binance.set_source_generation(config.source_generation);
         binance.archive_wire(archive);
@@ -2317,6 +2347,8 @@ fn run_wire(
     let ready = Json::object()
         .set("status", Json::str("READY"))
         .set("mode", Json::str(mode_name))
+        .set("readiness_scope", Json::str("PROCESS"))
+        .set("retry_policy", config.retry_policy())
         .set(
             "protocol",
             Json::str(config.wire_protocol.clone().unwrap_or_default()),
@@ -2348,13 +2380,10 @@ fn run_wire(
     while config.limit == 0 || (stats.events as usize) < config.limit {
         if cancellation.as_ref().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)){break;}
         let step = if refresh.enabled && adapter.is_public_ws_source() {
-            adapter.next_event_poll(refresh_poll)?
+            adapter.next_event_poll(refresh_poll)
         } else {
-            match adapter.next_event()? {
-                Some(event) => Some(Some(event)),
-                None => Some(None),
-            }
-        };
+            adapter.next_event().map(Some)
+        }.inspect_err(|_| stats.bridge = Some(adapter.transport_metrics()))?;
         let event = match step {
             None => {
                 // No raw market frame in this poll interval. A transport inside a bounded
@@ -2369,7 +2398,6 @@ fn run_wire(
             Some(None) => break,
             Some(Some(event)) => event,
         };
-        capture.event(&event, stats.gaps, stats.reconnects);
         stats.events += 1;
         *stats
             .channels
@@ -2430,7 +2458,7 @@ fn run_wire(
                 )?
             };
             if !resynced {
-                stats.gaps += 1;
+                stats.note_gap(&event, "GENERATION_SNAPSHOT_UNAVAILABLE");
             }
         }
         if event.continuity.status == QualityStatus::Gap
@@ -2447,6 +2475,7 @@ fn run_wire(
             // never fabricated levels), archived, and repaired by a controlled re-snapshot
             // when this generation has not been resynced yet.
             stats.note_gap(&event, "DELIVERY_GAP");
+            capture.event(&event, stats.gaps, stats.reconnects);
             stats.last_event_source_sequence = stats.last_event_source_sequence.max(event.source_sequence);
             stats.last_event_available_at_ns = stats.last_event_available_at_ns.max(event.available_at_ns);
             enqueue_raw(archive, &raw_event_record(&event), stats);
@@ -2486,6 +2515,7 @@ fn run_wire(
             }
             continue;
         }
+        capture.event(&event, stats.gaps, stats.reconnects);
         match &event.payload {
             MarketPayload::Book {
                 is_snapshot,
@@ -2593,6 +2623,26 @@ fn run_wire(
     stats.duplicate_occurrences = dedup.suppressed;
     Ok(())
 }
+/// Managed feeds restart the entire read-only subscription. One owner spends
+/// the budget, including when either member of a mirrored pair terminates.
+pub(crate) struct ManagedAttempts {
+    left: Option<u64>,
+}
+
+impl ManagedAttempts {
+    pub(crate) fn new(max_reconnects: u32) -> Self {
+        Self { left: (max_reconnects != u32::MAX).then(|| u64::from(max_reconnects) + 1) }
+    }
+
+    pub(crate) fn available(&self) -> bool { self.left != Some(0) }
+
+    pub(crate) fn begin(&mut self) -> bool {
+        if !self.available() { return false; }
+        if let Some(left) = &mut self.left { *left -= 1; }
+        true
+    }
+}
+
 pub(crate) const RESTART_ATTEMPT: &str = "MYRMEON_READER_RESTART_ATTEMPT";
 
 fn restart_generation(initial: u64, attempt: u32) -> Result<u64> {
@@ -2757,6 +2807,14 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
     let publish_ok = publish_outcome.complete();
     let raw_ok = archive_report.complete();
     let execution_ok = execution.is_ok();
+    let retry_exhausted = stats.bridge.as_ref()
+        .is_some_and(|bridge| bridge.bool_field("retry_exhausted") == Ok(true));
+    let data_ready = raw_ok && archive_report.readback.as_ref()
+        .is_some_and(|readback| readback.qualifying_events > 0);
+    if let Some(readback) = &archive_report.readback {
+        stats.channels.clone_from(&readback.market_channels);
+        stats.events = stats.channels.values().sum();
+    }
     let publication_quality = if archive_only {
         "NOT_REQUESTED"
     } else if publish_ok {
@@ -2768,14 +2826,18 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
         "INCOMPLETE_CUSTOM_STREAM"
     } else if !raw_ok {
         archive_report.integrity.as_str()
+    } else if retry_exhausted {
+        "RETRY_EXHAUSTED"
+    } else if !execution_ok {
+        "READER_FAILED"
     } else if stats.gaps > 0 {
         "SOURCE_GAPS"
-    } else if archive_only && stats.events == 0 {
+    } else if !data_ready {
         "NO_MARKET_EVENTS"
     } else {
         "COMPLETE"
     };
-    let status = if execution_ok && publish_ok && raw_ok && stats.gaps == 0 && (!archive_only || stats.events > 0) {
+    let status = if publish_ok && dataset_quality == "COMPLETE" {
         "READY"
     } else if !execution_ok {
         "FAILED"
@@ -2784,6 +2846,9 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
     };
     let quality = Json::object()
         .set("schema", Json::str("myrmeon-market-data-quality/1"))
+        .set("execution_ok", Json::Bool(execution_ok))
+        .set("data_ready", Json::Bool(data_ready))
+        .set("dataset_quality", Json::str(dataset_quality))
         .set("venue", Json::str(config.venue.clone()))
         .set("instrument", Json::str(config.instrument.clone()))
         .set("feed", Json::str(feed_identity(&config)))
@@ -2821,6 +2886,12 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
     let _ = jsonutil::save(&config.raw_dir.join("raw-quality.json"), &quality);
     let raw_rejected = archive_report.rejected_range.as_ref().map_or(0, |range| range.count);
     let final_report = report
+        .set("events", Json::int(stats.events as i64))
+        .set("channels", Json::Object(stats.channels.iter()
+            .map(|(k, v)| (k.clone(), Json::int(*v as i64))).collect()))
+        .set("retry_policy", config.retry_policy())
+        .set("execution_ok", Json::Bool(execution_ok))
+        .set("data_ready", Json::Bool(data_ready))
         .set("raw_rejected_total", Json::int(raw_rejected as i64))
         .set("raw_written", Json::int(archive_report.written as i64))
         .set(
@@ -2858,6 +2929,7 @@ pub(crate) fn run_config(config: ReaderConfig, pair: Option<crate::polymarket::f
     let capture_error = execution.as_ref().err().map(ToString::to_string)
         .or_else(|| (!publish_ok).then(|| "Reader publication incomplete".to_string()))
         .or_else(|| (!raw_ok).then(|| format!("Raw archive integrity {}", archive_report.integrity)));
+    capture.quality(execution_ok, dataset_quality);
     capture.finish(&archive_report, stats.gaps, stats.reconnects, capture_error);
     if let Err(error) = execution {
         return Err(error);
@@ -2958,6 +3030,7 @@ pub fn test_config(dataset: &Path, venue: &str, instrument: &str) -> ReaderConfi
         wire_rest_base: None,
         wire_subscribe: None,
         max_reconnects: 3,
+        retry_origin: "FINITE_DEFAULT",
         publish_depth: 5,
         snapshot_depth: 0,
         active_refresh: false,
@@ -2990,6 +3063,124 @@ pub fn level(price: &str, qty: &str) -> Result<Level> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase6_policy_and_managed_attempts() {
+        let settings = |url: &str| Json::object()
+            .set("service_addr", Json::str("127.0.0.1:1"))
+            .set("boot_file", Json::str("unused")).set("token", Json::str("fixture"))
+            .set("interval_ms", Json::int(0)).set("raw_dir", Json::str("unused"))
+            .set("ready_file", Json::str("unused")).set("timeline", Json::str("fixture"))
+            .set("instrument", Json::str("test")).set("venue", Json::str("polymarket"))
+            .set("wire_protocol", Json::str("polymarket")).set("wire_public_ws", Json::str(url));
+        for url in ["OFFICIAL", crate::polymarket::feed::PUBLIC_WS, "ws://127.0.0.1:1"] {
+            let config = ReaderConfig::from_settings(settings(url)).unwrap();
+            assert_eq!(config.max_reconnects, if url.starts_with("ws:") { 3 } else { u32::MAX });
+            let timed = ReaderConfig::from_settings(settings(url).set("capture_duration_ms", Json::int(1))).unwrap();
+            assert_eq!(timed.max_reconnects, 3);
+            for n in [0, 1, 3] {
+                let config = ReaderConfig::from_settings(settings(url).set("max_reconnects", Json::int(n))).unwrap();
+                assert_eq!(config.retry_origin, "EXPLICIT");
+                let mut attempts = ManagedAttempts::new(config.max_reconnects);
+                let mut count = 0;
+                while attempts.begin() { count += 1; }
+                assert_eq!(count, n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn phase6_raw_recovery_and_empty_coverage() {
+        let snapshot = r#"{"lastUpdateId":100,"bids":[["100","2"]],"asks":[["101","1"]]}"#;
+        let delta = r#"{"e":"depthUpdate","E":1700000000200,"s":"BTCUSDT","U":101,"u":105,"b":[["100","1"]],"a":[]}"#;
+        let trade = r#"{"e":"aggTrade","E":1700000000100,"s":"BTCUSDT","a":42,"p":"100.25","q":"0.5","T":1700000000100,"m":false}"#;
+        for (frames, limit, expected) in [
+            (vec![snapshot, delta, trade], 3, "SOURCE_GAPS"),
+            (vec![snapshot], 1, "COMPLETE"),
+            (vec![snapshot], 0, "RETRY_EXHAUSTED"),
+            (vec![], 0, "RETRY_EXHAUSTED"),
+        ] {
+            let dir = std::env::temp_dir().join(market_adapter::new_raw_session());
+            let mut config = test_config(Path::new(""), "binance-spot", "BTCUSDT");
+            config.raw_dir = dir.clone();
+            config.ready_file = dir.join("ready.json");
+            config.wire_protocol = Some("binance-spot".into());
+            config.capture_duration_ms = Some(1_000); // direct fixture sink without Service IPC
+            config.max_reconnects = u32::from(limit == 3);
+            config.limit = limit;
+            let (addr, server) = market_adapter::spawn_loopback_feed(
+                frames.iter().map(|s| s.to_string()).collect(), (limit == 3).then_some(1)).unwrap();
+            config.wire_loopback_addr = Some(addr);
+            run_config(config, None).unwrap();
+            server.join().unwrap();
+            let report = jsonutil::load(&dir.join("reader-report.json")).unwrap();
+            let manifest = std::fs::read_dir(&dir).unwrap().map(|r| r.unwrap().path())
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("capture-")).unwrap();
+            let capture = jsonutil::load(&manifest).unwrap();
+            assert_eq!(report.str_field("dataset_quality").unwrap(), expected);
+            assert_eq!(report.bool_field("data_ready").unwrap(), !frames.is_empty());
+            assert_eq!(report.get("channels"), capture.get("channels"));
+            assert_eq!(report.get("events"), capture.get("events"));
+            if limit == 3 {
+                assert_eq!(capture.get("channels").unwrap().int_field("BOOK_SNAPSHOT").unwrap(), 2);
+                assert_eq!(capture.int_field("events").unwrap(), 4);
+                assert_eq!(capture.int_field("source_gaps").unwrap(), 1);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn phase6_polymarket_disconnect_boundaries() {
+        for retries in [0, 1, 3] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let dir = std::env::temp_dir().join(market_adapter::new_raw_session());
+            let market = Json::object()
+                .set("id", Json::str("109"))
+                .set("conditionId", Json::str(format!("0x{:064x}", 512)))
+                .set("version", Json::str("v2"))
+                .set("outcomes", Json::str(r#"["Yes","No"]"#))
+                .set("positionIds", Json::array(vec![Json::str("512"), Json::str("513")]));
+            let asset = crate::polymarket::market_outcomes(&market).unwrap().remove(0);
+            let mut config = test_config(Path::new(""), "polymarket", asset.instrument.as_str());
+            config.raw_dir = dir.clone();
+            config.ready_file = dir.join("ready.json");
+            config.wire_protocol = Some("polymarket".into());
+            config.polymarket_market = Some(market);
+            config.wire_public_ws = Some(format!("ws://{addr}"));
+            config.capture_duration_ms = Some(60_000);
+            config.max_reconnects = retries;
+            assert!(run_config(config, None).is_err());
+            let report = jsonutil::load(&dir.join("reader-report.json")).unwrap();
+            assert_eq!(report.str_field("dataset_quality").unwrap(), "RETRY_EXHAUSTED");
+            assert_eq!(report.int_field("bridge_gaps").unwrap(), i64::from(retries));
+            assert_eq!(report.get("bridge").unwrap().int_field("connection_attempts").unwrap(), i64::from(retries) + 1);
+            assert!(!report.bool_field("data_ready").unwrap());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn phase6_zero_event_normal_stop() {
+        let dir = std::env::temp_dir().join(market_adapter::new_raw_session());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut config = test_config(&path, "binance-spot", "BTCUSDT");
+        config.raw_dir = dir.clone();
+        config.ready_file = dir.join("ready.json");
+        config.feed_mode = "wire".into();
+        config.capture_duration_ms = Some(1000);
+        run_config(config, None).unwrap();
+        let report = jsonutil::load(&dir.join("reader-report.json")).unwrap();
+        assert!(report.bool_field("execution_ok").unwrap());
+        assert!(!report.bool_field("data_ready").unwrap());
+        assert_eq!(report.str_field("dataset_quality").unwrap(), "NO_MARKET_EVENTS");
+        assert_eq!(report.str_field("status").unwrap(), "DEGRADED");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn publication_witness_fixture() -> (PathBuf, crate::faults::Context, Arc<crate::faults::Observer>) {
         let dir = std::env::temp_dir().join(format!("myrmeon-reader-witness-{}-{}", std::process::id(), getrandom::u64().unwrap()));

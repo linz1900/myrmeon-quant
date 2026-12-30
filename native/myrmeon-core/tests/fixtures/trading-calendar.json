@@ -1,0 +1,25 @@
+{
+  "schema": "myrmeon-trading-calendar/1",
+  "id": "synthetic-equities",
+  "revision": "spring-1",
+  "known_ns": 1772323200000000000,
+  "zone": "Synthetic/Eastern",
+  "offset_source": "synthetic-offsets/1",
+  "offsets": [
+    {"from_ns": 1772773200000000000, "until_ns": 1772953200000000000, "minutes": -300},
+    {"from_ns": 1772953200000000000, "until_ns": 1773288000000000000, "minutes": -240}
+  ],
+  "allow_pre": false,
+  "allow_post": false,
+  "days": [
+    {"date": "2026-03-06", "kind": "early_close", "pre": 480, "open": 570, "close": 780, "post": 780, "delivery": 540},
+    {"date": "2026-03-07", "kind": "closed", "delivery": null},
+    {"date": "2026-03-08", "kind": "closed", "delivery": null},
+    {"date": "2026-03-09", "kind": "holiday", "delivery": null},
+    {"date": "2026-03-10", "kind": "regular", "pre": 480, "open": 570, "close": 960, "post": 1020, "delivery": 540},
+    {"date": "2026-03-11", "kind": "regular", "pre": 480, "open": 570, "close": 960, "post": 1020, "delivery": 540}
+  ],
+  "halts": [
+    {"known_ns": 1773152400000000000, "halt_ns": 1773153000000000000, "resume_known_ns": 1773154500000000000, "resume_ns": 1773154800000000000}
+  ]
+}

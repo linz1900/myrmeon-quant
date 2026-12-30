@@ -33,6 +33,47 @@ class AccountRegistration(unittest.TestCase):
             self.assertEqual(row["market_data_disconnected"], not readers)
         self.assertEqual(self.native.call_count, 2)
 
+    def test_liability_replay_is_separate_from_current_wallet_readiness(self):
+        for ready in (False, True):
+            self.native.return_value = dict(
+                economic_restore_complete=True, send_control="AUTHORIZED",
+                recovery_basis="PERSONAL_LIABILITY_ONLY", current_resources_required=True,
+                recovery_proof=dict(local_order_coverage=True, account_history=False),
+                responsibilities=dict(risk=dict(account_runtime=dict(sync_ready=ready),
+                                                account_watch=dict(trusted=ready))))
+            row = {}
+            self.op._service_summary(cli, self.op.root, True, row)
+            self.assertEqual(row["service_status"], "available" if ready else "sync_unverified")
+            self.assertEqual(row["service_control"]["recovery_basis"], "PERSONAL_LIABILITY_ONLY")
+            self.assertIs(row["service_control"]["current_resources_required"], True)
+            self.assertFalse(row["service_control"]["recovery_proof"]["account_history"])
+            self.assertIs(row["service_control"]["account_sync_ready"], ready)
+
+    def test_resume_keeps_narrow_scope_in_the_verified_reply(self):
+        self.resume.return_value = dict(
+            restore_reason="PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED",
+            recovery_proof=dict(local_order_coverage=True, account_history=False,
+                                reverse_inventory="false", private_field="not exported"))
+        with patch.object(self.op, "_current_lane", return_value=self.op.root):
+            reply = self.op.resume_account("demo")
+        self.assertEqual(reply, dict(schema="myrmeon-personal-resume/1", account_id="demo", status="OK",
+                                     recovery_basis="PERSONAL_LIABILITY_ONLY", current_resources_required=True,
+                                     recovery_proof=dict(local_order_coverage=True, account_history=False)))
+        self.resume.assert_called_once()
+
+    def test_sync_alone_does_not_complete_a_blocked_recovery(self):
+        self.native.return_value = dict(
+            economic_restore_complete=False, restore_epoch=2, market=dict(readers=[]),
+            recovery_proof=dict(local_order_coverage=False, account_history=True, reverse_inventory=False),
+            responsibilities=dict(risk=dict(account_runtime=dict(sync_ready=True), account_watch=dict(trusted=True))))
+        row = {}
+        self.op._service_summary(cli, self.op.root, True, row)
+        self.assertEqual(row["service_status"], "needs_review")
+        self.assertIs(row["service_control"]["account_sync_ready"], True)
+        self.assertIs(row["market_data_disconnected"], True)
+        self.assertIs(row["service_control"]["recovery_proof"]["local_order_coverage"], False)
+        self.resume.assert_not_called()
+
     def test_no_receipt_fallback_even_when_files_exist(self):
         identity = "c"*32
         path = self.op.root/"manual-contracts"/(identity+".review.json")
@@ -208,6 +249,55 @@ class AccountRegistration(unittest.TestCase):
         check(subprocess.TimeoutExpired("status", 3), pid.pid, ["retry"])
         check(refused, pid.pid, ["resume"])
         check(ValueError("control connect: 连接被拒绝 (os error 10061)"), pid.pid, ["resume"])
+
+    def test_failed_service_exit_requires_matching_terminal_record_and_dead_processes(self):
+        import json
+        import os
+        import subprocess
+        import time
+        lane = self.op.root
+        children = [subprocess.Popen([sys.executable, "-B", "-c", "pass"]) for _ in range(3)]
+        for child in children:
+            child.wait(timeout=10)
+        supervisor, journal, service = (child.pid for child in children)
+        cli.write(lane/"launch.json", {"review":"original"})
+        cli.write(lane/"journal-ready.json", {"pid":journal})
+        failure = dict(schema="myrmeon-fault-observation/1", mode="LIVE", scope="demo", pid=service,
+                       source="TRADING_SERVICE", kind="PROCESS_FAILURE", phase="FAILED",
+                       observed_at_ns=max(time.time_ns(), (lane/"journal-ready.json").stat().st_mtime_ns))
+        report = dict(schema="myrmeon-lane-status/1", mode="LIVE", scope="demo", pid=supervisor,
+                      launch_id="first", state="FAILED", components={
+                          "journal":{"status":"READY", "pid":journal},
+                          "service":{"status":"FAILED", "detail":f"invalid input: service exited (exit code: 1); see {lane / 'service.log'}"}})
+        log = lane/"service.log"
+        log.write_text("trading service failed: invalid input: Polymarket: CLOB_AUTH_REJECTED\n", encoding="utf8")
+        path = lane/"supervisor-report.json"
+        cli.write(path, report)
+        stamp = failure["observed_at_ns"] + 100_000_000
+        os.utime(path, ns=(stamp, stamp))
+        def read(**changes):
+            (lane/"service-status.faults.jsonl").write_text(json.dumps(dict(failure,**changes))+"\n", encoding="utf8")
+            self.native.side_effect = ValueError("control connect: refused (os error 10061)")
+            row = {}
+            self.op._service_summary(cli, lane, False, row)
+            self.resume.assert_not_called()
+            return row
+        before = path.read_bytes()
+        self.assertEqual(read()["detail"], "CLOB_AUTH_REJECTED")
+        self.assertEqual(read()["allowed_actions"], ["resume"])
+        self.assertEqual(path.read_bytes(), before)
+        for change in [dict(scope="other"), dict(mode="PAPER"), dict(pid=os.getpid()), dict(pid=journal),
+                       dict(source="READER"), dict(phase="STARTING"), dict(observed_at_ns=1),
+                       dict(observed_at_ns=stamp+1_000_000), dict(pid=None)]:
+            self.assertEqual(read(**change)["allowed_actions"], ["retry"], change)
+        log.write_text("unexpected sensitive text", encoding="utf8")
+        self.assertIsNone(read()["detail"])
+        report["components"]["service"]["detail"] = "service readiness timed out"
+        path.write_text(json.dumps(report), encoding="utf8")
+        self.assertEqual(read()["allowed_actions"], ["retry"])
+        report["components"]["service"]["pid"] = service
+        path.write_text(json.dumps(report), encoding="utf8")
+        self.assertEqual(read()["allowed_actions"], ["resume"])
 
     def register(self, svc):
         digest = cli._desk_digest(svc)

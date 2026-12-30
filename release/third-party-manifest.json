@@ -5,8 +5,7 @@
     "desktop_lock": "desktop/src-tauri/Cargo.lock",
     "frontend_lock": "desktop/pnpm-lock.yaml",
     "python_locks": [
-      "mcp/requirements.lock.txt",
-      "ui/requirements.lock.txt"
+      "mcp/requirements.lock.txt"
     ]
   },
   "classification": "Only components actually redistributed in the Windows x64 package are listed. Build-only, other-platform and user-installed components are inventoried in the SBOM / lockfiles and the separate PYTHON-DEPENDENCIES.md.",
@@ -20,10 +19,10 @@
   ],
   "counts": {
     "rust_native_linked": 293,
-    "rust_tauri_linked": 213,
+    "rust_tauri_linked": 214,
     "javascript_bundled": 6,
     "embedded_binaries": 1,
-    "python_user_installed": 54
+    "python_user_installed": 33
   },
   "entries": [
     {
@@ -10541,6 +10540,43 @@
         "retain-upstream-NOTICE-file-if-present"
       ],
       "authors": [
+        "Stjepan Glavina <stjepang@gmail.com>",
+        "Taiki Endo <te316e89@gmail.com>",
+        "John Nunley <dev@notgull.net>"
+      ],
+      "license_text_status": "upstream-license-file",
+      "ecosystem": "cargo-tauri-desktop",
+      "license_category": "permissive",
+      "source": "https://crates.io/crates/concurrent-queue/2.5.0",
+      "version": "2.5.0",
+      "repository": "https://github.com/smol-rs/concurrent-queue",
+      "license_files": [
+        {
+          "file": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "file": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ],
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "package_path": "third-party/rust-tauri/concurrent-queue-2.5.0",
+      "license": "Apache-2.0 OR MIT",
+      "name": "concurrent-queue"
+    },
+    {
+      "distributed": true,
+      "tier": "linked-runtime",
+      "obligations": [
+        "include-license-text",
+        "reproduce-copyright-notice",
+        "retain-upstream-NOTICE-file-if-present"
+      ],
+      "authors": [
         "Sergio Benitez <sb@sergio.bz>",
         "Alex Crichton <alex@alexcrichton.com>"
       ],
@@ -17092,6 +17128,15 @@
   ],
   "python_entries": [
     {
+      "name": "annotated-types",
+      "version": "0.8.0",
+      "license": "MIT",
+      "license_ids": [
+        "MIT"
+      ],
+      "requirements": "mcp/requirements.lock.txt"
+    },
+    {
       "name": "anyio",
       "version": "4.16.0",
       "license": "MIT",
@@ -17218,6 +17263,24 @@
       "requirements": "mcp/requirements.lock.txt"
     },
     {
+      "name": "psycopg",
+      "version": "3.3.9",
+      "license": "LGPL-3.0-only",
+      "license_ids": [
+        "LGPL-3.0-only"
+      ],
+      "requirements": "mcp/requirements.lock.txt"
+    },
+    {
+      "name": "psycopg-binary",
+      "version": "3.3.9",
+      "license": "LGPL-3.0-only",
+      "license_ids": [
+        "LGPL-3.0-only"
+      ],
+      "requirements": "mcp/requirements.lock.txt"
+    },
+    {
       "name": "pycparser",
       "version": "3.12",
       "license": "BSD-3-Clause",
@@ -17317,6 +17380,15 @@
       "requirements": "mcp/requirements.lock.txt"
     },
     {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "license": "PSF-2.0",
+      "license_ids": [
+        "PSF-2.0"
+      ],
+      "requirements": "mcp/requirements.lock.txt"
+    },
+    {
       "name": "typing-inspection",
       "version": "0.4.5",
       "license": "MIT",
@@ -17326,11 +17398,11 @@
       "requirements": "mcp/requirements.lock.txt"
     },
     {
-      "name": "typing_extensions",
-      "version": "4.16.0",
-      "license": "PSF-2.0",
+      "name": "tzdata",
+      "version": "2026.6",
+      "license": "Apache-2.0",
       "license_ids": [
-        "PSF-2.0"
+        "Apache-2.0"
       ],
       "requirements": "mcp/requirements.lock.txt"
     },
@@ -17351,231 +17423,6 @@
         "BSD-3-Clause"
       ],
       "requirements": "mcp/requirements.lock.txt"
-    },
-    {
-      "name": "altair",
-      "version": "6.3.0",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "certifi",
-      "version": "2026.11.20",
-      "license": "MPL-2.0",
-      "license_ids": [
-        "MPL-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "charset-normalizer",
-      "version": "3.5.3",
-      "license": "MIT",
-      "license_ids": [
-        "MIT"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "httptools",
-      "version": "0.9.0",
-      "license": "MIT",
-      "license_ids": [
-        "MIT"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "itsdangerous",
-      "version": "2.2.0",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "Jinja2",
-      "version": "3.1.6",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "MarkupSafe",
-      "version": "3.0.4",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "narwhals",
-      "version": "2.30.0",
-      "license": "MIT",
-      "license_ids": [
-        "MIT"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "numpy",
-      "version": "2.5.5",
-      "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
-      "license_ids": [
-        "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "packaging",
-      "version": "26.4",
-      "license": "Apache-2.0 OR BSD-2-Clause",
-      "license_ids": [
-        "Apache-2.0 OR BSD-2-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "pandas",
-      "version": "3.1.2",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "pillow",
-      "version": "12.3.0",
-      "license": "MIT-CMU",
-      "license_ids": [
-        "MIT-CMU"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "protobuf",
-      "version": "7.36.2",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "pyarrow",
-      "version": "25.0.1",
-      "license": "Apache-2.0",
-      "license_ids": [
-        "Apache-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "pydeck",
-      "version": "0.9.3",
-      "license": "Apache-2.0",
-      "license_ids": [
-        "Apache-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "python-dateutil",
-      "version": "4.0.0",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "requests",
-      "version": "2.34.2",
-      "license": "Apache-2.0",
-      "license_ids": [
-        "Apache-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "streamlit",
-      "version": "1.63.0",
-      "license": "Apache-2.0",
-      "license_ids": [
-        "Apache-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "toml",
-      "version": "0.10.2",
-      "license": "MIT",
-      "license_ids": [
-        "MIT"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "tzdata",
-      "version": "2026.6",
-      "license": "Apache-2.0",
-      "license_ids": [
-        "Apache-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "urllib3",
-      "version": "2.8.0",
-      "license": "MIT",
-      "license_ids": [
-        "MIT"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "watchdog",
-      "version": "6.0.0",
-      "license": "Apache-2.0",
-      "license_ids": [
-        "Apache-2.0"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "websockets",
-      "version": "16.1.1",
-      "license": "BSD-3-Clause",
-      "license_ids": [
-        "BSD-3-Clause"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "psycopg",
-      "version": "3.3.9",
-      "license": "LGPL-3.0-only",
-      "license_ids": [
-        "LGPL-3.0-only"
-      ],
-      "requirements": "ui/requirements.lock.txt"
-    },
-    {
-      "name": "psycopg-binary",
-      "version": "3.3.9",
-      "license": "LGPL-3.0-only",
-      "license_ids": [
-        "LGPL-3.0-only"
-      ],
-      "requirements": "ui/requirements.lock.txt"
     }
   ]
 }

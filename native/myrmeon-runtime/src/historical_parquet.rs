@@ -288,7 +288,23 @@ fn select_row_groups(
             spans_end = true;
         }
     }
-    let start = if window.isolated_non_book_source { first_at_or_after_start.saturating_sub(1) } else { 0 };
+    let mut start = if window.isolated_non_book_source { first_at_or_after_start.saturating_sub(1) } else { 0 };
+    // A leading group can contain a higher generation than the selected
+    // rows. Only skip it if the retained boundary proves it cannot move
+    // the producer cursor backwards. Column 3 is source_generation.
+    if start > 0 {
+        let generation_range = |index: usize| {
+            let stats = row_groups[index].columns().get(3)?.statistics()?;
+            if !stats.min_is_exact() || !stats.max_is_exact() { return None; }
+            let Statistics::Int64(values) = stats else { return None; };
+            let (min, max) = (*values.min_opt()?, *values.max_opt()?);
+            (min >= 0 && min <= max).then_some((min, max))
+        };
+        let proven = generation_range(start).is_some_and(|(first_min, _)| {
+            (0..start).all(|index| generation_range(index).is_some_and(|(_, max)| max <= first_min))
+        });
+        if !proven { start = 0; }
+    }
     // If a selected group crosses the right edge it already carries the lookahead.
     let end = if spans_end { first_after_end } else { (first_after_end + 1).min(row_groups.len()) };
     if start == 0 && end == row_groups.len() {
@@ -548,12 +564,17 @@ mod tests {
     /// falls back to the sequential full scan (covered by `visit` in the test above).
     #[test]
     fn round9_task14_parquet_row_group_pruning_decodes_only_through_the_window() {
-        assert_parquet_pruning(5_000, 0, 2_000, false, 0..4_096, "PRUNED_TRAILING_ROW_GROUPS");
+        assert_parquet_pruning(5_000, 0, 2_000, false, false, 0..4_096, "PRUNED_TRAILING_ROW_GROUPS");
     }
 
     #[test]
     fn round9_task14_parquet_isolated_source_prunes_both_edges_with_lookahead() {
-        assert_parquet_pruning(13_000, 8_500, 8_530, true, 4_096..12_288, "PRUNED_LEADING_AND_TRAILING_ROW_GROUPS");
+        assert_parquet_pruning(13_000, 8_500, 8_530, true, false, 4_096..12_288, "PRUNED_LEADING_AND_TRAILING_ROW_GROUPS");
+    }
+
+    #[test]
+    fn f1_parquet_retains_earlier_higher_generation_for_isolated_window() {
+        assert_parquet_pruning(13_000, 8_500, 8_530, true, true, 0..12_288, "PRUNED_TRAILING_ROW_GROUPS");
     }
 
     #[test]
@@ -605,6 +626,7 @@ mod tests {
         first_row: usize,
         last_row: usize,
         isolated_non_book_source: bool,
+        late_older_generation: bool,
         decoded: std::ops::Range<usize>,
         scope: &str,
     ) {
@@ -629,6 +651,9 @@ mod tests {
         let mut first_rules = None;
         for index in 0..len as i64 {
             let mut event = adapter.next_event().unwrap().unwrap();
+            if late_older_generation && index == 0 {
+                event.source_generation = 2;
+            }
             event.received_at_ns = 1_000_000 + index * 1_000;
             event.available_at_ns = event.received_at_ns;
             first_provenance.get_or_insert_with(|| event.provenance.clone());

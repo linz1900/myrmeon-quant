@@ -1,5 +1,26 @@
 use super::*;
 use crate::account_watch::{unavailable, Read, Snapshot};
+mod reverse;
+#[cfg(test)]
+mod retained_tests;
+mod independent_spot;
+mod spot_history_scan;
+// A fresh closed-wallet witness is inappropriate for the history peer.
+// Retain the stricter path across a changed credential or a partial file pair.
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub(super) fn requires_history_check(client: &Client, cfg: &ServiceConfig, core: &myrmeon_core::core::EconomicCore) -> bool {
+    // The grant survives a changed key and loss of both local files.
+    const RC4_UID: i64 = 7819;
+    cfg.mode == myrmeon_core::ids::Mode::LiveControlled
+        && cfg.product == Product::Spot && cfg.account == "synthetic"
+        && (client.key.as_str() == independent_spot::FIXTURE_KEY
+            || core.capital().confirmed_grant().is_some_and(|g|
+                g.credential_binding == myrmeon_core::core::IndependentSpotEvidence::fixture_binding(RC4_UID))
+            || cfg.status_file.with_extension("spot-orders.json").try_exists().unwrap_or(true)
+            || cfg.stop_file.with_extension("spot-archive").try_exists().unwrap_or(true)
+            || cfg.stop_file.with_extension("spot-orders-head").try_exists().unwrap_or(true))
+}
+
 fn get(path: &'static str) -> RequestSpec {
     RequestSpec {
         method: Method::GET,
@@ -16,10 +37,162 @@ fn rows(v: &Json) -> Result<&Vec<Json>> {
         .ok_or_else(unavailable)
 }
 impl BinanceTransport {
+    /// Read-only recovery probe for a provisioned loopback account. The fake
+    /// wallet attests page completeness and a stable cut, including an order
+    /// count. Ordinary exchange snapshots carry no such coverage guarantee.
+    #[cfg(feature = "client-range-fixtures")]
+    fn controlled_spot_target(cfg: &ServiceConfig) -> Result<(&NativeConfig, i64)> {
+        let native = cfg.binance.as_ref().ok_or_else(unavailable)?;
+        if cfg.mode != myrmeon_core::ids::Mode::LiveControlled || cfg.product != Product::Spot
+            || cfg.venue_name != "binance" || native.credential.is_some()
+            || !matches!(&native.endpoint, Endpoint::Local(addr, _) if addr.ip().is_loopback())
+        {
+            return Err(unavailable());
+        }
+        let fixture = jsonutil::load(native.fixture_credentials.as_deref().ok_or_else(unavailable)?)?;
+        let uid = fixture.int_field("account_uid")?;
+        if uid <= 0 || fixture.str_field("account_scope")? != cfg.account {
+            return Err(unavailable());
+        }
+        Ok((native, uid))
+    }
+
+    /// Run the same read-only recovery path as Service against a loopback fixture.
+    /// No writer, authority or send queue is created by this probe.
+    #[cfg(feature = "client-range-fixtures")]
+    pub fn controlled_spot_restore(
+        cfg: &ServiceConfig,
+        config: &crate::recovery::RecoveryConfig,
+        core: &mut myrmeon_core::core::EconomicCore,
+        epoch: u64,
+    ) -> Result<crate::recovery::RecoveryOutcome> {
+        use crate::recovery::{restore_with_clock_collected_report, RecoveryAccount, RecoveryProbe};
+        let (native, _) = Self::controlled_spot_target(cfg)?;
+        if config.pg.host != "127.0.0.1" || config.pg.database != "interval_test"
+            || config.venue_tape.is_some() || config.stream_id != format!("domain:{}", cfg.risk_domain)
+            || epoch <= 1
+        {
+            return Err(unavailable());
+        }
+        let clock = myrmeon_core::time::AuthorityClockHandle::new("controlled-spot-recovery");
+        let mut constraints = StartupConstraints::default();
+        let mut collect = |kernel: &myrmeon_core::core::EconomicCore| {
+            let report = collect_recovery_report(cfg, native, kernel, &clock, &mut constraints)?;
+            #[cfg(feature = "capital-controlled-fixtures")]
+            if constraints.requires_history_check {
+                // This standalone diagnostic has no authenticated Journal head.
+                let mut report = report;
+                report.issues.push("SPOT_HISTORY_PREFIX_UNVERIFIED".into());
+                return Ok(report);
+            }
+            Ok(report)
+        };
+        restore_with_clock_collected_report(
+            config, core, epoch, &clock, RecoveryAccount::External(None), None,
+            RecoveryProbe::Native(&mut collect),
+        )
+    }
+
+    #[cfg(feature = "client-range-fixtures")]
+    fn controlled_inventory_client(cfg: &ServiceConfig) -> Result<(Arc<Client>, i64, Json)> {
+        let (native, uid) = Self::controlled_spot_target(cfg)?;
+        let client = Self::connect(cfg, native, Arc::new(|_| true), true, false)?;
+        let wallet = client.read_query(get("/api/v3/account"))?;
+        if wallet.int_field("uid")? != uid || wallet.str_field("accountType")? != "SPOT" {
+            return Err(unavailable());
+        }
+        Ok((client, uid, wallet))
+    }
+
+    /// The cursor envelope and authenticated count are supplied by the
+    /// controlled peer only. A failed page or final read leaves a partial cut.
+    #[cfg(feature = "client-range-fixtures")]
+    pub fn controlled_spot_scan(cfg: &ServiceConfig) -> Result<myrmeon_core::core::SpotInventoryScan> {
+        use myrmeon_core::core::{SpotInventoryPage, SpotInventoryScan};
+        let (client, native_uid, wallet) = Self::controlled_inventory_client(cfg)?;
+        let mut pages = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        let mut count = 0;
+        for _ in 0..64 {
+            if !seen.insert(cursor.clone()) {
+                return Err(unavailable());
+            }
+            let mut request = get("/api/v3/openOrders");
+            if let Some(id) = &cursor {
+                request.fields.push(("cursor", id.clone()));
+            }
+            let Ok(page) = client.read_query(request) else { break };
+            let token = |name| match page.get(name) {
+                Some(Json::Null) => Ok(None),
+                Some(Json::Str(id)) if !id.is_empty() && id.len() <= 128 => Ok(Some(id.clone())),
+                _ => Err(unavailable()),
+            };
+            let received = token("cursor")?;
+            if received != cursor {
+                return Err(unavailable());
+            }
+            cursor = token("nextCursor")?;
+            let orders = page.get("orders").and_then(Json::as_array).ok_or_else(unavailable)?;
+            count += orders.len();
+            if count > 4096 {
+                return Err(unavailable());
+            }
+            pages.push(SpotInventoryPage {
+                cursor: received,
+                next_cursor: cursor.clone(),
+                observed_ms: page.int_field("updateTime")?,
+                orders: orders.clone(),
+            });
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let after = client.read_query(get("/api/v3/account")).ok();
+        if let Some(final_wallet) = &after {
+            if final_wallet.int_field("uid")? != native_uid
+                || final_wallet.str_field("accountType")? != "SPOT"
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(SpotInventoryScan {
+            account: AccountId::new(&cfg.account)?,
+            venue: VenueId::new(&cfg.venue_name)?,
+            native_uid, wallet, after, pages,
+        })
+    }
+
+    #[cfg(feature = "client-range-fixtures")]
+    pub fn controlled_spot_inventory(cfg: &ServiceConfig) -> Result<Json> {
+        let (client, uid, wallet) = Self::controlled_inventory_client(cfg)?;
+        // No symbol or client-order filter. The missing order need not be in Core.
+        let orders = client.read_query(get("/api/v3/openOrders"))?;
+        let after = client.read_query(get("/api/v3/account"))?;
+        if wallet != after || !wallet.bool_field("openOrdersComplete")?
+            || wallet.get("nextCursor") != Some(&Json::Null)
+            || wallet.uint_field::<usize>("openOrderCount")? != rows(&orders)?.len()
+        {
+            return Err(unavailable());
+        }
+        Ok(Json::object()
+            .set("schema", Json::str("myrmeon-controlled-spot-inventory/1"))
+            .set("account", Json::str(&cfg.account))
+            .set("native_account_uid", Json::int(uid))
+            .set("venue", Json::str(&cfg.venue_name))
+            .set("product", Json::str(cfg.product.as_str()))
+            .set("wallet", wallet)
+            .set("orders", orders))
+    }
+
     pub(crate) fn watch(self: &Arc<Self>, cfg: &ServiceConfig) -> Read {
         let client = Arc::downgrade(&self.client);
         let assets = crate::account_watch::account_assets(cfg);
         let symbol = cfg.instrument.clone();
+        let personal = (cfg.has_manual_book() || cfg.fixed_margin_books()) && !cfg.perp_hedge_mode
+            && cfg.venue_name == "binance" && cfg.polymarket.is_none()
+            && cfg.mode.uses_native_venue();
+        let controlled = cfg.mode == myrmeon_core::ids::Mode::LiveControlled;
         Box::new(move |_| {
             let client = client.upgrade().ok_or_else(unavailable)?;
             if let Some(lease) = &client.credential {
@@ -30,7 +203,9 @@ impl BinanceTransport {
             if client.scope.product==Product::Spot {
                 assets.extend(client.scope.extra.read().map_err(|_|unavailable())?.values().map(|(base,_)|base.clone()));
             }
-            let mut snap = observe(&client.scope, &assets, &symbol, |path| {
+            // Only the confirmed personal route may prove current holds.
+            let personal_cut = personal && (client.credential.is_some() || controlled);
+            let mut snap = observe(&client.scope, &assets, &symbol, personal_cut, |path| {
                 client.read_query(get(path))
             })?;
             // A flat wallet has no positionRisk row. Prime valuation on the
@@ -83,6 +258,7 @@ fn observe(
     scope: &Scope,
     assets: &BTreeSet<String>,
     requested: &str,
+    personal_cut: bool,
     mut query: impl FnMut(&'static str) -> Result<Json>,
 ) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
@@ -160,6 +336,15 @@ fn observe(
     } else {
         "/fapi/v1/openOrders"
     })?;
+    if personal_cut {
+        // Wrong or unreadable margin mode cannot attest independent funding.
+        let single = spot || query("/fapi/v1/multiAssetsMargin")
+            .and_then(|m| m.bool_field("multiAssetsMargin")) == Ok(false);
+        if single {
+            snap.binance = retained::Observation::read(scope.product, scope.quote.as_str(),
+                data, rows(&orders)?).ok();
+        }
+    }
     for row in rows(&orders)? {
         let instrument = row.str_field("symbol")?;
         if spot && !scope.includes(&InstrumentId::new(instrument)?) {
@@ -190,6 +375,8 @@ pub(super) fn controlled_recovery_account_witness(
     core: &myrmeon_core::core::EconomicCore,
     clock: &myrmeon_core::time::AuthorityClockHandle,
     latest_evidence_ns: i64,
+    report: &mut crate::recovery::NativeRecoveryReport,
+    spot_legs: &BTreeMap<String, Vec<i64>>,
 ) -> Result<Option<Json>> {
     if config.mode != myrmeon_core::ids::Mode::LiveControlled || client.scope.live {
         return Ok(None);
@@ -206,9 +393,31 @@ pub(super) fn controlled_recovery_account_witness(
     if client.scope.product == Product::Spot {
         assets.extend(required_assets.iter().map(|asset| asset.as_str().to_owned()));
     }
-    let snap = observe(&client.scope, &assets, &config.instrument, |path| {
-        client.read_query(get(path))
-    })?;
+    let mut wallet = None;
+    let mut page_requested = false;
+    let mut checked = false;
+    let snap = observe(&client.scope, &assets, &config.instrument, false, |path| {
+        page_requested |= path == "/api/v3/openOrders";
+        let response = client.read_query(get(path))?;
+        if path == "/api/v3/account" {
+            wallet = Some(response.clone());
+        } else if path == "/api/v3/openOrders" {
+            // Inspect the full account page before the ordinary watch filters symbols.
+            reverse::check(client, core, report, wallet.as_ref().ok_or_else(unavailable)?, &response, spot_legs)?;
+            checked = true;
+        }
+        Ok(response)
+    });
+    if client.scope.product == Product::Spot && !checked {
+        if page_requested {
+            reverse::refuse(report, "SPOT_OPEN_PAGE_UNVERIFIED");
+        } else {
+            // No account page was reached. Keep independent signed order
+            // evidence and its monitor, but never certify the account.
+            report.issues.push("SPOT_ACCOUNT_WITNESS_UNAVAILABLE".into());
+        }
+    }
+    let snap = snap?;
     for asset in snap.balances.keys() {
         required_assets.insert(AssetId::new(asset)?);
     }

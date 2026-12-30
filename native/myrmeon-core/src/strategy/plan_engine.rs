@@ -169,6 +169,7 @@ struct PlanRuntimeState {
 pub struct ComponentPlanEngine {
     tracks_position: bool,
     external: Option<super::custom::External>,
+    callback_baseline_end: usize,
     pub callback_memory: Option<Json>,
     untrusted_sources: BTreeSet<String>,
     program: Program,
@@ -219,6 +220,7 @@ impl ComponentPlanEngine {
             last_protection_leg: None,
             tracks_position,
             external: None,
+            callback_baseline_end: program.callback_baseline_end(),
             callback_memory: program.custom().filter(|s|s.events).map(|_| Json::object()
                 .set("schema",Json::str("external/1")).set("state",Json::str(""))
                 .set("epoch",Json::int(0)).set("sequence",Json::int(0))
@@ -343,8 +345,19 @@ impl ComponentPlanEngine {
         }
     }
 
-    pub fn asynchronous_learning_checkpoint(&self) -> bool {
+    /// A frozen checkpoint can be useful for large ordinary windows too.
+    pub fn uses_background_checkpoint(&self) -> bool {
         self.compiled.as_ref().is_some_and(CompiledPlan::asynchronous_checkpoint)
+    }
+
+    /// Only installed components that own a managed model supply this capability.
+    pub fn has_managed_learning(&self) -> bool {
+        self.compiled.as_ref().is_some_and(CompiledPlan::has_managed_learning)
+    }
+
+    /// Compatibility alias for callers selecting the checkpoint writer.
+    pub fn asynchronous_learning_checkpoint(&self) -> bool {
+        self.uses_background_checkpoint()
     }
 
     /// Candidate payload identities retained by async-learning components (Worker
@@ -507,15 +520,8 @@ impl ComponentPlanEngine {
                     "event from undeclared source {}",
                     event.binding.alias
                 ))
-            })?
-            .clone();
-        if binding.channel != event.kind
-            || binding.venue != event.binding.venue
-            || binding.instrument != event.binding.instrument
-            || binding.product != event.binding.product
-            || binding.authorized_scope != event.binding.authorized_scope
-            || binding.schema_version != event.schema_version
-        {
+            })?;
+        if !binding.matches_event_identity(event) {
             return Err(EconError::InvalidInput(format!(
                 "event channel {} does not match declared binding channel {}",
                 event.kind.as_str(),
@@ -596,13 +602,15 @@ impl ComponentPlanEngine {
     /// price image repairs the book; only subsequent known assignments repair registers.
     pub fn observe_missing_trigger(&mut self, event: &NormalizedMarketEvent) {
         if self.adaptive_program.is_none() || !self.decision_channels.contains(&event.kind)
-            || self.binding_index.get(&event.binding.alias).is_none_or(|b| b != &event.binding)
+            || self.binding_index.get(&event.binding.alias).is_none_or(|b| !b.matches_event_identity(event))
             || self.is_duplicate(event) { return; }
         let key = (event.source_generation,event.source_sequence);
         if self.runtime.missed_triggers.get(&event.binding.alias).is_some_and(|last| *last >= key) { return; }
         self.runtime.missed_triggers.insert(event.binding.alias.clone(),key);
         if self.tracks_position { self.runtime.position_window.invalidate(); }
-        for rule in &self.program.rules {
+        // A missed trigger taints path-dependent targets. It cannot change
+        // the last economic snapshot actually delivered to the callback.
+        for rule in self.program.rules.iter().skip(self.callback_baseline_end) {
             if let RuleAction::SetState {name,..} = &rule.action {
                 self.runtime.registers.insert(name.clone(),None);
             }
@@ -747,11 +755,8 @@ impl ComponentPlanEngine {
     }
 
     fn observe_validated_source_generation(&mut self, event: &NormalizedMarketEvent) -> Result<bool> {
-        let declared = self.binding_index.get(&event.binding.alias).is_some_and(|binding|
-            binding.venue == event.binding.venue && binding.product == event.binding.product
-                && binding.instrument == event.binding.instrument
-                && binding.authorized_scope == event.binding.authorized_scope
-                && binding.schema_version == event.schema_version && binding.channel == event.kind);
+        let declared = self.binding_index.get(&event.binding.alias)
+            .is_some_and(|binding| binding.matches_event_identity(event));
         if declared {
             if let Some(boundary) = self.runtime.source_boundaries.get(&event.binding.alias) {
                 if boundary.producer.matches_event(event) && event.source_generation <= boundary.generation {
@@ -767,8 +772,12 @@ impl ComponentPlanEngine {
         // Owned identity strings are constructed only when a boundary changes.
         let producer = Arc::new(ProducerIdentity::from_event(event));
         let book = |kind| matches!(kind, ChannelKind::BookSnapshot | ChannelKind::BookDelta);
-        let sibling = !declared && book(event.kind) && self.bindings.iter().any(|binding|
-            book(binding.channel) && producer.matches_binding(binding));
+        // A sibling may have a different alias and book channel from the subscription,
+        // but its own envelope and embedded binding must agree.
+        let sibling = !declared && book(event.kind)
+            && event.kind == event.binding.channel
+            && event.schema_version == event.binding.schema_version
+            && self.bindings.iter().any(|binding| book(binding.channel) && producer.matches_binding(binding));
         if !declared && !sibling {
             return Err(EconError::InvalidInput("source generation boundary outside declared producer namespace".into()));
         }
@@ -903,7 +912,7 @@ impl ComponentPlanEngine {
             engine: self,
         };
         if let Some(spec) = self.program.custom() {
-            context.custom=Some(spec.invoke(|v|context.resolve_operand(v),now_ns,&input.trigger,self.external)?);
+            context.custom = spec.invoke(|v| context.resolve_operand(v), now_ns, &input.trigger, self.external)?;
         }
         let mut actions = Vec::new();
         let mut transitions = BTreeMap::new();
@@ -957,7 +966,10 @@ impl ComponentPlanEngine {
                 }
             }
         }
-        for rule in &self.program.rules {
+        // The baseline and the rest of the successful decision commit together.
+        // A skipped callback leaves unrelated rules and independent events intact.
+        let skipped = if context.custom.is_none() { self.callback_baseline_end } else { 0 };
+        for rule in self.program.rules.iter().skip(skipped) {
             if matches!(rule.action, RuleAction::Protect { .. } | RuleAction::Custom(_))
                 || (block_entries && !matches!(rule.action, RuleAction::SetState { .. })) {
                 continue;
@@ -1360,6 +1372,23 @@ impl StrategyEngine for ComponentPlanEngine {
                         _ => return Err(EconError::InvalidJson("invalid register value".into())) };
                     registers.insert(name.clone(),value);
                 }
+                // The helper starts with an all-zero block. Old missed triggers
+                // could write explicit nulls, which suppress STATE defaults and
+                // make every future call skip. Never invent a delivered snapshot.
+                if self.callback_baseline_end > 0 {
+                    let block = &self.program.rules[1..self.callback_baseline_end];
+                    let baseline = |rule: &super::Rule| registers.get(&rule.id).copied().flatten();
+                    let valid = match baseline(&block[0]) {
+                        Some(0) => block.iter().all(|rule| baseline(rule) == Some(0)),
+                        Some(crate::fixed::SCALE) => block.iter().all(|rule| baseline(rule).is_some()),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(EconError::InvalidInput(
+                            "CALLBACK_BASELINE_INCOMPLETE: replay from a verified economic snapshot or source history".into(),
+                        ));
+                    }
+                }
             }
             _ => return Err(EconError::InvalidInput("register state belongs to another program".into())),
         }
@@ -1449,7 +1478,7 @@ impl StrategyEngine for ComponentPlanEngine {
                 return Err(EconError::InvalidJson("checkpoint fact lacks a source cursor".into()));
             };
             if event.binding.alias != alias || !cursor.producer.matches_event(&event)
-                || self.binding_index.get(&alias).is_none_or(|binding| binding.channel != event.kind)
+                || self.binding_index.get(&alias).is_none_or(|binding| !binding.matches_event_identity(&event))
                 || event.source_generation != cursor.generation
                 || event.source_sequence != cursor.sequence
                 || event.native_occurrence_id != cursor.occurrence

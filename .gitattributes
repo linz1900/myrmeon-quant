@@ -1,2 +1,4 @@
 evidence/crypto/canonical-digest-fixture.json -text
 third-party/** -text
+release/third-party-manifest.json -text
+release/third-party-canonical/** -text

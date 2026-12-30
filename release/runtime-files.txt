@@ -80,13 +80,16 @@ mcp/myrmeon_mcp_policy.py
 mcp/myrmeon_mcp_polymarket.py
 mcp/myrmeon_mcp_proc.py
 mcp/myrmeon_mcp_product.py
+mcp/myrmeon_paper_trace.py
 mcp/myrmeon_proposals.py
 docs/contract-generator.md
 docs/contract-generator_CN.md
 docs/custom-worker-template.md
 docs/custom-worker-template_CN.md
+docs/portfolio-returns.md
 mcp/myrmeon_mcp_workbench.py
 mcp/myrmeon_mcp_experiments.py
+mcp/myrmeon_mcp_portfolio.py
 mcp/myrmeon_mcp_segments.py
 mcp/myrmeon_mcp_studies.py
 mcp/myrmeon_event_study.py
@@ -98,34 +101,12 @@ mcp/myrmeon_mcp_workbench_open.py
 mcp/myrmeon_raw_io.py
 mcp/myrmeon_storage.py
 src/myrmeon/runtime/mcp_server.py
-ui/.streamlit/config.toml
-ui/README.md
-ui/Start-Myrmeon.ps1
 ui/backtest_client.py
-ui/backtest_panel.py
-ui/backtest_setup.py
 ui/candles.py
-ui/dashboard.py
-ui/localization.py
+ui/capture_roots.py
 ui/market_capture.py
-ui/market_capture_panel.py
-ui/observatory_panel.py
-ui/operator_panel.py
-ui/order_events.py
-ui/research_panel.py
-ui/requirements.lock.txt
-ui/run_instances.py
-ui/trade_workbench.py
-ui/workbench_common.py
+ui/raw_archive.py
 ui/workspace_panel.py
-ui/obsidian/__init__.py
-ui/obsidian/layout.css
-ui/obsidian/myrmeon-ant.png
-ui/obsidian/presentation.py
-ui/obsidian/terminal.css
-ui/obsidian/tokens.css
-ui/trade_workbench_assets/workbench.css
-ui/trade_workbench_assets/workbench.js
 # Release-specific assets are mapped to the runtime paths.
 release/templates/research-catalog.json => mcp/research-catalog.json
 release/templates/backtest-presets.json => mcp/backtest-presets.json
@@ -163,6 +144,7 @@ mcp/skills/myrmeon-parent/templates/reviewer-response.json
 mcp/skills/myrmeon-parent/templates/reviewer-update.json
 mcp/templates/research-report.md
 desktop/bridge/workbench_bridge.py => desktop/bridge/workbench_bridge.py
+desktop/bridge/installed_selection.py => desktop/bridge/installed_selection.py
 release/runtime/Start-Myrmeon-Desktop.ps1 => scripts/Start-Myrmeon-Desktop.ps1
 docs/benchmarks/ema-paper-20261210/summary.json
 docs/benchmarks/ema-paper-20261210/fixed-5ms-orders-88.csv
@@ -205,18 +187,32 @@ examples/manual-live/binance-perp-exit.synthetic.json => examples/manual-live/bi
 examples/manual-live/README.md => examples/manual-live/README.md
 docs/wind-down-design.md => docs/wind-down-design.md
 docs/custom-strategies.md
+docs/controlled-execution.md
 docs/local-order-groups.md
 examples/exit-group.synthetic.json
 docs/exit-schedule.md
 docs/python-worker-isolation.md
 examples/exit-schedule.synthetic.json
 tools/research/prepare_paper_callback.py
+tools/research/paused_fill_count.py
+tools/research/execution_score.py
+tools/research/execution_score.json
 tools/research/paper_exit_group.py
 tools/research/myrmeon_strategy.py
+tools/research/myrmeon_markets.py
+tools/research/myrmeon_subscriptions.py
+tools/research/myrmeon_quote_packets.py
+tools/research/myrmeon_source_archive.py
+tools/research/myrmeon_quote_map.py
+tools/research/myrmeon_data_catalog.py
+tools/research/myrmeon_market_types.py
+tools/research/myrmeon_datasets.py
 tools/research/myrmeon_source.py
 tools/research/myrmeon_intents.py
 tools/research/rust-strategy/Cargo.toml
+tools/research/rust-strategy/Cargo.lock
 tools/research/rust-strategy/src/lib.rs
+tools/research/rust-strategy/examples/execution_score.rs
 examples/custom-strategy/process/Cargo.lock
 examples/custom-strategy/process/Cargo.toml
 examples/custom-strategy/process/src/main.rs
@@ -229,3 +225,13 @@ examples/custom-strategy/inventory_target.py
 examples/custom-strategy/inventory_events.py
 examples/custom-strategy/contract.py
 tools/check_custom_strategy.py
+mcp/requirements.txt
+mcp/candle_probe.py
+mcp/product_probe.py
+mcp/paper_delivery_probe.py
+configs/backtest-ema.json
+datasets/synthetic-spot-600.jsonl
+datasets/b13-binance-books.json
+datasets/b13-funding-observations.jsonl
+desktop/bridge/fault_observations.py
+docs/adr/0009-ledger-forward-recovery.md

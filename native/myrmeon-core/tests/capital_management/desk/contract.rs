@@ -52,17 +52,27 @@ fn trade_claim(f: &mut Fixture, slot: u32, side: Side, price: &str, gross: &str)
 }
 
 fn trade_claim_with_fee(f: &mut Fixture, slot: u32, side: Side, price: &str, gross: &str, fee: &str) {
+    let mut fill = contract_claim_fill(f, "A", slot, side, price, "100", fee);
+    fill.gross_quote = Some(cash(gross));
+    for _ in 0..2 {
+        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+    }
+}
+
+fn contract_claim_fill(
+    f: &mut Fixture, owner: &str, slot: u32, side: Side, price: &str, qty: &str, fee: &str,
+) -> myrmeon_core::event::VenueReport {
     let mut proposal = make_proposal(
         f,
-        &strategy("A"),
+        &strategy(owner),
         slot,
         side,
         price,
-        "100",
+        qty,
         Product::PredictionClaim,
         "PM.YES",
     );
-    proposal.trigger_key.mode = Mode::Live;
+    proposal.trigger_key.mode = f.core.config().descriptor.mode;
     proposal.decision_key.trigger_digest = proposal.trigger_key.digest();
     proposal.actions = vec![myrmeon_core::event::Action::PlaceNative {
         venue: VenueId::new("polymarket").unwrap(),
@@ -70,7 +80,7 @@ fn trade_claim_with_fee(f: &mut Fixture, slot: u32, side: Side, price: &str, gro
         product: Product::PredictionClaim,
         side,
         price: Price::parse(price).unwrap(),
-        qty: Qty::parse("100").unwrap(),
+        qty: Qty::parse(qty).unwrap(),
         total_pusd: None,
         reduce_only: false,
         native_order: myrmeon_core::native_order::NativeOrder {
@@ -85,17 +95,118 @@ fn trade_claim_with_fee(f: &mut Fixture, slot: u32, side: Side, price: &str, gro
         f,
         order,
         VenueReportKind::Filled,
-        "100",
+        qty,
         price,
         fee,
-        &format!("A-{slot}"),
+        &format!("137:0x{:064x}:{slot}", u64::from(slot) + 1),
         "PM.YES",
     );
+    fill.claim_position = Some(myrmeon_core::event::ClaimPosition {
+        height: 100, log_index: u64::from(slot), block_hash: Digest::of(b"synthetic contract block"),
+    });
     fill.venue = order.venue.clone();
     fill.fee_asset = asset("pUSD");
-    fill.gross_quote = Some(cash(gross));
-    for _ in 0..2 {
-        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+    fill.gross_quote = Some(fill.price.mul_qty_floor(fill.qty).unwrap());
+    fill
+}
+
+fn claim_transfer(f: &Fixture, id: &str, to: &str, sources: &[(&str, &str)]) -> Json {
+    command(id, "TRANSFER_POSITION")
+        .set("task_id", Json::str("main-task"))
+        .set("allocation_id", Json::str(to))
+        .set("strategy_id", Json::str(to))
+        .set("instrument", Json::str("PM.YES"))
+        .set("asset", Json::str("PM.YES"))
+        .set("financial_revision", Json::int(f.core.financial_revision() as i64))
+        .set("sources", Json::array(sources.iter().map(|(source, qty)| {
+            Json::object().set("source_strategy", Json::str(*source))
+                .set("quantity", Json::str(*qty))
+        }).collect()))
+}
+
+fn claim_contracts(mode: Mode) -> (Fixture, Json) {
+    let mut f = poly_recovery::wallet(mode);
+    let opening = f.core.to_state_json();
+    committed(&mut f, poly_recovery::authority(mode));
+    for owner in ["A", "B", "C"] {
+        committed(&mut f, allocate(&format!("draw-{owner}"), owner, "100", "main-task"));
+        committed(&mut f, desk_activation(&format!("run-{owner}"), owner, limits("100")));
+    }
+    (f, opening)
+}
+
+fn claim_costs(f: &Fixture, owner: &str) -> Vec<Cash> {
+    f.core.ledger().strategy(&strategy(owner)).unwrap().lots.iter().map(|lot| lot.cost).collect()
+}
+
+#[test]
+fn c8_live_transfer_orders_original_receipts_and_rejoins_partial_inverse() {
+    for prior_buy in [true, false] {
+        let (mut f, opening) = claim_contracts(Mode::Live);
+        // Same timestamp throughout. Neither command source order nor a
+        // prior position in the recipient proves which lot executed first.
+        for (owner, log, price) in [("B", 10, "0.4"), ("C", 11, "0.5"), ("A", 2, "0.3")] {
+            if owner == "B" && !prior_buy { continue; }
+            let fill = contract_claim_fill(&mut f, owner, log, Side::Buy, price, "10", "0");
+            f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        }
+        let together = claim_transfer(&f, "together", "B", &[("C", "10"), ("A", "10")]);
+        committed(&mut f, together);
+        let remaining = if prior_buy { vec![cash("4"), cash("5")] } else { vec![cash("5")] };
+        let mut expected = vec![cash("3")];
+        expected.extend_from_slice(&remaining);
+        assert_eq!(claim_costs(&f, "B"), expected);
+        let owner = strategy("B");
+        let book = f.core.ledger().strategy(&owner).unwrap();
+        let reversed = Json::array(book.lots.iter().rev().cloned().map(|l| l.to_state_json()).collect());
+        let index = f.core.ledger().strategies().position(|(id, _)| id == &owner).unwrap().to_string();
+        assert_snapshot_field_rejected(&f.core, &["ledger", "strategies", &index, "book"], "lots", Some(reversed));
+
+        let mut events = f.core.drain_events();
+        replay_history(&f, &opening, &events);
+        f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+        let inverse = claim_transfer(&f, "inverse", "A", &[("B", "4")]);
+        committed(&mut f, inverse);
+        assert_eq!(claim_costs(&f, "A"), vec![cash("1.2")]);
+        let returned = claim_transfer(&f, "rejoin", "B", &[("A", "4")]);
+        committed(&mut f, returned);
+        assert_eq!(&claim_costs(&f, "B")[..2], &[cash("1.8"), cash("1.2")]);
+        events.extend(f.core.drain_events());
+        replay_history(&f, &opening, &events);
+        let cut = f.core.to_state_json();
+        f.core = EconomicCore::from_state_json(&cut).unwrap();
+        let sale = contract_claim_fill(&mut f, "B", 20, Side::Sell, "0.6", "10", "0");
+        f.core.apply_report(&sale, &f.logical, &f.mono).unwrap();
+        assert_eq!(claim_costs(&f, "B"), remaining);
+        let result = f.core.realized_performance(&owner).unwrap();
+        assert_eq!(result.str_field("closed_entry_cost"), Ok("3"));
+        assert_eq!(result.str_field("gross_realized_pnl"), Ok("3"));
+        let tail = f.core.drain_events();
+        replay_history(&f, &cut, &tail);
+        events.extend(tail);
+        replay_history(&f, &opening, &events);
+    }
+}
+
+#[test]
+fn c8_transfer_preserves_unproved_inventory_and_refuses_mixed_positions() {
+    for proved in [None, Some("A"), Some("B")] {
+        let (mut f, opening) = claim_contracts(Mode::LiveControlled);
+        for (owner, log, price) in [("B", 10, "0.4"), ("A", 2, "0.3")] {
+            let mut fill = contract_claim_fill(&mut f, owner, log, Side::Buy, price, "10", "0");
+            if proved != Some(owner) { fill.claim_position = None; }
+            f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        }
+        let move_lot = claim_transfer(&f, "takeover", "B", &[("A", "10")]);
+        if proved.is_none() {
+            committed(&mut f, move_lot);
+            assert_eq!(claim_costs(&f, "B"), vec![cash("4"), cash("3")]);
+        } else {
+            let before = f.core.to_state_json();
+            assert!(submit(&mut f, move_lot).is_err());
+            assert_eq!(f.core.to_state_json(), before);
+        }
+        replay(&mut f, &opening);
     }
 }
 
@@ -156,7 +267,7 @@ fn reuse_after_loss_keeps_manual_700_and_managed_250_on_both_markets() {
         assert_eq!(book.principal, cash("300"));
         assert_eq!(book.managed_principal().unwrap(), cash("250"));
         assert_eq!(f.core.capital().trading_limit(book).unwrap(), cash("250"));
-        assert_eq!(f.core.capital().remaining_principal(), cash("200"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("200")));
         assert_eq!(
             f.core
                 .ledger()
@@ -442,6 +553,12 @@ fn observed_expiry_survives_clock_reversal_and_both_checkpoint_forms() {
 
 #[test]
 fn expiry_preserves_pending_spot_order_and_late_fill_ownership() {
+    for ending in ["expiry", "end", "revoke"] {
+        pending_order_after_close(ending);
+    }
+}
+
+fn pending_order_after_close(ending: &str) {
     let (mut f, grant) = reviewed_wallet(false);
     let opening = f.core.to_state_json();
     committed(&mut f, grant);
@@ -450,10 +567,43 @@ fn expiry_preserves_pending_spot_order_and_late_fill_ownership() {
     let order = admit_spot(&mut f, "A", 1, Side::Buy, "25").order_refs.remove(0);
     let id = &order.logical_order_id;
     let owner = f.core.capital().order_owner(id).unwrap().clone();
-    assert!(f.core.observe_desk_expiry(&strategy("A"), 501, &f.logical, &f.mono).unwrap());
+    let desk = strategy("desk-tickets");
+    assert_eq!(f.core.spendable_cash(&desk).unwrap(), cash("700"));
+    match ending {
+        "expiry" => assert!(f.core.observe_desk_expiry(&strategy("A"), 501, &f.logical, &f.mono).unwrap()),
+        "revoke" => {
+            let receipt = pending(&mut f, command("withdraw", "REVOKE"));
+            assert_eq!(f.core.spendable_cash(&desk).unwrap(), cash("700"));
+            ack(&mut f, &receipt);
+        }
+        _ => {
+            let a = strategy("A");
+            let hash = Digest::of_json(&f.core.capital().contract(&a).unwrap().to_json());
+            let stop = Digest::of(b"bound stop");
+            assert!(f.core.observe_contract_end(&a, stop, stop, &f.logical, &f.mono).is_err());
+            assert!(f.core.observe_contract_end(&a, hash, stop, &f.logical, &f.mono).unwrap());
+            assert!(!f.core.observe_contract_end(&a, hash, stop, &f.logical, &f.mono).unwrap());
+        }
+    }
     let mut log = f.core.drain_events();
     f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
     assert_eq!(f.core.capital().order_owner(id), Some(&owner));
+    assert_eq!(f.core.spendable_cash(&desk).unwrap(), cash("1000").checked_sub(order.reserved_cash).unwrap());
+    assert_eq!(f.core.order(id).unwrap().reserved_cash, order.reserved_cash);
+    // A canceled order releases the entire hold once, without reopening
+    // the contract. Exercise a late execution from the same cut below.
+    let held = f.core.compact_recovery_image().unwrap();
+    let mut cancel = fill_report(&f, &order, VenueReportKind::Canceled, "0", "25", "0", "", "BTCUSDT");
+    cancel.venue = order.venue.clone();
+    cancel.native_trade_id = None;
+    for _ in 0..2 {
+        f.core.apply_report(&cancel, &f.logical, &f.mono).unwrap();
+        assert_eq!(f.core.spendable_cash(&desk).unwrap(), cash("1000"));
+    }
+    let mut canceled = log.clone();
+    canceled.extend(f.core.drain_events());
+    replay_history(&f, &opening, &canceled);
+    f.core = EconomicCore::from_recovery_image(held).unwrap();
     let mut fill = fill_report(&f, &order, VenueReportKind::Filled, "1", "25", "0", "late", "BTCUSDT");
     fill.venue = order.venue.clone();
     fill.gross_quote = Some(cash("25"));
@@ -463,6 +613,7 @@ fn expiry_preserves_pending_spot_order_and_late_fill_ownership() {
     assert_eq!(f.core.order(id).unwrap().state, OrderState::Filled);
     assert_eq!(free(&f, "A"), cash("275"));
     assert_eq!(free(&f, "desk-tickets"), cash("700"));
+    assert_eq!(f.core.spendable_cash(&desk).unwrap(), cash("975"));
     assert!(f.core.capital().active_contract(&strategy("A"), 499).is_none());
     log.extend(f.core.drain_events());
     replay_history(&f, &opening, &log);
@@ -477,7 +628,11 @@ fn fresh_desk_rejects_old_journal_and_snapshot_even_with_valid_digests() {
     committed(&mut f, live_activation("30"));
     let mut replay = EconomicCore::from_state_json(&opening).unwrap();
     for event in f.core.drain_events() {
-        assert_eq!(event.payload.str_field("schema"), Ok("myrmeon-capital-management/6"));
+        let schema = match event.payload.get("command").unwrap().str_field("action").unwrap() {
+            "AUTHORIZE" => "myrmeon-capital-authorization/1",
+            _ => "myrmeon-capital-management/6",
+        };
+        assert_eq!(event.payload.str_field("schema"), Ok(schema));
         let mut old = event.clone();
         old.payload = old.payload.set("schema", Json::str("myrmeon-capital-management/5"));
         old.payload_digest = Digest::of_json(&old.payload);
@@ -861,10 +1016,10 @@ fn renewed_budget_preserves_loss_and_requires_a_separate_posting() {
         assert_eq!(free(&f, "desk-tickets"), cash("700"));
         assert_eq!(free(&f, "A"), cash("250"));
         assert!(f.core.capital().active_contract(&strategy("A"), 100).is_none());
-        assert_eq!(f.core.capital().remaining_principal(), cash("400"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("400")));
         assert_eq!(f.core.capital().remaining_task_principal("main-task"), Some(cash("400")));
         assert_eq!(f.core.capital().grant().unwrap().generation, 2);
-        assert_eq!(f.core.capital().grant().unwrap().expires_at_ms, 1000);
+        assert_eq!(f.core.capital().grant().unwrap().expires_at_ms, Some(1000));
         let mut log = f.core.drain_events();
         let mut forged = log.last().unwrap().clone();
         // Recompute the outer event digest. A budget below the outstanding loss
@@ -882,7 +1037,7 @@ fn renewed_budget_preserves_loss_and_requires_a_separate_posting() {
         committed(&mut f, more);
         assert_eq!(free(&f, "desk-tickets"), cash("300"));
         assert_eq!(free(&f, "A"), cash("650"));
-        assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+        assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
         assert_eq!(f.core.capital().allocation("A").unwrap().revolving.as_ref().unwrap().loss, cash("50"));
         assert_eq!(flat_profit(&f, "A"), "-50");
         log.extend(f.core.drain_events());
@@ -990,7 +1145,7 @@ fn renewal_cannot_reopen_a_revoked_or_expired_generation_after_clock_reversal() 
             } else {
                 committed(&mut f, extended);
                 assert_eq!(f.core.capital().grant().unwrap().generation, 2);
-                assert_eq!(f.core.capital().remaining_principal(), cash("400"));
+                assert_eq!(f.core.capital().remaining_principal(), Some(cash("400")));
                 assert!(!f.core.capital().grant_expired());
                 let book = f.core.capital().allocation("A").unwrap().revolving.as_ref().unwrap();
                 assert_eq!(book.closed_contract_generation, 1);
@@ -1022,8 +1177,8 @@ fn renewal_can_reduce_to_the_committed_floor_but_cannot_release_a_loss() {
             deny_at(&mut f, below, 600);
             let reduced = renewal(&grant, "50", "50").set("expires_at_ms", Json::int(expiry));
             let receipt = committed(&mut f, reduced.clone());
-            assert_eq!(f.core.capital().grant().unwrap().expires_at_ms, expiry as u64);
-            assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+            assert_eq!(f.core.capital().grant().unwrap().expires_at_ms, Some(expiry as u64));
+            assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
             assert_eq!(f.core.capital().remaining_task_principal("main-task"), Some(Cash::ZERO));
             assert_eq!(free(&f, "desk-tickets"), cash("950"));
             assert_eq!(free(&f, "A"), Cash::ZERO);
@@ -1063,7 +1218,7 @@ fn raising_the_grant_does_not_raise_a_narrower_task_or_reset_turnover() {
                 .set("task_limits", Json::object().set("main-task", changed)), 600);
         }
         committed(&mut f, larger);
-        assert_eq!(f.core.capital().remaining_principal(), cash("400"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("400")));
         assert_eq!(f.core.capital().remaining_task_principal("main-task"), Some(cash("50")));
         let add = allocate("second", "B", "50", "main-task").set("grant_generation", Json::int(2));
         deny_at(&mut f, add.clone().set("amount", Json::str("50.00000001")), 600);
@@ -1113,7 +1268,7 @@ fn renewal_retires_active_contracts_without_moving_cash_or_restarting_them() {
             assert_eq!(free(&f, "A"), cash("300"));
             assert_eq!(free(&f, "B"), cash("100"));
             assert_eq!(free(&f, "desk-tickets"), cash("600"));
-            assert_eq!(f.core.capital().remaining_principal(), cash("100"));
+            assert_eq!(f.core.capital().remaining_principal(), Some(cash("100")));
             assert!(!f.core.capital().grant_expired());
         }
         let activation = desk_activation("new-A", "A", limits("50")).set("grant_generation", Json::int(2));
@@ -1173,7 +1328,7 @@ fn shorter_active_grant_term_closes_previous_contract_before_its_original_deadli
         let next = renewal(&grant, "500", "500");
         deny_at(&mut f, next.clone().set("expires_at_ms", Json::int(100)), 100);
         committed(&mut f, next.set("expires_at_ms", Json::int(101)));
-        assert_eq!(f.core.capital().grant().unwrap().expires_at_ms, 101);
+        assert_eq!(f.core.capital().grant().unwrap().expires_at_ms, Some(101));
         let a = f.core.capital().allocation("A").unwrap();
         assert_eq!(a.revolving.as_ref().unwrap().closed_contract_generation, 1);
         assert!(f.core.capital().active_contract(&strategy("A"), 100).is_none());

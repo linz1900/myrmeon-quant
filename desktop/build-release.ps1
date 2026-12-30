@@ -12,6 +12,7 @@
 [CmdletBinding()]
 param(
     [string]$Root = '',
+    [string]$EvidenceDir = '',
     [switch]$SkipInstall
 )
 
@@ -20,7 +21,8 @@ $desktopDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $My
 if (-not $Root) { $Root = Split-Path -Parent $desktopDir }
 $Root = (Resolve-Path $Root).Path
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$evidenceBuildDir = Join-Path $Root 'evidence\release\build'
+if (-not $EvidenceDir) { $EvidenceDir = Join-Path $Root 'evidence\release' }
+$evidenceBuildDir = Join-Path ([IO.Path]::GetFullPath($EvidenceDir)) 'build'
 New-Item -ItemType Directory -Force $evidenceBuildDir | Out-Null
 $privacyAllowlist = Join-Path $Root 'tools\privacy-allowlist.txt'
 

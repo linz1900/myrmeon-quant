@@ -341,8 +341,16 @@ fn perp(mode: Mode) -> Vec<Json> {
 
 #[test]
 fn canonical_financial_facts_match_in_paper_and_backtest() {
+    let mut paths = Vec::new();
     for third in [false, true] {
-        assert_eq!(spot(Mode::Paper, third), spot(Mode::Backtest, third));
+        let path = spot(Mode::Paper, third);
+        assert_eq!(path, spot(Mode::Backtest, third));
+        paths.push(Json::array(path));
     }
-    assert_eq!(perp(Mode::Paper), perp(Mode::Backtest));
+    let path = perp(Mode::Paper);
+    assert_eq!(path, perp(Mode::Backtest));
+    paths.push(Json::array(path));
+    let digest = myrmeon_core::Digest::of_json(&Json::array(paths));
+    // Aggregate of pre-extraction posted orders, balances, positions and cursors.
+    assert_eq!(digest.hex(), "549ca6c6bf1a272b6f4f3986f04ace202da4c44423b9c229effecbd2f6d6b19d");
 }

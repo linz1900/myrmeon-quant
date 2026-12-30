@@ -6,4 +6,4 @@ Source: https://github.com/rust-lang/flate2-rs
 Package: https://crates.io/crates/flate2/1.1.11
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

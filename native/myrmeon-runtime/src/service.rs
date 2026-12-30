@@ -53,6 +53,7 @@ use crate::adapter;
 use crate::faults;
 use crate::gateway;
 use crate::journal::JournalOutbox;
+use crate::journal::paper_namespace;
 use crate::jsonutil;
 use crate::market_publication::{MarketTicket, MarketWrite};
 use crate::protocol;
@@ -92,8 +93,36 @@ use std::time::{Duration, Instant};
 /// Schema of the trusted recovery-approval store fixture.
 #[path = "service_lifecycle.rs"]
 mod lifecycle;
+pub use lifecycle::covered_paper::run_local as run_local_covered_paper;
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+pub(crate) use lifecycle::cash_fixture_review;
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub use lifecycle::covered_paper;
+#[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub(crate) use lifecycle::resume::receipt_recovery::{
+    checkpoint as match_receipt_checkpoint, report as stopped_receipt_report,
+};
+#[cfg(test)]
+mod paper_recovery_cuts;
+#[cfg(all(test, feature = "paper-fee-fixtures"))]
+pub(crate) mod suffix_reader {
+    use super::*;
+
+    // Opening a live store may create or repair files. Use its parsers only.
+    pub(crate) fn metadata() -> Result<Option<(u64, u64)>> {
+        InputSuffixStore::read_meta(Path::new("."))
+    }
+
+    pub(crate) fn frame(line: &[u8]) -> Result<(u64, Vec<u8>)> {
+        parse_suffix_line(line)
+    }
+}
 #[path = "service/capital.rs"]
 mod capital;
+mod execution_gaps;
+pub(crate) mod independent_spot;
+#[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+pub(crate) use capital::cold_sale::{RecoveredPermit, ConsentFiles};
 mod protection;
 mod responsibility;
 #[path = "service_order_archive.rs"]
@@ -106,6 +135,8 @@ mod paper_margin;
 use crate::service_winsock_send as winsock_send;
 #[cfg(feature = "polymarket-native")]
 mod prediction_redemption;
+#[cfg(feature = "polymarket-native")]
+mod prediction_startup;
 
 pub const APPROVAL_STORE_SCHEMA: &str = "myrmeon-recovery-approval-store/1";
 
@@ -270,11 +301,13 @@ pub struct ServiceConfig {
     pub personal_wallet_cash: bool,
     pub capital: CapitalAuthorization,
     pub(crate) opening_book: Option<OpeningBook>,
+    pub(crate) controlled_spot_digest: Option<Digest>,
     #[cfg(feature = "capital-controlled-fixtures")]
     pub(crate) capital_fixture: Option<(Digest, PathBuf)>,
     pub client_namespace: String,
     pub order_deadline_ns: i64,
     pub risk_contract_version: String,
+    split_buy_fee: bool,
     pub execution_risk: Option<Json>,
     pub balances: Vec<(String, Cash)>,
     pub allocations: Vec<(String, String, Cash)>,
@@ -284,7 +317,7 @@ pub struct ServiceConfig {
     pub(crate) live_config_digest: Option<Digest>,
     pub(crate) paper_service_digest: Option<Digest>,
     pub(crate) live_opening_digest: Option<Digest>,
-    account_origin: Digest,
+    pub(crate) account_origin: Digest,
     live_programs: BTreeMap<StrategyId, Digest>,
     live_strategy_expiries: BTreeMap<StrategyId, i64>,
     single_contract: Option<SingleContract>,
@@ -337,12 +370,41 @@ impl ServiceConfig {
     // Version the existing durable epoch even when the account has never traded.
     // A changed origin must never replay a valid journal onto a different opening.
     fn epoch_record(&self, epoch: u64) -> Json {
-        Json::object().set("schema", Json::str(ACCOUNT_SCHEMA))
+        let record = Json::object().set("schema", Json::str(ACCOUNT_SCHEMA))
             .set("origin", Json::str(self.account_origin.hex()))
-            .set("epoch", Json::int(epoch as i64))
+            .set("epoch", Json::int(epoch as i64));
+        let record = if self.split_buy_fee {
+            record.set("paper_fee_policy", Json::str("SPLIT_BUY_TERMINAL_V1"))
+        } else { record };
+        match self.recovery.as_ref().and_then(|r| r.get("controlled_spot_archive_sha256")) {
+            Some(pin) => record.set("controlled_spot_archive_sha256", pin.clone()),
+            None => record,
+        }
+    }
+
+    fn archive_only(&self) -> bool {
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        {self.recovery.as_ref().is_some_and(|r|r.get("controlled_spot_archive_sha256").is_some())}
+        #[cfg(not(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures")))]
+        {false}
+    }
+
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    fn controlled_spot_approval(&self) -> Option<String> {
+        self.capital_fixture.as_ref().filter(|_|
+            self.mode == Mode::LiveControlled && self.product == Product::Spot
+            && (matches!(self.opening_book, Some(OpeningBook::Static(_))) || self.archive_only())
+            && self.binance.is_some()
+        ).map(|(digest, _)| digest.hex())
     }
 
     pub(crate) fn read_epoch(&self) -> Result<u64> {
+        client_session::native::validate(self)?;
+        if let Some(value) = self.recovery.as_ref().and_then(|r| r.get("paper_client_range")) {
+            if value.as_bool() != Some(false) && !client_session::applies(self) {
+                return Err(EconError::Unsupported("paper_client_range requires a closed local PAPER Spot writer"));
+            }
+        }
         let path = self.status_file.with_extension("epoch");
         if !path.try_exists().map_err(|e| EconError::InvalidInput(e.to_string()))? {
             if self.status_file.try_exists().unwrap_or(true)
@@ -357,7 +419,27 @@ impl ServiceConfig {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: legacy Service epoch"));
         }
         let epoch = prior.uint_field::<u64>("epoch")?;
-        if epoch == 0 || prior != self.epoch_record(epoch) {
+        let expected = self.epoch_record(epoch);
+        let expected = if prior.get(paper_namespace::FIELD).is_some() {
+            expected.set(paper_namespace::FIELD, client_session::identity(self)?.pin())
+        } else { expected };
+        // A previous local reservation must not disappear by disabling the
+        // restart policy. The writer verifies its contents against replay.
+        let expected = match prior.get(client_session::FIELD) {
+            Some(pin) if client_session::applies(self) || client_session::native::enabled(self) => expected.set(client_session::FIELD, pin.clone()),
+            _ => expected,
+        };
+        // Older records still support normal replay. Only the two-feature static
+        // Spot lane can carry the extra lease binding used for a zero-event cut.
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        let expected = match prior.get("controlled_spot_owner") {
+            Some(raw) if self.controlled_spot_approval().is_some() => {
+                let digest = Digest::parse_hex(raw.as_str().unwrap_or(""))?;
+                expected.set("controlled_spot_owner", Json::str(digest.hex()))
+            }
+            _ => expected,
+        };
+        if epoch == 0 || prior != expected {
             return Err(EconError::Conflict { what: "invalid prior Service epoch or opening identity" });
         }
         Ok(epoch)
@@ -391,7 +473,8 @@ impl ServiceConfig {
     // Resolve the immutable owner once, without constructing a strategy.
     // A static strategy remains pinned to its original operator.
     fn desktop_opening(&self) -> Option<OpeningBook> {
-        let enabled = self.mode == Mode::Live;
+        let enabled = self.mode == Mode::Live || self.controlled_spot_digest.is_some()
+            || self.controlled_prediction_manual();
         #[cfg(feature="capital-controlled-fixtures")]
         let enabled = enabled || (self.mode == Mode::LiveControlled && self.capital_fixture.is_some());
         if !enabled || self.recovery.is_none() { return None; }
@@ -444,13 +527,50 @@ impl ServiceConfig {
         (self.mode == Mode::LiveControlled && self.principal_desk_owner()
             || self.live_desk_owner())
             && grant.principal == "private-operator"
+            && (!grant.has_disabled_limit() || self.mode == Mode::LiveControlled
+                && self.product == Product::Spot
+                && grant.account_liability == myrmeon_core::capital::CapitalAccountLiability::AllocatedCapital)
             && grant.desk_source.as_ref().is_some_and(|source|
                 source.matches_account(self.mode, &self.venue_name, self.product, &self.account, &self.quote))
     }
 
+    // Both authenticated clients must see the same replayed instruments.
+    // Adding a read route does not establish authority to trade it.
+    pub(crate) fn binance_routes(&self, core: &EconomicCore) -> Result<Self> {
+        let domain = &core.config().descriptor;
+        if domain.mode != self.mode || domain.account.as_str() != self.account
+            || domain.venue.as_str() != self.venue_name || domain.product != self.product
+            || domain.instrument.as_str() != self.instrument || core.config().base.as_str() != self.base
+            || core.config().quote.as_str() != self.quote {
+            return Err(EconError::Conflict { what: "Binance account binding differs from replay" });
+        }
+        let mut expanded = self.clone();
+        for (id, row) in core.personal_markets() {
+            capital::add_binance_route(&mut expanded, id, row)?;
+        }
+        Ok(expanded)
+    }
+
     // Watch and recovery must select the same narrow resource policy. This is
     // evaluated at initialization, never on the order-writing hot path.
-    fn managed_personal_resource_scope(&self) -> bool {
+    pub(crate) fn supports_scoped_desk(&self) -> bool {
+        let margin = self.product == Product::Perpetual && self.venue_name == "binance"
+            && self.binance.is_some() && self.fixed_usdm_books && !self.perp_hedge_mode
+            && self.polymarket.is_none();
+        self.manual_orders_authorized() && (self.principal_desk_owner() || margin)
+            && (self.mode == Mode::LiveControlled || (self.mode == Mode::Live
+                && self.live_config_digest.is_some() && self.live_opening_digest.is_some()
+                && self.live_credential_ref().is_some()))
+            && self.managed_personal_without_whole_account_witness()
+    }
+
+    pub(crate) fn fixed_margin_books(&self) -> bool {
+        self.product == Product::Perpetual && self.fixed_usdm_books && !self.perp_hedge_mode
+            && self.binance.is_some() && self.polymarket.is_none()
+            && self.mode.uses_native_venue() && matches!(self.opening_book, Some(OpeningBook::Static(_)))
+    }
+
+    pub(crate) fn managed_personal_resource_scope(&self) -> bool {
         self.has_manual_book()
             && self.product == Product::PredictionClaim
             && self.polymarket.is_some()
@@ -463,15 +583,10 @@ impl ServiceConfig {
     /// corrupt. The absent optional path (no pin) is the R1 current-resource path.
     fn managed_personal_without_whole_account_witness(&self) -> bool {
         let Some(recovery) = self.recovery.as_ref() else { return false; };
-        if recovery.get("account_witness_sha256").is_some() {
-            return false;
-        }
-        match recovery.get("account_witness") {
-            None => true,
-            Some(_) => recovery
-                .str_field("account_witness")
-                .ok()
-                .is_some_and(|path| matches!(Path::new(path).try_exists(), Ok(false))),
+        match recovery::WitnessFile::configured(recovery) {
+            Ok(None) => true,
+            Ok(Some(file)) => file.reserved_only(),
+            Err(_) => false,
         }
     }
 
@@ -598,6 +713,7 @@ impl ServiceConfig {
         }
         let domain = jsonutil::object(&value, "domain")?;
         let limits = jsonutil::object(&value, "limits")?;
+        let max_open_orders = limits.uint_field::<usize>("max_open_orders")?;
         let capital = jsonutil::object(&value, "capital")?;
         let venue = jsonutil::object(&value, "venue")?;
         let requested_mode = value.str_field("mode")?;
@@ -613,7 +729,6 @@ impl ServiceConfig {
                 || value.str_field("control_token")? == value.str_field("token")? {
                 return Err(EconError::Unsupported("LIVE requires local authenticated IPC and separate control credentials"));
             }
-            if limits.int_field("max_open_orders")? < 0 { return Err(EconError::InvalidInput("negative max_open_orders".into())); }
             site.validate_config(venue)?;
             Some(site)
         } else {
@@ -662,6 +777,14 @@ impl ServiceConfig {
         let instrument = jsonutil::string(domain, "instrument")?;
         let scope = ScopeId::new(format!("{venue_name}-{instrument}"))?;
         let recovery = value.config_object("recovery")?.cloned();
+        #[cfg(not(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures")))]
+        if recovery.as_ref().is_some_and(|r|r.get("controlled_spot_archive_sha256").is_some()
+            || r.get("controlled_spot_receipts").is_some()) {
+            return Err(EconError::Unsupported("controlled Spot archive requires both fixture features"));
+        }
+        if let Some(block) = &recovery {
+            recovery::WitnessFile::configured(block)?;
+        }
         let recovery_approval_file = recovery.as_ref().map(|block| block.config_str("approval_file")).transpose()?.flatten().map(PathBuf::from);
         let product = Product::parse(domain.config_str("product")?.unwrap_or("SPOT"))?;
         if let Some(declared) = value.get("product") {
@@ -693,11 +816,7 @@ impl ServiceConfig {
         {
             return Err(EconError::InvalidInput("USD-M execution policy disagrees with the installed account, strategy or mode".into()));
         }
-        let outer=value.get("perp"); let inner=domain.get("perp");
-        if outer.zip(inner).is_some_and(|(a,b)|a!=b) {
-            return Err(EconError::InvalidInput("conflicting domain and service perpetual margin requirements".into()));
-        }
-        let perp_margin=myrmeon_core::perp::PerpMarginParams::configured(product,outer.or(inner))?;
+        let perp_margin = crate::perp_config::margin(product, &value, domain)?;
         let market_sources =
             parse_market_sources(&value, &venue_name, product, &instrument)?;
         let mut spot_instruments = BTreeMap::new();
@@ -728,7 +847,7 @@ impl ServiceConfig {
         let mut single_contract = None;
         if let Some(grants)=value.get("execution_authorizations") {
             for grant in grants.as_array().ok_or_else(||EconError::InvalidInput("execution_authorizations must be an array".into()))? {
-                if mode == Mode::Live {
+                if mode == Mode::Live || recovery.as_ref().is_some_and(|r| r.bool_field("native_client_range") == Ok(true)) {
                     live_programs.insert(StrategyId::new(grant.str_field("strategy_id")?)?, Digest::parse_hex(grant.str_field("program_digest")?)?);
                 }
                 if let Some(expiry) = grant.get("expires_at_ns") {
@@ -787,7 +906,19 @@ impl ServiceConfig {
             }
             Some((Digest::of_json(&value), witness_dir))
         } else { None };
-        let capital_allowed = mode == Mode::Live;
+        let loopback = |addr: &str| addr.parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback());
+        let controlled_spot_digest = (mode == Mode::LiveControlled && product == Product::Spot
+            && requested_adapter == Some("BINANCE_NATIVE_LOOPBACK")
+            && venue_name == "binance" && venue.get("credential_ref").is_some()
+            && venue.get("fixture_credentials").is_none()
+            && value.get("capital_fixture_authority_dir").is_none()
+            && loopback(value.str_field("bind")?) && loopback(journal.str_field("addr")?)
+            && loopback(venue.str_field("addr")?) && !value.str_field("token")?.is_empty()
+            && !value.str_field("control_token")?.is_empty()
+            && value.str_field("token")? != value.str_field("control_token")?)
+            .then(|| Digest::of_json(&value));
+        let capital_allowed = mode == Mode::Live || controlled_spot_digest.is_some();
         #[cfg(feature = "capital-controlled-fixtures")]
         let capital_allowed = capital_allowed || capital_fixture.is_some();
         let account_origin = Digest::of_json(&Json::array(
@@ -828,7 +959,7 @@ impl ServiceConfig {
                 max_order_notional: Cash::parse(jsonutil::string(limits, "max_order_notional")?.as_str())?,
                 min_order_notional: Cash::parse(jsonutil::string(limits, "min_order_notional")?.as_str())?,
                 max_in_flight_notional: Cash::parse(jsonutil::string(limits, "max_in_flight_notional")?.as_str())?,
-                max_open_orders: usize::try_from(limits.int_field("max_open_orders")?).map_err(|_| EconError::InvalidInput("invalid max_open_orders".into()))?,
+                max_open_orders,
                 max_account_position_notional: limits.config_str("max_account_position_notional")?
                     .map(Cash::parse).transpose()?.unwrap_or_default(),
                 max_position_notional: limits.config_str("max_position_notional")?
@@ -839,11 +970,13 @@ impl ServiceConfig {
             },
             capital: myrmeon_core::state::capital_from_json(capital)?,
             opening_book: None,
+            controlled_spot_digest,
             #[cfg(feature = "capital-controlled-fixtures")]
             capital_fixture,
             client_namespace: jsonutil::string(&value, "client_namespace")?,
             order_deadline_ns: jsonutil::int(&value, "order_deadline_ns")?,
             risk_contract_version: jsonutil::string(&value, "risk_contract_version")?,
+            split_buy_fee: value.get("paper_fee_policy").is_some(),
             execution_risk:value.config_object("execution_risk")?.cloned(),
             balances: cash_map(jsonutil::object(&value, "balances")?)?,
             allocations,
@@ -873,12 +1006,42 @@ impl ServiceConfig {
             market_sources,
             personal_wallet_cash: false,
         };
+        if parsed.split_buy_fee {
+            let recovery = jsonutil::object(&value, "recovery")?;
+            if value.str_field("paper_fee_policy")? != "SPLIT_BUY_TERMINAL_V1"
+                || mode != Mode::Paper || product != Product::Spot
+                || parsed.spot_fees != myrmeon_core::event::SpotFeePolicy::Quote
+                || requested_adapter.is_some() || parsed.single_contract.is_some()
+                || parsed.strategy_management.is_none()
+                || !loopback(&parsed.bind) || !loopback(&parsed.venue_addr) || !loopback(&parsed.journal_addr)
+                || !jsonutil::object(recovery, "pg")?.str_field("host")?.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                || recovery.str_field("venue_tape")?.trim().is_empty()
+                || recovery.config_bool("ordinary_paper_restart")? != Some(true)
+                || recovery.config_bool("economic_checkpoint")?.unwrap_or(false)
+                || parsed.allow_auto_recovery
+                || value.get("interval_paper").is_some() || value.get("series_authority").is_some()
+            {
+                return Err(EconError::Unsupported("split buy fees require managed loopback PAPER Spot and full restart"));
+            }
+        }
+        // Only the bounded stdin simulation constructs this local fee profile.
+        // A configured Service cannot opt a gateway or an existing account into it.
+        if parsed.risk_contract_version == "local-paper-quote/1" {
+            return Err(EconError::Unsupported("local quote settlement requires isolated PAPER input"));
+        }
         if capital::paper::eligible(&parsed) && requested_adapter.is_none()
             && value.get("interval_paper").is_none() && value.get("series_authority").is_none()
         {
             parsed.paper_service_digest = Some(lane_identity);
         }
         parsed.opening_book = parsed.desktop_opening();
+        if parsed.controlled_prediction_manual() && (value.get("capital_fixture_authority_dir").is_some()
+            || value.get("interval_paper").is_some() || value.get("series_authority").is_some())
+        {
+            return Err(EconError::Unsupported("controlled prediction Manual requires a dedicated local owner"));
+        }
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        spot_receipts::validate(&parsed)?;
         // Explicit loopback fixtures may test delegated authority with an empty
         // synthetic account. This is never a production funding source.
         #[cfg(feature = "capital-controlled-fixtures")]
@@ -890,16 +1053,24 @@ impl ServiceConfig {
         {
             parsed.opening_book = Some(OpeningBook::ControlledFixture);
         }
-        if capital_allowed && parsed.execution_authorizations.is_empty() && parsed.opening_book.is_none() {
+        if parsed.archive_only() {
+            if !capital_allowed || parsed.mode != Mode::LiveControlled || parsed.product != Product::Spot
+                || parsed.binance.is_none() || parsed.opening_book.is_some() || parsed.allocations.is_empty()
+                || !parsed.execution_authorizations.is_empty() || parsed.execution_risk.is_some()
+                || parsed.strategy_management.is_some() || parsed.single_contract.is_some()
+                || value.get("interval_paper").is_some() || value.get("series_authority").is_some() {
+                return Err(EconError::Unsupported("controlled Spot archive requires a read-only opening"));
+            }
+        } else if capital_allowed && parsed.execution_authorizations.is_empty() && parsed.opening_book.is_none() {
             return Err(EconError::Unsupported("empty grants require an approved account owner"));
         }
         if parsed.mode == Mode::Live && parsed.execution_risk.as_ref()
             .is_some_and(|r| r.get("manual_operator").is_some()) && parsed.manual_operator().is_none() {
             return Err(EconError::Unsupported("manual operator does not match the original grant"));
         }
-        let sources = value.get("account_policy")
-            .filter(|p| p.str_field("schema")==Ok("personal-policy/1"))
-            .and_then(|p| p.get("sources"));
+        let policy = value.get("account_policy")
+            .filter(|p| p.str_field("schema") == Ok("personal-policy/1"));
+        let sources = policy.and_then(|p| p.get("sources"));
         // The service digest covers the complete policy and opening. A principal
         // alone cannot turn a static strategy or controlled fixture into Manual.
         let private = parsed.execution_risk.as_ref()
@@ -920,9 +1091,12 @@ impl ServiceConfig {
             {
                 return Err(EconError::Unsupported("private operator requires a reviewed Manual opening and account policy"));
             }
+            // The reviewed opening identifies the wallet independently of its
+            // financial limits. Legacy openings without scope remain restricted.
+            // Each observed change still needs a unique Manual owner and a
+            // fresh finalized cut at application time.
             parsed.personal_wallet_cash = parsed.managed_personal_resource_scope()
-                && sources.is_some_and(|s| s.str_field("capital.cap")==Ok("DEFAULT"))
-                && value.get("capital").and_then(|v|v.str_field("cap").ok())==Some("999999999999999999.99999999");
+                && policy.is_some_and(|p| p.str_field("wallet_scope") == Ok("PERSONAL"));
         }
         if let Some(contract) = parsed.single_contract.as_ref().filter(|c| c.paper_qty.is_some()) {
             let local = |addr: &str| addr.parse::<std::net::SocketAddr>().is_ok_and(|s| s.ip().is_loopback());
@@ -1139,9 +1313,13 @@ fn consume_scoped_approval(
         let instance = entry.get("controller_instance").and_then(Json::as_str).filter(|s| !s.is_empty());
         let attested = entry.get("witness");
         let start = expected.get("recovery").and_then(|r| r.get("started_utc_ns")).and_then(Json::as_i64);
-        let live = mode == Mode::Live;
-        let purpose = if live { "LIVE_SEND_REAUTHORIZATION" } else { "PAPER_ORDINARY_RESTART" };
-        if live && (entry.str_field("mode") != Ok("LIVE") || entry.str_field("risk_domain") != Ok(risk_domain)
+        let live = matches!(mode, Mode::Live | Mode::LiveControlled);
+        let purpose = match mode {
+            Mode::Live => "LIVE_SEND_REAUTHORIZATION",
+            Mode::LiveControlled => "CONTROLLED_SEND_REAUTHORIZATION",
+            _ => "PAPER_ORDINARY_RESTART",
+        };
+        if live && (entry.str_field("mode") != Ok(mode.as_str()) || entry.str_field("risk_domain") != Ok(risk_domain)
             || entry.str_field("stream_id") != Ok(stream_id)
             || attested.and_then(|w|w.get("parent_control")).and_then(Json::as_str) != Some("AUTHORIZED")) {
             return Err(ApprovalFailure::DomainMismatch);
@@ -1176,6 +1354,7 @@ fn consume_scoped_approval(
     let quantity=|key:&str,default:i64| match entry.get(key) {
         None=>Ok(default), Some(v)=>v.as_i64().ok_or(ApprovalFailure::StoreInvalid)
     };
+    let expires = entry.get("expires_at_ns").cloned().unwrap_or(Json::Null);
     let used=quantity("used",0)?;
     let max_uses=quantity("max_uses",1)?;
     if used<0 || max_uses<=0 {return Err(ApprovalFailure::StoreInvalid);}
@@ -1190,7 +1369,10 @@ fn consume_scoped_approval(
         .set("consumed_by_command", Json::str(command_id.to_string()));
     jsonutil::save_durable(store_path, &Json::Object(map))
         .map_err(|_| ApprovalFailure::ConsumeFailed)?;
-    Ok(Json::object()
+    let result = if restart_witness.is_some() {
+        Json::object().set("expires_at_ns", expires)
+    } else { Json::object() };
+    Ok(result
         .set("approval_ref", Json::str(approval_ref.to_string()))
         .set("scope", Json::str(scope.as_str().to_string()))
         .set("mode", Json::str(mode.as_str().to_string()))
@@ -1212,6 +1394,8 @@ struct QueuedFrame {
     enqueued: Instant,
     worker_input: bool,
     assigned_input: Option<(u64, u64)>,
+    // Local queue metadata only. No change to the recorded or wire frame.
+    sync_before_send: bool,
 }
 
 const DEFAULT_WORKER_HISTORY_FRAMES: usize = 1024;
@@ -1231,6 +1415,13 @@ fn worker_history_limits(policy: Option<&Json>) -> Result<(usize, usize)> {
 /// A missed frame permanently invalidates the current continuity, rather than
 /// pretending that a shortened suffix still proves equivalent recovery.
 struct WorkerInputHistory {
+    // Same-owner evidence for local refusals with no economic decision
+    // record. The payload comes from the proposal before queueing. The
+    // frame digest binds it to the assigned ordered input, never to a name.
+    pending_refusals: BTreeMap<u64, (Digest, Digest)>,
+    // A verified pause can outlive the numbered receipt frames. Retain
+    // exact Core rejection identities separately from accepted decisions.
+    paper_rejections: BTreeMap<u64, Digest>,
     admitted_models: BTreeMap<String, (Json, u64)>,
     session: u64,
     cursor: u64,
@@ -1244,7 +1435,7 @@ struct WorkerInputHistory {
 }
 impl Default for WorkerInputHistory {
     fn default() -> Self {
-        Self { admitted_models: BTreeMap::new(), session: 0, cursor: 0, bytes: 0, frames: VecDeque::new(), require_durable: false,
+        Self { pending_refusals: BTreeMap::new(), paper_rejections: BTreeMap::new(), admitted_models: BTreeMap::new(), session: 0, cursor: 0, bytes: 0, frames: VecDeque::new(), require_durable: false,
             durable_cursor: 0, exhausted: false, max_frames: DEFAULT_WORKER_HISTORY_FRAMES,
             max_bytes: DEFAULT_WORKER_HISTORY_BYTES }
     }
@@ -1319,8 +1510,12 @@ impl WorkerInputHistory {
         Some(frame)
     }
 
+    fn can_acknowledge(&self, session: u64, cursor: u64) -> bool {
+        self.session == session && self.require_durable && !self.exhausted && cursor <= self.cursor
+    }
+
     fn acknowledge(&mut self, session: u64, cursor: u64) -> bool {
-        if self.session != session || !self.require_durable || self.exhausted || cursor > self.cursor { return false; }
+        if !self.can_acknowledge(session, cursor) { return false; }
         if cursor <= self.durable_cursor { return true; }
         let floor = self.cursor.saturating_sub(self.frames.len() as u64);
         let count = cursor.saturating_sub(floor).min(self.frames.len() as u64);
@@ -1328,8 +1523,50 @@ impl WorkerInputHistory {
             let frame = self.frames.pop_front().expect("durable prefix length validated");
             self.bytes -= frame.len();
         }
+        while self.pending_refusals.first_key_value().is_some_and(|(&at, _)| at <= cursor) {
+            self.pending_refusals.pop_first();
+        }
         self.durable_cursor = cursor;
         true
+    }
+
+    // The retained suffix alone cannot supply its own original. Restrict the
+    // join to exact numbered inputs still covered by this Service's history.
+    fn replay_refusals(
+        &self, after: u64, frames: &[Arc<[u8]>], originals: &mut Vec<Json>, used: usize,
+    ) -> Option<()> {
+        if self.pending_refusals.is_empty() { return Some(()); }
+        if !self.require_durable || self.exhausted || after < self.durable_cursor
+            || after.checked_add(frames.len() as u64)? != self.cursor
+        {
+            return None;
+        }
+        let mut bytes = used;
+        let mut extra = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in originals.iter() {
+            seen.insert(row.get("receipt")?.str_field("decision_key").ok()?.to_owned());
+        }
+        for (&cursor, &(payload, digest)) in self.pending_refusals.range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)) {
+            let raw = frames.get(usize::try_from(cursor.checked_sub(after)?.checked_sub(1)?).ok()?)?;
+            if Digest::of(raw) != digest { return None; }
+            let frame = Json::parse(std::str::from_utf8(raw).ok()?).ok()?;
+            let receipt = protocol::receipt_from(&frame).ok()?;
+            if frame.uint_field::<u64>("worker_input_cursor") != Ok(cursor)
+                || !matches!(&receipt.disposition, Disposition::Rejected { code }
+                    if code == lifecycle::resume::UNSENT_COMMIT_PENDING)
+                || !receipt.order_refs.is_empty() || !seen.insert(receipt.decision_key.clone())
+            {
+                return None;
+            }
+            let row = Json::object().set("receipt", receipt.to_json())
+                .set("payload_digest", Json::str(payload.hex()));
+            bytes = bytes.checked_add(row.canonical_bytes().len())?;
+            if bytes > 2 * 1024 * 1024 { return None; }
+            extra.push(row);
+        }
+        originals.extend(extra);
+        Some(())
     }
 
     fn after(&self, cursor: u64) -> Option<Vec<Arc<[u8]>>> {
@@ -1444,6 +1681,13 @@ fn parse_suffix_line(line: &[u8]) -> Result<(u64, Vec<u8>)> {
     if Digest::of(&bytes) != declared {
         return Err(EconError::InvalidJson("input suffix line frame digest mismatch".into()));
     }
+    if cursor == 0 || bytes.len() > myrmeon_platform::ipc::MAX_FRAME_BYTES
+        || suffix_line(cursor, &bytes).strip_suffix(b"\n") != Some(line)
+        || Json::parse(std::str::from_utf8(&bytes).map_err(|_| suffix_invalid())?)?
+            .uint_field::<u64>("worker_input_cursor")? != cursor
+    {
+        return Err(suffix_invalid());
+    }
     Ok((cursor, bytes))
 }
 
@@ -1505,6 +1749,25 @@ fn suffix_gap(first_available: u64, durable_end: u64, after: u64) -> EconError {
     ))
 }
 
+fn suffix_invalid() -> EconError {
+    EconError::InvalidInput("worker input suffix does not match its durable boundary".into())
+}
+
+// Bound reads by the writer's budget. A line with a terminator is a
+// complete record, so a bad digest or cursor is never a crash repair.
+fn read_suffix_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let info = std::fs::symlink_metadata(path).map_err(|_| suffix_invalid())?;
+    if !info.is_file() || info.len() > limit {
+        return Err(suffix_invalid());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).map_err(|_| suffix_invalid())?
+        .take(info.len() + 1).read_to_end(&mut bytes).map_err(|_| suffix_invalid())?;
+    if bytes.len() as u64 != info.len() { return Err(suffix_invalid()); }
+    Ok(bytes)
+}
+
 impl InputSuffixStore {
     fn open(root: &Path, recovery_frames: usize, recovery_bytes: usize) -> Result<Self> {
         let disk_budget_bytes = SUFFIX_DISK_BUDGET_DEFAULT;
@@ -1519,22 +1782,28 @@ impl InputSuffixStore {
     /// verified+evicted suffix would be indistinguishable from "never recorded input".
     fn read_meta(root: &Path) -> Result<Option<(u64, u64)>> {
         let path = Self::meta_path(root);
-        if !path.try_exists().unwrap_or(false) {
-            return Ok(None);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(suffix_invalid()),
+            Ok(_) => (),
         }
-        let value = jsonutil::load(&path)?;
+        let bytes = read_suffix_bytes(&path, 4096)?;
+        let value = Json::parse(std::str::from_utf8(&bytes).map_err(|_| suffix_invalid())?)?;
         if value.str_field("schema")? != "myrmeon-worker-input-suffix-meta/1" {
             return Err(EconError::InvalidJson("input suffix meta schema mismatch".into()));
         }
-        Ok(Some((value.uint_field::<u64>("flushed_cursor")?, value.uint_field::<u64>("last_cursor")?)))
+        let flushed = value.uint_field::<u64>("flushed_cursor")?;
+        let last = value.uint_field::<u64>("last_cursor")?;
+        if flushed != last { return Err(suffix_invalid()); }
+        Ok(Some((flushed, last)))
     }
 
-    fn write_meta(&self) -> Result<()> {
+    fn write_meta(&self, durable_end: u64) -> Result<()> {
         jsonutil::save_durable(
             &Self::meta_path(&self.root),
             &Json::object()
                 .set("schema", Json::str("myrmeon-worker-input-suffix-meta/1"))
-                .set("flushed_cursor", Json::int(self.flushed_cursor.min(i64::MAX as u64) as i64))
+                .set("flushed_cursor", Json::int(durable_end.min(i64::MAX as u64) as i64))
                 .set("last_cursor", Json::int(self.last_cursor.min(i64::MAX as u64) as i64)),
         )
     }
@@ -1549,13 +1818,13 @@ impl InputSuffixStore {
             .map_err(|error| EconError::InvalidInput(format!("cannot create input suffix root: {error}")))?;
         let mut files: Vec<PathBuf> = std::fs::read_dir(root)
             .map_err(|error| EconError::InvalidInput(format!("cannot list input suffix root: {error}")))?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
+            .map(|entry| entry.map(|e| e.path()).map_err(|_| suffix_invalid()))
+            .filter(|entry| entry.as_ref().map_or(true, |path| {
                 path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
                     name.starts_with(SUFFIX_SEGMENT_PREFIX) && name.ends_with(SUFFIX_SEGMENT_SUFFIX)
                 })
-            })
-            .collect();
+            }))
+            .collect::<Result<_>>()?;
         files.sort();
         let meta = Self::read_meta(root)?;
         let mut store = Self {
@@ -1575,79 +1844,62 @@ impl InputSuffixStore {
             fenced: None,
             counters: SuffixCounters::default(),
         };
+        let durable = meta.map_or(0, |(end, _)| end);
         for (index, path) in files.iter().enumerate() {
             let is_last = index + 1 == files.len();
-            let bytes = std::fs::read(path)
-                .map_err(|error| EconError::InvalidInput(format!("cannot read input suffix segment: {error}")))?;
-            let mut valid_end = 0usize;
+            let bytes = read_suffix_bytes(path, store.disk_budget_bytes.saturating_sub(store.disk_bytes))?;
+            let valid_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+            if !is_last && (valid_end == 0 || valid_end != bytes.len()) {
+                return Err(suffix_invalid());
+            }
             let mut segment = SuffixSegment {
-                path: path.clone(),
-                first_cursor: 0,
-                last_cursor: 0,
-                frames: 0,
-                bytes: bytes.len() as u64,
+                path: path.clone(), first_cursor: 0, last_cursor: 0, frames: 0, bytes: valid_end as u64,
             };
-            let mut line_start = 0usize;
-            for (position, byte) in bytes.iter().enumerate() {
-                if *byte != b'\n' {
-                    continue;
+            for line in bytes[..valid_end].split_inclusive(|b| *b == b'\n') {
+                let (cursor, _) = parse_suffix_line(&line[..line.len() - 1])?;
+                if segment.frames == 0 {
+                    if *path != root.join(suffix_segment_name(cursor)) { return Err(suffix_invalid()); }
+                    segment.first_cursor = cursor;
                 }
-                let raw = &bytes[line_start..position];
-                match parse_suffix_line(raw) {
-                    Ok((cursor, _frame)) => {
-                        if segment.frames == 0 {
-                            segment.first_cursor = cursor;
-                        } else if cursor != segment.last_cursor + 1 {
-                            return Err(EconError::InvalidInput(
-                                "input suffix segments are not cursor-contiguous".into(),
-                            ));
-                        }
-                        segment.last_cursor = cursor;
-                        segment.frames += 1;
-                    }
-                    Err(error) => {
-                        if is_last && position + 1 >= bytes.len() {
-                            // A crash may truncate only the final line; the complete
-                            // prefix remains a valid continuity proof.
-                            break;
-                        }
-                        return Err(EconError::InvalidInput(format!(
-                            "input suffix segment is corrupt: {error}"
-                        )));
-                    }
+                if cursor > durable || segment.frames >= SUFFIX_SEGMENT_MAX_FRAMES
+                    || (store.flushed_cursor != 0 && store.flushed_cursor.checked_add(1) != Some(cursor))
+                {
+                    return Err(suffix_invalid());
                 }
-                valid_end = position + 1;
-                line_start = position + 1;
+                segment.last_cursor = cursor;
+                segment.frames += 1;
+                store.flushed_cursor = cursor;
             }
-            if is_last && valid_end < bytes.len() {
-                // Drop a partially written final line so the next append starts cleanly.
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .map_err(|error| EconError::InvalidInput(format!("cannot repair input suffix tail: {error}")))?;
-                file.set_len(valid_end as u64)
-                    .map_err(|error| EconError::InvalidInput(format!("cannot truncate input suffix tail: {error}")))?;
-                segment.bytes = valid_end as u64;
-            }
+            // All earlier segments may have been evicted at a verified
+            // checkpoint. An empty next segment must start exactly after it.
             if segment.frames == 0 {
-                let _ = std::fs::remove_file(path);
+                if *path != root.join(suffix_segment_name(durable.checked_add(1).ok_or_else(suffix_invalid)?)) {
+                    return Err(suffix_invalid());
+                }
+                if index == 0 { store.flushed_cursor = durable; }
+            }
+            if is_last && store.flushed_cursor != durable {
+                return Err(suffix_invalid());
+            }
+            // Only an unterminated, unpublished tail beyond the proven end
+            // can be repaired. Preserve the original on every other failure.
+            if segment.frames == 0 {
+                // Do not leave a phantom rotated segment if the replacement
+                // can fit its first input into the preceding active segment.
+                std::fs::remove_file(path).map_err(|_| suffix_invalid())?;
                 continue;
             }
-            if store.flushed_cursor != 0 && segment.first_cursor != store.flushed_cursor + 1 {
-                return Err(EconError::InvalidInput(
-                    "input suffix segments are not cursor-contiguous".into(),
-                ));
+            if valid_end < bytes.len() {
+                let file = std::fs::OpenOptions::new().write(true).open(path).map_err(|_| suffix_invalid())?;
+                file.set_len(valid_end as u64).and_then(|_| file.sync_all()).map_err(|_| suffix_invalid())?;
             }
-            store.flushed_cursor = segment.last_cursor;
-            store.disk_bytes = store.disk_bytes.saturating_add(segment.bytes);
+            store.disk_bytes += segment.bytes;
             store.segments.push_back(segment);
         }
-        if let Some((meta_flushed, meta_last)) = meta {
-            store.flushed_cursor = store.flushed_cursor.max(meta_flushed);
-            store.last_cursor = store.flushed_cursor.max(meta_last);
-        } else {
-            store.last_cursor = store.flushed_cursor;
-        }
+        // Meta alone is a legitimate fully evicted prefix. Only its exact
+        // checkpoint can resume when there are no retained frames.
+        store.flushed_cursor = durable;
+        store.last_cursor = durable;
         // The newest segment stays appendable until it reaches its rotation budget.
         let rotate_last = store
             .segments
@@ -1722,6 +1974,18 @@ impl InputSuffixStore {
     /// thread (normal path) and from the bounded maintenance/teardown path, never from
     /// the Service ingress loop.
     fn flush(&mut self) -> Result<()> {
+        if let Some(what) = self.fenced {
+            return Err(EconError::Conflict { what });
+        }
+        let result = self.flush_pending();
+        if result.is_err() {
+            // Some bytes can already be on disk. Never retry this batch in place.
+            self.fence("SUFFIX_FLUSH_FAILED");
+        }
+        result
+    }
+
+    fn flush_pending(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -1770,22 +2034,21 @@ impl InputSuffixStore {
             active.bytes = active.bytes.saturating_add(line.len() as u64);
             active.last_cursor = cursor;
             self.disk_bytes = self.disk_bytes.saturating_add(line.len() as u64);
-            self.flushed_cursor = cursor;
-            self.counters.flushed += 1;
             index += 1;
         }
         if let Some(open) = file.take() {
             open.sync_all()
                 .map_err(|error| EconError::InvalidInput(format!("input suffix fsync: {error}")))?;
         }
+        // Publish the cursor only after both the segment and its metadata are
+        // durable. The metadata also survives eviction of the last segment.
+        self.write_meta(self.last_cursor)?;
+        self.flushed_cursor = self.last_cursor;
+        self.counters.flushed += self.pending.len() as u64;
         self.pending.clear();
         self.pending_bytes = 0;
         self.pending_since = None;
         self.counters.flushed_batches += 1;
-        // Cursor metadata is written after the real bytes were fsynced. It survives a
-        // later eviction of every segment, so "validated then evicted" is distinguishable
-        // from "never recorded" on the next Service start.
-        self.write_meta()?;
         Ok(())
     }
 
@@ -1797,14 +2060,18 @@ impl InputSuffixStore {
             return Ok(());
         }
         self.flush()?;
+        if cursor > self.flushed_cursor {
+            return Err(EconError::Conflict { what: "checkpoint exceeds the durable input suffix" });
+        }
         let mut changed = false;
         while self
             .segments
             .front()
             .is_some_and(|segment| segment.last_cursor <= cursor)
         {
+            std::fs::remove_file(&self.segments.front().expect("front checked").path)
+                .map_err(|error| EconError::InvalidInput(format!("cannot evict input suffix segment: {error}")))?;
             let segment = self.segments.pop_front().expect("front checked");
-            let _ = std::fs::remove_file(&segment.path);
             self.disk_bytes = self.disk_bytes.saturating_sub(segment.bytes);
             self.counters.evicted += 1;
             changed = true;
@@ -1814,14 +2081,15 @@ impl InputSuffixStore {
             .as_ref()
             .is_some_and(|active| active.frames > 0 && active.last_cursor <= cursor)
         {
+            std::fs::remove_file(&self.active.as_ref().expect("active checked").path)
+                .map_err(|error| EconError::InvalidInput(format!("cannot evict active input suffix: {error}")))?;
             let active = self.active.take().expect("active checked");
-            let _ = std::fs::remove_file(&active.path);
             self.disk_bytes = self.disk_bytes.saturating_sub(active.bytes);
             self.counters.evicted += 1;
             changed = true;
         }
         if changed {
-            self.write_meta()?;
+            self.write_meta(self.flushed_cursor)?;
         }
         Ok(())
     }
@@ -1831,6 +2099,8 @@ impl InputSuffixStore {
     /// prefix (not just the requested tail) is re-read so corruption before the tail
     /// cannot silently masquerade as a shorter deterministic history.
     fn recover_after(&mut self, after_cursor: u64) -> Result<SuffixRecovery> {
+        let durable = Self::read_meta(&self.root)?.map_or(0, |(end, _)| end);
+        if self.fenced.is_some() || durable != self.flushed_cursor { return Err(suffix_invalid()); }
         let last_appended = self.last_cursor.max(self.flushed_cursor);
         let Some(first) = self
             .segments
@@ -1841,7 +2111,7 @@ impl InputSuffixStore {
             // Everything up to the last verified watermark was evicted. The only valid
             // empty recovery is a boundary exactly at the recorded durable end; any other
             // cursor is a real continuity gap and must fail closed.
-            if after_cursor == last_appended {
+            if after_cursor == self.flushed_cursor && after_cursor == last_appended {
                 return Ok(SuffixRecovery {
                     frames: Vec::new(),
                     first_available: after_cursor.saturating_add(1),
@@ -1851,29 +2121,29 @@ impl InputSuffixStore {
             }
             return Err(suffix_gap(self.flushed_cursor.saturating_add(1), self.flushed_cursor, after_cursor));
         };
-        if after_cursor + 1 < first {
+        if after_cursor.saturating_add(1) < first {
             return Err(suffix_gap(first, self.flushed_cursor, after_cursor));
         }
         if after_cursor > self.flushed_cursor {
             return Err(suffix_gap(first, self.flushed_cursor, after_cursor));
         }
-        let entries: Vec<PathBuf> = self
-            .segments
-            .iter()
-            .map(|segment| segment.path.clone())
-            .chain(self.active.iter().map(|segment| segment.path.clone()))
-            .collect();
         let mut frames: Vec<Arc<[u8]>> = Vec::new();
         let mut bytes = 0usize;
         let mut expected = after_cursor.saturating_add(1);
-        for path in entries {
-            let raw = std::fs::read(&path)
-                .map_err(|error| EconError::InvalidInput(format!("cannot read input suffix segment: {error}")))?;
-            for line in raw.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-                let (cursor, frame) = parse_suffix_line(line)?;
-                if cursor > self.flushed_cursor {
-                    break;
+        for segment in self.segments.iter().chain(self.active.iter()) {
+            let raw = read_suffix_bytes(&segment.path, segment.bytes)?;
+            if raw.len() as u64 != segment.bytes || !raw.ends_with(b"\n") {
+                return Err(suffix_invalid());
+            }
+            let mut count = 0u64;
+            for line in raw.split_inclusive(|byte| *byte == b'\n') {
+                let (cursor, frame) = parse_suffix_line(&line[..line.len() - 1])?;
+                if cursor != segment.first_cursor + count || cursor > segment.last_cursor
+                    || cursor > self.flushed_cursor
+                {
+                    return Err(suffix_invalid());
                 }
+                count += 1;
                 if cursor <= after_cursor {
                     continue;
                 }
@@ -1894,6 +2164,7 @@ impl InputSuffixStore {
                 }
                 frames.push(Arc::from(frame));
             }
+            if count != segment.frames { return Err(suffix_invalid()); }
         }
         if expected != self.flushed_cursor.saturating_add(1) {
             return Err(suffix_gap(first, self.flushed_cursor, after_cursor));
@@ -2048,6 +2319,9 @@ struct CheckpointVerificationResult {
     key: DurableWorkerKey,
     owner_session: u64,
     generation: u64,
+    // Carry the verifier's own request across the asynchronous boundary.
+    // Only catch-up requires a second comparison with a live report.
+    catch_up_expected: Option<Json>,
     outcome: std::result::Result<Json, String>,
 }
 
@@ -2094,7 +2368,7 @@ fn verified_watermark_facts(verified: &Json, ack: &Json) -> Result<Json> {
         .set("model_candidates_digest", verified.get("model_candidates_digest").cloned().unwrap_or(Json::Null)))
 }
 
-fn checkpoint_reply_verified(facts: &Json) -> Json {
+pub(crate) fn checkpoint_reply_verified(facts: &Json) -> Json {
     let pending: Vec<_> = facts.get("model_adoptions").and_then(Json::as_array).into_iter().flatten()
         .filter(|fact| !facts.get("adoption_confirmations").and_then(Json::as_array).into_iter().flatten()
             .any(|confirmation| confirmation.get("adoption_id") == fact.get("adoption_id")))
@@ -2133,6 +2407,16 @@ fn checkpoint_reply_rejected(generation: u64, reason: &str) -> Json {
         .set("durable_watermark_advanced", Json::Bool(false))
 }
 
+// Deterministic replacement and paused PAPER use the same report gate.
+// A paused installation must first receive the Service's account barrier.
+#[derive(Clone, Copy)]
+enum CatchUpCheckpoint {
+    AwaitingReady,
+    AwaitingReport,
+    Failed,
+    Reported { input: u64, accepted: u64, digest: Digest },
+}
+
 /// Per-installation Service-side durable watermark state machine. One instance per
 /// managed durable Worker installation; a new installation/manifest/epoch gets a new
 /// instance so a previous installation's state can never be advanced by new ACKs.
@@ -2148,6 +2432,13 @@ struct DurableWorkerSupervisor {
     verified_accepted_cursor: u64,
     verified_facts: Option<Json>,
     pending: Option<DurablePendingVerification>,
+    catch_up: Option<CatchUpCheckpoint>,
+    catch_up_anchor: Option<String>,
+    paused_account: Option<Json>,
+    // Taken from the sealed pre-pause file, never from a candidate ACK.
+    paused_continuity: Option<Digest>,
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    paused_observer: Option<Json>,
     delivery: Option<DurableDelivery>,
     final_boundary: Option<DurableFinalBoundary>,
     final_checkpoint: Option<DurableFinalCheckpoint>,
@@ -2196,6 +2487,12 @@ impl DurableWorkerSupervisor {
             verified_accepted_cursor: 0,
             verified_facts: None,
             pending: None,
+            catch_up: None,
+            catch_up_anchor: None,
+            paused_account: None,
+            paused_continuity: None,
+            #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            paused_observer: None,
             delivery: None,
             final_boundary: None,
             final_checkpoint: None,
@@ -2251,6 +2548,7 @@ impl DurableWorkerSupervisor {
 
     fn fence(&mut self, reason: &'static str) {
         if self.fence.is_none() {
+            self.delivery = None;
             self.fence = Some(reason);
         }
     }
@@ -2279,6 +2577,7 @@ impl DurableWorkerSupervisor {
     /// Drop the single pending verification (bounded verifier queue full or teardown) and
     /// answer the Worker explicitly: no watermark may advance from an unverified commit.
     fn fail_pending(&mut self, reason: &'static str) -> Option<Json> {
+        if self.catch_up.is_some() { self.catch_up = Some(CatchUpCheckpoint::Failed); }
         let generation = self
             .pending
             .take()
@@ -2370,6 +2669,9 @@ impl DurableWorkerSupervisor {
         maintenance: bool,
     ) -> AckDecision {
         self.counters.ack_received += 1;
+        if self.fence.is_some() {
+            return AckDecision::Rejected(self.rejection(self.verified_generation, "CHECKPOINT_OWNER_FENCED"));
+        }
         if ack.str_field("schema") != Ok(crate::worker_checkpoint::COMMITTED_SCHEMA) {
             self.counters.ack_identity_mismatch += 1;
             self.last_reject = Some(self.rejection(0, "CHECKPOINT_COMMIT_SCHEMA_UNVERIFIED"));
@@ -2422,6 +2724,11 @@ impl DurableWorkerSupervisor {
         if accepted_cursor < self.verified_accepted_cursor && generation > self.verified_generation {
             return reject(self, "CHECKPOINT_ACCEPTED_CURSOR_STALE", |counters| &mut counters.ack_stale);
         }
+        // Do this before duplicate classification. Even an old matching
+        // digest cannot publish an ACK ahead of the account barrier.
+        if self.catch_up.is_some_and(|gate| !matches!(gate, CatchUpCheckpoint::Reported { .. })) {
+            return AckDecision::Rejected(self.rejection(generation, "CATCH_UP_REPORT_REQUIRED"));
+        }
         let ack_digest = ack.get("file_digest").and_then(Json::as_str).map(str::to_owned);
         // ABA / stale / duplicate classification against the immutable watermark.
         if generation <= self.verified_generation {
@@ -2431,6 +2738,9 @@ impl DurableWorkerSupervisor {
                 .and_then(|facts| facts.get("file_digest").and_then(Json::as_str))
                 == ack_digest.as_deref();
             if generation == self.verified_generation && same_digest {
+                if self.paused_account.is_some() {
+                    return AckDecision::Rejected(self.rejection(generation, "PAUSED_CHECKPOINT_NOT_PUBLISHED"));
+                }
                 self.counters.ack_duplicate += 1;
                 let message = self
                     .verified_facts
@@ -2452,7 +2762,7 @@ impl DurableWorkerSupervisor {
         }
         // A verified generation may raise the immutable watermark only once. The last
         // confirmed readable generation is retained until the next one is verified.
-        let expected = match self.expected_document(ack) {
+        let mut expected = match self.expected_document(ack) {
             Ok(expected) => expected,
             Err(error) => {
                 self.counters.ack_identity_mismatch += 1;
@@ -2461,6 +2771,27 @@ impl DurableWorkerSupervisor {
                 return AckDecision::Rejected(message);
             }
         };
+        if let Some(CatchUpCheckpoint::Reported { input, accepted, digest }) = self.catch_up {
+            if (input_cursor, accepted_cursor) != (input, accepted)
+                || ack.bool_field("clean_close") != Ok(false)
+                || self.pending.as_ref().is_some_and(|pending| pending.ack != *ack)
+            {
+                return AckDecision::Rejected(self.rejection(generation, "CATCH_UP_CHECKPOINT_MISMATCH"));
+            }
+            expected = expected.set("catch_up_state_digest", Json::str(digest.hex()))
+                .set("catch_up_anchor", self.catch_up_anchor.as_ref().map(Json::str).unwrap_or(Json::Null));
+            if let Some(account) = &self.paused_account {
+                let Some(pin) = self.paused_continuity else {
+                    return AckDecision::Rejected(self.rejection(generation, "PAUSED_INPUT_HISTORY_UNVERIFIED"));
+                };
+                expected = expected.set("paused_account", account.clone())
+                    .set("paused_continuity_digest", Json::str(pin.hex()));
+                #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                if let Some(observer) = &self.paused_observer {
+                    expected = expected.set("paused_observer", observer.clone());
+                }
+            }
+        }
         if let Some(pending) = &self.pending {
             if pending.generation == generation {
                 self.counters.ack_duplicate += 1;
@@ -2499,6 +2830,24 @@ impl DurableWorkerSupervisor {
 
     /// Consume one background verification result. Only a successful real-file read of
     /// the exact pending generation may advance the durable watermark.
+    fn acknowledge_verified_input(&self, cursor: u64) -> Result<bool> {
+        let session = self.identity.owner_session;
+        let unavailable = || EconError::Conflict { what: "worker input unavailable" };
+        // Match the writer's history-before-suffix lock order. No socket I/O or
+        // callbacks occur under these locks. A queued cursor alone proves nothing.
+        let mut history = self.history.lock().map_err(|_| unavailable())?;
+        if !history.can_acknowledge(session, cursor) { return Ok(false); }
+        let mut suffix = self.suffix.lock().map_err(|_| unavailable())?;
+        if self.fence.is_some() || suffix.writer_owner != session || suffix.fence_reason().is_some() {
+            return Err(unavailable());
+        }
+        if let Err(error) = suffix.evict_through(cursor) {
+            suffix.fence("SUFFIX_EVICTION_FAILED");
+            return Err(error);
+        }
+        Ok(history.acknowledge(session, cursor))
+    }
+
     fn on_verification_result(
         &mut self,
         result: &CheckpointVerificationResult,
@@ -2516,6 +2865,33 @@ impl DurableWorkerSupervisor {
             // A late result for a superseded generation can never advance anything.
             self.counters.ack_stale += 1;
             return None;
+        }
+        // The same owner and generation do not establish which account
+        // and replay boundary the background reader actually verified.
+        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        let observer_bound = pending.expected.get("paused_observer") == self.paused_observer.as_ref();
+        #[cfg(not(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures")))]
+        let observer_bound = true;
+        let bound = match self.catch_up {
+            Some(CatchUpCheckpoint::Reported { input, accepted, digest }) => {
+                result.catch_up_expected.as_ref() == Some(&pending.expected)
+                    && (pending.input_cursor, pending.accepted_cursor) == (input, accepted)
+                    && !pending.clean_close
+                    && pending.expected.get("paused_account") == self.paused_account.as_ref()
+                    && observer_bound
+                    && (self.paused_account.is_none() || self.paused_continuity.is_some_and(|pin|
+                        pending.expected.str_field("paused_continuity_digest") == Ok(pin.hex().as_str())))
+                    && pending.expected.get("catch_up_state_digest") == Some(&Json::str(digest.hex()))
+                    && pending.expected.get("catch_up_anchor")
+                        == Some(&self.catch_up_anchor.as_ref().map(Json::str).unwrap_or(Json::Null))
+            }
+            Some(_) => false,
+            None => self.paused_account.is_none() && result.catch_up_expected.is_none()
+                && pending.expected.get("catch_up_state_digest").is_none(),
+        };
+        if !bound {
+            self.counters.verify_failed += 1;
+            return self.fail_pending("CATCH_UP_CHECKPOINT_BINDING_CHANGED");
         }
         self.pending = None;
         match &result.outcome {
@@ -2566,11 +2942,11 @@ impl DurableWorkerSupervisor {
                     self.counters.ack_stale += 1;
                     return Some(self.rejection(result.generation, "CHECKPOINT_VERIFIED_GENERATION_STALE"));
                 }
-                let acknowledged = self
-                    .history
-                    .lock()
-                    .map(|mut history| history.acknowledge(self.identity.owner_session, pending.input_cursor))
-                    .unwrap_or(false);
+                let Ok(acknowledged) = self.acknowledge_verified_input(pending.input_cursor) else {
+                    self.counters.verify_failed += 1;
+                    self.fence("CHECKPOINT_SUFFIX_UNAVAILABLE");
+                    return Some(self.rejection(result.generation, "CHECKPOINT_SUFFIX_UNAVAILABLE"));
+                };
                 if !acknowledged {
                     self.counters.verify_failed += 1;
                     let message = self.rejection(result.generation, "CHECKPOINT_VERIFIED_CURSOR_REJECTED");
@@ -2584,11 +2960,6 @@ impl DurableWorkerSupervisor {
                 self.counters.watermark_advanced += 1;
                 self.counters.verify_ok += 1;
                 self.worker_counters = facts.get("worker_counters").filter(|value| value.as_object().is_some()).cloned();
-                // Both the in-memory cache and the persisted suffix are retained until
-                // this real-file watermark. Only now may the confirmed prefix be evicted.
-                if let Ok(mut suffix) = self.suffix.lock() {
-                    let _ = suffix.evict_through(pending.input_cursor);
-                }
                 if pending.clean_close && self.final_boundary.as_ref().is_some_and(|boundary| {
                     boundary.input_cursor == pending.input_cursor
                         && boundary.accepted_cursor == pending.accepted_cursor
@@ -2603,21 +2974,33 @@ impl DurableWorkerSupervisor {
                     });
                 }
                 let message = checkpoint_reply_verified(&facts);
-                self.delivery = Some(DurableDelivery {
-                    message: message.clone(),
-                    attempts: 1,
-                    next_at: now + CHECKPOINT_REPLY_INTERVAL,
-                    generation: result.generation,
-                });
-                self.counters.reply_sent += 1;
+                if self.paused_account.is_some() {
+                    // A verified file alone does not bind the consumed PAPER
+                    // account boundary. Do not arm a success retry before the
+                    // owner has persisted and rechecked the combined record.
+                    self.delivery = None;
+                } else {
+                    self.schedule_verified(&message, now);
+                }
                 Some(message)
             }
         }
     }
 
+    fn schedule_verified(&mut self, message: &Json, now: Instant) {
+        self.delivery = Some(DurableDelivery {
+            message: message.clone(),
+            attempts: 1,
+            next_at: now + CHECKPOINT_REPLY_INTERVAL,
+            generation: self.verified_generation,
+        });
+        self.counters.reply_sent += 1;
+    }
+
     /// Bounded maintenance: retransmit the latest reply from one slot, and retry one
     /// timed-out verification from the same single pending slot (never a queue).
     fn tick(&mut self, now: Instant) -> (Vec<Json>, Option<CheckpointVerificationJob>) {
+        if self.fence.is_some() { return (Vec::new(), None); }
         let mut jobs = None;
         let mut messages = Vec::new();
         if let Some(pending) = self.pending.as_mut() {
@@ -2630,6 +3013,7 @@ impl DurableWorkerSupervisor {
                     self.last_reject = Some(message.clone());
                     self.counters.verify_timeout += 1;
                     self.pending = None;
+                    if self.catch_up.is_some() { self.catch_up = Some(CatchUpCheckpoint::Failed); }
                     // The explicit timeout rejection is delivered immediately from the same
                     // single reply slot; a missed reply is retransmitted, never queued.
                     messages.push(message.clone());
@@ -2797,6 +3181,8 @@ impl DurableWorkerSupervisor {
                 }
             }
         }
+        self.paused_continuity = verified.str_field("paused_continuity_digest").ok()
+            .and_then(|pin| Digest::parse_hex(pin).ok()).filter(|pin| *pin != Digest::ZERO);
         self.clean_restore_facts = Some(Json::object()
             .set("input_cursor", proof.get("input_cursor").cloned().unwrap_or(Json::Null))
             .set("accepted_cursor", proof.get("accepted_cursor").cloned().unwrap_or(Json::Null))
@@ -2920,6 +3306,9 @@ impl DurableWorkerSupervisor {
 struct Outbox {
     control: VecDeque<QueuedFrame>,
     market: VecDeque<QueuedFrame>,
+    // Count through the replay barrier. Later ordered frames retain the normal
+    // queue and byte limits without filling the Worker's queue ahead of its ACK.
+    market_until_checkpoint: Option<usize>,
     closed: bool,
     aborted: bool,
     close_reason: &'static str,
@@ -2946,6 +3335,7 @@ struct WriterMetrics {
 }
 
 struct SharedOutbox {
+    restart_input: std::sync::OnceLock<capital::restart::Input>,
     outbox: Mutex<Outbox>,
     cv: Condvar,
     metrics: WriterMetrics,
@@ -3126,7 +3516,11 @@ fn session_writer_loop(stream: Arc<TcpStream>, shared: Arc<SharedOutbox>, audit:
                     Ordering::Relaxed,
                 );
                 Some((frame, false))
-            } else if let Some(frame) = outbox.market.pop_front() {
+            } else if outbox.market_until_checkpoint == Some(0) && outbox.closed {
+                return;
+            } else if let Some(frame) = (outbox.market_until_checkpoint != Some(0))
+                .then(|| outbox.market.pop_front()).flatten() {
+                if let Some(remaining) = &mut outbox.market_until_checkpoint { *remaining -= 1; }
                 shared.metrics.market_bytes_queued.fetch_sub(
                     frame.bytes.len().min(u64::MAX as usize) as u64,
                     Ordering::Relaxed,
@@ -3184,7 +3578,12 @@ fn session_writer_loop(stream: Arc<TcpStream>, shared: Arc<SharedOutbox>, audit:
             }
         } else { None };
         let bytes = recorded.as_deref().unwrap_or(&frame.bytes);
+        let mut synced = false;
         if let Some((owner, cursor)) = assigned_input {
+            if shared.restart_input.get().is_some_and(|input| !input.advance(owner, cursor)) {
+                abort_session_outbox(&shared, "CAPITAL_INPUT_HEAD_UNAVAILABLE");
+                return;
+            }
             let suffix = shared.durable_suffix.lock().unwrap().clone();
             if let Some((_, suffix)) = suffix.filter(|(session, _)| *session == owner) {
                 let mut store = suffix.lock().unwrap();
@@ -3192,14 +3591,26 @@ fn session_writer_loop(stream: Arc<TcpStream>, shared: Arc<SharedOutbox>, audit:
                     return;
                 }
                 if !store.append(cursor, bytes)
-                    || (store.pending_bytes_now() >= SUFFIX_FLUSH_PENDING_BYTES && store.flush().is_err()) {
+                    || ((frame.sync_before_send || store.pending_bytes_now() >= SUFFIX_FLUSH_PENDING_BYTES)
+                        && store.flush().is_err()) {
                     store.fence("SUFFIX_FLUSH_OR_BUDGET_FAILED");
                     drop(store);
-                    abort_session_outbox(&shared, "WORKER_INPUT_SUFFIX_BUDGET_EXHAUSTED");
+                    abort_session_outbox(&shared, if frame.sync_before_send {
+                        "WORKER_INPUT_SUFFIX_UNAVAILABLE"
+                    } else {
+                        "WORKER_INPUT_SUFFIX_BUDGET_EXHAUSTED"
+                    });
                     return;
                 }
+                synced = store.flushed_cursor == cursor && store.fence_reason().is_none();
             }
         }
+        if frame.sync_before_send && !synced {
+            abort_session_outbox(&shared, "WORKER_INPUT_SUFFIX_UNAVAILABLE");
+            return;
+        }
+        #[cfg(test)]
+        if paper_recovery_cuts::interrupt_receipt(assigned_input, bytes) { return; }
         #[cfg(windows)]
         let result = sender.write_frame(bytes);
         #[cfg(not(windows))]
@@ -3226,6 +3637,7 @@ fn session_writer_loop(stream: Arc<TcpStream>, shared: Arc<SharedOutbox>, audit:
 impl SessionWriter {
     fn spawn(stream: TcpStream, audit: Option<WriterRetirementAudit>) -> SessionWriter {
         let shared = Arc::new(SharedOutbox {
+            restart_input: Default::default(),
             outbox: Mutex::new(Outbox::default()),
             cv: Condvar::new(),
             metrics: WriterMetrics::default(),
@@ -3257,24 +3669,35 @@ impl SessionWriter {
         // An owned Paper Worker retains one ordered input stream, including inputs
         // accepted while its socket is down. Receipts share this FIFO. STOP and
         // unrelated control messages retain their separate priority queue.
-        self.enqueue_inner(bytes, market, worker_input, None)
+        self.enqueue_inner(bytes, market, worker_input, None, None)
     }
 
-    fn enqueue_inner(&self, bytes: Vec<u8>, market: bool, worker_input: bool, confirmations: Option<&[Json]>) -> bool {
+    fn enqueue_inner(&self, bytes: Vec<u8>, market: bool, worker_input: bool,
+        confirmations: Option<&[Json]>, refusal_payload: Option<Digest>) -> bool {
+        let sync_before_send = refusal_payload.is_some();
         let sequenced = self.ordered_worker_inputs && worker_input;
+        if sync_before_send && !sequenced { return false; }
         if sequenced && self.final_input_sent.load(Ordering::Relaxed) {
             // The scoped send fence already rejected new proposals. Any pending
             // proposal without an admitted receipt remains in the final private image.
-            return true;
+            return !sync_before_send;
         }
         let mut assigned_input = None;
         let bytes = if sequenced {
             let history = self.shared.worker_history.lock().unwrap().clone();
             let Some((session, history)) = history else { return false; };
+            if sync_before_send && !self.shared.durable_suffix.lock().unwrap().as_ref()
+                .is_some_and(|(owner, _)| *owner == session) {
+                return false;
+            }
             let (recorded, exhausted) = {
                 let mut history = history.lock().unwrap();
+                if refusal_payload.is_some() && !history.require_durable { return false; }
                 let recorded = history.record(session, &bytes);
                 let cursor = history.cursor;
+                if let (Some(payload), Some(frame)) = (refusal_payload, recorded.as_ref()) {
+                    history.pending_refusals.insert(cursor, (payload, Digest::of(frame)));
+                }
                 if recorded.is_some() && confirmations.is_some_and(|facts| !history.record_model_confirmation(facts, cursor)) {
                     history.exhausted = true;
                     return false;
@@ -3293,10 +3716,40 @@ impl SessionWriter {
         } else {
             bytes.into()
         };
-        self.enqueue_encoded(bytes, market || sequenced, worker_input && !sequenced, assigned_input)
+        self.queue_frame(QueuedFrame {
+            bytes, enqueued: Instant::now(), worker_input: worker_input && !sequenced,
+            assigned_input, sync_before_send,
+        }, market || sequenced, false)
     }
 
-    fn enqueue_encoded(&self, bytes: Arc<[u8]>, market: bool, worker_input: bool, assigned_input: Option<(u64, u64)>) -> bool {
+    fn release_catch_up(&self) {
+        if let Ok(mut outbox) = self.shared.outbox.lock() {
+            outbox.market_until_checkpoint = None;
+            self.shared.cv.notify_one();
+        }
+    }
+
+    fn enqueue_encoded(&self, bytes: Arc<[u8]>, market: bool, worker_input: bool,
+        assigned_input: Option<(u64, u64)>, hold_after: bool) -> bool {
+        // An inherited frame has its original cursor but no queue metadata.
+        // Recover the delivery rule only for a replay that must append bytes.
+        let mut sync_before_send = false;
+        if let Some((_, cursor)) = assigned_input {
+            let Some(value) = std::str::from_utf8(&bytes).ok().and_then(|s| Json::parse(s).ok())
+                else { return false; };
+            if value.uint_field::<u64>("worker_input_cursor") != Ok(cursor) { return false; }
+            if value.str_field("type") == Ok(protocol::DECISION_RECEIPT) {
+                let Ok(receipt) = protocol::receipt_from(&value) else { return false; };
+                sync_before_send = matches!(receipt.disposition, Disposition::Rejected { code }
+                    if code == lifecycle::resume::UNSENT_COMMIT_PENDING);
+            }
+        }
+        self.queue_frame(QueuedFrame {
+            bytes, enqueued: Instant::now(), worker_input, assigned_input, sync_before_send,
+        }, market, hold_after)
+    }
+
+    fn queue_frame(&self, frame: QueuedFrame, market: bool, hold_after: bool) -> bool {
         let mut outbox = match self.shared.outbox.lock() {
             Ok(guard) => guard,
             Err(_) => return false,
@@ -3305,7 +3758,7 @@ impl SessionWriter {
             return false;
         }
         let metrics = &self.shared.metrics;
-        let len = bytes.len() as u64;
+        let len = frame.bytes.len() as u64;
         if market && (outbox.market.len() >= WORKER_MARKET_QUEUE_FRAMES
             || metrics.market_bytes_queued.load(Ordering::Relaxed).saturating_add(len) > WORKER_MARKET_QUEUE_BYTES)
         {
@@ -3316,15 +3769,10 @@ impl SessionWriter {
             if let Some(socket) = &self.socket { shutdown_session_socket(socket); }
             return false;
         }
-        let frame = QueuedFrame {
-            bytes,
-            enqueued: Instant::now(),
-            worker_input,
-            assigned_input,
-        };
         if market {
             metrics.market_enqueued_total.fetch_add(1, Ordering::Relaxed);
             outbox.market.push_back(frame);
+            if hold_after { outbox.market_until_checkpoint = Some(outbox.market.len()); }
             let queued = outbox.market.len() as u64;
             let queued_bytes = metrics
                 .market_bytes_queued
@@ -3356,8 +3804,12 @@ impl SessionWriter {
         let adoption = kind == Some("WORKER_CHECKPOINT_VERIFIED") && value.get("model_adoptions").is_some();
         if adoption {
             let Some(facts) = value.get("model_adoptions").and_then(Json::as_array) else { return false; };
-            self.enqueue_inner(encode_frame(value), false, true, Some(facts))
+            self.enqueue_inner(encode_frame(value), false, true, Some(facts), None)
         } else { self.enqueue(encode_frame(value), false, kind == Some(protocol::DECISION_RECEIPT)) }
+    }
+
+    fn send_pending_refusal(&self, message: &Json, payload: Digest) -> bool {
+        self.enqueue_inner(encode_frame(message), false, true, None, Some(payload))
     }
 
     /// Market frame: MARKET_CUT / MARKET_EVENT. Backlog overflow retires the session.
@@ -3502,6 +3954,7 @@ enum VenueMarketCommand {
     },
     #[cfg(test)]
     Pause(mpsc::Sender<()>, mpsc::Receiver<()>),
+    Drain(mpsc::SyncSender<std::io::Result<()>>),
     Shutdown,
 }
 
@@ -3579,6 +4032,10 @@ impl VenueMarketWriter {
                         if resume.recv().is_err() {
                             break;
                         }
+                    }
+                    VenueMarketCommand::Drain(result) => {
+                        let _ = result.send(venue.drain_reports());
+                        return;
                     }
                     VenueMarketCommand::Shutdown => break,
                 }
@@ -3688,6 +4145,15 @@ impl VenueMarketWriter {
             )
     }
 
+    fn drain(mut self) -> std::io::Result<Vec<String>> {
+        let failed = || std::io::Error::other("simulator producer failed");
+        let (reply, received) = mpsc::sync_channel(1);
+        self.tx.take().ok_or_else(failed)?.send(VenueMarketCommand::Drain(reply)).map_err(|_| failed())?;
+        self.handle.take().ok_or_else(failed)?.join().map_err(|_| failed())?;
+        received.recv().map_err(|_| failed())??;
+        Ok(vec![])
+    }
+
     fn shutdown(mut self) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(VenueMarketCommand::Shutdown);
@@ -3713,9 +4179,19 @@ struct ReaderSource {
     last_gap: Option<Json>,
     book_gaps: std::collections::BTreeSet<(myrmeon_core::ids::VenueId, Product, InstrumentId, String, String)>,
     last_cut_sequence: u64,
+    // Operational telemetry only. No freshness or execution authority.
+    last_input: Option<(i64, Option<i64>)>,
 }
 
 impl ReaderSource {
+    fn observed(&mut self, message: &Json) {
+        let received = jsonutil::now_ns();
+        let delay = message.get("published_utc_ns").and_then(Json::as_i64)
+            .filter(|sent| *sent > 0 && *sent <= received)
+            .map(|sent| (received - sent) / 1_000_000);
+        self.last_input = Some((received, delay));
+    }
+
     fn to_json(&self) -> Json {
         Json::object()
             .set("feed", Json::str(self.feed.clone()))
@@ -3734,6 +4210,9 @@ impl ReaderSource {
                 },
             )
             .set("last_cut_sequence", Json::int(self.last_cut_sequence as i64))
+            .set("last_input_ns", self.last_input.map_or(Json::Null, |(ns, _)| Json::str(ns.to_string())))
+            .set("delivery_ms", self.last_input.and_then(|(_, ms)| ms).map_or(Json::Null, Json::int))
+            .set("open_book_gaps", Json::int(self.book_gaps.len() as i64))
             .set(
                 "bindings",
                 Json::array(self.bindings.iter().map(SourceBinding::to_json).collect()),
@@ -3842,7 +4321,6 @@ impl ServiceTrace {
 }
 
 struct Session {
-    #[cfg(feature="interval")]
     reader_closed: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature="interval")]
     managed_reader:bool,
@@ -4019,6 +4497,7 @@ enum Event {
     ReaderIngressOverflow { session_id: u64, frame_kind: String, wire_bytes: usize },
     ManagedWorkerLaunched(StrategyId, String, std::io::Result<std::process::Child>),
     CapitalVerified(capital::Verified),
+    CapitalExtensionVerified(capital::extension::Verified),
     CapitalUsdMWalletScopeChecked(capital::WalletScopeDeadline, std::result::Result<(), crate::binance::CapitalWalletEvidenceError>),
     CapitalUsdMFunding(u64, Result<Json>),
     CapitalWorkerLaunched(StrategyId, String, std::io::Result<std::process::Child>),
@@ -4030,9 +4509,12 @@ enum Event {
     JournalAckFrame(Json),
     /// The Journal transport/session died; retained raw copies are kept for exact resend.
     JournalSessionLost,
-    /// A non-ACK Journal reply frame (ERROR), diagnostics only: never a watermark.
-    JournalError,
+    /// The Journal refused the append. A following ACK is never its receipt.
+    JournalError(&'static str),
     GatewayFact(TransportFact),
+    RefusedCancelOpen(gateway::RefusedCancelOpen),
+    WritersDrained,
+    ReportsDrained(std::io::Result<Vec<String>>),
     GatewayLink(bool),
     GatewayObservation(String),
     GatewayError(String),
@@ -4055,6 +4537,10 @@ enum JournalWire {
 struct RestoreState {
     epoch: u64,
     restore_complete: bool,
+    personal_liability_only: bool,
+    personal_review_ready: bool,
+    held_orders: BTreeSet<String>,
+    pending_cut: Option<recovery_review::Cut>,
     reason: String,
     durable_prefix: u64,
     durable_digest: Option<String>,
@@ -4063,6 +4549,37 @@ struct RestoreState {
     diagnostics: Option<Json>,
     previous_writer: Option<String>,
     current_writer: Option<String>,
+}
+
+const PERSONAL_RECOVERY_REASON: &str = "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED";
+
+impl RestoreState {
+    // Publish the basis selected at startup. Journal progress only confirms
+    // durability and can never broaden the scope of that proof.
+    fn with_proof(&self, mut value: Json) -> Json {
+        if let Some(proof) = self.diagnostics.as_ref().and_then(|d| d.get("recovery_proof")) {
+            value = value.set("recovery_proof", proof.clone());
+        }
+        value = value.set("personal_review_ready", Json::Bool(self.personal_review_ready));
+        if self.personal_review_ready {
+            value = value.set("recovery_basis", Json::str("ORDER_RESERVES_RETAINED"))
+                .set("current_resources_required", Json::Bool(true));
+        } else if self.personal_liability_only {
+            value = value.set("recovery_basis", Json::str("PERSONAL_LIABILITY_ONLY"))
+                .set("current_resources_required", Json::Bool(true));
+        }
+        value
+    }
+
+    fn progress_reason(&self, normal: &'static str) -> &'static str {
+        if self.personal_liability_only { PERSONAL_RECOVERY_REASON } else { normal }
+    }
+
+    fn recovery_status(&self) -> &'static str {
+        if self.personal_review_ready { "ORDER_RESERVES_RETAINED" } else if self.restore_complete {
+            if self.personal_liability_only { "LIABILITY_RECOVERED" } else { "RESTORED" }
+        } else if self.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" }
+    }
 }
 
 #[derive(Clone)]
@@ -4239,13 +4756,30 @@ fn single_execution_view(contract: &SingleContract, state: &SingleExecution, dur
 }
 
 mod operator;
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+mod rv5_paused_fills;
 mod personal;
-mod personal_gateway;
+pub(crate) mod personal_gateway;
+mod order_isolation;
+mod controlled_prediction_manual;
+pub(crate) mod recovery_review;
+mod shutdown;
 mod exit_journal;
+#[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+mod spot_receipts;
 mod risk_dispatch;
 mod exit_guard;
+mod client_session;
 
 struct Runtime {
+    client_session: client_session::Session,
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    spot_opening_pin: Option<Digest>,
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    spot_capital_head: Option<Digest>,
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    spot_admissions: BTreeMap<Digest, (Digest, u64)>,
+    recovery_review: recovery_review::Review,
     #[cfg(feature = "polymarket-native")]
     prediction_transport: Option<Arc<crate::polymarket::transport::Transport>>,
     #[cfg(feature = "interval")]
@@ -4256,12 +4790,15 @@ struct Runtime {
     rolling:Option<controlled_series::rolling::State>,
     protection: protection::Protection,
     stop_durability:Option<bool>,
+    shutdown: shutdown::State,
     faults: faults::Context,
     journal_incident: Option<String>,
     journal_wait_since: Option<Instant>,
     margin_read_only: bool,
     lifecycle: Option<lifecycle::Manager>,
     capital_owner: Option<capital::Owner>,
+    // Outlives a capital owner. Never carries a permit or an order mapping.
+    spot_history_pin: Option<Digest>,
     diagnostics:Diagnostics,
     groups: Vec<LiveGroup>,
     config: ServiceConfig,
@@ -4292,6 +4829,7 @@ struct Runtime {
     #[cfg(feature = "interval")]
     pending_series: VecDeque<(u64, (myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<Digest>))>,
     execution_books: BTreeMap<InstrumentId,MarketCut>,
+    execution_gaps: execution_gaps::ExecutionGaps,
     paper_mark: Option<paper_margin::ReaderMark>,
     paper_stop_witness: Option<Json>,
     execution_book_sources: BTreeMap<InstrumentId,(u64,Instant)>,
@@ -4318,8 +4856,8 @@ struct Runtime {
     journal: JournalOutbox,
     /// Transport commands to the independent Journal socket thread.
     journal_tx: mpsc::SyncSender<JournalWire>,
-    /// One frame was handed to the transport and its ACK frame has not been processed yet.
-    journal_awaiting_ack: bool,
+    /// Last sequence in the single outstanding append. P can advance independently.
+    journal_awaiting_ack: Option<u64>,
     /// The Journal contract is fail-closed (transport/session/ACK fault): new risk is refused,
     /// already-retained raw copies are kept and retransmitted.
     journal_blocked: bool,
@@ -4329,6 +4867,9 @@ struct Runtime {
     /// capacity. The admission reserve keeps this path unreachable in normal operation.
     journal_deferred: Vec<Vec<DomainEvent>>,
     journal_invalid_batch: bool,
+    /// A proven divergence survives every reconnect of this writer. Clearing it
+    /// requires cold, verified recovery. No ACK can repair a disputed interior row.
+    journal_integrity_fault: Option<&'static str>,
     /// Earliest instant the next ACK-driven retransmission attempt may run (never hot-loop).
     journal_retry_after: Option<Instant>,
     /// Rejected ACK frames by stable code; a rejected ACK never moves a watermark.
@@ -4346,6 +4887,7 @@ struct Runtime {
     /// Per-strategy management STOP set. A strategy tag here cannot get new orders
     /// approved or sent, while other strategies on the same account keep trading.
     stopped_strategies: BTreeSet<StrategyId>,
+    scoped_stops: ScopedStops,
     gateway_reconciled_prefix: Option<u64>,
     gateway_disconnected: bool,
     historical_read_pending: bool,
@@ -4383,15 +4925,20 @@ impl Runtime {
         valuation_time(cut, &self.timeline, self.logical_horizon, observed)
     }
 
+    fn projected_ticks(&self, at: &MonoTime) -> i64 {
+        let observed=self.start_wall.saturating_add(at.ticks_ns.saturating_sub(self.start_mono));
+        self.logical_horizon.max(observed)
+    }
+
     /// The domain sees financial facts in its single-writer order; venue occurrence
     /// and the actual writer/receipt monotonic stamps remain in the event envelope.
     fn visible_time(&mut self, at:&MonoTime, venue:Option<&LogicalTime>)->LogicalTime {
-        let observed=self.start_wall.saturating_add(at.ticks_ns.saturating_sub(self.start_mono));
-        self.logical_horizon=self.logical_horizon.max(observed);
+        self.logical_horizon=self.projected_ticks(at);
         if let Some(t)=venue.filter(|t|t.timeline_id==self.timeline) {self.logical_horizon=self.logical_horizon.max(t.ticks_ns);}
         LogicalTime::new(self.timeline.clone(),self.logical_horizon)
     }
     fn admit_scoped(&mut self, session: &AuthenticatedSession, proposal: &DecisionProposal, logical: &LogicalTime, mono: &MonoTime, reference: &BTreeMap<InstrumentId, Price>, books: &BTreeMap<InstrumentId, MarketCut>, deadline:Option<i64>) -> Result<DomainAdmission> {
+        self.gateway.invalidate_independent_spot();
         // Authenticate before spending a private exit attempt. Ordinary traffic
         // still uses the original single routing pass.
         let exit = if self.protection.reducing(&proposal.strategy_instance) {
@@ -4472,7 +5019,27 @@ impl Runtime {
             .expect("installed economic lane")
     }
 
+    fn apply_venue_report(&mut self, domain: &RiskDomainId, report: &VenueReport,
+        logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
+        // Revoke the old queue stamp under the first-write mutex before
+        // changing economic state, even if the shared block remains set.
+        self.gateway.invalidate_independent_spot();
+        #[cfg(all(test, feature = "paper-fee-fixtures"))]
+        if crate::recovery::paper_first_adapter::deferred(report) {
+            return self.domains.apply_paper_buy_awaiting_fee(domain, report, logical, mono);
+        }
+        if self.config.split_buy_fee && report.kind == myrmeon_core::event::VenueReportKind::Filled
+            && report.fee.is_positive()
+            && self.domains.core(domain).and_then(|core| core.order_by_client_id(&report.client_order_id))
+                .is_some_and(|order| order.side == myrmeon_core::ids::Side::Buy && Cash::from(report.qty) < order.qty)
+        {
+            return self.domains.apply_split_paper_buy(domain, report, logical, mono);
+        }
+        self.domains.apply_report(domain, report, logical, mono)
+    }
+
     fn core_mut(&mut self) -> &mut EconomicCore {
+        self.gateway.invalidate_independent_spot();
         self.domains
             .core_mut(&self.risk_domain)
             .expect("installed economic lane")
@@ -4487,7 +5054,7 @@ fn send_to_id(sessions: &BTreeMap<u64, Session>, id: u64, value: &Json) -> bool 
     sessions.get(&id).map(|s| send_to(s, value)).unwrap_or(false)
 }
 
-fn write_status(runtime: &Runtime) {
+fn writer_status(runtime: &Runtime) -> Json {
     let metrics = runtime.core().metrics();
     let status = protocol::status_report(
         runtime.config.mode.as_str(),
@@ -4506,17 +5073,17 @@ fn write_status(runtime: &Runtime) {
     .set("backpressure", Json::Bool(runtime.historical_read_pending || runtime.backpressure || runtime.gateway_disconnected || journal_admission_blocked(runtime)))
 
     .set("pending_events", Json::int(runtime.journal.pending_events() as i64))
-    .set("journal", runtime.journal.watermarks_json())
+    .set("journal", journal_status(runtime))
+    .set(if client_session::native::enabled(&runtime.config) { "native_client_ids" } else { "paper_client_ids" }, client_session::status(runtime))
     .set(
         "journal_backpressure",
         Json::Bool(journal_admission_blocked(runtime)),
     )
-    .set("stop_reason", match runtime.core().stop_reason() {
-        Some(r) => Json::str(r),
-        None => Json::Null,
-    })
+    .set("stop_reason", runtime.shutdown.effective_reason(runtime).map_or(Json::Null, Json::str))
+    .set("economic_stop_reason", runtime.core().stop_reason().map_or(Json::Null, Json::str))
     .set("risk_domain", Json::str(runtime.config.risk_domain.clone()))
     .set("economic_stop_sequence", runtime.core().stop_sequence()
+        .filter(|_| runtime.core().is_stopped() && runtime.shutdown.effective_reason(runtime) == runtime.core().stop_reason())
         .map(|seq| Json::int(seq as i64)).unwrap_or(Json::Null))
     .set("writer_instance_id", Json::str(runtime.writer_instance_id.clone()))
     .set("scope", Json::str(runtime.config.scope.as_str().to_string()))
@@ -4528,6 +5095,9 @@ fn write_status(runtime: &Runtime) {
     .set("reconciled_in_memory", Json::Bool(runtime.restore.reconciled_in_memory))
     .set("restore_reason", Json::str(runtime.restore.reason.clone()))
     .set("restore_epoch", Json::int(runtime.restore.epoch as i64))
+    // Existing readers use the top-level durable_prefix for the restore cut.
+    .set("restore_durable_prefix", Json::int(runtime.restore.durable_prefix as i64))
+    .set("live_durable_prefix", Json::int(runtime.journal.durable_prefix() as i64))
     .set(
         "durable_prefix",
         Json::int(runtime.restore.durable_prefix as i64),
@@ -4546,6 +5116,32 @@ fn write_status(runtime: &Runtime) {
         "gateway_claimed",
         Json::int(runtime.gateway.claimed_count() as i64),
     )
+    .set("boot_namespace", Json::str(runtime.authority.now().boot_namespace))
+    .set("account_id", Json::str(&runtime.config.account))
+    .set("pid", Json::int(std::process::id() as i64))
+    .set("writer_epoch", Json::int(runtime.journal.epoch() as i64))
+    .set("consumed_single_strategy", runtime.config.single_contract.as_ref()
+        .filter(|_| runtime.single_execution.as_ref().is_some_and(|s| s.receipt.is_some()))
+        .map_or(Json::Null, |contract| Json::str(contract.strategy.as_str())))
+    .set("stopped_strategies", Json::array(runtime.stopped_strategies.iter()
+        .map(|strategy| Json::str(strategy.as_str())).collect()))
+    .set("stop_durability", runtime.stop_durability.map_or(Json::Null, Json::Bool))
+    .set("effective_stop_command_id", runtime.shutdown.effective_id(runtime).map_or(Json::Null, Json::str))
+    .set("journal_stop_durable", Json::Bool(shutdown::stop_durable(runtime)))
+    .set("gateway_in_flight", Json::int(runtime.gateway.in_flight_count() as i64))
+    .set("gateway_attempted", Json::int(runtime.gateway.attempted_count() as i64))
+    .set("gateway_not_sent", Json::array(runtime.gateway.not_sent_counts().into_iter()
+        .map(|(reason,count)| Json::object().set("reason",Json::str(reason)).set("count",Json::int(count as i64))).collect()))
+    .set("scoped_worker_ready", Json::Bool(capital::restart::any(runtime)))
+    .set("gateway_disconnected", Json::Bool(runtime.gateway_disconnected))
+    .set("core_pending_events", Json::int(runtime.core().pending_event_count() as i64))
+    .set("journal_deferred_batches", Json::int(runtime.journal_deferred.len() as i64))
+    .set("shutdown", runtime.shutdown.status(runtime));
+    runtime.restore.with_proof(recovery_review::project(runtime, status))
+}
+
+fn write_status(runtime: &Runtime) {
+    let status = writer_status(runtime)
     .set(
         "recovery_approval_file",
         match &runtime.config.recovery_approval_file {
@@ -4774,10 +5370,7 @@ fn account_view_for(runtime: &Runtime, mark: Option<myrmeon_core::fixed::Price>,
     let base = execution.and_then(|i| runtime.core().instrument_base(i)).cloned();
     let position = execution.and_then(|i| runtime.core().strategy_position(strategy, i));
     let book = runtime.core().ledger().strategy(strategy);
-    let cash_free = quote
-        .as_ref()
-        .and_then(|asset| book.map(|b| b.assets.balance(asset).free))
-        .unwrap_or(Cash::ZERO);
+    let cash_free = runtime.core().order_cash_capacity(strategy).unwrap_or(Cash::ZERO);
     let base_free = base
         .as_ref()
         .and_then(|asset| book.map(|b| b.assets.balance(asset).free))
@@ -4800,7 +5393,8 @@ fn account_view_for(runtime: &Runtime, mark: Option<myrmeon_core::fixed::Price>,
 
 fn market_workers(runtime: &Runtime) -> impl Iterator<Item = (&StrategyId, &Session, bool)> {
     runtime.worker_by_strategy.iter().filter_map(|(strategy, id)|
-        runtime.sessions.get(id).filter(|session| !session.clean_restore_only).map(|session| (strategy, session, true)))
+        runtime.sessions.get(id).filter(|session| !session.clean_restore_only
+            && !capital::restart::waiting(runtime, strategy)).map(|session| (strategy, session, true)))
         .chain(lifecycle::offline_workers(runtime).map(|(strategy, session)| (strategy, session, false)))
         .chain(capital::offline_workers(runtime).map(|(strategy, session)| (strategy, session, false)))
 }
@@ -4893,6 +5487,8 @@ fn broadcast_cut(
             visible_mark(runtime,session,cut.cut_ref.logical_time.ticks_ns)
         } else {None};
         let view = account_view_for(runtime, mark, session.economic_inputs, strategy, session.execution_instrument.as_ref());
+        #[cfg(test)]
+        let view = paper_recovery_cuts::first_account(runtime, view);
         let mut message = protocol::market_cut(cut, Some(view)).set("source_product",Json::str(product.as_str()));
         #[cfg(feature = "interval")]
         if let Some(ready)=runtime.interval_paper.as_ref().and_then(|p|p.pair_book_ready(&cut.instrument)) {
@@ -4922,6 +5518,9 @@ fn broadcast_cut(
         }
         let message=if attached { message.set("order_validity",issue_deadline(runtime,session,reader_utc,Some(&cut.cut_ref),relayed,None)) } else { message };
         if session.writer.send_market(&message) {
+            if attached {
+                lifecycle::resume::dispatched(runtime, strategy, reader_id, Some(cut), &message);
+            }
             frames += 1;
             events += delivered as u64;
         }
@@ -4991,6 +5590,9 @@ fn broadcast_market_events(
                 issue_deadline(runtime,session,reader_utc,boundary,&target,Some((time,execution)))))
         } else { message };
         if session.writer.send_market(&message) {
+            if attached {
+                lifecycle::resume::dispatched(runtime, strategy, reader_id, None, &message);
+            }
             frames += 1;
             dispatched += target.len() as u64;
         }
@@ -5024,13 +5626,57 @@ fn normal_cut_source_scope(cut: &MarketCut) -> String {
 /// only and never spends the reserved obligation space on new decisions.
 const JOURNAL_NEW_RISK_RESERVE: usize = 1024;
 
+fn journal_headroom(runtime: &Runtime) -> usize {
+    runtime.journal.remaining_capacity()
+        .saturating_sub(JOURNAL_NEW_RISK_RESERVE)
+        .saturating_sub(runtime.core().pending_event_count())
+}
+
+/// A new decision needs its own receipt plus one OrderInstalled per placement.
+/// No Journal round trip is required when this whole batch fits.
+fn journal_admission_denial(runtime: &Runtime, placements: usize) -> Option<&'static str> {
+    if let Some(reason) = runtime.journal_integrity_fault {
+        Some(reason)
+    } else if runtime.journal_invalid_batch {
+        Some("INVALID_BATCH")
+    } else if !runtime.journal_deferred.is_empty() {
+        Some("DEFERRED_EVENTS")
+    } else if runtime.journal.session_id().is_none() {
+        Some("NO_SESSION")
+    } else if runtime.journal_blocked {
+        Some("JOURNAL_FAULT")
+    } else if journal_headroom(runtime) <= placements {
+        Some("INSUFFICIENT_HEADROOM")
+    } else {
+        None
+    }
+}
+
+fn journal_status(runtime: &Runtime) -> Json {
+    let journal = &runtime.journal;
+    let caught_up = journal.durable_prefix() == journal.produced_prefix()
+        && journal.durable_prefix() == runtime.core().seq()
+        && runtime.core().pending_event_count() == 0
+        && runtime.journal_deferred.is_empty() && !runtime.journal_invalid_batch
+        && runtime.journal_integrity_fault.is_none();
+    journal.watermarks_json()
+        .set("caught_up", Json::Bool(caught_up))
+        .set("awaiting_ack", Json::Bool(runtime.journal_awaiting_ack.is_some()))
+        .set("append_through", runtime.journal_awaiting_ack.map_or(Json::Null, |end| Json::int(end as i64)))
+        .set("transport_blocked", Json::Bool(runtime.journal_blocked))
+        .set("integrity_fault", runtime.journal_integrity_fault.map_or(Json::Null, Json::str))
+        .set("deferred_batches", Json::int(runtime.journal_deferred.len() as i64))
+        .set("reserve_events", Json::int(JOURNAL_NEW_RISK_RESERVE as i64))
+        .set("headroom_events", Json::int(journal_headroom(runtime) as i64))
+        .set("admission_denial", journal_admission_denial(runtime, 0).map_or(Json::Null, Json::str))
+        .set("placement_denial", journal_admission_denial(runtime, 1).map_or(Json::Null, Json::str))
+}
+
 /// True when the trusted Journal contract refuses NEW financial risk: transport/ACK fault, a
 /// full retained bound, or produced events the bounded outbox could not retain yet.
 /// Already-retained raw copies are unaffected and continue to be retransmitted.
 fn journal_admission_blocked(runtime: &Runtime) -> bool {
-    runtime.journal_blocked
-        || !runtime.journal_deferred.is_empty()
-        || !runtime.journal.risk_admission_open(JOURNAL_NEW_RISK_RESERVE)
+    journal_admission_denial(runtime, 0).is_some()
 }
 
 fn sync_journal(runtime: &mut Runtime, events: Vec<DomainEvent>) {
@@ -5100,7 +5746,7 @@ fn journal_flush_deferred(runtime: &mut Runtime) {
 /// thread. The frame is regenerated from the outbox, so a resend after a reconnect is
 /// byte-identical to the retained raw copies. No ACK/watermark decision happens here.
 fn journal_kick(runtime: &mut Runtime) {
-    if runtime.journal_awaiting_ack {
+    if runtime.journal_awaiting_ack.is_some() || runtime.journal_integrity_fault.is_some() {
         return;
     }
     if let Some(when) = runtime.journal_retry_after {
@@ -5108,12 +5754,16 @@ fn journal_kick(runtime: &mut Runtime) {
             return;
         }
     }
-    let Some(frame) = runtime.journal.append_message() else {
+    let Some((frame, through)) = runtime.journal.append_with_end() else {
+        return;
+    };
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    let Some((frame, through)) = paper_recovery_cuts::first_fee_frame(runtime, frame, through) else {
         return;
     };
     match runtime.journal_tx.try_send(JournalWire::Append(frame)) {
         Ok(()) => {
-            runtime.journal_awaiting_ack = true;
+            runtime.journal_awaiting_ack = Some(through);
             runtime.journal_wait_since.get_or_insert_with(Instant::now);
         }
         // Bounded transport queue full (the Journal cannot keep up): stop accepting new risk
@@ -5174,8 +5824,8 @@ impl MaintenanceDeadline {
 fn handle_journal_welcome(runtime: &mut Runtime, welcome: &Json) {
     match runtime.journal.session_started(welcome) {
         Ok(retransmit) => {
-            runtime.journal_awaiting_ack = false;
-            runtime.journal_blocked = false;
+            runtime.journal_awaiting_ack = None;
+            runtime.journal_blocked = runtime.journal_integrity_fault.is_some();
             // A fresh connection is not proof that the failed batch can succeed.
             // Preserve any session-loss backoff; otherwise a persistent SQL error
             // would turn close/reconnect/resend into an unbounded hot loop.
@@ -5188,12 +5838,12 @@ fn handle_journal_welcome(runtime: &mut Runtime, welcome: &Json) {
                     .set("retransmit_events", Json::int(retransmit as i64))
                     .set("journal", runtime.journal.watermarks_json()),
             );
-            if retransmit > 0 {
+            if retransmit > 0 && runtime.journal_integrity_fault.is_none() {
                 journal_kick(runtime);
             }
         }
         Err(error) => {
-            runtime.journal_awaiting_ack = false;
+            runtime.journal_awaiting_ack = None;
             runtime.journal_blocked = true;
             observe_journal_failure(runtime, "JOURNAL_WELCOME_REJECTED");
             runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
@@ -5208,8 +5858,9 @@ fn handle_journal_welcome(runtime: &mut Runtime, welcome: &Json) {
 /// The Journal session is gone: keep every retained raw copy, stop trusting its R (reset to
 /// the verified absolute D) and clear the session identity.
 fn handle_journal_session_lost(runtime: &mut Runtime) {
+    runtime.gateway.invalidate_independent_spot();
     let retained = runtime.journal.session_lost();
-    runtime.journal_awaiting_ack = false;
+    runtime.journal_awaiting_ack = None;
     runtime.journal_blocked = true;
     runtime.journal_retry_after = Some(Instant::now() + Duration::from_millis(200));
     observe_journal_failure(runtime, "JOURNAL_SESSION_LOST");
@@ -5221,14 +5872,36 @@ fn handle_journal_session_lost(runtime: &mut Runtime) {
     );
 }
 
+fn handle_journal_error(runtime: &mut Runtime, reason: &'static str) {
+    runtime.gateway.invalidate_independent_spot();
+    runtime.journal_blocked = true;
+    runtime.journal_awaiting_ack = None;
+    if matches!(reason, "CONFLICT" | "EPOCH_MISMATCH" | "STALE_EPOCH_STATE" | "BAD_APPEND") {
+        runtime.journal_integrity_fault.get_or_insert(reason);
+    }
+    observe_journal_failure(runtime, "JOURNAL_REPORTED_ERROR");
+    runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
+        &Json::object()
+            .set("kind", Json::str("JOURNAL_ERROR"))
+            .set("code", Json::str(reason)));
+}
+
 /// The ONLY path that validates a Journal ACK and applies its progress. Invalid/malformed
 /// ACKs never move the trusted watermarks, never change the retained raw copies and never
 /// clear a block; a legal ACK releases exactly the PG-verified `D+1..=new_D` prefix.
 fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
-    match runtime.journal.apply_ack_frame_with_header(frame) {
+    #[cfg(all(test, feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    if runtime.config.archive_only() {
+        recovery::spot_archive::hold_test_reply(frame, runtime.journal.durable_prefix());
+    }
+    if runtime.journal_integrity_fault.is_some() {
+        return;
+    }
+    let through = runtime.journal_awaiting_ack.unwrap_or(runtime.journal.durable_prefix());
+    match runtime.journal.apply_ack_frame_with_header(frame, through) {
         Ok((progress, verified)) => {
             runtime.pending_events = runtime.journal.pending_events();
-            runtime.journal_awaiting_ack = false;
+            runtime.journal_awaiting_ack = None;
             runtime.journal_blocked = false;
             let released = runtime.journal.take_released();
             #[cfg(feature = "interval")]
@@ -5248,6 +5921,8 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
                     }
                 }
             }
+            lifecycle::resume::released(runtime, &released);
+            lifecycle::event_window::durable(runtime, &released);
             capital::acknowledged(runtime, &released);
             if !runtime.journal.has_outstanding() {
                 runtime.journal_wait_since = None;
@@ -5255,7 +5930,13 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
                 runtime.journal_wait_since = Some(Instant::now());
             }
             if progress.durable_advanced > 0 {
+                if runtime.core().archived_order_count() > 0 {
+                    let durable = runtime.journal.durable_prefix();
+                    runtime.core_mut().release_durable_archives(durable);
+                }
                 operator::release_confirmed(runtime);
+                independent_spot::release_confirmed(runtime);
+                order_isolation::release_confirmed(runtime);
                 personal_gateway::release_confirmed(runtime);
                 exit_guard::release(runtime);
                 if let Some(state) = runtime.single_execution.as_mut() {
@@ -5280,10 +5961,6 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
                     submit_placement_with_capital(runtime, &order, ticket, now, lease);
                     flush_core_events(runtime);
                 }
-                if runtime.core().archived_order_count() > 0 {
-                    let durable = runtime.journal.durable_prefix();
-                    runtime.core_mut().release_durable_archives(durable);
-                }
                 if let Some(publisher) = &runtime.economic_publisher {
                     publisher.note_durable(frame, &verified, runtime.journal.durable_prefix());
                     if runtime.stopped { publisher.wake(); }
@@ -5292,6 +5969,7 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
                     observe_journal_followup(runtime, "PROGRESS_CONFIRMED", "VERIFIED_DURABLE_PREFIX_ADVANCED", &incident);
                 }
                 publish_recovery_progress(runtime);
+                client_session::advance(runtime, &released);
                 confirm_gateway_recovery(runtime);
                 runtime.diagnostics.append(runtime.config.status_file.with_extension("management.log"),
                     &Json::object()
@@ -5313,15 +5991,20 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
             }
         }
         Err(reject) => {
+            // The outbox checks session, stream and epoch first. Every
+            // current-session claim ahead of transmitted or received history
+            // must survive reconnect, regardless of which bound failed first.
+            if reject.is_integrity_fault() {
+                runtime.journal_integrity_fault = Some(reject.code());
+            }
             *runtime
                 .journal_ack_rejections
                 .entry(reject.code())
                 .or_insert(0) += 1;
-            runtime.journal_awaiting_ack = false;
+            runtime.journal_awaiting_ack = None;
             runtime.journal_blocked = true;
             observe_journal_failure(runtime, "JOURNAL_ACK_REJECTED");
-            // A rejected ACK is never applied. Fail the session closed and ask the transport
-            // to re-authenticate; the retained prefix is then proven by exact readback.
+            // Re-authentication permits retry only in the absence of an integrity fault.
             let _ = runtime.journal_tx.try_send(JournalWire::Reconnect);
             let _ = runtime.journal.session_lost();
             runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
@@ -5349,48 +6032,78 @@ fn confirm_gateway_recovery(runtime: &mut Runtime) {
 
 /// Publish externally recovered responsibility only after the verified PostgreSQL prefix covers it.
 fn publish_recovery_progress(runtime: &mut Runtime) {
-    if runtime.restore.epoch <= 1 || runtime.restore.diagnostics.is_none() || runtime.economic_restore_complete {
+    if runtime.restore.epoch <= 1 || runtime.restore.diagnostics.is_none() || runtime.economic_restore_complete || runtime.restore.personal_review_ready {
         return;
     }
     let produced = runtime.journal.produced_prefix();
     let durable = runtime.journal.durable_prefix();
     let end = runtime.restore.correction_end;
-    let complete = runtime.restore.reconciled_in_memory && durable >= end;
-    let liability_only = runtime.restore.diagnostics.as_ref()
-        .and_then(|value| value.get("recovery_basis"))
-        .and_then(Json::as_str) == Some("PERSONAL_LIABILITY_ONLY");
+    let changed = runtime.restore.reconciled_in_memory && durable >= end
+        && !recovery_review::still_current(runtime);
+    if changed {
+        runtime.restore.reconciled_in_memory = false;
+        runtime.restore.reason = "RECOVERY_EVIDENCE_CHANGED".into();
+        write_fault(runtime, runtime.faults.observe("RECOVERY", "FINANCIAL_RECONCILIATION",
+            "BLOCKED", &runtime.restore.reason)
+            .set("last_progress", journal_progress(runtime))
+            .set("evidence", runtime.restore.with_proof(Json::object()
+                .set("correction_end", Json::int(end as i64)))));
+    }
+    if runtime.restore.reconciled_in_memory && durable >= end && runtime.shutdown.reports_pending() {
+        // Defer until every accepted report has reached the economic owner.
+        // A duplicate may be a no-op and produce no subsequent Journal ACK.
+        return;
+    }
+    let complete = runtime.restore.reconciled_in_memory && durable >= end
+        && runtime.journal_integrity_fault.is_none() && !runtime.journal_invalid_batch;
     if complete {
         runtime.economic_restore_complete = true;
         runtime.restore.restore_complete = true;
         capital::refresh_risk_fence(runtime);
         capital::restore_workers(runtime);
-        runtime.restore.reason = if liability_only {
-            "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED".into()
-        } else {
-            "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE".into()
-        };
+        runtime.restore.reason = runtime.restore.progress_reason(
+            "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE").into();
         write_fault(runtime, runtime.faults.observe("RECOVERY", "FINANCIAL_RECONCILIATION",
-            "PROGRESS_CONFIRMED", "RESTORE_CORRECTIONS_DURABLE")
+            "PROGRESS_CONFIRMED", runtime.restore.progress_reason("RESTORE_CORRECTIONS_DURABLE"))
             .set("last_progress", journal_progress(runtime))
-            .set("evidence", Json::object().set("correction_end", Json::int(end as i64))));
-        if let Ok(ready) = jsonutil::load(&runtime.config.ready_file) {
+            .set("evidence", runtime.restore.with_proof(Json::object()
+                .set("correction_end", Json::int(end as i64)))));
+    }
+    if let Some(ready) = (complete || changed).then(|| jsonutil::load(&runtime.config.ready_file).ok()).flatten() {
+        if ready.str_field("writer_instance_id") == Ok(runtime.writer_instance_id.as_str())
+            && ready.int_field("pid") == Ok(i64::from(std::process::id()))
+            && ready.int_field("restore_epoch") == Ok(runtime.restore.epoch as i64)
+        {
             runtime.diagnostics.snapshot(runtime.config.ready_file.clone(),
-                &ready.set("status", Json::str("READY"))
-                    .set("economic_restore_complete", Json::Bool(true))
+                &runtime.restore.with_proof(ready)
+                    .set("status", Json::str(if complete { "READY" } else { "BLOCKED" }))
+                    .set("economic_restore_complete", Json::Bool(complete))
+                    .set("reconciled_in_memory", Json::Bool(runtime.restore.reconciled_in_memory))
+                    .set("recovery_correction_end", Json::int(end as i64))
                     .set("restore_reason", Json::str(&runtime.restore.reason)));
         }
     }
-    let status = if complete {
-        if liability_only { "LIABILITY_RECOVERED" } else { "RESTORED" }
-    } else if runtime.restore.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" };
     let diagnostics = runtime.restore.diagnostics.as_ref().unwrap().clone()
-        .set("status", Json::str(status))
+        .set("reconciled_in_memory", Json::Bool(runtime.restore.reconciled_in_memory))
+        .set("writer_instance_id", Json::str(&runtime.writer_instance_id))
+        .set("status", Json::str(runtime.restore.recovery_status()))
         .set("reason", Json::str(&runtime.restore.reason))
         .set("correction_end", Json::int(end as i64))
         .set("produced_prefix", Json::int(produced as i64))
         .set("verified_durable_prefix", Json::int(durable as i64));
     runtime.diagnostics.snapshot(runtime.config.status_file.with_extension("recovery.json"), &diagnostics);
     write_status(runtime);
+}
+
+fn install_refused_cancel_open(
+    runtime: &mut Runtime,
+    proof: &gateway::RefusedCancelOpen,
+    logical: &LogicalTime,
+    mono: &MonoTime,
+) -> bool {
+    proof.domain == runtime.risk_domain && runtime.core_mut().confirm_cancel_refusal_open(
+        proof.order, proof.attempt, &proof.native_id, proof.cumulative, logical, mono,
+    ).is_ok()
 }
 
 fn flush_core_events(runtime: &mut Runtime) {
@@ -5401,6 +6114,9 @@ fn flush_core_events_after_observation(
     runtime: &mut Runtime,
     observed: Option<myrmeon_core::ids::LogicalOrderId>,
 ) {
+    if runtime.core().pending_event_count() != 0 {
+        runtime.gateway.invalidate_independent_spot();
+    }
     if exit_journal::sync(runtime).is_err() {
         runtime.gateway.stop();
         runtime.stopped = true;
@@ -5444,19 +6160,26 @@ fn flush_core_events_after_observation(
             for e in &batch.events {
                 let Some(strategy) = &e.strategy_instance else { continue };
                 let Some(s) = runtime.worker_by_strategy.get(strategy).and_then(|id|runtime.sessions.get(id)) else {continue};
-                if s.callback_events {
+                if s.callback_events && !s.clean_restore_only {
                     if let Some(row)=crate::python_worker::observation(e) {
                         let msg=protocol::message("STRATEGY_EVENT").set("event",row);
                         if !s.writer.enqueue(encode_frame(&msg),true,true) {
                             abort_session_outbox(&s.writer.shared,"STRATEGY_EVENT_DELIVERY_FAILED");
+                        } else if runtime.lifecycle.is_some() {
+                            lifecycle::resume::assigned(runtime, e);
                         }
                     }
                 }
             }
+            #[cfg(test)]
+            lifecycle::overlap::observe(&batch.events).expect("bounded PAPER overlap stream");
+            lifecycle::event_window::observe(runtime, &batch.events);
             sync_journal(runtime, batch.events);
             #[cfg(feature = "interval")]
             if let Some(pin) = &mut runtime.interval_paper {
-                if let Some(&id) = runtime.worker_by_strategy.get(&pin.strategy) {
+                if let Some(&id) = runtime.worker_by_strategy.get(&pin.strategy)
+                    .filter(|id| runtime.sessions.get(id).is_some_and(|s| !s.clean_restore_only))
+                {
                     let core = runtime.domains.core(&runtime.risk_domain).expect("installed economic lane");
                     pin.confirmed(core, runtime.authority.utc_now_ns(), |msg| send_to_id(&runtime.sessions, id, &msg));
                 }
@@ -5591,6 +6314,7 @@ fn journal_progress(runtime: &Runtime) -> Json {
 }
 
 fn observe_journal_failure(runtime: &mut Runtime, reason: &'static str) {
+    independent_spot::invalidate(runtime);
     if runtime.journal_incident.is_some() {
         return;
     }
@@ -5639,57 +6363,18 @@ fn control_result(
 }
 
 fn control_status(runtime: &Runtime, request: &Json) -> Json {
-    let metrics = runtime.core().metrics();
-    let status = protocol::status_report(
-        runtime.config.mode.as_str(),
-        runtime.stopped || runtime.core().is_stopped(),
-        metrics.seq,
-        metrics.financial_revision,
-        metrics.open_orders,
-        metrics.fills,
-        runtime.journal.received_prefix(),
-        runtime.journal.durable_prefix(),
-        runtime.gateway.sent_count(),
-    )
-    .set("writer_instance_id", Json::str(&runtime.writer_instance_id))
-    .set(
-        "economic_restore_complete",
-        Json::Bool(runtime.economic_restore_complete),
-    )
-    .set("journal", runtime.journal.watermarks_json())
-    .set(
-        "journal_backpressure",
-        Json::Bool(journal_admission_blocked(runtime)),
-    )
-    .set("recovery_correction_end", Json::int(runtime.restore.correction_end as i64))
-        .set("reconciled_in_memory", Json::Bool(runtime.restore.reconciled_in_memory))
-        .set("restore_reason", Json::str(runtime.restore.reason.clone()))
-    .set("restore_epoch", Json::int(runtime.restore.epoch as i64))
-    .set(
-        "durable_prefix",
-        Json::int(runtime.restore.durable_prefix as i64),
-    )
-    .set(
-        "auth_generation",
-        Json::int(runtime.core().auth_generation() as i64),
-    )
-    .set(
-        "gateway_auth_generation",
-        Json::int(runtime.gateway.auth_generation() as i64),
-    )
-    .set("send_control", Json::str(runtime.send_control))
-    .set("stop_reason", match runtime.core().stop_reason() {
-        Some(reason) => Json::str(reason),
-        None => Json::Null,
-    })
-    .set("pending_events", Json::int(runtime.journal.pending_events() as i64))
-.set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped()))
-    .set(
-        "gateway_claimed",
-        Json::int(runtime.gateway.claimed_count() as i64),
-    )
-    .set("scope", Json::str(runtime.config.scope.as_str().to_string()));
+    let status = writer_status(runtime);
+    let status = if runtime.capital_owner.is_some() {
+        status.set("resumed_strategies", Json::array(runtime.core().capital().contracts()
+            .filter(|c| c.resume_if_running() && capital::restart::allowed(runtime, &c.strategy))
+            .map(|c| Json::str(c.strategy.as_str())).collect()))
+    } else { status };
     let status = attach_observability(runtime, status);
+    let status = if let Some(query) = request.get("client_tag_query") {
+        status.set("client_tag_observation", client_session::native::observation(runtime, query))
+    } else { status };
+    #[cfg(test)]
+    let status = paper_recovery_cuts::with_books(runtime, status);
     let status = if let Some((pin, state)) = runtime.config.single_contract.as_ref()
         .filter(|pin| pin.paper_qty.is_some()).zip(runtime.single_execution.as_ref()) {
         let ready = state.receipt.is_none() && state.armed_until_ns.is_none() && paper_single_ready(runtime, pin);
@@ -5750,11 +6435,23 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
         );
         return true;
     }
+    if !shutdown::target_matches(runtime, message)
+        || command.payload_digest != Digest::of_json(&command.action.to_json())
+    {
+        send_to_id(&runtime.sessions, session_id,
+            &control_result(&command.command_id, "BLOCKED", "CONTROL_TARGET_MISMATCH"));
+        return true;
+    }
+    if runtime.shutdown.active() && matches!(command.action, ControlAction::RequestModeStart { .. }) {
+        send_to_id(&runtime.sessions, session_id,
+            &control_result(&command.command_id, "BLOCKED", "SHUTDOWN_IN_PROGRESS"));
+        return true;
+    }
     match &command.action {
         ControlAction::Stop { scope, reason } => {
             let strategy = message.get("strategy").and_then(Json::as_str);
             if let Some(run) = message.get("run") {
-                if !strategy.is_some_and(|tag| lifecycle::bound_run(runtime, tag, run).is_ok()) {
+                if !strategy.is_some_and(|tag| strategy_stop_binding_matches(runtime, tag, run)) {
                     send_to_id(&runtime.sessions, session_id,
                         &control_result(&command.command_id, "BLOCKED", "RUN_IDENTITY_MISMATCH"));
                     return true;
@@ -5762,7 +6459,8 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
             }
             match strategy {
                 Some(tag) if !tag.trim().is_empty() => {
-                    handle_strategy_stop(runtime, session_id, &command, scope.as_str(), tag, reason);
+                    handle_strategy_stop(runtime, session_id, &command, scope.as_str(), tag, reason,
+                        message.get("run").is_some());
                 }
                 _ => handle_stop(runtime, session_id, &command, scope.as_str(), reason),
             }
@@ -5774,7 +6472,15 @@ fn handle_control(runtime: &mut Runtime, session_id: u64, message: &Json) -> boo
             handle_request_recovery(runtime, session_id, &command, approval_ref.as_deref());
         }
         ControlAction::Status => {
-            send_to_id(&runtime.sessions, session_id, &control_status(runtime, message));
+            let refresh = message.get("refresh_writer").and_then(Json::as_str)
+                .filter(|writer| *writer == runtime.writer_instance_id && !runtime.shutdown.active())
+                .and_then(|_| runtime.protection.request_account_read());
+            if refresh.is_some() { recovery_review::refresh(runtime); }
+            let mut status = control_status(runtime, message);
+            if let Some(ticket) = refresh {
+                status = status.set("refresh_ticket", Json::int(ticket));
+            }
+            send_to_id(&runtime.sessions, session_id, &status);
         }
         ControlAction::RequestModeStart { approval_ref, .. } => {
             let result = start_recovered_strategy(runtime, &command,
@@ -5798,37 +6504,12 @@ fn handle_stop(
 }
 
 fn stop_sending(runtime: &mut Runtime, command: &ControlCommand, scope: &str, reason: &str) -> Json {
-    if runtime.stopped && runtime.gateway.is_stopped() {
-        if let Ok(saved) = jsonutil::load(&runtime.config.stop_file) {
-            if saved.str_field("schema") == Ok("myrmeon-stop-revoke/1")
-                && saved.str_field("scope") == Ok(scope)
-                && saved.str_field("risk_domain") == Ok(runtime.config.risk_domain.as_str())
-                && saved.str_field("command_id") == Ok(command.command_id.as_str())
-            {
-                let reply = if saved.str_field("reason") == Ok(reason) {
-                    protocol::message(protocol::STOP_ACK)
-                        .set("command_id", Json::str(&command.command_id))
-                        .set("status", Json::str("STOPPED"))
-                        .set("scope", Json::str(scope))
-                        .set("mode", Json::str(runtime.config.mode.as_str()))
-                        .set("reason", Json::str(reason))
-                        .set("memory_gate_closed", Json::Bool(true))
-                        .set("durable_ack", Json::Bool(true))
-                        .set("gateway_stopped", Json::Bool(true))
-                        .set("send_control", Json::str(runtime.send_control))
-                        .set("responsibilities",responsibility::view(runtime,None,Some(true)))
-                        .set("idempotent_replay", Json::Bool(true))
-                } else {
-                    control_result(&command.command_id, "BLOCKED", "IDEMPOTENCY_CONFLICT")
-                };
-                return reply;
-            }
-        }
+    if let Some(reply) = shutdown::repeated_stop(runtime, command, scope, reason) {
+        return reply;
     }
     let started = std::time::Instant::now();
-    // 1. In-memory gate closes before anything else can be written. `GatewayWriter::stop`
-    //    is linearised with the single wire writer: when it returns, no claim can start a
-    //    write and an in-flight write has returned. No service runtime lock is held here.
+    // Close the first-write gate before any local or Journal persistence. Already
+    // started attempts still owe final writer facts and possibly venue reports.
     runtime.stopped = true;
     runtime.send_control = "PARENT_STOP";
     runtime.gateway.stop();
@@ -5836,10 +6517,19 @@ fn stop_sending(runtime: &mut Runtime, command: &ControlCommand, scope: &str, re
     // 2. Economic STOP fact (durable through the Journal, not through this file write).
     let mono=runtime.authority.now();
     let logical=runtime.visible_time(&mono,None);
-    let stop_fact = runtime.core_mut().stop(reason, &logical, &mono);
-    if stop_fact.is_ok() {
+    let stop_sequence = if runtime.economic_restore_complete || runtime.restore.epoch == 1
+        || runtime.restore.durable_digest.is_some() && runtime.core().stream_epoch() == runtime.journal.epoch()
+    {
+        let Ok(seq) = runtime.core_mut().stop_for_command(scope, &command.command_id, reason, &logical, &mono) else {
+            return control_result(&command.command_id, "BLOCKED", "STOP_ALREADY_EFFECTIVE");
+        };
         flush_core_events(runtime);
-    }
+        seq
+    } else {
+        // Unknown durable prefix. Never append a synthetic first event. The
+        // durable local revoke remains a separate obligation for recovery.
+        0
+    };
     // 3. Durable management revoke: fsync + atomic rename + read-back verification.
     let record = Json::object()
         .set("schema", Json::str("myrmeon-stop-revoke/1"))
@@ -5856,7 +6546,7 @@ fn stop_sending(runtime: &mut Runtime, command: &ControlCommand, scope: &str, re
         .set("mono_ns", Json::int(runtime.authority.now().ticks_ns))
         .set(
             "economic_stop_sequence",
-            Json::int(stop_fact.unwrap_or(0) as i64),
+            Json::int(stop_sequence as i64),
         )
         .set(
             "writer_state",
@@ -5865,7 +6555,9 @@ fn stop_sending(runtime: &mut Runtime, command: &ControlCommand, scope: &str, re
                 false => "LANE_GATE_OPEN",
             }),
         );
+    let record = shutdown::bind_writer(runtime, record);
     let revoke = revoke_stop_durably(&runtime.config.stop_file, &record);
+    runtime.shutdown.stop_record = Some(record);
     let (durable_ack, durable_ack_ns, durable_failure) = match &revoke {
         StopRevokeOutcome::Durable { durable_ns } => (true, *durable_ns, String::new()),
         StopRevokeOutcome::MemoryOnly { failure } => (false, 0, failure.clone()),
@@ -5908,7 +6600,326 @@ fn stop_sending(runtime: &mut Runtime, command: &ControlCommand, scope: &str, re
             .set("sent_count", Json::int(runtime.gateway.sent_count() as i64)),
     );
     write_status(runtime);
-    ack
+    shutdown::bind_writer(runtime, ack)
+        .set("economic_stop_sequence", Json::int(stop_sequence as i64))
+        .set("journal_stop_durable", Json::Bool(stop_sequence != 0 && shutdown::stop_durable(runtime)))
+}
+
+/// The Gateway retains only the latest STOP per target. Keep older command IDs
+/// available to the Service loop without reading a file before closing a new gate.
+#[derive(Default)]
+struct ScopedStops {
+    // A scoped release opens the current writer only. Keep the local revocation
+    // set for restart even when a later STOP targets a different strategy.
+    restart_tags: BTreeSet<StrategyId>,
+    commands: BTreeMap<String, gateway::StrategyRevocation>,
+    // Durable, contract-bound STOPs not yet reflected in the economic log.
+    ends: BTreeMap<StrategyId, (Digest, Digest)>,
+    // Preserve original command order if several appends failed together.
+    unconfirmed: Vec<String>,
+    invalid: bool,
+}
+
+impl ScopedStops {
+    fn snapshot_tags(&self) -> Json {
+        Json::array(self.restart_tags.iter().map(|id| Json::str(id.as_str())).collect())
+    }
+}
+
+// A second STOP for the same strategy does not change the tag set. Its
+// snapshot or registry receipt may survive even when the log append failed.
+fn verify_stop_commands(
+    snapshot: Option<&Json>,
+    registry: Option<&Json>,
+    rows: &[gateway::StrategyRevocation],
+    domain: &RiskDomainId,
+) -> Result<()> {
+    let mismatch = || EconError::InvalidInput("scoped STOP command evidence disagrees".into());
+    let head = snapshot.and_then(|doc| doc.get("last_command_id"));
+    let local = rows.iter().filter(|row| &row.risk_domain == domain);
+    if let Some(command) = head {
+        let id = command.as_str().ok_or_else(mismatch)?;
+        if !local.clone().any(|row| row.command_id == id) {
+            return Err(mismatch());
+        }
+    }
+    // Legacy snapshots and capital repair can contain tags alone. An
+    // explicit pause always wrote both a named snapshot and a STOP receipt.
+    let Some(store) = registry else { return Ok(()); };
+    let entries = store.get("entries").and_then(Json::as_object).ok_or_else(mismatch)?;
+    let mut pauses = entries.iter().filter(|(_, row)| {
+        matches!(row.get("stage").and_then(Json::as_str), Some("PAUSING" | "PAUSED" | "RESUMING_PAUSE"))
+            || row.get("pause").and_then(Json::as_object).is_some()
+    }).peekable();
+    if pauses.peek().is_none() { return Ok(()); }
+    let latest = local.clone().next_back().ok_or_else(mismatch)?;
+    if head.and_then(Json::as_str) != Some(latest.command_id.as_str()) {
+        return Err(mismatch());
+    }
+    let receipts = store.get("stop_receipts").and_then(Json::as_object).ok_or_else(mismatch)?;
+    for (tag, entry) in pauses {
+        let key = if entry.str_field("stage")? == "PAUSING" { "pause_intent" } else { "pause" };
+        let id = entry.get(key).ok_or_else(mismatch)?.str_field("stop_command_id")?;
+        let receipt = receipts.get(id).ok_or_else(mismatch)?;
+        if receipt.str_field("strategy")? != tag.as_str()
+            || !receipt.get("reply").ok_or_else(mismatch)?.bool_field("durable_ack")?
+        {
+            return Err(mismatch());
+        }
+    }
+    let logged: BTreeMap<_, _> = local.map(|row| (row.command_id.as_str(), row)).collect();
+    for (id, receipt) in receipts {
+        let row = logged.get(id.as_str()).ok_or_else(mismatch)?;
+        if receipt.str_field("strategy")? != row.strategy_tag || receipt.str_field("reason")? != row.reason {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pause_stop_evidence_detects_interrupted_same_tag_stop() {
+    let domain = RiskDomainId::new("paper").unwrap();
+    let row = gateway::StrategyRevocation {
+        command_id: "pause".into(), strategy_tag: "A".into(), capital_stop: None,
+        risk_domain: domain.clone(), authenticated_session: "session".into(), auth_generation: 1,
+        writer_capability: "cap".into(), writer_id: "writer".into(), reason: "intent".into(), mono_ns: 1,
+    };
+    let later = gateway::StrategyRevocation {
+        command_id: "later".into(), reason: "emergency".into(), ..row.clone()
+    };
+    let tags = Json::object().set("strategies", Json::array(vec![Json::str("A")]));
+    let snapshot = tags.clone().set("last_command_id", Json::str("pause"));
+    let updated = tags.clone().set("last_command_id", Json::str("later"));
+    let first = std::slice::from_ref(&row);
+    let both = [row.clone(), later];
+    assert!(verify_stop_commands(Some(&tags), None, first, &domain).is_ok());
+    assert!(verify_stop_commands(Some(&updated), None, first, &domain).is_err());
+    for stage in ["PAUSING", "PAUSED", "RESUMING_PAUSE"] {
+        let key = if stage == "PAUSING" { "pause_intent" } else { "pause" };
+        let entry = Json::object().set("stage", Json::str(stage))
+            .set(key, Json::object().set("stop_command_id", Json::str("pause")));
+        let receipt = Json::object().set("strategy", Json::str("A")).set("reason", Json::str("intent"))
+            .set("reply", Json::object().set("durable_ack", Json::Bool(true)));
+        let receipts = Json::object().set("pause", receipt.clone());
+        let store = Json::object().set("entries", Json::object().set("A", entry))
+            .set("stop_receipts", receipts.clone());
+        let check = |doc, rows: &[gateway::StrategyRevocation]| {
+            verify_stop_commands(Some(doc), Some(&store), rows, &domain)
+        };
+        assert!(check(&snapshot, first).is_ok());
+        assert!(check(&tags, first).is_err());
+        assert!(check(&updated, first).is_err());
+        assert!(check(&snapshot, &both).is_err());
+        // A fully logged emergency STOP is authoritative even before its reply.
+        assert!(check(&updated, &both).is_ok());
+        let extra = receipts.set("later", receipt.set("reason", Json::str("emergency")));
+        let interrupted = store.set("stop_receipts", extra);
+        assert!(verify_stop_commands(Some(&snapshot), Some(&interrupted), first, &domain).is_err());
+    }
+}
+
+fn load_strategy_stops(rt: &mut Runtime, restart: bool) -> Result<()> {
+    rt.scoped_stops.invalid = true;
+    let log = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let snapshot = rt.config.status_file.with_extension("strategy-stops.json");
+    let rows = gateway::load_revocations(&log).map_err(EconError::InvalidInput)?;
+    let (_, applied) = rt.gateway.install_revocations_with_tags(&rows);
+    let logged = applied.into_iter().map(StrategyId::new).collect::<Result<BTreeSet<_>>>()?;
+    rt.stopped_strategies.extend(logged.iter().cloned());
+    let snapshot_doc = match std::fs::read_to_string(&snapshot) {
+        Ok(text) => Some(Json::parse(text.trim_start_matches('\u{feff}'))?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(EconError::InvalidInput(format!("strategy stop state unavailable: {err}"))),
+    };
+    verify_stop_commands(snapshot_doc.as_ref(), rt.lifecycle.as_ref().map(lifecycle::Manager::stop_evidence),
+        &rows, &rt.risk_domain)?;
+    let mut recoverable = BTreeSet::new();
+    for row in rows {
+        if row.risk_domain == rt.risk_domain {
+            let strategy = StrategyId::new(&row.strategy_tag)?;
+            // Only the latest record for a missing tag can explain the cut.
+            recoverable.remove(&strategy);
+            if let Some((target, _)) = row.capital_stop {
+                if capital_stop_target(rt, &strategy) == Some(target) {
+                    rt.scoped_stops.ends.insert(strategy.clone(), row.capital_stop.expect("matched target"));
+                    recoverable.insert(strategy);
+                }
+            }
+        }
+        // Preserve foreign IDs too. The shared log reader rejects duplicates
+        // even when only one of the two records belongs to this domain.
+        rt.scoped_stops.commands.insert(row.command_id.clone(), row);
+    }
+
+    let mut saved = BTreeSet::new();
+    let missing = snapshot_doc.is_none();
+    if let Some(doc) = snapshot_doc {
+        if doc.str_field("schema")? != "myrmeon-strategy-stops/1" {
+            return Err(EconError::InvalidInput("invalid strategy STOP schema".into()));
+        }
+        let tags = doc.get("strategies").and_then(Json::as_array)
+            .ok_or_else(|| EconError::InvalidInput("invalid strategy STOP list".into()))?;
+        for tag in tags {
+            saved.insert(StrategyId::new(tag.as_str()
+                .ok_or_else(|| EconError::InvalidInput("invalid strategy STOP tag".into()))?)?);
+        }
+    }
+    if (missing && restart && logged.is_empty()) || !saved.is_subset(&logged)
+        || !logged.difference(&saved).all(|id| recoverable.contains(id))
+    {
+        return Err(EconError::InvalidInput("revocation log and STOP set disagree".into()));
+    }
+    if missing || saved != logged {
+        // The append was durable before the derived set. Repair only by adding
+        // proved restrictions. Never delete a tag or manufacture a release.
+        let tags = Json::array(logged.iter().map(|id| Json::str(id.as_str())).collect());
+        let doc = Json::object().set("schema", Json::str("myrmeon-strategy-stops/1"))
+            .set("strategies", tags);
+        jsonutil::save_durable(&snapshot, &doc)?;
+    }
+    rt.scoped_stops.restart_tags = logged;
+    rt.scoped_stops.invalid = false;
+    Ok(())
+}
+
+fn capital_stop_target(rt: &Runtime, strategy: &StrategyId) -> Option<Digest> {
+    rt.capital_owner.as_ref()?;
+    let contract = rt.core().capital().contract(strategy)?;
+    Some(Digest::of_json(&Json::object()
+        .set("mode", Json::str(rt.config.mode.as_str()))
+        .set("scope", Json::str(rt.config.scope.as_str()))
+        .set("account", Json::str(&rt.config.account))
+        .set("risk_domain", Json::str(rt.risk_domain.as_str()))
+        .set("venue", Json::str(&rt.config.venue_name))
+        .set("contract", contract.to_json())))
+}
+
+// The same run envelope also carries the reviewed LIVE capital identity.
+// Check the actual current instance on the Service loop immediately before
+// closing its gate. Older services reject this envelope as an unknown run.
+fn strategy_stop_binding_matches(rt: &Runtime, tag: &str, run: &Json) -> bool {
+    const SCHEMA: &str = "myrmeon-capital-stop/1";
+    if run.str_field("schema") != Ok(SCHEMA) {
+        return lifecycle::bound_run(rt, tag, run).is_ok();
+    }
+    let Ok(strategy) = StrategyId::new(tag) else { return false };
+    let Some(target) = capital_stop_target(rt, &strategy) else { return false };
+    *run == Json::object()
+        .set("schema", Json::str(SCHEMA))
+        .set("target_digest", Json::str(target.hex()))
+}
+
+// Retry storage only while the original scoped gate is still closed.
+// A failed read-back can follow a successful append, so reconcile the
+// complete log before writing. Never discard another durable command.
+fn reconcile_stop_log(rt: &Runtime) -> Option<()> {
+    let path = rt.config.status_file.with_extension("strategy-revocations.jsonl");
+    let rows = gateway::load_revocations(&path).ok()?;
+    let present: BTreeSet<_> = rows.iter().map(|r| &r.command_id).collect();
+    if rows.iter().any(|r| rt.scoped_stops.commands.get(&r.command_id) != Some(r))
+        || rt.scoped_stops.commands.keys().any(|id| {
+            !rt.scoped_stops.unconfirmed.contains(id) && !present.contains(id)
+        })
+    {
+        return None;
+    }
+    // The tag snapshot covers the whole domain. Reconcile every missing
+    // record before reporting that any durable pair can survive restart.
+    for id in &rt.scoped_stops.unconfirmed {
+        let row = rt.scoped_stops.commands.get(id)?;
+        if present.contains(id) { continue; }
+        let strategy = StrategyId::new(&row.strategy_tag).ok()?;
+        let target = gateway::StopTarget::strategy(&strategy);
+        if row.risk_domain != rt.risk_domain || !rt.stopped_strategies.contains(&strategy)
+            || !rt.gateway.stop_records().iter().any(|stop| stop.target == target)
+            || row.capital_stop.is_some_and(|(bound, _)| capital_stop_target(rt, &strategy) != Some(bound))
+        {
+            return None;
+        }
+        gateway::persist_revocation(&path, row).ok()?;
+    }
+    gateway::sync_revocations(&path).ok()?;
+    let stored = gateway::load_revocations(&path).ok()?;
+    if stored.len() != rt.scoped_stops.commands.len()
+        || stored.iter().any(|r| rt.scoped_stops.commands.get(&r.command_id) != Some(r))
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn retry_stop_persistence(rt: &Runtime) -> Option<()> {
+    reconcile_stop_log(rt)?;
+    let tags = rt.scoped_stops.snapshot_tags();
+    let doc = Json::object().set("schema", Json::str("myrmeon-strategy-stops/1"))
+        .set("strategies", tags);
+    jsonutil::save_durable(&rt.config.status_file.with_extension("strategy-stops.json"), &doc).ok()
+}
+
+fn replay_scoped_stop(
+    rt: &mut Runtime,
+    command: &ControlCommand,
+    strategy: &StrategyId,
+    reason: &str,
+    identity: Option<(Digest, Digest)>,
+) -> Option<Json> {
+    let id = &command.command_id;
+    let unavailable = || control_result(id, "DEGRADED", "STOP_RECEIPT_UNAVAILABLE")
+        .set("durable_ack", Json::Bool(false));
+    let Some(row) = rt.scoped_stops.commands.get(id).cloned() else {
+        let prior = lifecycle::replay_stop(rt, id, strategy, reason)?;
+        // A lifecycle receipt without its log row cannot attest to capital STOP.
+        return Some(if identity.is_some() || rt.scoped_stops.invalid { unavailable() } else { prior });
+    };
+    if row.risk_domain != rt.risk_domain || row.strategy_tag != strategy.as_str()
+        || row.reason != reason || row.capital_stop != identity
+    {
+        return Some(control_result(id, "BLOCKED", "IDEMPOTENCY_CONFLICT"));
+    }
+    if rt.scoped_stops.invalid || (identity.is_none() && rt.scoped_stops.unconfirmed.contains(id)) {
+        return Some(unavailable());
+    }
+    if identity.is_none() {
+        // A legacy revocation alone never proves a receipt for a capital contract.
+        return Some(lifecycle::replay_stop(rt, id, strategy, reason).unwrap_or_else(unavailable));
+    }
+    let target = gateway::StopTarget::strategy(strategy);
+    if !rt.stopped_strategies.contains(strategy)
+        || !rt.gateway.stop_records().iter().any(|stop| stop.target == target)
+    {
+        return Some(unavailable());
+    }
+    if rt.scoped_stops.unconfirmed.contains(id) {
+        if retry_stop_persistence(rt).is_none() { return Some(unavailable()); }
+        rt.scoped_stops.unconfirmed.retain(|old| old != id);
+        if let Some(proof) = row.capital_stop {
+            rt.scoped_stops.ends.insert(strategy.clone(), proof);
+        }
+    }
+    // Replay only the original scoped fact. A new writer cannot attest to the
+    // prior process's worker exit, final checkpoint or current venue outcome.
+    let original = gateway::StopRecord {
+        target,
+        logical_session: row.authenticated_session.clone(),
+        auth_generation: row.auth_generation,
+        writer_capability: row.writer_capability.clone(),
+        reason: row.reason.clone(),
+        command_id: id.clone(),
+        mono_ns: row.mono_ns,
+    };
+    Some(protocol::message(protocol::STOP_ACK)
+        .set("command_id", Json::str(id))
+        .set("scope", Json::str(rt.config.scope.as_str()))
+        .set("mode", Json::str(rt.config.mode.as_str()))
+        .set("strategy", Json::str(strategy.as_str()))
+        .set("reason", Json::str(reason))
+        .set("status", Json::str("STOPPED"))
+        .set("strategy_stopped", Json::Bool(true))
+        .set("memory_gate_closed", Json::Bool(true))
+        .set("durable_ack", Json::Bool(true))
+        .set("replayed", Json::Bool(true))
+        .set("stop_record", original.to_json()))
 }
 
 /// I06: strategy-tag STOP. Closes exactly one real strategy's send authority and leaves
@@ -5921,12 +6932,22 @@ fn handle_strategy_stop(
     scope: &str,
     tag: &str,
     reason: &str,
+    bound: bool,
 ) {
-    let receipt = apply_strategy_stop(runtime, command, scope, tag, reason);
+    // A bare emergency tag applies to whoever owns that tag at delivery.
+    // It must never produce evidence of a reviewed capital contract.
+    let receipt = apply_strategy_stop_scoped(runtime, command, scope, tag, reason, bound);
     send_to_id(&runtime.sessions, session_id, &receipt);
 }
 
 fn apply_strategy_stop(runtime: &mut Runtime, command: &ControlCommand, scope: &str, tag: &str, reason: &str) -> Json {
+    // Internal wind-down has selected the contract on the same owner loop.
+    apply_strategy_stop_scoped(runtime, command, scope, tag, reason, true)
+}
+
+fn apply_strategy_stop_scoped(
+    runtime: &mut Runtime, command: &ControlCommand, scope: &str, tag: &str, reason: &str, bound: bool,
+) -> Json {
     let started = std::time::Instant::now();
     let Ok(strategy) = StrategyId::new(tag.to_string()) else {
         return control_result(&command.command_id, "BLOCKED", "INVALID_STRATEGY_TAG");
@@ -5936,7 +6957,11 @@ fn apply_strategy_stop(runtime: &mut Runtime, command: &ControlCommand, scope: &
     if !known {
         return control_result(&command.command_id, "BLOCKED", "UNKNOWN_STRATEGY");
     }
-    if let Some(receipt) = lifecycle::replay_stop(runtime,&command.command_id,&strategy,reason) {
+    let identity = if bound {
+        capital_stop_target(runtime, &strategy)
+            .map(|target| (target, Digest::of_json(&command.to_json())))
+    } else { None };
+    if let Some(receipt) = replay_scoped_stop(runtime, command, &strategy, reason, identity) {
         return receipt;
     }
     let request = gateway::StrategyStopRequest {
@@ -5968,30 +6993,34 @@ fn apply_strategy_stop(runtime: &mut Runtime, command: &ControlCommand, scope: &
         .config
         .status_file
         .with_extension("strategy-revocations.jsonl");
-    let revocation_durable =
-        gateway::persist_revocation(&revocation_path, &outcome.revocation).is_ok();
     runtime.stopped_strategies.insert(strategy.clone());
+    let mut revocation = outcome.revocation;
+    revocation.capital_stop = identity;
+    let prior_complete = runtime.scoped_stops.unconfirmed.is_empty()
+        || (!runtime.scoped_stops.invalid && reconcile_stop_log(runtime).is_some());
+    let revocation_durable = !runtime.scoped_stops.invalid
+        && gateway::persist_revocation(&revocation_path, &revocation).is_ok()
+        && prior_complete;
+    runtime.scoped_stops.restart_tags.insert(strategy.clone());
+    runtime.scoped_stops.commands.insert(command.command_id.clone(), revocation);
     let memory_effective_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
     // Durable strategy-stop set: fsync + atomic rename + read-back.
     let path = runtime
         .config
         .status_file
         .with_extension("strategy-stops.json");
-    let tags = Json::array(
-        runtime
-            .stopped_strategies
-            .iter()
-            .map(|value| Json::str(value.as_str().to_string()))
-            .collect(),
-    );
+    let tags = runtime.scoped_stops.snapshot_tags();
     let doc = Json::object()
         .set("schema", Json::str("myrmeon-strategy-stops/1"))
         .set("strategies", tags)
         .set("last_command_id", Json::str(command.command_id.clone()))
         .set("last_reason", Json::str(reason.to_string()))
         .set("updated_ns", Json::int(jsonutil::now_ns()));
-    let durable_set = jsonutil::save_durable(&path, &doc).is_ok();
+    let durable_set = !runtime.scoped_stops.invalid && jsonutil::save_durable(&path, &doc).is_ok();
     let durable_ack = revocation_durable && durable_set;
+    if let Some(proof) = identity.filter(|_| durable_ack) {
+        runtime.scoped_stops.ends.insert(strategy.clone(), proof);
+    }
     // R9 03: the financial STOP fence is already effective. A negotiated managed durable
     // Worker additionally gets the explicit final boundary handshake; the legacy path
     // (UNMANAGED / ASYNC / non-durable) is preserved exactly as before.
@@ -6069,6 +7098,9 @@ fn apply_strategy_stop(runtime: &mut Runtime, command: &ControlCommand, scope: &
     let ack = if lifecycle::save_stop(runtime,&command.command_id,&strategy,reason,&ack).is_err() {
         ack.set("status",Json::str("DEGRADED")).set("durable_ack",Json::Bool(false)).set("receipt_error",Json::str("STOP_RECEIPT_PERSIST_FAILED"))
     } else {ack};
+    if ack.bool_field("durable_ack") != Ok(true) {
+        runtime.scoped_stops.unconfirmed.push(command.command_id.clone());
+    }
     write_status(runtime);
     ack
 }
@@ -6081,7 +7113,7 @@ fn handle_request_recovery(
     approval_ref: Option<&str>,
 ) {
     let deny = |runtime: &Runtime, reason: &str| {
-        let result = control_result(&command.command_id, "BLOCKED", reason)
+        let result = runtime.restore.with_proof(control_result(&command.command_id, "BLOCKED", reason))
             .set(
                 "economic_restore_complete",
                 Json::Bool(runtime.economic_restore_complete),
@@ -6173,6 +7205,7 @@ fn handle_request_recovery(
         )
         .set("stop_file_removed", Json::Bool(false))
         .set("send_control", Json::str(runtime.send_control));
+    let result = runtime.restore.with_proof(result);
     runtime.diagnostics.append(runtime.config.status_file.with_extension("management.log"),
         &Json::object()
             .set("type", Json::str("RECOVERY_ACCEPTED"))
@@ -6202,7 +7235,8 @@ fn trusted_execution_authorization(runtime:&Runtime, strategy:&StrategyId) -> Op
     if runtime.restore.epoch>1 && controlled_series::policy(&runtime.config).is_some() {
         grant.auth_generation=runtime.core().auth_generation();
     }
-    if runtime.config.mode == Mode::Live && runtime.restore.epoch > 1 && (runtime.stopped || runtime.restart_grants.contains_key(strategy)) {
+    if (runtime.config.mode == Mode::Live || client_session::native::enabled(&runtime.config))
+        && runtime.restore.epoch > 1 && (runtime.stopped || runtime.restart_grants.contains_key(strategy)) {
         // A stopped lane can prepare the pinned strategy. Only a consumed strategy-specific
         // reauthorization enables this generation, and the proposal gate also checks the session.
         grant.auth_generation = runtime.core().auth_generation();
@@ -6210,8 +7244,63 @@ fn trusted_execution_authorization(runtime:&Runtime, strategy:&StrategyId) -> Op
     Some(grant)
 }
 
-/// The protected one-use policy and the surviving controller's post-restart witness
-/// authorize a new Paper sender for exactly one installed strategy in this account.
+// Only a static sibling in this same recovered writer can bridge the
+// generation step made by the first scoped approval. This is an installation
+// and readiness witness only. Never use it as an execution authorization.
+fn pending_static_restart(rt: &Runtime, strategy: &StrategyId) -> bool {
+    rt.restore.epoch > 1 && rt.send_control == "SCOPED_RESTART_AUTHORIZED"
+        && client_session::native::enabled(&rt.config)
+        && !rt.restart_grants.is_empty() && !rt.restart_grants.contains_key(strategy)
+        && !rt.stopped && !rt.core().is_stopped() && !rt.stopped_strategies.contains(strategy)
+        && !rt.config.has_manual_book() && rt.config.single_contract.is_none()
+        && !rt.config.live_strategy_expiries.contains_key(strategy)
+        && !capital::managed(rt, strategy) && !lifecycle::managed(rt, strategy.as_str())
+        && rt.config.execution_authorizations.iter().any(|g| &g.strategy_id == strategy)
+}
+
+fn static_restart_witness(installed: Option<u64>, current: u64, pending: bool) -> Option<u64> {
+    installed.filter(|&g| g != 0 && (g == current || pending && g.checked_add(1) == Some(current)))
+}
+
+fn scoped_restart_matches(
+    grants: &BTreeMap<StrategyId, (Digest, Digest)>, strategy: &StrategyId,
+    manifest: Option<Digest>, program: Option<Digest>, ready: Option<u64>, current: u64,
+) -> bool {
+    ready == Some(current) && grants.get(strategy)
+        .is_some_and(|(m, p)| manifest == Some(*m) && program == Some(*p))
+}
+
+#[test]
+fn native_static_restart_requires_each_siblings_own_approval() {
+    let a = StrategyId::new("first").unwrap();
+    let b = StrategyId::new("second").unwrap();
+    let m = Digest::of(b"manifest");
+    let p = Digest::of(b"program");
+    // Identical program pins cannot let A's approval qualify B, even if B
+    // reconnects with a verified current-generation image.
+    let mut grants = BTreeMap::from([(a.clone(), (m, p))]);
+    let permits = |grants: &BTreeMap<_, _>, strategy, ready| {
+        scoped_restart_matches(grants, strategy, Some(m), Some(p), ready, 8)
+    };
+    assert!(permits(&grants, &a, Some(8)));
+    let earlier = static_restart_witness(Some(7), 8, true);
+    let rejoined = static_restart_witness(Some(8), 8, true);
+    assert_eq!(earlier, Some(7));
+    assert_eq!(rejoined, Some(8));
+    assert!(!permits(&grants, &b, earlier));
+    assert!(!permits(&grants, &b, rejoined));
+    for stale in [None, Some(0), Some(6), Some(9), Some(u64::MAX)] {
+        assert_eq!(static_restart_witness(stale, 8, true), None);
+    }
+    assert_eq!(static_restart_witness(Some(7), 8, false), None);
+    grants.insert(b.clone(), (m, p));
+    assert!(!permits(&grants, &b, earlier));
+    assert!(permits(&grants, &b, rejoined));
+    assert!(!scoped_restart_matches(&grants, &b, Some(m), Some(m), rejoined, 8));
+    assert!(!scoped_restart_matches(&grants, &b, Some(p), Some(p), rejoined, 8));
+}
+
+/// A protected one-use approval authorizes exactly one installed strategy.
 fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
     tag: Option<&str>, approval: Option<&str>) -> Json {
     let deny = |reason: &str| control_result(&command.command_id, "BLOCKED", reason);
@@ -6223,12 +7312,21 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
     // A reviewed account may resume observation and manual orders. Its
     // historical funded strategies must never use a static restart grant.
     if runtime.config.has_manual_book() { return deny("FRESH_CONTRACT_REQUIRED"); }
-    if !(live || paper) || runtime.restore.epoch <= 1 || !loopback(&runtime.config.journal_addr)
+    let native = client_session::native::enabled(&runtime.config);
+    let controlled = native && runtime.config.mode == Mode::LiveControlled && local_pg;
+    if !(live || paper || controlled) || runtime.restore.epoch <= 1 || !loopback(&runtime.config.journal_addr)
         || runtime.restore.previous_writer.is_none() || runtime.restore.current_writer.is_none() {
         return deny(if live { "LIVE_RESTART_WITNESS_REQUIRED" } else { "ORDINARY_PAPER_RESTART_POLICY_REQUIRED" });
     }
-    if !matches!(runtime.send_control, "AWAITING_SEND_GRANT" | "SCOPED_RESTART_AUTHORIZED")
-        || runtime.config.stop_file.try_exists().unwrap_or(true) || runtime.core().is_stopped() {
+    let maintenance = native.then(|| client_session::native::restart::maintenance(runtime)).flatten();
+    if native && (!matches!(runtime.client_session, client_session::Session::NativeConfirmed(_))
+        || !shutdown::durable_head(runtime) || !runtime.restore.reconciled_in_memory
+        || runtime.restore.personal_liability_only || runtime.journal_integrity_fault.is_some())
+    {
+        return deny("NATIVE_CLIENT_ID_RANGE_UNCONFIRMED");
+    }
+    if maintenance.is_none() && (!matches!(runtime.send_control, "AWAITING_SEND_GRANT" | "SCOPED_RESTART_AUTHORIZED")
+        || runtime.config.stop_file.try_exists().unwrap_or(true) || runtime.core().is_stopped()) {
         return deny("CONTROL_STATE_BLOCKS_REAUTHORIZATION");
     }
     if !runtime.economic_restore_complete || runtime.core().has_unresolved_settlement()
@@ -6240,6 +7338,10 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
         return deny("INDEPENDENT_ACCOUNT_WITNESS_REQUIRED");
     };
     let Some(strategy) = tag.and_then(|tag| StrategyId::new(tag).ok()) else { return deny("RESTART_STRATEGY_REQUIRED"); };
+    if native && (capital::managed(runtime, &strategy) || runtime.config.single_contract.is_some()
+        || !runtime.config.execution_authorizations.iter().any(|g| g.strategy_id == strategy)) {
+        return deny("FRESH_CONTRACT_REQUIRED");
+    }
     if live && runtime.config.live_strategy_expiries.contains_key(&strategy) {
         return deny("FRESH_CONTRACT_REQUIRED");
     }
@@ -6249,12 +7351,22 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
     let Some(session) = runtime.worker_by_strategy.get(&strategy).and_then(|id| runtime.sessions.get(id)) else {
         return deny("STRATEGY_STATE_REQUIRED");
     };
-    let Some(manifest) = session.manifest_digest.filter(|_| session.ready_generation == Some(runtime.core().auth_generation())) else { return deny("STRATEGY_STATE_REQUIRED"); };
+    let current = runtime.core().auth_generation();
+    let expected_ready = if native {
+        if session.strategy.as_ref() != Some(&strategy) { return deny("STRATEGY_STATE_REQUIRED"); }
+        static_restart_witness(session.installed_auth_generation, current, pending_static_restart(runtime, &strategy))
+    } else { Some(current) };
+    let Some(manifest) = session.manifest_digest.filter(|_| expected_ready.is_some()
+        && session.ready_generation == expected_ready) else { return deny("STRATEGY_STATE_REQUIRED"); };
     let Some(program) = session.program_digest else { return deny("STRATEGY_PROGRAM_REQUIRED"); };
+    let worker = session.id;
+    if native && (session.reader_closed.load(Ordering::Acquire)
+        || runtime.config.live_programs.get(&strategy) != Some(&program)
+        || !runtime.config.execution_authorizations.iter().any(|g| g.strategy_id == strategy && g.manifest_digest == manifest))
+    { return deny("NATIVE_CLIENT_ACTIVATION_MISMATCH"); }
     if !fresh_execution_source(runtime, session) {
         return deny("FRESH_EXECUTION_SOURCE_REQUIRED");
     }
-    let current = runtime.core().auth_generation();
     let first = runtime.restart_grants.is_empty();
     let Some(next) = (if first { current.checked_add(1) } else { Some(current) }) else { return deny("GENERATION_EXHAUSTED"); };
     let mut policy = Json::object().set("account", Json::str(&runtime.config.account))
@@ -6271,11 +7383,26 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
         .set("account_witness_digest", Json::str(account))
         .set("started_utc_ns", Json::int(runtime.start_wall));
     let Some(store) = &runtime.config.recovery_approval_file else { return deny("APPROVAL_STORE_MISSING"); };
+    if let Some(digest) = maintenance {
+        policy = policy.set("maintenance_stop_sha256", Json::str(digest.hex()));
+    }
     let expected = Json::object().set("policy", policy).set("recovery", recovery);
-    if let Err(error) = consume_scoped_approval(store, approval.unwrap_or(""), &runtime.config.scope,
+    let consumed = match consume_scoped_approval(store, approval.unwrap_or(""), &runtime.config.scope,
         runtime.config.mode, &runtime.config.risk_domain, runtime.journal.stream_id(), &command.command_id,
         runtime.authority.utc_now_ns(), Some(&expected)) {
-        return deny(error.as_str());
+        Ok(row) => row,
+        Err(error) => return deny(error.as_str()),
+    };
+    if let Some(stop) = maintenance {
+        let expires = consumed.int_field("expires_at_ns").unwrap_or(0);
+        if !client_session::native::restart::begin(runtime, stop, worker, manifest, program, next, expires) {
+            return deny("MAINTENANCE_STOP_CHANGED");
+        }
+        return control_result(&command.command_id, "PENDING", "AWAITING_MAINTENANCE_END")
+            .set("strategy", Json::str(strategy.as_str())).set("generation", Json::int(next as i64));
+    }
+    if native {
+        runtime.sessions.get_mut(&worker).unwrap().ready_generation = Some(next);
     }
     #[cfg(feature="interval")]
     if live && runtime.config.rolling_source.is_some() {
@@ -6285,7 +7412,9 @@ fn start_recovered_strategy(runtime: &mut Runtime, command: &ControlCommand,
         runtime.interval_paper.as_mut().unwrap().advance_recovery_cut(runtime.authority.utc_now_ns());
     }
     install_scoped_restart(runtime, &strategy, manifest, program, next, first);
-    let reply = control_result(&command.command_id, "AUTHORIZED", if live { "LIVE_SEND_REAUTHORIZATION_CONSUMED" } else { "PAPER_RESTART_APPROVAL_CONSUMED" })
+    if native { client_session::advance(runtime, &[]); }
+    let reply = control_result(&command.command_id, "AUTHORIZED", if live { "LIVE_SEND_REAUTHORIZATION_CONSUMED" }
+        else if controlled { "CONTROLLED_SEND_REAUTHORIZATION_CONSUMED" } else { "PAPER_RESTART_APPROVAL_CONSUMED" })
         .set("strategy", Json::str(strategy.as_str())).set("generation", Json::int(next as i64));
     runtime.diagnostics.append(runtime.config.status_file.with_extension("management.log"), &reply);
     write_status(runtime);
@@ -6366,8 +7495,12 @@ fn issue_deadline(runtime:&Runtime,session:&Session,reader_utc:Option<i64>,cut:O
             .set("execution_ref", book.map_or(Json::Null, |book|
                 Json::str(protocol::execution_price_ref(book,runtime.config.product).hex())));
     }
-    if capital::requires_dispatch_release(runtime) {
-        if let Some(lease) = capital::placement_lease(runtime, strategy, session.id) {
+    if capital::requires_dispatch_release(runtime) || capital::independent_worker(runtime, strategy) {
+        let lease = capital::placement_lease(runtime, strategy, session.id)
+            .or_else(|| independent_spot::candidate(runtime, strategy, session.id, None));
+        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        let lease = lease.or_else(|| capital::cold_sale::dispatch_lease(runtime, strategy, session.id));
+        if let Some(lease) = lease {
             payload = payload.set("capital_send_lease", Json::str(lease.hex()));
         }
     }
@@ -6498,7 +7631,15 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
             return true;
         }
     }
-    let grant=trusted_execution_authorization(runtime,&strategy);
+    let candidate = lifecycle::resume::candidate_grant(runtime, &strategy);
+    let paused_resume = candidate.is_some();
+    let installed_generation = candidate.as_ref().map_or(runtime.core().auth_generation(), |g| g.auth_generation);
+    let mut grant=candidate.or_else(||trusted_execution_authorization(runtime,&strategy));
+    // A reconnect after another strategy's first approval installs under
+    // the new generation. Leave both the send grant and deadline gate alone.
+    if !paused_resume && pending_static_restart(runtime, &strategy) {
+        if let Some(pin) = grant.as_mut() { pin.auth_generation = installed_generation; }
+    }
     if let Some(contract) = runtime.config.single_contract.as_ref().filter(|contract| contract.strategy == strategy) {
         use myrmeon_core::strategy::{Expr, Operand, Program, RuleAction};
         let valid = manifest.digest() == contract.manifest && message.get("program").is_some_and(|raw| {
@@ -6533,6 +7674,13 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
             "CAPITAL_ORDERED_WORKER_REQUIRED", "managed ordered Candle requires a Service-owned capital contract"));
         return true;
     }
+    if client_session::native::enabled(&runtime.config) && !capital_managed && (grant.is_none()
+        || !runtime.config.live_programs.get(&strategy).is_some_and(|pin| message.get("program").is_some_and(|raw| &Digest::of_json(raw) == pin)))
+    {
+        send_to_id(&runtime.sessions, session_id, &protocol::error_message(
+            "NATIVE_CLIENT_ACTIVATION_MISMATCH", "exact static grant and program required"));
+        return true;
+    }
     if runtime.config.mode == Mode::Live && !capital_managed && (
         message.str_field("mode") != Ok("LIVE") || message.str_field("logical_run") != Ok(runtime.config.logical_run.as_str())
         || !runtime.config.live_programs.get(&strategy).is_some_and(|pin| message.get("program").is_some_and(|raw| &Digest::of_json(raw) == pin))
@@ -6541,7 +7689,7 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         return true;
     }
     if strategy != manifest.strategy_id || (manifest.order_deadline_ns.is_some() || grant.is_some()) &&
-        !grant.as_ref().is_some_and(|g|g.auth_generation==runtime.core().auth_generation() && g.validate(&manifest).is_ok()) {
+        !grant.as_ref().is_some_and(|g|g.auth_generation==installed_generation && g.validate(&manifest).is_ok()) {
         send_to_id(&runtime.sessions,session_id,&protocol::error_message("EXECUTION_AUTHORIZATION_MISMATCH","trusted strategy grant required for this manifest and generation"));
         return true;
     }
@@ -6572,6 +7720,8 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
                 None if controlled_series::managed(&runtime.config) =>
                     runtime.interval_paper.as_ref().is_some_and(|p|p.install==*message && p.bindings.contains(binding))
                     && authorize_binding(runtime,binding).is_ok(),
+                None if capital_managed && runtime.restore.epoch > 1 =>
+                    authorize_binding(runtime, binding).is_ok(),
                 None => false,
             };
             if !supported {
@@ -6643,7 +7793,11 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
             && program.supports_native_ioc(&runtime.config.venue_name,runtime.config.product)
             && program.verify(&manifest).is_ok();
         let rules: Vec<_> = program.rules.into_iter().filter_map(|rule| {
-            matches!(rule.action, RuleAction::PlaceNative { .. }).then_some(rule.action)
+            // Keep approved IOC legs with the installation, so a capability by
+            // itself cannot authorize a new side in a disputed account.
+            (matches!(rule.action, RuleAction::PlaceNative { .. })
+                || pinned_ioc && matches!(rule.action, RuleAction::BuyIoc { .. } | RuleAction::SellAllIoc { .. }))
+                .then_some(rule.action)
         }).collect();
         if rules.is_empty() && !pinned_ioc {
             send_to_id(&runtime.sessions, session_id, &protocol::error_message("NATIVE_RULES_REQUIRED", "native capability requires a pinned venue order or supported IOC program"));
@@ -6663,8 +7817,12 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         send_to_id(&runtime.sessions, session_id, &protocol::error_message("ECONOMIC_INPUT_UNAVAILABLE","book or cost basis unavailable"));
         return true;
     }
-    let installed_generation = runtime.core().auth_generation();
+    let clean_required = lifecycle::pending_clean_restore(runtime, &strategy)
+        .and_then(|row| row.get("final_stop_proof_digest")).cloned();
     if let Some(session) = runtime.sessions.get_mut(&session_id) {
+        // Fence the session before publishing its strategy binding, including
+        // the interval between a failed proof check and socket retirement.
+        session.clean_restore_only = clean_required.is_some();
         session.economic_inputs = economic_inputs;
         session.callback_events = message.get("program").and_then(|v|v.get("rules"))
             .and_then(Json::as_array).and_then(|v|v.first()).and_then(|v|v.get("action"))
@@ -6705,8 +7863,6 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
     );
     let scope = worker_recovery_scope(runtime, &strategy, manifest.digest(), program_digest);
     let checkpoint = message.get("resume_checkpoint");
-    let clean_required = lifecycle::pending_clean_restore(runtime, &strategy)
-        .and_then(|row| row.get("final_stop_proof_digest")).cloned();
     let capital_ordered = capital::ordered(runtime, &strategy);
     let restart_cut = if capital_ordered {
         capital::restart_cut(runtime, &strategy)
@@ -6763,6 +7919,13 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
     let limits = match worker_history_limits(if managed { runtime.config.strategy_management.as_ref() } else { None }) {
         Ok(limits) => limits, Err(_) => return false,
     };
+    let verify_catch_up = paper_managed && restart_cut.is_some() && recovery_policy == "DETERMINISTIC_COMPONENTS";
+    if verify_catch_up && !checkpoint_watermark {
+        const REASON: &str = "CATCH_UP_WATERMARK_REQUIRED";
+        block_worker_recovery(runtime, &strategy, REASON);
+        send_to_id(&runtime.sessions, session_id, &protocol::error_message(REASON, "replacement requires durable checkpoint verification"));
+        return false;
+    }
     if recovery_policy == "CANDLE_CPU_ASYNC_ADOPTION" && !checkpoint_watermark {
         send_to_id(&runtime.sessions, session_id, &protocol::error_message("MODEL_ADOPTION_UNVERIFIED", "managed model requires a durable ordered input stream"));
         return false;
@@ -6812,7 +7975,11 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
                     identity.auth_generation = previous.identity.auth_generation;
                 }
                 previous.replace_owner(identity, trusted_root, history.clone(), anchor).ok()
-                    .map(|(replacement, already_appended)| {
+                    .map(|(mut replacement, already_appended)| {
+                        if verify_catch_up {
+                            replacement.catch_up = Some(CatchUpCheckpoint::AwaitingReport);
+                            replacement.catch_up_anchor = latest_decision_key.clone();
+                        }
                         replay_suffix = Some((anchor, already_appended));
                         replacement
                     })
@@ -6853,6 +8020,12 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
             .and_then(|mut supervisor| supervisor.cross_service_clean_restore(saved_resume).ok().flatten()),
         _ => None,
     };
+    if paused_resume {
+        let Some(supervisor) = &durable_supervisor else { return false; };
+        let Ok(mut supervisor) = supervisor.lock() else { return false; };
+        supervisor.catch_up = Some(CatchUpCheckpoint::AwaitingReady);
+        supervisor.catch_up_anchor = latest_decision_key.clone();
+    }
     if let Some(seal) = &clean_required {
         if !clean_restore.as_ref().is_some_and(|(proof, frames)| {
             proof.get("seal") == Some(seal) && frames.is_empty()
@@ -6864,6 +8037,17 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
                 "CLEAN_RESTORE_BOUNDARY_UNPROVEN", "restore requires the approved final file, input suffix and economic receipt anchor"));
             return false;
         }
+    }
+    if paused_resume && !original.is_empty() {
+        let Some((proof, _)) = &clean_restore else { return false; };
+        if lifecycle::pause::delivered(runtime, &strategy, &original, proof).is_err() {
+            send_to_id(&runtime.sessions, session_id, &protocol::error_message(
+                "PAUSE_RECEIPT_COVERAGE_UNPROVEN", "paused Worker requires every rejection to be covered by its final ordered checkpoint"));
+            return false;
+        }
+        // These receipts are still part of Core and the sealed pause. An
+        // already consumed rejection must never be injected a second time.
+        original.clear();
     }
     // A verified final checkpoint and its completely flushed suffix define the
     // starting cursor on a new Service. Continue the same sequence namespace.
@@ -6892,6 +8076,18 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         } else if let Some((_, frames)) = &clean_restore {
             Some(frames.clone())
         } else { None };
+        if same && paper_managed {
+            if let Some(replay) = frames.as_deref() {
+                let after = saved("input_cursor").and_then(Json::as_i64).and_then(|n| u64::try_from(n).ok());
+                if after.and_then(|n| history.replay_refusals(n, replay, &mut original, receipt_bytes)).is_none() {
+                    drop(history);
+                    const REASON: &str = "PENDING_REFUSAL_HISTORY_UNPROVEN";
+                    block_worker_recovery(runtime, &strategy, REASON);
+                    send_to_id(&runtime.sessions, session_id, &protocol::error_message(REASON, "pending refusal requires original Worker input"));
+                    return false;
+                }
+            }
+        }
         (history.cursor, frames, same)
     };
     if let Some(disconnected_at) = restart_cut {
@@ -6918,7 +8114,16 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
             lifecycle::restart_attached(runtime, &strategy, input_head, accepted_cursor);
         }
     }
+    let (track_capital_inputs, resumed_capital) = if capital_managed {
+        let exact = !same_epoch && anchor_valid && !unclassified && receipts_complete
+            && original.is_empty() && checkpoint_cursor == Some(accepted_cursor)
+            && anchor == latest_decision_key.as_deref();
+        let Ok(proof) = capital::restart::attach(runtime, &strategy, session_id, checkpoint,
+            accepted_cursor, exact, &history) else { return false; };
+        proof
+    } else { (false, false) };
     history.lock().unwrap().session = session_id;
+    let input_head = if resumed_capital {history.lock().unwrap().cursor} else {input_head};
     let first_start = !known && input_head == 0 && (runtime.restore.epoch <= 1 || capital_managed);
     let durable_status = durable_supervisor
         .as_ref()
@@ -6926,7 +8131,6 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
     if let Some(session) = runtime.sessions.get_mut(&session_id) {
         session.durable_accepted_cursor = checkpoint_watermark.then_some(durable_accepted_cursor);
         session.managed_adoption = recovery_policy == "CANDLE_CPU_ASYNC_ADOPTION";
-        session.clean_restore_only = clean_required.is_some();
         session.writer.ordered_worker_inputs = managed;
         *session.writer.shared.worker_history.lock().unwrap() = Some((session_id, history));
         if let Some(supervisor) = &durable_supervisor {
@@ -6943,7 +8147,9 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         .set("first_start", Json::Bool(first_start))
         .set("anchor_valid", Json::Bool(anchor_valid && !unclassified))
         .set("same_epoch", Json::Bool(same_epoch))
-        .set("input_coverage", Json::Bool(replay.is_some()))
+        .set("capital_checkpoint_required", Json::Bool(track_capital_inputs))
+        .set("capital_cross_service_restore", Json::Bool(resumed_capital))
+        .set("input_coverage", Json::Bool(replay.is_some() || resumed_capital))
         .set("receipts_complete", Json::Bool(receipts_complete && !unclassified))
         .set("replay_frames", Json::int(replay.as_ref().map_or(0, Vec::len) as i64))
         .set("clean_cross_service_restore", Json::Bool(clean_restore.is_some()))
@@ -6955,13 +8161,18 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         .set("worker_recovery", scope_recovery)
         .set("program_digest", program_digest.map(|d| Json::str(d.hex())).unwrap_or(Json::Null))
         .set("ordinary_paper_restart", Json::Bool(runtime.config.mode==Mode::Paper && runtime.restore.current_writer.is_some()))
-        .set("live_recovery_witness", Json::Bool((runtime.config.mode==Mode::Live || capital_managed)
+        .set("live_recovery_witness", Json::Bool((runtime.config.mode==Mode::Live || capital_managed
+            || client_session::native::enabled(&runtime.config) && runtime.restore.epoch > 1)
             && runtime.restore.current_writer.is_some()))
         .set("execution_authorization",grant.as_ref().map(myrmeon_core::strategy::ExecutionAuthorization::to_json).unwrap_or(Json::Null))
         .set("strategy", Json::str(strategy.as_str()))
         .set("manifest_digest", Json::str(manifest.digest().hex()))
         .set("auth_generation", Json::int(installed_generation as i64))
-        .set("capital_dispatch_generation", Json::Bool(capital_managed))
+        // A recovered static Worker is installed while stopped. A later
+        // scoped approval changes the send generation, never the checkpoint
+        // owner or the generation stamped on already dispatched inputs.
+        .set("capital_dispatch_generation", Json::Bool(capital_managed
+            || client_session::native::enabled(&runtime.config) && runtime.restore.epoch > 1))
         .set("checkpoint_auth_generation", Json::int(checkpoint_auth_generation as i64))
         .set(
             "economic_revision",
@@ -6982,6 +8193,7 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         .set("managed_ready_required",Json::Bool(managed || capital_managed))
         .set("managed_recovery_required", Json::Bool(restart_cut.is_some() || clean_required.is_some()))
         .set("clean_restore_only", Json::Bool(clean_required.is_some()))
+        .set("paused_paper_resume", Json::Bool(paused_resume))
         .set("market_capability", market_capability)
         .set(
             "subscription",
@@ -6992,6 +8204,11 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
                     Json::Bool(!runtime.source_bindings.is_empty()),
                 ),
         );
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    let welcome = match lifecycle::overlap::welcome(runtime, &strategy, welcome) {
+        Ok(welcome) => welcome,
+        Err(_) => return false,
+    };
     if paper_managed || capital_ordered {
         retire_final_stop_for_replacement(
             &mut runtime.final_stops,
@@ -7026,7 +8243,12 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
                 let cursor = anchor + index as u64 + 1;
                 (cursor > already_appended).then_some((session_id, cursor))
             });
-            session.writer.enqueue_encoded(frame, false, false, assigned_input);
+            if !session.writer.enqueue_encoded(frame, false, false, assigned_input, false) {
+                if replay_suffix.is_some() {
+                    fence_durable_strategy(runtime, strategy.as_str(), "SUFFIX_REPLAY_UNAVAILABLE");
+                }
+                return false;
+            }
         }
     }
     true
@@ -7141,12 +8363,20 @@ fn refuse_proposal(
         order_refs: Vec::new(),
     };
     runtime.decision_refusals.record(&receipt.disposition);
+    lifecycle::resume::remember_refusal(runtime, session_id, proposal, &receipt);
     trace_proposal(runtime, "REFUSE", proposal, None, 0, Some(code));
-    send_to_id(
-        &runtime.sessions,
-        session_id,
-        &protocol::receipt_message(&receipt),
-    );
+    #[cfg(test)]
+    paper_recovery_cuts::observe_refusal(session_id, proposal, code);
+    let message = protocol::receipt_message(&receipt);
+    if code == lifecycle::resume::UNSENT_COMMIT_PENDING {
+        // The release is still awaiting a durable Journal prefix. Keep this
+        // refusal ordered with its cut, including after a process interruption.
+        if !runtime.sessions.get(&session_id).is_some_and(|s| s.writer.send_pending_refusal(&message, proposal.payload_digest())) {
+            fence_durable_strategy(runtime, proposal.strategy_instance.as_str(), "PENDING_REFUSAL_UNAVAILABLE");
+        }
+    } else {
+        send_to_id(&runtime.sessions, session_id, &message);
+    }
     true
 }
 
@@ -7175,9 +8405,19 @@ fn interval_placement_only_after_verified_prefix_once() {
 
 fn submit_placement_with_capital(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
     ticket: Option<MarketTicket>, queued_mono_ns: i64, lease: Option<Digest>) {
+    // A delayed ordinary handoff (including an exit) rechecks the original
+    // placement after its Journal barrier. A seal is never a retry.
+    if order_isolation::installed_dependency(runtime, order).is_some() {
+        let now = runtime.authority.now();
+        exit_guard::seal(runtime, order.logical_order_id, &now);
+        flush_core_events(runtime);
+        return;
+    }
     #[cfg(feature = "interval")]
     let terms = runtime.interval_paper.as_ref()
         .filter(|pin| pin.strategy == order.strategy_instance).and_then(|pin| pin.terms_for(order.logical_order_id));
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    crate::gateway::paper_capacity::capture(runtime.core(), order, &runtime.gateway);
     #[cfg(feature = "interval")]
     let result = match terms {
         Some(terms) => runtime.gateway.submit_interval_paper(order.clone(), ticket, queued_mono_ns, lease, terms),
@@ -7220,6 +8460,9 @@ fn record_placement_handoff(runtime: &mut Runtime, order: &myrmeon_core::event::
                 &mono,
             ) {
                 Ok(receipt) => {
+                    if runtime.config.mode == Mode::Paper {
+                        lifecycle::resume::record_unsent(runtime, order.logical_order_id);
+                    }
                     runtime.observe_scoped_responsibility(order.logical_order_id);
                     runtime.gateway.seal_order(order.logical_order_id);
                     runtime.diagnostics.append(runtime.config.status_file.with_extension("management.log"),
@@ -7259,7 +8502,79 @@ fn record_placement_handoff(runtime: &mut Runtime, order: &myrmeon_core::event::
     }
 }
 
+// A standalone Spot limit sale needs both operands. Match constants on
+// the same rule as the native terms, without mistaking the reference mark
+// for a limit price. The plan engine evaluates nonconstant operands on
+// its original inputs. Ordinary risk and inventory checks still apply.
+fn independent_sale_operands_match(
+    rule: &myrmeon_core::strategy::RuleAction,
+    price: Price,
+    qty: Qty,
+) -> bool {
+    use myrmeon_core::strategy::{Operand, RuleAction};
+    let RuleAction::PlaceNative {
+        price: Some(limit),
+        quantity: Some(size),
+        total_pusd: None,
+        ..
+    } = rule else {
+        return false;
+    };
+    let price_matches = match limit {
+        Operand::Const(raw) => *raw == i128::from(price.raw()),
+        _ => true,
+    };
+    let quantity_matches = match size {
+        Operand::Const(raw) => myrmeon_core::ledger::cash_to_qty(Cash(*raw)) == Ok(qty),
+        _ => true,
+    };
+    price_matches && quantity_matches
+}
+
+#[test]
+fn independent_sale_fixed_operands_must_match_one_approved_rule() {
+    use myrmeon_core::strategy::{Operand, RuleAction};
+    let limit = Price::parse("105").unwrap();
+    let mark = Price::parse("100").unwrap();
+    let qty = Qty::parse("0.04").unwrap();
+    let other = Qty::parse("0.1").unwrap();
+    let rule = |price, quantity| RuleAction::PlaceNative {
+        dynamic: None,
+        side: myrmeon_core::ids::Side::Sell,
+        price,
+        quantity,
+        total_pusd: None,
+        reduce_only: false,
+        native_order: myrmeon_core::native_order::NativeOrder {
+            order_type: "LIMIT".into(),
+            time_in_force: Some("GTC".into()),
+            ..Default::default()
+        },
+    };
+    let constant = |v: &str| Some(Operand::Const(Cash::parse(v).unwrap().raw()));
+    let rules = [
+        rule(constant("105"), constant("0.04")),
+        rule(constant("100"), constant("0.1")),
+    ];
+    let matches = |p, q| rules.iter().any(|r| independent_sale_operands_match(r, p, q));
+    assert!(matches(limit, qty) && matches(mark, other));
+    assert!(!matches(mark, qty) && !matches(limit, other));
+    assert!(!independent_sale_operands_match(&rule(None, constant("0.04")), limit, qty));
+    assert!(!independent_sale_operands_match(&rule(constant("105"), None), limit, qty));
+    let dynamic_price = rule(Some(Operand::BestAsk), constant("0.04"));
+    assert!(independent_sale_operands_match(&dynamic_price, limit, qty));
+    assert!(!independent_sale_operands_match(&dynamic_price, limit, other));
+    let dynamic_qty = rule(constant("105"), Some(Operand::BaseFree));
+    assert!(independent_sale_operands_match(&dynamic_qty, limit, other));
+    assert!(!independent_sale_operands_match(&dynamic_qty, mark, other));
+}
+
 fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bool {
+    handle_proposal_with_history(runtime, session_id, message, None)
+}
+
+fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message: &Json,
+    history: Option<&myrmeon_core::core::IndependentSpotEvidence>) -> bool {
     let Ok(proposal) = protocol::proposal_from(message) else {
         send_to_id(
             &runtime.sessions,
@@ -7283,6 +8598,15 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         );
         return true;
     }
+    if runtime.shutdown.active() {
+        return refuse_proposal(runtime, session_id, &proposal, "STOP_EFFECTIVE");
+    }
+    if let Some(reason) = lifecycle::resume::deferred_wait(runtime, &proposal, session_id) {
+        return refuse_proposal(runtime, session_id, &proposal, reason);
+    }
+    if !lifecycle::resume::first_allowed(runtime, &proposal, message, session_id) {
+        return false;
+    }
     let session = &runtime.sessions[&session_id];
     let tracks_durable_cursor = session.durable_accepted_cursor.is_some();
     if session.managed_adoption {
@@ -7304,6 +8628,13 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     if session.strategy_version.as_deref() != Some(proposal.decision_key.strategy_version.as_str())
         || proposal.decision_key.strategy_id != proposal.strategy_instance {
         return refuse_proposal(runtime, session_id, &proposal, "INSTALLED_VERSION_MISMATCH");
+    }
+    // A second placement can reach the same owner while history, the
+    // Journal or the first write is pending. Observe it before any economic
+    // or busy-lease refusal. Re-entering the original proposal is not a rival.
+    if history.is_none() && independent_spot::crossing(runtime, session, &proposal, message) {
+        independent_spot::invalidate(runtime);
+        return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_SPOT_CROSSING_ORDER");
     }
     // Other workers may have committed only empty decisions since the cut.
     // A gap (even one financial event), reattachment after restart or any
@@ -7328,9 +8659,10 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             return refuse_proposal(runtime, session_id, &proposal, reason);
         }
     }
-    if !capital_managed && !runtime.restart_grants.is_empty() && (!runtime.restart_grants.get(&proposal.strategy_instance)
-        .is_some_and(|(manifest, program)| session.manifest_digest == Some(*manifest) && session.program_digest == Some(*program))
-        || session.ready_generation != Some(runtime.core().auth_generation())) {
+    if !capital_managed && !runtime.restart_grants.is_empty() && !scoped_restart_matches(
+        &runtime.restart_grants, &proposal.strategy_instance, session.manifest_digest,
+        session.program_digest, session.ready_generation, runtime.core().auth_generation(),
+    ) {
         return refuse_proposal(runtime, session_id, &proposal, "SCOPED_RESTART_GRANT_REQUIRED");
     }
     #[cfg(feature="interval")]
@@ -7345,12 +8677,18 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
         return refuse_proposal(runtime, session_id, &proposal, "INTERVAL_REJOIN_NOT_VERIFIED");
     }
     if !lifecycle::admit(runtime,&proposal.strategy_instance,session_id){return refuse_proposal(runtime,session_id,&proposal,"STRATEGY_NOT_ACTIVE");}
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    if let Some(result) = capital::cold_sale::admit(runtime,session_id,&proposal,message) {
+        return result;
+    }
     // The service-side send gate is checked before the Core: while the lane is stopped or
     // the economic restore is incomplete no order may even be approved into the writer.
-    if !runtime.economic_restore_complete {
+    let restarted = capital_managed && capital::restart::allowed(runtime, &proposal.strategy_instance);
+    if !runtime.economic_restore_complete && !restarted {
         return refuse_proposal(runtime, session_id, &proposal, "ECONOMIC_RESTORE_REQUIRED");
     }
-    if runtime.stopped || runtime.core().is_stopped() {
+    if runtime.stopped && !restarted || runtime.core().is_stopped()
+        || restarted && proposal.actions.iter().any(|a| matches!(a, Action::Cancel { .. })) {
         return refuse_proposal(runtime, session_id, &proposal, "STOP_EFFECTIVE");
     }
     if runtime
@@ -7378,20 +8716,48 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     let capital_placement = capital_managed && proposal.actions.iter().any(Action::is_placement);
     let dispatch_release_required = capital_managed && capital::requires_dispatch_release(runtime)
         && proposal.actions.iter().any(|action| !matches!(action, Action::NoOrder));
+    let independent_lease = (capital_placement && message.get("protection_leg").is_none()
+        && runtime.config.product == Product::Spot)
+        .then(|| independent_spot::candidate(runtime, &proposal.strategy_instance, session_id, Some(&proposal))).flatten();
+    if history.is_some() && independent_lease.is_none() {
+        return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_SPOT_AUTHORITY_UNAVAILABLE");
+    }
     let capital_lease = if capital_placement || dispatch_release_required {
-        let Some(lease) = capital::placement_lease(runtime, &proposal.strategy_instance, session_id) else {
-            return refuse_proposal(runtime, session_id, &proposal, "CAPITAL_CONTRACT_SEND_GATE_CLOSED");
+        let Some(lease) = capital::placement_lease(runtime, &proposal.strategy_instance, session_id)
+            .or(independent_lease) else {
+            let reason = if order_isolation::required(runtime) {
+                runtime.core().checked_order_scope(&order_isolation::missing_clients(runtime)).err()
+            } else { None };
+            return refuse_proposal(runtime, session_id, &proposal,
+                reason.unwrap_or("CAPITAL_CONTRACT_SEND_GATE_CLOSED"));
         };
         Some(lease)
     } else { None };
-    if journal_admission_blocked(runtime) && !(risk_dispatch::available(runtime)
+    let placements = proposal.actions.iter().filter(|action| action.is_placement()).count();
+    let isolated_worker = capital_placement && independent_lease.is_none()
+        && (restarted || capital::independent_worker(runtime, &proposal.strategy_instance));
+    if isolated_worker && message.get("protection_leg").is_some() {
+        return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_WORKER_AUTHORITY_REQUIRED");
+    }
+    if placements != 0 {
+        if recovery_review::shared_conflict(runtime) {
+            return refuse_proposal(runtime, session_id, &proposal, "RECOVERY_SHARED_CONFLICT");
+        }
+        if let Some(reason) = order_isolation::worker_dependency(runtime, &proposal) {
+            return refuse_proposal(runtime, session_id, &proposal, reason);
+        }
+    }
+    if let Some(reason) = client_session::proposal_denial(runtime, &proposal, placements) {
+        return refuse_proposal(runtime, session_id, &proposal, reason);
+    }
+    if journal_admission_denial(runtime, placements).is_some() && !(risk_dispatch::available(runtime)
         && (message.get("protection_leg").is_some()
             || operator::approved_exit(runtime, &proposal))) {
         return refuse_proposal(runtime, session_id, &proposal, "JOURNAL_BACKPRESSURE");
     }
     let mono = runtime.authority.now();
     let validity=verified_deadline(runtime,session_id,&proposal,message);
-    if dispatch_release_required && validity.as_ref().and_then(|input| input.capital_send_lease) != capital_lease {
+    if (dispatch_release_required || isolated_worker) && validity.as_ref().and_then(|input| input.capital_send_lease) != capital_lease {
         return refuse_proposal(runtime, session_id, &proposal, "CAPITAL_INPUT_PREDATES_SCOPED_RELEASE");
     }
     let capital_lease = capital_lease.filter(|_| capital_placement);
@@ -7430,11 +8796,13 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     if proposal.actions.iter().any(|a| matches!(a, Action::BuyFakBudget { .. } | Action::PlaceNative { total_pusd: Some(_), .. })) && !runtime.sessions.get(&session_id).is_some_and(|s|s.buy_budget_authorized) {
         return refuse_proposal(runtime,session_id,&proposal,"BUDGET_BUY_NOT_AUTHORIZED");
     }
+    // Both scoped paths must enforce the approved operands and the same execution source.
+    let spot_isolated = independent_lease.is_some() || (isolated_worker && runtime.config.product == Product::Spot);
     if proposal.actions.iter().any(Action::is_place_ioc) && !runtime.sessions.get(&session_id).is_some_and(|s| s.ioc_authorized) {
         return refuse_proposal(runtime, session_id, &proposal, "IOC_NOT_AUTHORIZED");
     }
     if proposal.actions.iter().any(|action| {
-        let Action::PlaceNative { instrument, side, total_pusd, reduce_only, native_order, .. } = action else { return false };
+        let Action::PlaceNative { instrument, side, price, qty, total_pusd, reduce_only, native_order, .. } = action else { return false };
         !runtime.sessions.get(&session_id).is_some_and(|session| {
             let execution = session.execution_instrument.as_ref();
             // Only a slot that passed authorize_interval and the exact current
@@ -7453,7 +8821,8 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                                 .is_some_and(|(settled,p)|p==Some(settled))
                             && runtime.core().cached_gross_units(&proposal.strategy_instance,instrument)==Some(Cash::ZERO)
                     })
-                    && total_pusd.is_some() == approved_budget.is_some())
+                    && total_pusd.is_some() == approved_budget.is_some()
+                    && (!spot_isolated || independent_sale_operands_match(rule, *price, *qty)))
             })
         })
     }) {
@@ -7540,6 +8909,15 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 Action::PlaceIoc { price, .. } if basis.paper_best_ask == Some(*price)) {
                 return refuse_proposal(runtime, session_id, &proposal, "SINGLE_CONTRACT_MISMATCH");
             }
+            if spot_isolated && runtime.execution_books.get(instrument)
+                .is_none_or(|book| book.cut_ref.source_generation != basis.cut.source_generation) {
+                return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_SPOT_EXECUTION_SOURCE_CHANGED");
+            }
+            if spot_isolated && action.is_place_ioc()
+                && ((!unchanged && proposal.predecessor_revision != runtime.core().financial_revision())
+                    || !independent_spot::ioc_authorized(runtime, &runtime.sessions[&session_id], action, basis)) {
+                return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_SPOT_IOC_RULE_MISMATCH");
+            }
             // This is the authenticated execution book, not a worker-provided
             // or exchange timestamp. Cancels never enter this placement branch.
             if runtime.config.mode.uses_native_venue() {
@@ -7554,12 +8932,19 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             // inventory against the newest visible, trusted service price.
             if runtime.config.product==Product::Spot &&
                 (runtime.config.limits.max_position_notional.is_positive() || runtime.config.limits.max_account_position_notional.is_positive())
-                && matches!(action,Action::PlaceIoc{side:myrmeon_core::ids::Side::Buy,..}|Action::PlaceNative{side:myrmeon_core::ids::Side::Buy,..}) {
-                let Some(price)=runtime.execution_books.get(instrument)
-                    .filter(|b|runtime.risk_time(&b.cut_ref, mono.ticks_ns).is_some())
-                    .and_then(|b|b.last_price.or_else(||b.bids.first().map(|l|l.price))) else {
-                        return refuse_proposal(runtime,session_id,&proposal,"POSITION_LIMIT_PRICE_REQUIRED");
-                    };
+                && (history.is_some_and(|proof| proof.bounded_orders())
+                    || matches!(action,Action::PlaceIoc{side:myrmeon_core::ids::Side::Buy,..}|Action::PlaceNative{side:myrmeon_core::ids::Side::Buy,..})) {
+                let Some((price, valid_through)) = runtime.execution_books.get(instrument).and_then(|book| {
+                    let now = runtime.risk_time(&book.cut_ref, mono.ticks_ns)?;
+                    let price = book.last_price.or_else(|| book.bids.first().map(|l| l.price))?;
+                    let remaining = book.cut_ref.original_deadline_ns.saturating_sub(now);
+                    Some((price, mono.ticks_ns.saturating_add(remaining)))
+                }) else {
+                    return refuse_proposal(runtime,session_id,&proposal,"POSITION_LIMIT_PRICE_REQUIRED");
+                };
+                if spot_isolated {
+                    deadline = deadline.map(|prior| prior.min(valid_through));
+                }
                 marks.push((instrument,price));
             }
             reference.insert(instrument.clone(),basis.price);
@@ -7569,6 +8954,15 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             }
         }
     }
+    if let (Some(lease), None) = (independent_lease, history) {
+        if single || capital_single || reference.len() != 1 || deadline.is_none()
+            || proposal.auth_generation != runtime.core().auth_generation()
+            || independent_spot::start(runtime, session_id, &proposal, message, lease,
+                deadline.expect("validated original input deadline")).is_err() {
+            return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_SPOT_EVIDENCE_UNAVAILABLE");
+        }
+        return true;
+    }
     for (symbol,price) in marks{runtime.core_mut().set_spot_position_mark(symbol,price);}
     // I05: route by the authenticated transport session + the proposal's own real scope
     // (venue/account/product/instrument) and the trusted per-domain authorization table. The
@@ -7577,6 +8971,8 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
     let current_auth_generation = runtime.core().auth_generation();
     let before = runtime.core().financial_revision();
     let lane_domain = runtime.risk_domain.clone();
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let opening = (!reference.is_empty()).then(|| spot_receipts::candidate(runtime)).flatten();
     let routing: Result<myrmeon_core::multidomain::DomainAdmission> =
         if proposal.auth_generation != current_auth_generation {
             // A stale-generation proposal can never install responsibility. Keep the Core as
@@ -7597,6 +8993,15 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 current_auth_generation,
             )
             .and_then(|session| {
+                if let Some(evidence) = history {
+                    if single || capital_single || reference.len() != 1
+                        || runtime.domains.route_authenticated(&session, &proposal)? != runtime.risk_domain {
+                        return Err(EconError::Unsupported("independent Spot order scope"));
+                    }
+                    return independent_spot::admit(runtime, session_id, &proposal, &logical,
+                        *reference.values().next().unwrap(), deadline, evidence)
+                        .map(|admission| DomainAdmission { risk_domain: lane_domain, admission });
+                }
                 runtime.admit_scoped(&session, &proposal, &logical, &mono, &reference, &execution_books,deadline)
             })
         };
@@ -7649,14 +9054,19 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
             }
             let admission = domain_admission.admission;
             let receipt = admission.receipt.clone();
+            lifecycle::resume::remember_refusal(runtime, session_id, &proposal, &receipt);
             runtime.decision_refusals.record(&receipt.disposition);
             if tracks_durable_cursor && receipt.disposition == Disposition::Accepted {
+                lifecycle::resume::accepted(runtime, session_id, proposal.cut_ref.apply_sequence,
+                    &receipt, !admission.submission_refs().is_empty());
                 if let Some(cursor) = runtime.sessions.get_mut(&session_id).and_then(|s| s.durable_accepted_cursor.as_mut()) {
                     *cursor = (*cursor).max(receipt.accepted_cursor);
                 }
             }
             let submission_refs: Vec<myrmeon_core::event::ApprovedOrderRef> =
                 admission.submission_refs().to_vec();
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            if !submission_refs.is_empty() { spot_receipts::seal(runtime, opening, &submission_refs); }
             #[cfg(feature = "interval")]
             if let Some(pin) = runtime.interval_paper.as_mut().filter(|p| p.strategy == proposal.strategy_instance) {
                 if proposal.auth_generation == current_auth_generation
@@ -7681,14 +9091,32 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                     [order] => Some((order.clone(), market_tickets.get(&order.instrument).cloned())),
                     _ => None,
                 };
-                capital::single_decided(runtime, &proposal.strategy_instance, capital_lease.expect("single lease"),
-                    &receipt, placement);
+                let lease = capital_lease.expect("single lease");
+                if isolated_worker {
+                    capital::single_decided(runtime, &proposal.strategy_instance, lease, &receipt, None);
+                    if let Some((order, ticket)) = placement {
+                        protection::refresh_resource(runtime);
+                        order_isolation::queue(runtime, session_id, &order, ticket, lease);
+                    }
+                } else {
+                    capital::single_decided(runtime, &proposal.strategy_instance, lease, &receipt, placement);
+                }
             } else {
                 if !submission_refs.is_empty() {
                     protection::refresh_resource(runtime);
                 }
                 for order in &submission_refs {
+                    if let Some(evidence) = history {
+                        independent_spot::queue(runtime, session_id, order, evidence,
+                            independent_lease.expect("checked independent Spot lease"));
+                        continue;
+                    }
                     let ticket = market_tickets.get(&order.instrument).cloned();
+                    if isolated_worker {
+                        order_isolation::queue(runtime, session_id, order, ticket,
+                            capital_lease.expect("checked worker lease"));
+                        continue;
+                    }
                     if operator::defer_authorized_exit(runtime, order, &ticket, receipt.accepted_cursor,capital_lease.map(|hash|(session_id,hash))) {
                         continue;
                     }
@@ -7728,11 +9156,14 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 None,
             );
             flush_core_events(runtime);
-            send_to_id(
-                &runtime.sessions,
-                session_id,
-                &protocol::receipt_message(&receipt),
-            );
+            let tracked = (runtime.config.mode == Mode::Paper && tracks_durable_cursor
+                && matches!(receipt.disposition, Disposition::Rejected { .. }))
+                .then(|| runtime.sessions.get(&session_id).and_then(lifecycle::history_head)).flatten();
+            if send_to_id(&runtime.sessions, session_id, &protocol::receipt_message(&receipt)) {
+                if let Some(before) = tracked {
+                    lifecycle::pause::record_rejection(runtime, session_id, before, &proposal, &receipt);
+                }
+            }
         }
         Err(err) => {
             *runtime
@@ -7747,6 +9178,10 @@ fn handle_proposal(runtime: &mut Runtime, session_id: u64, message: &Json) -> bo
                 0,
                 Some(&err.to_string()),
             );
+            if history.is_some() {
+                // Independent admission is staged. A failed proof installed nothing.
+                return refuse_proposal(runtime, session_id, &proposal, "INDEPENDENT_SPOT_PROOF_REJECTED");
+            }
             send_to_id(
                 &runtime.sessions,
                 session_id,
@@ -7910,6 +9345,7 @@ fn handle_reader_capability(runtime: &mut Runtime, session_id: u64, message: &Js
             last_gap: None,
             book_gaps: Default::default(),
             last_cut_sequence: 0,
+            last_input: None,
         },
     );
     let ack = protocol::message(protocol::READER_AUTHORIZED)
@@ -7933,6 +9369,44 @@ fn handle_reader_capability(runtime: &mut Runtime, session_id: u64, message: &Js
     send_to_id(&runtime.sessions, session_id, &ack);
     write_status(runtime);
     true
+}
+
+// Compact execution cuts can name the trading venue directly. They share
+// the same gap fence as cuts from its mapped public feed.
+fn invalidate_execution_gap(runtime: &mut Runtime, session_id: u64, event: &NormalizedMarketEvent) {
+    let b = &event.binding;
+    if !matches!(b.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta) {
+        return;
+    }
+    let paper_spot = runtime.config.mode == Mode::Paper && runtime.config.product == Product::Spot;
+    let venue = runtime.config.venue_name.as_str();
+    let direct_paper_book = paper_spot && b.product == Product::Spot && b.venue.as_str() == venue
+        && runtime.core().instrument_base(&b.instrument).is_some();
+    if runtime.config.binance.is_none() && !direct_paper_book {
+        if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
+            reader.book_gaps.insert((b.venue.clone(), b.product, b.instrument.clone(),
+                b.authorized_scope.clone(), event.provenance.clone()));
+        }
+        return;
+    }
+    if b.product != runtime.config.product {
+        return;
+    }
+    if b.venue.as_str() != venue
+        && crate::binance::public_execution_source(b.product, venue) != Some(b.venue.as_str()) {
+        return;
+    }
+    // The resumed Worker is bound to the configured execution instrument.
+    if paper_spot && b.instrument.as_str() == runtime.config.instrument {
+        runtime.gateway.invalidate_shared_paper_book();
+    }
+    // A recovered snapshot does not revive a pending sale based on the old cut.
+    independent_spot::invalidate(runtime);
+    runtime.execution_gaps.record(event);
+    runtime.execution_books.remove(&b.instrument);
+    protection::loss::price(runtime, &b.instrument);
+    runtime.execution_book_sources.remove(&b.instrument);
+    runtime.execution_prices.invalidate_instrument(&b.instrument);
 }
 
 /// Typed relay frame from an announced Reader. Every fact is validated against the
@@ -7996,24 +9470,11 @@ fn handle_market_event(runtime: &mut Runtime, session_id: u64, message: &Json) -
         .find(|event| event.continuity.status == QualityStatus::Gap);
     if let Some(gap_event) = gap {
         runtime.market_stats.gap_events += 1;
-        if runtime.config.binance.is_some() {
-            let product=runtime.config.product;
-            let data_venue = crate::binance::public_execution_source(runtime.config.product, &runtime.config.venue_name);
-            for event in events.iter().filter(|event| event.continuity.status == QualityStatus::Gap
-                && matches!(event.binding.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta)
-                && event.binding.product == product && data_venue == Some(event.binding.venue.as_str())) {
-                runtime.execution_books.remove(&event.binding.instrument);
-                protection::loss::price(runtime,&event.binding.instrument);
-                runtime.execution_book_sources.remove(&event.binding.instrument);
-                runtime.execution_prices.invalidate_instrument(&event.binding.instrument);
-            }
+        for event in events.iter().filter(|e| e.continuity.status == QualityStatus::Gap) {
+            invalidate_execution_gap(runtime, session_id, event);
         }
         if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
             reader.gaps += 1;
-            for event in events.iter().filter(|e| e.continuity.status == QualityStatus::Gap) {
-                reader.book_gaps.insert((event.binding.venue.clone(), event.binding.product, event.binding.instrument.clone(),
-                    event.binding.authorized_scope.clone(), event.provenance.clone()));
-            }
             reader.last_gap = Some(
                 Json::object()
                     .set("channel", Json::str(gap_event.kind.as_str()))
@@ -8029,6 +9490,7 @@ fn handle_market_event(runtime: &mut Runtime, session_id: u64, message: &Json) -
         }
     }
     if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
+        reader.observed(message);
         reader.typed_frames += 1;
         reader.typed_events += events.len() as u64;
     }
@@ -8120,6 +9582,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
     runtime.market_stats.cuts_received += 1;
     let mut new_liquidity_baseline = false;
     if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
+        reader.observed(message);
         reader.cuts += 1;
         reader.last_cut_sequence = cut.cut_ref.apply_sequence;
         for event in typed_events.iter().filter(|e| e.continuity.status == QualityStatus::Complete
@@ -8128,14 +9591,20 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
                 event.binding.instrument.clone(), event.binding.authorized_scope.clone(), event.provenance.clone()));
         }
     }
+    for event in typed_events.iter().filter(|e| e.continuity.status == QualityStatus::Gap) {
+        invalidate_execution_gap(runtime, session_id, event);
+    }
+    if product == runtime.config.product && runtime.execution_gaps.blocked(&cut.instrument) {
+        new_liquidity_baseline |= runtime.execution_gaps.resolve(&cut, &typed_events);
+    }
+    let book_gap = runtime.execution_gaps.blocked(&cut.instrument);
     let binance_public_book = runtime.config.binance.is_some()
         && crate::binance::public_execution_source(product, &runtime.config.venue_name) == Some(cut.venue.as_str())
         && !cut.bids.is_empty() && !cut.asks.is_empty()
-        && runtime.reader_sources.get(&session_id).is_some_and(|reader| !reader.book_gaps.iter()
-            .any(|(venue, source_product, instrument, _, _)| venue == &cut.venue && *source_product == product && instrument == &cut.instrument))
+        && runtime.reader_sources.contains_key(&session_id)
         && typed_events.iter().any(|event| event.continuity.status == QualityStatus::Complete
             && matches!(event.payload, myrmeon_core::market::MarketPayload::Book { .. }));
-    let is_execution_lane = product == runtime.config.product
+    let is_execution_lane = product == runtime.config.product && !book_gap
         && (cut.venue.as_str() == runtime.config.venue_name || binance_public_book)
         && runtime.core().instrument_base(&cut.instrument).is_some();
     if is_execution_lane {
@@ -8147,6 +9616,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
                 pin.fence_series_books(Some(&cut.instrument), crossed, &runtime.gateway);
             }
         }
+        independent_spot::observe_mark(runtime, &cut);
         runtime.execution_books.insert(cut.instrument.clone(),cut.clone());
         protection::loss::price(runtime,&cut.instrument);
         #[cfg(feature="interval")]
@@ -8191,11 +9661,8 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
 }
 
 fn worker_recovery_scope(runtime: &Runtime, strategy: &StrategyId, manifest: Digest, program: Option<Digest>) -> String {
-    Digest::of_json(&Json::array(vec![
-        Json::str(runtime.risk_domain.as_str()), Json::str(&runtime.config.logical_run),
-        Json::str(strategy.as_str()), Json::str(manifest.hex()),
-        program.map(|d| Json::str(d.hex())).unwrap_or(Json::Null),
-    ])).hex()
+    crate::worker::receipts::scope(runtime.risk_domain.as_str(), &runtime.config.logical_run,
+        strategy.as_str(), manifest, program)
 }
 
 fn handle_checkpoint_watermark(runtime: &mut Runtime, session_id: u64, message: &Json) -> bool {
@@ -8269,15 +9736,63 @@ fn durable_supervisor_for_session(runtime: &Runtime, session: u64) -> Option<Arc
 /// durable watermark, evict the persisted/in-memory suffix, and reply to the Worker.
 fn on_worker_checkpoint_verified(runtime: &mut Runtime, result: CheckpointVerificationResult) {
     let Some(supervisor) = runtime.durable_workers.get(&result.key).cloned() else { return; };
-    let (reply, owner, fence) = {
+    let (reply, owner, fence, catch_up, paused) = {
         let Ok(mut supervisor) = supervisor.lock() else { return; };
-        let reply = supervisor.on_verification_result(&result, Instant::now());
+        let owner = supervisor.identity.owner_session;
+        let catch_up = if let Some(CatchUpCheckpoint::Reported { input, accepted, digest }) = supervisor.catch_up {
+            if result.owner_session != owner || !supervisor.pending.as_ref().is_some_and(|p| p.generation == result.generation) {
+                return; // A retired session or verifier retry cannot affect the live attempt.
+            }
+            let Ok(id) = StrategyId::new(result.key.strategy.clone()) else { return; };
+            supervisor.sync_suffix_fence();
+            // A paused candidate is never enrolled in same-Service recovery.
+            // Its final authority check runs after the verified file result.
+            let authorized = if supervisor.paused_account.is_some() {
+                lifecycle::resume::pending(runtime,&id).is_some()
+                    && runtime.worker_by_strategy.get(&id) == Some(&owner)
+            } else { lifecycle::catch_up_authorized(runtime, &id, owner, input, accepted) };
+            Some((id, input, accepted, digest, authorized))
+        } else { None };
+        let reply = if catch_up.as_ref().is_some_and(|(_, _, _, _, allowed)| !allowed || supervisor.fence.is_some()) {
+            supervisor.fail_pending("CATCH_UP_AUTHORITY_LOST")
+        } else {
+            supervisor.on_verification_result(&result, Instant::now())
+        };
+        #[cfg(test)]
+        if let (Some(_), Some(reply)) = (&catch_up, &reply) {
+            paper_recovery_cuts::resolved(&supervisor, reply);
+        }
         supervisor.sync_suffix_fence();
         let fence = supervisor.take_unreported_fence();
-        (reply, supervisor.identity.owner_session, fence)
+        (reply, owner, fence, catch_up, supervisor.paused_account.is_some())
     };
     if let Some(reply) = reply {
-        send_to_id(&runtime.sessions, owner, &reply);
+        let verified = reply.str_field("type") == Ok("WORKER_CHECKPOINT_VERIFIED");
+        // Keep the original fast path for ordinary verification. Only the
+        // paused account handoff needs a second durable record before ACK.
+        let deferred = paused && verified;
+        let delivered = fence.is_none() && !deferred && send_to_id(&runtime.sessions, owner, &reply);
+        if let Some((id, input, accepted, digest, _)) = catch_up {
+            if (deferred || delivered) && fence.is_none() && verified {
+                if paused {
+                    if let Err(error) = lifecycle::resume::confirm(runtime,&id,owner,&reply) {
+                        lifecycle::resume::blocked(runtime,&id,error);
+                        fence_durable_strategy(runtime,id.as_str(),"PAUSED_RESUME_FAILED");
+                        return;
+                    }
+                } else {
+                    let Ok(mut supervisor) = supervisor.lock() else { return; };
+                    supervisor.catch_up = None;
+                    supervisor.catch_up_anchor = None;
+                    drop(supervisor);
+                    lifecycle::confirm_catch_up(runtime, &id, owner, input, accepted, digest, Some(&reply));
+                }
+                runtime.sessions[&owner].writer.release_catch_up();
+            } else {
+                if let Ok(mut supervisor) = supervisor.lock() { supervisor.catch_up = Some(CatchUpCheckpoint::Failed); }
+                lifecycle::block_recovery(runtime, &id, "CATCH_UP_CHECKPOINT_UNVERIFIED");
+            }
+        }
     }
     if let Some(reason) = fence {
         fence_durable_strategy(runtime, &result.key.strategy, reason);
@@ -8290,6 +9805,15 @@ fn on_worker_checkpoint_verified(runtime: &mut Runtime, result: CheckpointVerifi
 fn fence_durable_strategy(runtime: &mut Runtime, strategy_tag: &str, reason: &'static str) {
     let Ok(strategy) = StrategyId::new(strategy_tag.to_string()) else { return; };
     runtime.durable_fences.insert(strategy.clone(), reason);
+    if runtime.config.mode == Mode::Paper && lifecycle::managed(runtime, strategy_tag)
+        && (reason.starts_with("SUFFIX_")
+            || matches!(reason, "CHECKPOINT_SUFFIX_UNAVAILABLE" | "PENDING_REFUSAL_UNAVAILABLE"))
+    {
+        // Keep the owner evidence for reconciliation. A failed input store
+        // cannot authorize another placement or close an earlier order.
+        runtime.gateway.stop_strategy(&strategy, reason);
+        runtime.stopped_strategies.insert(strategy.clone());
+    }
     runtime.diagnostics.append(
         runtime.config.status_file.with_extension("management.log"),
         &Json::object()
@@ -8573,8 +10097,8 @@ fn durable_maintenance(runtime: &mut Runtime) {
         let Some(supervisor) = runtime.durable_workers.get(&key).cloned() else { continue; };
         let (messages, retry, fence, owner) = {
             let Ok(mut supervisor) = supervisor.lock() else { continue; };
-            let (messages, retry) = supervisor.tick(now);
             supervisor.sync_suffix_fence();
+            let (messages, retry) = supervisor.tick(now);
             let fence = supervisor.take_unreported_fence();
             (messages, retry, fence, supervisor.identity.owner_session)
         };
@@ -8669,6 +10193,7 @@ fn final_stop_tick(runtime: &mut Runtime) {
         // process exit. Anything short keeps the fence and is not clean.
         if state.durable_stop_ack
             && !runtime.historical_read_pending
+            && !lifecycle::pause::waiting_for_journal(runtime, &strategy)
             && state.worker_final_boundary_acked
             && final_verified
             && state.suffix_flushed.is_some()
@@ -8695,12 +10220,19 @@ fn final_stop_tick(runtime: &mut Runtime) {
                     let written = root
                         .ok_or_else(|| EconError::InvalidInput("durable root unavailable".into()))
                         .and_then(|root| {
-                            write_final_stop_proof(&root, document.set("states", states.clone()))
+                            let document = document.set("states", states.clone());
+                            let pause = lifecycle::pause::finish(runtime, &strategy, &document, &states)?;
+                            let capture = lifecycle::event_window::arm(runtime, pause.as_ref(), &root, &document)?;
+                            let sealed = write_final_stop_proof(&root, document)?;
+                            if let Some(manager) = runtime.lifecycle.as_mut() {
+                                manager.record_clean_stop(strategy.as_str(), &sealed, &states, pause)?;
+                                lifecycle::event_window::install(manager, capture);
+                            }
+                            Ok(())
                         });
                     match written {
-                        Ok(sealed) => {
+                        Ok(()) => {
                             state.clean = true;
-                            lifecycle::record_clean_stop(runtime, &strategy, &sealed, &states);
                             runtime.diagnostics.append(
                                 runtime.config.status_file.with_extension("management.log"),
                                 &Json::object()
@@ -8802,7 +10334,16 @@ fn handle_session_message(runtime: &mut Runtime, session_id: u64, message: &Json
             &protocol::error_message("CAPITAL_SESSION_ROLE_RESTRICTED", "capital capability permits only capital control messages"));
     }
     let role = session.role;
+    if runtime.shutdown.active() && matches!(role, PeerRole::Reader) {
+        // Stop market-triggered work. Worker proposals still receive a
+        // rejection, and final checkpoint and boundary receipts stay live.
+        return true;
+    }
     match (role, kind) {
+        (PeerRole::Control, "SHUTDOWN_DRAIN" | "SHUTDOWN_COMMIT") => {
+            let result = shutdown::request(runtime, message);
+            send_to_id(&runtime.sessions, session_id, &result)
+        }
         (PeerRole::Control, "CAPITAL_CONTROL") => capital::dispatch(runtime, session_id, message),
         (PeerRole::Control, "STRATEGY_CONTROL") => lifecycle::dispatch(runtime,session_id,message),
         (PeerRole::Worker, "MANAGED_WORKER_READY") => {
@@ -8835,13 +10376,22 @@ fn handle_session_message(runtime: &mut Runtime, session_id: u64, message: &Json
             let capital_worker = runtime.sessions.get(&session_id).and_then(|session| session.strategy.as_ref())
                 .is_some_and(|strategy| capital::managed(runtime, strategy)
                     && runtime.worker_by_strategy.get(strategy) == Some(&session_id));
+            let sibling = !capital_worker && runtime.sessions.get(&session_id).and_then(|s| s.strategy.as_ref())
+                .is_some_and(|id| runtime.worker_by_strategy.get(id) == Some(&session_id)
+                    && pending_static_restart(runtime, id));
             let strategy = runtime.sessions.get_mut(&session_id).and_then(|session| {
-                let expected = if capital_worker { session.installed_auth_generation } else { Some(generation) };
-                let ready = session.manifest_digest.is_some_and(|manifest|
+                let expected = if capital_worker { session.installed_auth_generation }
+                    else if sibling { static_restart_witness(session.installed_auth_generation, generation, true) }
+                    else { Some(generation) };
+                // Inspection readiness is tracked by the managed STOP proof.
+                // A generic recovery frame must never qualify it for a send grant.
+                let ready = !session.clean_restore_only && session.manifest_digest.is_some_and(|manifest|
                     message.get("manifest_digest").and_then(Json::as_str) == Some(manifest.hex().as_str()))
                     && message.uint_field::<u64>("auth_generation").ok().is_some_and(|v| Some(v) == expected)
                     && matches!(message.get("outcome").and_then(Json::as_str), Some("EQUIVALENT_RESTORE" | "APPROVED_REINITIALIZATION"));
-                session.ready_generation = ready.then_some(generation);
+                // A delayed READY preserves the original installed generation.
+                // Only this sibling's own subsequent approval can promote it.
+                session.ready_generation = if sibling { expected.filter(|_| ready) } else { ready.then_some(generation) };
                 if ready { session.strategy.clone() } else { None }
             });
             if let Some(strategy) = strategy {
@@ -8905,9 +10455,35 @@ fn connect_journal(config: &ServiceConfig, boot: &str) -> Result<(TcpStream, Jso
     Ok((stream, welcome))
 }
 
+// A stream claim alone does not exclude a second stream issuing the same
+// PAPER client IDs. Require a peer that can also verify namespace ownership.
+fn claim_paper_stream(config: &ServiceConfig, stream: &mut TcpStream, welcome: &Json) -> Result<bool> {
+    if !client_session::native::enabled(config)
+        && (config.mode != Mode::Paper || config.binance.is_some() || config.polymarket.is_some()) {
+        return Ok(false);
+    }
+    let id = recovery::RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain);
+    paper_namespace::claim_stream(stream, welcome, &id)?;
+    Ok(true)
+}
+
+fn journal_reply(reply: Json) -> Event {
+    if reply.str_field("type") == Ok(protocol::JOURNAL_ACK) {
+        return Event::JournalAckFrame(reply);
+    }
+    Event::JournalError(match reply.str_field("code") {
+        Ok("CONFLICT") => "CONFLICT",
+        Ok("EPOCH_MISMATCH") => "EPOCH_MISMATCH",
+        Ok("STALE_EPOCH_STATE") => "STALE_EPOCH_STATE",
+        Ok("BAD_APPEND") => "BAD_APPEND",
+        Ok("PG_UNAVAILABLE") => "PG_UNAVAILABLE",
+        _ => "UNEXPECTED_REPLY",
+    })
+}
+
 /// Independent Journal transport thread: owns the socket and the reconnect loop and performs
 /// NO validation and NO accounting. It writes the already-built authoritative append frame it
-/// is given, consumes reply frames until the matching `JOURNAL_ACK`, and reports
+/// is given, retires the connection on the first non-ACK reply, and reports
 /// `JournalWelcome` / `JournalAckFrame` / `JournalSessionLost` / `JournalError` through the
 /// Service's urgent ingress. All P/R/D validation and raw-copy release stays in the Runtime's single trusted
 /// `handle_journal_ack_frame` path.
@@ -8915,6 +10491,8 @@ fn spawn_journal_transport(
     config: ServiceConfig,
     boot: String,
     mut stream: TcpStream,
+    paper_owner: Option<paper_namespace::Owner>,
+    epoch: u64,
     urgent: UrgentIngress,
 ) -> mpsc::SyncSender<JournalWire> {
     let (sender, receiver) = mpsc::sync_channel::<JournalWire>(4);
@@ -8937,41 +10515,37 @@ fn spawn_journal_transport(
                 if write_frame(&mut stream, &frame).is_err() {
                     lost = true;
                 } else {
-                    // The Journal may send an ERROR frame (refused batch, e.g. PG
-                    // unavailable) before the ACK. Consume a bounded number of reply frames;
-                    // report every non-ACK frame for diagnostics, never as a watermark.
-                    let mut acked = false;
-                    for _ in 0..8 {
-                        match read_frame(&mut stream) {
-                            Ok(reply) => {
-                                let kind = reply.str_field("type").unwrap_or("");
-                                if kind == protocol::JOURNAL_ACK {
-                                    let _ = urgent.send(Event::JournalAckFrame(reply));
-                                    acked = true;
-                                    break;
-                                }
-                                let _ = urgent.send(Event::JournalError);
-                            }
-                            Err(_) => {
-                                lost = true;
-                                break;
-                            }
+                    // After CONFLICT the Journal also reports its own current D. That
+                    // terminal digest can match despite a different interior event.
+                    // Never consume the trailing ACK as proof for the refused batch.
+                    match read_frame(&mut stream) {
+                        Ok(reply) => {
+                            #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                            paper_recovery_cuts::hold_zero_ack(&frame, &reply);
+                            let event = journal_reply(reply);
+                            lost = matches!(event, Event::JournalError(_));
+                            let _ = urgent.send(event);
                         }
-                    }
-                    if !acked {
-                        lost = true;
+                        Err(_) => lost = true,
                     }
                 }
             }
             if !lost {
                 continue;
             }
+            let _ = stream.shutdown(std::net::Shutdown::Both);
             let _ = urgent.send(Event::JournalSessionLost);
             loop {
-                if let Ok((candidate, welcome)) = connect_journal(&config, &boot) {
-                    stream = candidate;
-                    let _ = urgent.send(Event::JournalWelcome(welcome));
-                    break;
+                if let Ok((mut candidate, welcome)) = connect_journal(&config, &boot) {
+                    if paper_owner.as_ref().is_none_or(|owner| {
+                        claim_paper_stream(&config, &mut candidate, &welcome) == Ok(true)
+                            && config.read_epoch() == Ok(epoch)
+                            && owner.claim(&mut candidate, &welcome, true).is_ok()
+                    }) {
+                        stream = candidate;
+                        let _ = urgent.send(Event::JournalWelcome(welcome));
+                        break;
+                    }
                 }
                 thread::sleep(Duration::from_millis(200));
             }
@@ -9148,7 +10722,7 @@ pub fn trusted_domain_config(config: &ServiceConfig) -> Result<TrustedDomainConf
         let mut auth = StrategyDomainAuthorization::full(StrategyId::new(&tag)?);
         // Opening ownership preserves routing and reconciliation, never
         // Worker permission. Direct tickets carry their own one-use proof.
-        auth.can_trade = !config.has_manual_book();
+        auth.can_trade = !config.has_manual_book() && !config.archive_only();
         auth.instruments.insert(InstrumentId::new(&config.instrument)?);
         for (symbol,(_,members)) in &config.spot_instruments {
             if members.contains(&tag) { auth.instruments.insert(InstrumentId::new(symbol)?); }
@@ -9433,7 +11007,6 @@ fn run_lane(
         Ok::<_, EconError>(pin)
     }).transpose()?;
     let initial_epoch = config.read_epoch()?;
-    crate::economic_checkpoint::preflight(&config.status_file, initial_epoch)?;
     let boot = boot_namespace(&config.boot_file)
         .map_err(|e| EconError::InvalidInput(format!("boot namespace: {e}")))?;
     let timeline = TimelineId::new(config.timeline.clone())?;
@@ -9457,7 +11030,7 @@ fn run_lane(
     let has_rolling=config.rolling_source.is_some();
     #[cfg(not(feature="interval"))]
     let has_rolling=false;
-    let mut writer_lease = if has_rolling || config.mode == Mode::Live || config.opening_book.is_some() || controlled_policy.is_some()
+    let mut writer_lease = if client_session::native::enabled(&config) || has_rolling || config.mode == Mode::Live || config.opening_book.is_some() || config.archive_only() || controlled_policy.is_some()
         || ordinary && config.mode == Mode::Paper && config.binance.is_none() {
         let path = config.status_file.with_extension("writer-lease");
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| EconError::InvalidInput(e.to_string()))?; }
@@ -9466,6 +11039,9 @@ fn run_lane(
         file.try_lock().map_err(|e| EconError::InvalidInput(format!("Paper writer lease held: {e}")))?;
         Some(file)
     } else { None };
+    // The previous owner could publish the other slot without changing its
+    // epoch. Inspect both slots after acquiring the existing writer lease.
+    crate::economic_checkpoint::preflight(&config.status_file, initial_epoch)?;
     #[cfg(feature="interval")]
     if let Some(opening)=&config.rolling_opening{
         let path=config.status_file.with_extension("opening.json");
@@ -9482,20 +11058,45 @@ fn run_lane(
         return Err(EconError::Conflict { what: "Service epoch changed during startup" });
     }
     let (mut journal_stream,journal_welcome)=connect_journal(&config,&boot)?;
+    let paper_stream_claimed = claim_paper_stream(&config, &mut journal_stream, &journal_welcome)?;
     let stream_id=recovery::RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain);
     let periodic_options = crate::economic_checkpoint::Options::parse(config.recovery.as_ref())?;
     if periodic_options.is_some() && (config.mode != Mode::Paper || !ordinary || writer_lease.is_none()) {
         return Err(EconError::Conflict { what: "periodic economic checkpoint requires exclusive ordinary Paper" });
     }
-    write_frame(&mut journal_stream,&protocol::message(protocol::JOURNAL_STREAM_HEAD).set("stream_id",Json::str(&stream_id)))
+    let request = protocol::message(protocol::JOURNAL_STREAM_HEAD).set("stream_id", Json::str(&stream_id));
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let controlled_spot_config = config.controlled_spot_approval().filter(|_|
+        writer_lease.is_some() && periodic_options.is_none() && !has_rolling && controlled_policy.is_none()
+    );
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let controlled_spot_restart = previous_epoch > 0 && controlled_spot_config.is_some();
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let spot_archive = recovery::spot_archive::Archive::load(&config, controlled_spot_config.is_some())?;
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let request = if controlled_spot_restart {
+        request.set("verify_empty_spot_watermark", Json::Bool(true))
+    } else { request };
+    write_frame(&mut journal_stream, &request)
         .map_err(|err|EconError::InvalidInput(format!("journal history query: {err}")))?;
     let mut head=read_frame(&mut journal_stream).map_err(|err|EconError::InvalidInput(format!("journal history unavailable: {err}")))?;
+    // A retained emergency suffix may append before normal startup. It must
+    // use the same account assignment and still pass its original checks.
+    let mut paper_owner = if paper_stream_claimed && writer_lease.is_some() && previous_epoch > 0
+        && config.status_file.with_extension("risk-journal.json").try_exists().unwrap_or(true)
+    {
+        Some(client_session::registration::claim(&config, previous_epoch, &head, &mut journal_stream, &journal_welcome)?)
+    } else { None };
     if writer_lease.is_some() {
         risk_dispatch::recover(&config, previous_epoch, &stream_id, &mut head, &journal_welcome, &mut journal_stream)?;
     }
     let last_epoch=head.int_field("last_epoch")?;
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let empty_spot = controlled_spot_restart && recovery::empty_spot::qualifies(&head, previous_epoch);
     if last_epoch > 0 {
         match head.get("first_event_schema").and_then(Json::as_str) {
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            None if empty_spot => {}
             Some("myrmeon-domain-event/1") => return Err(EconError::Unsupported(
                 "REINITIALIZE_REQUIRED: previous PostgreSQL Journal stream")),
             Some(myrmeon_core::EVENT_SCHEMA) => {}
@@ -9520,10 +11121,13 @@ fn run_lane(
     let mut previous_writer = None;
     let mut current_writer = None;
     let mut next_lease_owner = None;
+    let mut previous_lease_digest = None;
+    let mut paper_handoff = None;
     if let Some(lease) = writer_lease.as_mut() {
         use std::io::Read;
         let mut previous = String::new();
         lease.read_to_string(&mut previous).map_err(|e| EconError::InvalidInput(e.to_string()))?;
+        if !previous.is_empty() { previous_lease_digest = Some(Digest::ZERO); }
         if let Ok(owner) = Json::parse(&previous) {
             if owner.get("epoch").and_then(Json::as_i64) == Some(previous_epoch as i64)
                 && owner.get("boot").and_then(Json::as_str) == Some(&boot)
@@ -9533,7 +11137,16 @@ fn run_lane(
                     if owner.str_field("opening")?!=Digest::of_json(row).hex(){return Err(EconError::Unsupported("unverified rolling opening"));}
                 }
                 if controlled_policy.as_deref()==owner.get("controlled_series").and_then(Json::as_str) {
-                previous_writer = owner.get("writer").and_then(Json::as_str).map(str::to_owned);
+                    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                    if empty_spot || spot_archive.is_some() {
+                        let prior = jsonutil::load(&epoch_path)?;
+                        if !recovery::empty_spot::writer_matches(&owner, previous_epoch, controlled_spot_config.as_deref())
+                            || prior != recovery::empty_spot::bind_owner(config.epoch_record(previous_epoch), &owner) {
+                            return Err(EconError::Conflict { what: "empty Spot writer or configuration changed" });
+                        }
+                    }
+                    previous_writer = owner.get("writer").and_then(Json::as_str).map(str::to_owned);
+                    previous_lease_digest = Some(Digest::of_json(&owner));
                 }
             }
         }
@@ -9543,9 +11156,37 @@ fn run_lane(
         let owner = if let Some(policy)=controlled_policy {owner.set("controlled_series",Json::str(policy))} else {owner};
         #[cfg(feature="interval")]
         let owner=if let Some(row)=&config.rolling_opening {owner.set("opening",Json::str(Digest::of_json(row).hex()))}else{owner};
-        next_lease_owner = Some(owner);
-        current_writer = Some(writer);
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        let owner = if let Some(pin) = &controlled_spot_config {
+            owner.set("controlled_spot_config", Json::str(pin))
+        } else { owner };
+        paper_handoff = client_session::handoff::inspect(
+            &config, &head, previous_epoch, paper_stream_claimed, &previous, &owner,
+        )?;
+        if let Some(change) = &paper_handoff {
+            previous_writer = Some(change.prior.str_field("writer")?.to_owned());
+            previous_lease_digest = Some(Digest::of_json(&change.prior));
+            current_writer = Some(change.next.str_field("writer")?.to_owned());
+            next_lease_owner = Some(change.next.clone());
+        } else {
+            next_lease_owner = Some(owner);
+            current_writer = Some(writer);
+        }
     }
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    if (empty_spot || previous_epoch > 0 && spot_archive.is_some()) && (previous_writer.as_deref().is_none_or(|id| id.trim().is_empty())
+        || build_recovery_config(&config).is_err()
+        || config.recovery.as_ref().is_none_or(|block| {
+            block.get("economic_checkpoint").and_then(Json::as_bool) == Some(true)
+                || ["account_witness", "venue_tape"].iter().any(|name| block.get(name)
+                    .and_then(Json::as_str).is_some_and(|path| Path::new(path).try_exists().unwrap_or(true)))
+        }))
+    {
+        return Err(EconError::Conflict { what: "unverified empty Spot writer or recovery inputs" });
+    }
+    let paper_prefix = client_session::previous(
+        &config, &head, paper_stream_claimed, previous_epoch, previous_lease_digest,
+    );
     let fresh_live = config.mode == Mode::Live && previous_epoch == 0;
 
 
@@ -9598,10 +11239,19 @@ fn run_lane(
         let logical = LogicalTime::new(timeline.clone(), start_wall.saturating_add(mono.ticks_ns.saturating_sub(start_mono)));
         core.record_opening_paper_margin(&logical, &mono)?;
     }
+    #[cfg(feature = "polymarket-native")]
+    let mut prediction_startup = prediction_startup::Startup::default();
+    let mut startup_conflict_clients = BTreeSet::new();
+    let mut binance_startup = crate::binance::StartupConstraints::default();
+    let mut spot_history_pin = None;
     let mut economic_restore_complete = !restart;
     let mut restore = RestoreState {
         epoch,
         restore_complete: !restart,
+        personal_liability_only: false,
+        personal_review_ready: false,
+        held_orders: BTreeSet::new(),
+        pending_cut: None,
         reason: if restart {
             "RESTORE_NOT_ATTEMPTED".to_string()
         } else {
@@ -9619,10 +11269,8 @@ fn run_lane(
         let recovery_diagnostics_path = config.status_file.with_extension("recovery.json");
         match build_recovery_config(&config) {
             Ok(recovery_config) => {
-                let account_witness = config.recovery.as_ref().and_then(|block| block.get("account_witness"))
-                    .map(|v| v.as_str().ok_or(EconError::Unsupported("invalid configured account witness"))).transpose()?.map(Path::new);
-                let pin = config.recovery.as_ref().and_then(|block| block.get("account_witness_sha256"))
-                    .map(|v| Digest::parse_hex(v.as_str().unwrap_or(""))).transpose()?;
+                let account_witness = config.recovery.as_ref()
+                    .map(recovery::WitnessFile::configured).transpose()?.flatten();
                 let external_account_declared = config.recovery.as_ref().and_then(|r| r.get("account_authority"))
                     .is_some_and(|v| v.as_str() != Some("CLOSED_LOCAL_SIMULATOR"));
                 // The loopback simulated Spot adapter only books its own fills against static opening balances.
@@ -9630,11 +11278,12 @@ fn run_lane(
                 let closed_simulator = matches!(config.mode, Mode::Paper | Mode::Backtest)
                     && config.product == Product::Spot && config.binance.is_none()
                     && config.venue_addr.parse::<std::net::SocketAddr>().is_ok_and(|s| s.ip().is_loopback())
-                    && !external_account_declared && account_witness.is_none() && pin.is_none();
+                    && !external_account_declared && account_witness.is_none();
                 let account_source = if closed_simulator {
-                    recovery::RecoveryAccount::ClosedLocalSimulator
+                    paper_prefix.and_then(|p| p.range).map_or(recovery::RecoveryAccount::ClosedLocalSimulator,
+                        recovery::RecoveryAccount::LocalPaperRange)
                 } else {
-                    recovery::RecoveryAccount::External(account_witness.map(|path| (path, pin)))
+                    recovery::RecoveryAccount::External(account_witness)
                 };
                 // A configured read-only database can be reachable and still be a copy
                 // of the wrong lane or an older backup. Pin replay to the active Journal.
@@ -9645,6 +11294,8 @@ fn run_lane(
                 // economic image + tail path has passed real restart acceptance.
                 let checkpoint_enabled = config.recovery.as_ref().and_then(|block| block.get("economic_checkpoint"))
                     .and_then(Json::as_bool) == Some(true);
+                #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                let first_fee_opening = recovery::paper_first_adapter::enabled().then(|| core.clone());
                 let restored = if let Some((store, _)) = &periodic_store {
                     recovery::restore_with_periodic_checkpoint(store, &mut core, epoch, &authority, account_source)
                 } else if checkpoint_enabled {
@@ -9659,26 +11310,65 @@ fn run_lane(
                         && (config.binance.is_some() || config.polymarket.is_some())
                         && config.recovery.as_ref().and_then(|row| row.get("venue_tape"))
                             .and_then(|value| value.as_str()).map_or(true, |path| !Path::new(path).exists());
+                    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                    if (empty_spot || spot_archive.is_some()) && (!native_read_only || !recovery::empty_spot::native_inputs_only(&recovery_config, account_witness)) {
+                        return Err(EconError::Conflict { what: "external evidence precludes empty Spot recovery" });
+                    }
                     if native_read_only && config.binance.is_some() {
                         let native = config.binance.as_ref().expect("checked native config");
                         let mut collect = |kernel: &myrmeon_core::core::EconomicCore| {
-                            crate::binance::collect_recovery_evidence(&config, native, kernel, &authority)
+                            let report = crate::binance::collect_recovery_report(&config, native, kernel, &authority, &mut binance_startup)?;
+                            #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                            let report = {
+                                let mut report = report;
+                                if binance_startup.requires_history_check {
+                                    independent_spot::recheck_replayed_history(&config, kernel, &authority, epoch,
+                                        (verified_head, verified_digest), &mut spot_history_pin, &mut report);
+                                }
+                                report
+                            };
+                            Ok(report)
                         };
-                        recovery::restore_with_clock_collected(
-                            &recovery_config, &mut core, epoch, &authority, account_source,
-                            Some((verified_head, verified_digest)), &mut collect,
-                        )
-                    } else if native_read_only && config.polymarket.is_some() {
+                        #[cfg(not(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures")))]
+                        let empty_result = None;
+                        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                        let empty_result = if empty_spot {
+                            let blocked = recovery::empty_spot::quarantine(
+                                &recovery_config, &mut core, epoch, &authority, &mut collect,
+                            )?;
+                            if !recovery::empty_spot::native_inputs_only(&recovery_config, account_witness) {
+                                return Err(EconError::Conflict { what: "external evidence changed during empty Spot recovery" });
+                            }
+                            if let Some(archive) = &spot_archive {
+                                archive.check_first(&core)?;
+                            }
+                            Some(blocked)
+                        } else if let Some(archive) = &spot_archive {
+                            Some(archive.advance(&config, &recovery_config, &mut core, epoch, &authority, (verified_head, verified_digest))?)
+                        } else { None };
+                        match empty_result {
+                            Some(blocked) => Ok(blocked),
+                            None => recovery::restore_with_clock_collected_report(
+                                &recovery_config, &mut core, epoch, &authority, account_source,
+                                Some((verified_head, verified_digest)), recovery::RecoveryProbe::Native(&mut collect),
+                            ),
+                        }
+                    } else if let Some(_native) = config.polymarket.as_ref() {
                         #[cfg(feature="polymarket-native")]
                         {
-                        let native = config.polymarket.as_ref().expect("checked native config");
-                        let mut collect = |kernel: &myrmeon_core::core::EconomicCore| {
-                            crate::polymarket::transport::collect_recovery_evidence_report(&config, native, kernel)
-                        };
-                        recovery::restore_with_clock_collected_report(
-                            &recovery_config, &mut core, epoch, &authority, account_source,
-                            Some((verified_head, verified_digest)), &mut collect,
-                        )
+                            let mut restore_pm = |probe| recovery::restore_with_clock_collected_report(
+                                &recovery_config, &mut core, epoch, &authority, account_source,
+                                Some((verified_head, verified_digest)), probe,
+                            );
+                            if native_read_only {
+                                restore_pm(recovery::RecoveryProbe::Native(&mut |kernel| {
+                                    prediction_startup.collect(&config, _native, kernel)
+                                }))
+                            } else {
+                                restore_pm(recovery::RecoveryProbe::ValidateTape(&mut |kernel| {
+                                    prediction_startup.validate_tape(&config, _native, kernel)
+                                }))
+                            }
                         }
                         #[cfg(not(feature="polymarket-native"))]
                         {
@@ -9686,19 +11376,43 @@ fn run_lane(
                                 Some((verified_head, verified_digest)))
                         }
                     } else {
-                        recovery::restore_with_clock(&recovery_config, &mut core, epoch, &authority, account_source,
-                            Some((verified_head, verified_digest)))
+                        let pin = Some((verified_head, verified_digest));
+                        #[cfg(all(test, feature = "capital-controlled-fixtures"))]
+                        let probe = rv5_paused_fills::PEER.with(|peer| peer.borrow_mut().take()).map(|report| {
+                            assert_eq!(config.mode, Mode::LiveControlled);
+                            assert_eq!(config.account, "synthetic");
+                            assert!(config.venue_addr.starts_with("127.0.0.1:"));
+                            recovery::restore_with_clock_collected_report(
+                                &recovery_config, &mut core, epoch, &authority,
+                                recovery::RecoveryAccount::ClosedLocalSimulator, pin,
+                                recovery::RecoveryProbe::Native(&mut |_| Ok(report.clone())),
+                            )
+                        });
+                        #[cfg(not(all(test, feature = "capital-controlled-fixtures")))]
+                        let probe = None;
+                        probe.unwrap_or_else(|| recovery::restore_with_clock(
+                            &recovery_config, &mut core, epoch, &authority, account_source, pin))
                     }
                 };
+                // The private fixture may veto an otherwise valid outbox
+                // after replay. No discarded observation may reach Journal.
+                #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                if !restored.as_ref().is_ok_and(|o| o.restore_complete) {
+                    if let Some(opening) = first_fee_opening {
+                        core = opening;
+                    }
+                }
                 match restored {
                     Ok(outcome) => {
+                        startup_conflict_clients = outcome.monitor_quarantine()?;
                         let managed_personal_recovery = outcome.narrow_personal_recovery_eligible()
                             && config.managed_personal_resource_scope();
                         let accepted = outcome.restore_complete || managed_personal_recovery;
                         economic_restore_complete = accepted;
                         restore.restore_complete = accepted;
+                        restore.personal_liability_only = managed_personal_recovery;
                         restore.reason = if managed_personal_recovery {
-                            "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED".into()
+                            PERSONAL_RECOVERY_REASON.into()
                         } else {
                             outcome.reason.clone()
                         };
@@ -9706,13 +11420,9 @@ fn run_lane(
                         restore.durable_digest = Some(outcome.durable_digest.hex());
                         restore.reconciled_in_memory = accepted;
                         restore.correction_end = core.seq();
-                        let recovery_diagnostics = if managed_personal_recovery {
-                            outcome.diagnostics
-                                .set("recovery_basis", Json::str("PERSONAL_LIABILITY_ONLY"))
-                                .set("status", Json::str("LIABILITY_RECOVERED"))
-                                .set("reason", Json::str("PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED"))
-                        } else { outcome.diagnostics };
-                        restore.diagnostics = Some(recovery_diagnostics);
+                        restore.diagnostics = Some(restore.with_proof(outcome.diagnostics)
+                            .set("status", Json::str(restore.recovery_status()))
+                            .set("reason", Json::str(&restore.reason)));
                         let unverified_margin = outcome.durable_prefix > 0 && config.mode == Mode::Paper && core.paper_margin_policy_source() == "UNVERIFIED";
                         if outcome.durable_prefix > 0 && config.product == Product::Perpetual && (core.perp_params() != config.perp_margin || unverified_margin) {
                             economic_restore_complete=false;
@@ -9767,17 +11477,41 @@ fn run_lane(
                 restore.diagnostics = Some(diagnostics);
             }
         }
+        #[cfg(feature = "polymarket-native")]
+        if let Some(markets) = prediction_startup.diagnostics() {
+            let detail = restore.diagnostics.take().unwrap_or_else(Json::object)
+                .set("polymarket_markets", markets);
+            jsonutil::save(&recovery_diagnostics_path, &detail)?;
+            restore.diagnostics = Some(detail);
+        }
     }
 
     core.record_shared_opportunity_origins(groups.iter().any(|g|g.rules.iter()
         .any(|r|r.rule.kind==myrmeon_core::coordination::RuleKind::OpportunityExclusive)));
     // Apply the local STOP policy after the durable prefix and target epoch are known.
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    if spot_archive.is_some() {
+        if !restart {
+            core.set_stream_epoch(epoch);
+            restore.reason = "CONTROLLED_SPOT_ARCHIVE_AWAITING_ZERO".into();
+        }
+        restore.restore_complete = false;
+        restore.reconciled_in_memory = false;
+        economic_restore_complete = false;
+    }
     let core_was_stopped = core.is_stopped();
     let mut management_stopped = true;
-    if economic_restore_complete {
+    let locally_replayed = economic_restore_complete || order_isolation::candidate(&config, &restore);
+    if locally_replayed {
         core.set_stream_epoch(epoch);
         if core.is_stopped() {
-            // A durable STOP_EFFECTIVE was replayed: do not emit a second one.
+            // An emergency revoke on disk can be ahead of the maintenance
+            // event after a crash. Preserve it on the verified replay prefix.
+            if stop_present && core.stop_reason().is_some_and(EconomicCore::maintenance_stop) {
+                let mono = authority.now();
+                let logical = LogicalTime::new(timeline.clone(), start_wall.saturating_add(mono.ticks_ns.saturating_sub(start_mono)));
+                shutdown::replay_local_emergency(&config, &mut core, &logical, &mono);
+            }
             management_stopped = true;
         } else if stop_present {
             // A durable personal maintenance end can precede the atomic stop-file
@@ -9789,7 +11523,9 @@ fn run_lane(
             ) {
                 let mono = authority.now();
                 let logical = LogicalTime::new(timeline.clone(), start_wall.saturating_add(mono.ticks_ns.saturating_sub(start_mono)));
-                core.stop("durable STOP on disk", &logical, &mono)?;
+                if !shutdown::replay_local_emergency(&config, &mut core, &logical, &mono) {
+                    core.stop("durable STOP on disk", &logical, &mono)?;
+                }
             }
             management_stopped = true;
         } else if restart {
@@ -9846,11 +11582,14 @@ fn run_lane(
                     .unwrap_or(0)
                     .max(0) as u64;
                 let outcome = verify_worker_checkpoint_file(&job.path, &job.expected);
+                #[cfg(test)]
+                paper_recovery_cuts::after_readback(&job, &outcome);
                 if events
                     .send(Event::WorkerCheckpointVerified(CheckpointVerificationResult {
                         key: job.key,
                         owner_session: job.owner_session,
                         generation,
+                        catch_up_expected: job.expected.get("catch_up_state_digest").is_some().then_some(job.expected),
                         outcome,
                     }))
                     .is_err()
@@ -9863,20 +11602,30 @@ fn run_lane(
     // 4. Both venue protocols feed the same economic report owner and actual Gateway.
     #[cfg(all(feature="interval",feature="polymarket-native"))]
     let mut rolling=None;
+    let delivery = Arc::new(shutdown::Delivery::default());
     let venue_sink = Arc::new({
+        let delivery = delivery.clone();
         let financial = archive_lane.sender.clone();
         let urgent = urgent.clone();
         let received_clock = authority.clone();
         move |event: adapter::VenueAdapterEvent| match event {
-            adapter::VenueAdapterEvent::Reports(reports) => reports
-                .into_iter()
-                .all(|report| financial.send(Event::VenueReport(report, received_clock.now()))),
+            adapter::VenueAdapterEvent::Reports(reports) => {
+                #[cfg(test)]
+                let reports = paper_recovery_cuts::stage_pair(reports);
+                delivery.reports(reports, |report| {
+                #[cfg(test)]
+                paper_recovery_cuts::before_delivery(&report);
+                #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                let report = crate::recovery::paper_first_adapter::deliver(report);
+                financial.send(Event::VenueReport(report, received_clock.now()))
+                })
+            },
             adapter::VenueAdapterEvent::Link { connected } => urgent.send(Event::GatewayLink(connected)),
             adapter::VenueAdapterEvent::Error { code, .. } => {
                 // These read-only native observers retry independently. Their order's
                 // reservation and UNKNOWN disposition continue to be owned by Core.
                 let event = match code.as_str() {
-                    "POLYMARKET_RECOVERY_PENDING" | "POLYMARKET_RECONCILIATION_PENDING" => Event::GatewayObservation(code),
+                    "BINANCE_RECOVERY_PENDING" | "POLYMARKET_RECOVERY_PENDING" | "POLYMARKET_RECONCILIATION_PENDING" => Event::GatewayObservation(code),
                     "VENUE_IDENTITY_CHANGED" | "VENUE_REPORT_PREFIX_INVALID" | "BAD_VENUE_REPORTS" | "VENUE_DISCONNECTED" => Event::GatewayError(code),
                     _ => Event::GatewayError("VENUE_PROTOCOL_ERROR".into()),
                 };
@@ -9890,19 +11639,42 @@ fn run_lane(
     let mut prediction_transport = None;
     let mut capital_venue_funding_verified = false;
     let mut capital_usdm_transport = None;
+    let mut native_bound = None;
     let mut personal_binance = None;
     let mut capital_usdm_scope = None;
     let mut observer=None;
     let (transport, simulated_venue, credential_writes): (Arc<dyn gateway::VenueTransport>, _, _) = match (&config.binance,&config.polymarket) {
         (Some(native),None) => {
-            let mut expanded=config.clone();
-            for (id,row) in core.personal_markets() {
-                capital::add_binance_route(&mut expanded,id,row)?;
-            }
+            let expanded = config.binance_routes(&core)?;
             let venue = crate::binance::BinanceTransport::new(&expanded, native, venue_sink, restart)?;
+            if client_session::native::enabled(&config) {
+                let witness = venue.native_client_bound(&expanded, &core);
+                if restart && (binance_startup.client_inventory.is_none()
+                    || witness.as_ref().ok().and_then(|row| row.get("inventory"))
+                        .map(Digest::of_json) != binance_startup.client_inventory
+                    || !restore.reconciled_in_memory)
+                {
+                    // Preserve the completed read-only reconciliation even when
+                    // the next writer cannot adopt this epoch. No lease rotation,
+                    // Journal append or recovery permission follows this cut.
+                    let blocked = restore.diagnostics.clone().unwrap_or_else(Json::object)
+                        .set("status", Json::str("BLOCKED"))
+                        .set("restore_reason", Json::str(&restore.reason))
+                        .set("reason", Json::str("NATIVE_CLIENT_INVENTORY_UNVERIFIED"))
+                        .set("writer_instance_id", Json::str(&writer_instance_id));
+                    jsonutil::save(&config.status_file.with_extension("recovery.json"), &blocked)?;
+                    return Err(EconError::Conflict { what: "NATIVE_CLIENT_INVENTORY_UNVERIFIED" });
+                }
+                native_bound = Some(witness?);
+            }
+            #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+            spot_receipts::start(&config, epoch, &venue)?;
             if config.personal_books() {personal_binance=Some(venue.clone());}
             if protection::watching(&config)? {observer=Some(venue.watch(&expanded));}
-            if fresh_live || config.controlled_fixture() && !restart { venue.verify_live_opening(&config)?; }
+            if fresh_live || !restart && (config.controlled_fixture()
+                || config.controlled_spot_digest.is_some() && config.opening_book.is_some()) {
+                venue.verify_live_opening(&config)?;
+            }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
             if config.opening_book.is_some() {
                 capital_venue_funding_verified = match config.product {
@@ -9939,34 +11711,41 @@ fn run_lane(
                 };
             }
             if restart && restore.durable_digest.is_some() {
-                venue.resume_observations(&core)?;
+                venue.resume_with_constraints(&core, &startup_conflict_clients, binance_startup)?;
             }
             let writable = venue.credentials_allow_writes();
             (venue, None, writable)
         },
         #[cfg(feature="polymarket-native")]
         (None, Some(native)) => {
-            let venue=crate::polymarket::transport::Transport::new(&config,native,venue_sink)?;
+            let venue = prediction_startup.take_client(&config, native, &core)?.activate(venue_sink)?;
             prediction_transport = Some(venue.clone());
-            if config.has_manual_book() {
-                for (id, row) in core.personal_markets() {
-                    venue.install_ticket_market(id, row)?;
-                }
-            } else if !core.personal_markets().is_empty() {
-                return Err(EconError::Unsupported("ticket markets require the original personal account"));
-            }
             #[cfg(feature="interval")]
-            {rolling=controlled_series::rolling::open(&config,venue.clone(),&core,local_addr.to_string())?;}
+            {
+                rolling = controlled_series::rolling::open(
+                    &config, venue.clone(), prediction_startup.rolling.take(), local_addr.to_string(),
+                )?;
+            }
             if protection::watching(&config)? {observer=Some(venue.watch());}
             managed_redemption = prediction_redemption::ManagedRedemption::prepare(&config, native, venue.clone())?;
-            let verify_opening_funding = fresh_live || (config.controlled_fixture() && !restart);
+            let verify_opening_funding = fresh_live || !restart
+                && (config.controlled_fixture() || config.controlled_prediction_manual());
             if verify_opening_funding { venue.verify_live_opening(&config)?; }
+            if !restart && config.controlled_prediction_manual() {
+                venue.verify_capital_claim_funding(&config)?;
+            }
             if let Some(origin) = config.live_opening_digest { venue.bind_live_origin(fresh_live,origin)?; }
             if config.opening_book.is_some() {
                 capital_venue_funding_verified = verify_opening_funding || venue.verify_capital_claim_funding(&config).is_ok();
             }
             if restart && restore.durable_digest.is_some() {
-                venue.resume_observations(&core)?;
+                let pending = venue.resume_with_resting(
+                    &core, &startup_conflict_clients, std::mem::take(&mut prediction_startup.resting),
+                )?;
+                if !pending.is_empty() {
+                    economic_restore_complete = false;
+                    restore.block_prediction_monitors(&pending);
+                }
             }
             let writable = venue.credentials_allow_writes();
             (venue, None, writable)
@@ -10005,10 +11784,48 @@ fn run_lane(
     // Commit the writer generation only after opening validation and adapter binding.
     // No order writer, Journal appender or Service client is active yet. A rejected
     // credential or invalid peer can be corrected and retried on the original lane.
+    let epoch_record = config.epoch_record(epoch);
+    let (client_session, epoch_record) = if client_session::native::enabled(&config) {
+        if !paper_stream_claimed { return Err(EconError::Unsupported("native writer claim missing")); }
+        // A pre-range controlled writer could close without a writer-lease
+        // file. Identify only the owner of its exact replayed maintenance
+        // STOP. The range still requires independent history and clean close.
+        if previous_lease_digest.is_none() && restore.previous_writer.is_none()
+            && config.mode == Mode::LiveControlled && epoch == 2 && core.client_range_head().is_none()
+        {
+            restore.previous_writer = client_session::native::restart::legacy_writer(&config, &core);
+        }
+        client_session::native::bind(
+            &config, &mut core, &restore, previous_lease_digest, next_lease_owner.as_ref(), epoch_record,
+            native_bound.as_ref().ok_or(EconError::Unsupported("native client history missing"))?,
+        )?
+    } else {
+        client_session::bind(
+            &config, &mut core, &restore, paper_prefix, next_lease_owner.as_ref(), epoch_record,
+        )?
+    };
+    if paper_stream_claimed && paper_owner.is_none() {
+        paper_owner = Some(client_session::registration::claim(&config, previous_epoch, &head, &mut journal_stream, &journal_welcome)?);
+    }
+    let epoch_record = match &paper_owner {
+        Some(owner) => epoch_record.set(paper_namespace::FIELD, owner.pin()),
+        None => epoch_record,
+    };
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let epoch_record = match (&next_lease_owner, controlled_spot_config) {
+        (Some(owner), Some(_)) => recovery::empty_spot::bind_owner(epoch_record, owner),
+        _ => epoch_record,
+    };
     if let (Some(lease), Some(owner)) = (writer_lease.as_mut(), next_lease_owner) {
         use std::io::Seek;
-        lease.rewind().and_then(|_| lease.set_len(0)).and_then(|_| lease.write_all(&owner.canonical_bytes()))
-            .and_then(|_| lease.sync_all()).map_err(|e| EconError::InvalidInput(format!("writer lease: {e}")))?;
+        let write = match &paper_handoff {
+            Some(change) => change.prepare(&config, lease, &restore, &epoch_record)?,
+            None => true,
+        };
+        if write {
+            lease.rewind().and_then(|_| lease.set_len(0)).and_then(|_| lease.write_all(&owner.canonical_bytes()))
+                .and_then(|_| lease.sync_all()).map_err(|e| EconError::InvalidInput(format!("writer lease: {e}")))?;
+        }
     }
     #[cfg(feature="interval")]
     if previous_epoch == 0 {
@@ -10016,14 +11833,42 @@ fn run_lane(
             jsonutil::save_durable(&config.status_file.with_extension("opening.json"), opening)?;
         }
     }
-    jsonutil::save_durable(&epoch_path, &config.epoch_record(epoch))?;
+    jsonutil::save_durable(&epoch_path, &epoch_record)?;
+    if let (Some(change), Some(lease)) = (&paper_handoff, writer_lease.as_mut()) {
+        change.complete(&config, lease)?;
+    }
+    if let Some(owner) = &paper_owner {
+        client_session::registration::complete(&config, owner)?;
+    }
     management_stopped |= !credential_writes;
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    if spot_archive.is_some() && !restart {
+        // Register this stopped import lane's own first epoch. Never
+        // recreate a missing predecessor during recovery.
+        if epoch != 1 || last_epoch != 0 || credential_writes || !management_stopped
+            || core.seq() != 0 || head.int_field("durable_prefix")? != 0
+            || head.str_field("durable_digest")? != Digest::ZERO.hex() {
+            return Err(EconError::Conflict { what: "archive opening is not empty" });
+        }
+        write_frame(&mut journal_stream, &protocol::journal_append(&stream_id, epoch, &[]))
+            .map_err(|_| EconError::Unsupported("archive opening registration failed"))?;
+        let response = read_frame(&mut journal_stream)
+            .map_err(|_| EconError::Unsupported("archive opening registration reply lost"))?;
+        let ack = protocol::journal_ack_from(&response)?;
+        if ack.session_id != journal_welcome.str_field("session")? || ack.stream_id != stream_id
+            || ack.epoch != epoch || ack.received_prefix != 0 || ack.durable_prefix != 0
+            || ack.verified_digest != Digest::ZERO {
+            return Err(EconError::Conflict { what: "unverified archive opening acknowledgement" });
+        }
+    }
 
     // 5. Journal transport + trusted outbox owner + Gateway actual writer.
     let journal_tx = spawn_journal_transport(
         config.clone(),
         boot.clone(),
         journal_stream,
+        paper_owner,
+        epoch,
         urgent.clone(),
     );
     // The single trusted producer-side owner of P/R/D and of the retained raw copies.
@@ -10051,6 +11896,8 @@ fn run_lane(
     let writer_risk_domain = myrmeon_core::ids::RiskDomainId::new(config.risk_domain.clone())?;
     gateway_config.risk_domain = Some(writer_risk_domain);
     gateway_config.require_simulated_market = simulated_venue.is_some();
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    capital::cold_sale::BARRIER.with(|slot| gateway_config.test_barrier=slot.take());
     if config.binance.is_some() || config.polymarket.is_some() {
         gateway_config.send_workers = std::env::var("MYRMEON_EXEC_WRITERS").ok()
             .and_then(|v| v.parse().ok()).filter(|n| (1..=16).contains(n)).unwrap_or(4);
@@ -10058,6 +11905,7 @@ fn run_lane(
     gateway_config.authorized_strategies = config
         .allocations
         .iter()
+        .filter(|_| !config.archive_only())
         .map(|(strategy, _, _)| strategy.clone())
         .collect();
     let gateway = gateway::GatewayWriter::spawn(
@@ -10067,11 +11915,16 @@ fn run_lane(
         Box::new({
             let urgent = urgent.clone();
             let financial = archive_lane.sender.clone();
+            let delivery = delivery.clone();
             move |event: gateway::GatewayEvent| match event {
                 gateway::GatewayEvent::Fact(fact) => {
-                    let _ = financial.send(Event::GatewayFact(fact));
+                    if !financial.send(Event::GatewayFact(fact)) { delivery.reject(); }
+                }
+                gateway::GatewayEvent::RefusedCancelOpen(proof) => {
+                    if !financial.send(Event::RefusedCancelOpen(proof)) { delivery.reject(); }
                 }
                 gateway::GatewayEvent::TransportError(_) => {
+                    delivery.reject();
                     let _ = urgent.send(Event::GatewayError("GATEWAY_WRITER_FAILED".into()));
                 }
             }
@@ -10082,7 +11935,7 @@ fn run_lane(
             gateway.fence_identity_conflict(owner);
         }
     }
-    for (strategy, _, _) in &config.allocations {
+    for (strategy, _, _) in config.allocations.iter().filter(|_|!config.archive_only()) {
         gateway.authorize_strategy(strategy.clone());
     }
     // The venue book publication path runs on its own thread from here on: market snapshots
@@ -10173,8 +12026,16 @@ fn run_lane(
                                     };
                                     Some(sample)
                                 } else { None };
+                                #[cfg(test)]
+                                let queued = if role == PeerRole::Worker && kind == protocol::DECISION_PROPOSAL {
+                                    paper_recovery_cuts::proposal_ingress(session_id, &value)
+                                } else { None };
                                 if !send(Event::Session(session_id, value, sample)) {
                                     break;
+                                }
+                                #[cfg(test)]
+                                if let Some(second) = queued {
+                                    paper_recovery_cuts::second_queued(&second);
                                 }
                             }
                             Err(_) => {
@@ -10212,7 +12073,7 @@ fn run_lane(
         let path=config.status_file.with_extension("parent-rules.json");
         if !restart {
             jsonutil::save_durable(&path,&policy)?;
-        } else if economic_restore_complete {
+        } else if locally_replayed {
             if let Ok(previous)=jsonutil::load(&path) {
                 restore_group_claims(&risk_domain,&core,&groups,&policy,&previous);
             }
@@ -10224,16 +12085,14 @@ fn run_lane(
         restore.restore_complete = false;
         economic_restore_complete = false;
         restore.reason = "RECOVERY_CORRECTIONS_AWAIT_JOURNAL".into();
+        restore.pending_cut = Some(recovery_review::Cut::capture(&core, epoch));
     }
     if let Some(diagnostics) = &restore.diagnostics {
-        let liability_only = diagnostics.get("recovery_basis")
-            .and_then(Json::as_str) == Some("PERSONAL_LIABILITY_ONLY");
-        let status = if restore.restore_complete {
-            if liability_only { "LIABILITY_RECOVERED" } else { "RESTORED" }
-        } else if restore.reconciled_in_memory { "AWAITING_JOURNAL" } else { "BLOCKED" };
+        let status = restore.recovery_status();
         let _ = jsonutil::save(&config.status_file.with_extension("recovery.json"), &diagnostics.clone()
             .set("status", Json::str(status))
             .set("reason", Json::str(&restore.reason))
+            .set("reconciled_in_memory", Json::Bool(restore.reconciled_in_memory))
             .set("correction_end", Json::int(restore.correction_end as i64))
             .set("verified_durable_prefix", Json::int(restore.durable_prefix as i64))
             .set("produced_prefix", Json::int(restore.durable_prefix as i64))
@@ -10247,7 +12106,7 @@ fn run_lane(
     domains.replace_core(&risk_domain, core)?;
     let paper_stop_witness = paper_margin::stop_witness(&config);
     let economic_publisher = match periodic_store {
-        Some((store, opening)) if economic_restore_complete || restore.reconciled_in_memory => {
+        Some((store, opening)) if locally_replayed || restore.reconciled_in_memory => {
             let publisher = store.spawn(opening)?;
             publisher.wake();
             Some(publisher)
@@ -10267,6 +12126,14 @@ fn run_lane(
         SingleExecution { armed_until_ns: None, paper_deadline_mono_ns: None, receipt, pending: None }
     });
     let mut runtime = Runtime {
+        client_session,
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        spot_opening_pin: None,
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        spot_capital_head: Some(Digest::ZERO),
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        spot_admissions: BTreeMap::new(),
+        recovery_review: Default::default(),
         #[cfg(feature = "polymarket-native")]
         prediction_transport,
         #[cfg(all(feature="interval",feature="polymarket-native"))]
@@ -10277,12 +12144,14 @@ fn run_lane(
         series_worker: None,
         protection:Default::default(),
         stop_durability:restored_exit_stop,
+        shutdown: shutdown::State::new(archive_lane.sender.clone(), delivery),
         faults: faults::Context::beside(&config.status_file, Some(config.mode.as_str()),
             Some(config.scope.as_str()), Some(&config.logical_run)),
         journal_incident: None,
         journal_wait_since: None,
         margin_read_only,
         lifecycle: lifecycle::Manager::open(&config,local_addr.to_string())?,
+        spot_history_pin,
         capital_owner: (config.opening_book.is_some()
             || config.paper_service_digest.is_some() && capital_venue_funding_verified).then(|| capital::Owner::new(
             local_addr.to_string(), tx.clone(), capital_venue_funding_verified, capital_usdm_scope,
@@ -10308,6 +12177,7 @@ fn run_lane(
         #[cfg(feature = "interval")]
         pending_series: VecDeque::new(),
         execution_books: BTreeMap::new(),
+        execution_gaps: Default::default(),
         paper_mark: None,
         paper_stop_witness,
         execution_book_sources: BTreeMap::new(),
@@ -10325,11 +12195,12 @@ fn run_lane(
         timeline,
         journal: journal_outbox,
         journal_tx,
-        journal_awaiting_ack: false,
+        journal_awaiting_ack: None,
         journal_blocked: false,
         local_risk: risk_dispatch::LocalRisk::new(writer_lease.is_some()),
         journal_deferred: Vec::new(),
         journal_invalid_batch: false,
+        journal_integrity_fault: None,
         journal_retry_after: None,
         journal_ack_rejections: BTreeMap::new(),
         gateway,
@@ -10337,6 +12208,7 @@ fn run_lane(
         stopped: management_stopped,
         send_control: if !credential_writes { "CREDENTIAL_RECONCILIATION_ONLY" } else if stop_present || core_was_stopped { "PARENT_STOP" } else if restart { "AWAITING_SEND_GRANT" } else { "AUTHORIZED" },
         stopped_strategies: BTreeSet::new(),
+        scoped_stops: ScopedStops::default(),
         gateway_reconciled_prefix: None,
         gateway_disconnected: false,
         historical_read_pending,
@@ -10375,7 +12247,7 @@ fn run_lane(
     controlled_series::rolling::restore(&mut runtime)?;
     if restart {
         let (phase, reason) = if runtime.economic_restore_complete {
-            ("PROGRESS_CONFIRMED", "DURABLE_REPLAY_AND_VENUE_RECONCILED")
+            ("PROGRESS_CONFIRMED", runtime.restore.progress_reason("DURABLE_REPLAY_AND_VENUE_RECONCILED"))
         } else if runtime.restore.reconciled_in_memory {
             ("WAITING", "RESTORE_CORRECTIONS_AWAIT_JOURNAL")
         } else {
@@ -10383,11 +12255,14 @@ fn run_lane(
         };
         write_fault(&runtime, runtime.faults.observe("RECOVERY", "FINANCIAL_RECONCILIATION", phase, reason)
             .set("last_progress", journal_progress(&runtime))
-            .set("evidence", Json::object().set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped()))));
+            .set("evidence", runtime.restore.with_proof(Json::object()
+                .set("gateway_stopped", Json::Bool(runtime.gateway.is_stopped())))));
     }
     // The first Journal WELCOME establishes R = verified absolute D; only a validated ACK
     // later moves D. This must happen before any produced event is handed to the transport.
     handle_journal_welcome(&mut runtime, &journal_welcome);
+    #[cfg(feature = "polymarket-native")]
+    recovery_review::initialize(&mut runtime);
     protection::init(&mut runtime,observer)?;
     exit_guard::restore(&mut runtime)?;
     // I04: accepted orders replayed without any actual-writer claim are ambiguous, not
@@ -10424,40 +12299,8 @@ fn run_lane(
         }
         flush_core_events(&mut runtime);
     }
-    // Load the durable strategy revocation log (control-plane STOP): fail closed on a
-    // corrupt file by leaving the lane blocked rather than trading with unknown revokes.
-    let revocation_path = runtime
-        .config
-        .status_file
-        .with_extension("strategy-revocations.jsonl");
-    let strategy_stop_path = runtime.config.status_file.with_extension("strategy-stops.json");
-    let load = (|| -> Result<()> {
-        let revocations = gateway::load_revocations(&revocation_path)
-            .map_err(EconError::InvalidInput)?;
-        let (_,applied)=runtime.gateway.install_revocations_with_tags(&revocations);
-        let logged=applied.into_iter().map(StrategyId::new).collect::<Result<BTreeSet<_>>>()?;
-        let snapshot = match std::fs::read_to_string(&strategy_stop_path) {
-            Ok(text) => Json::parse(text.trim_start_matches('\u{feff}'))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !restart && logged.is_empty() => {
-                let empty = Json::object().set("schema",Json::str("myrmeon-strategy-stops/1")).set("strategies",Json::array(vec![]));
-                jsonutil::save_durable(&strategy_stop_path, &empty)?;
-                empty
-            },
-            Err(err) => return Err(EconError::InvalidInput(format!("strategy stop state unavailable: {err}"))),
-        };
-        if snapshot.str_field("schema")? != "myrmeon-strategy-stops/1" {
-            return Err(EconError::InvalidInput("invalid strategy STOP schema".into()));
-        }
-        let tags = snapshot.get("strategies").and_then(Json::as_array)
-            .ok_or_else(|| EconError::InvalidInput("invalid strategy STOP list".into()))?;
-        let mut saved = BTreeSet::new();
-        for tag in tags {
-            saved.insert(StrategyId::new(tag.as_str().ok_or_else(|| EconError::InvalidInput("invalid strategy STOP tag".into()))?)?);
-        }
-        if saved != logged { return Err(EconError::InvalidInput("revocation log and STOP set disagree".into())); }
-        runtime.stopped_strategies.extend(saved);
-        Ok(())
-    })();
+    // Corrupt or contradictory evidence still blocks the lane.
+    let load = load_strategy_stops(&mut runtime, restart);
     if let Err(err) = load {
         runtime.stopped = true;
         runtime.send_control = "UNKNOWN_CONTROL";
@@ -10467,9 +12310,14 @@ fn run_lane(
     // Publish the startup STOP fact (if the local durable-STOP policy produced one) to the
     // Journal. It was produced only after recovery, so it continues the durable prefix.
     flush_core_events(&mut runtime);
+    client_session::advance(&mut runtime, &[]);
     capital::refresh_risk_fence(&mut runtime);
+    shutdown::restore_stop(&mut runtime);
     capital::restore_workers(&mut runtime);
-
+    if restart {
+        lifecycle::resume::receipt_recovery::observe(&mut runtime);
+    }
+    personal::bootstrap(&mut runtime)?;
     let ready = Json::object()
         .set("status", Json::str(if economic_restore_complete {
             "READY"
@@ -10492,6 +12340,8 @@ fn run_lane(
         .set("recovery_correction_end", Json::int(restore.correction_end as i64))
         .set("reconciled_in_memory", Json::Bool(restore.reconciled_in_memory))
         .set("restore_reason", Json::str(restore.reason.clone()))
+        .set("paper_stream_claimed", Json::Bool(paper_stream_claimed))
+        .set(if client_session::native::enabled(&runtime.config) { "native_client_ids" } else { "paper_client_ids" }, client_session::status(&runtime))
         .set("restore_epoch", Json::int(epoch as i64))
         .set("previous_writer", restore.previous_writer.as_ref().map(Json::str).unwrap_or(Json::Null))
         .set("current_writer", restore.current_writer.as_ref().map(Json::str).unwrap_or(Json::Null))
@@ -10520,19 +12370,32 @@ fn run_lane(
             Json::Bool(trace_dir.as_deref().is_some_and(|value| !value.trim().is_empty())),
         )
         .set("pid", Json::int(std::process::id() as i64));
-    let ready = ready.set("writer_instance_id", Json::str(writer_instance_id.clone()));
+    let ready = runtime.restore.with_proof(ready)
+        .set("writer_instance_id", Json::str(writer_instance_id.clone()));
     let _ = jsonutil::save(&config.ready_file, &ready);
     write_status(&runtime);
 
     let mut maintenance = MaintenanceDeadline::new(Instant::now());
     loop {
+        #[cfg(all(test, feature = "capital-controlled-fixtures"))]
+        rv5_paused_fills::OBSERVER.with(|observer| {
+            if let Some(probe) = observer.borrow().as_ref() { probe(&mut runtime); }
+        });
+        #[cfg(test)]
+        lifecycle::overlap::poll(&runtime)?;
+        #[cfg(all(test, feature = "paper-fee-fixtures"))]
+        paper_recovery_cuts::continuous_first_fee(&mut runtime)?;
+        // A Journal ACK or an explicit recovery operation can complete a blocked
+        // startup. Resolve inherited waits before accepting another request.
+        personal::bootstrap(&mut runtime)?;
         if maintenance.take_due(Instant::now()) {
             journal_retry_tick(&mut runtime);
+            shutdown::advance(&mut runtime);
             #[cfg(all(feature="interval",feature="polymarket-native"))]
-            if runtime.rolling.is_some(){ controlled_series::rolling::poll(&mut runtime)?; }
+            if runtime.rolling.is_some() && !runtime.shutdown.active(){ controlled_series::rolling::poll(&mut runtime)?; }
             #[cfg(feature = "interval")]
             if runtime.interval_paper.is_some() && runtime.economic_restore_complete
-                && (!runtime.stopped || controlled_series::awaiting_window(&runtime)) && !runtime.core().is_stopped() && !runtime.journal_blocked
+                && (!runtime.stopped || controlled_series::awaiting_window(&runtime)) && !runtime.core().is_stopped() && !journal_admission_blocked(&runtime)
                 && runtime.core().next_interval_registration().is_some_and(|due| runtime.authority.utc_now_ns()>=due)
             {
                 let mono=runtime.authority.now();
@@ -10544,19 +12407,30 @@ fn run_lane(
         #[cfg(feature="interval")]
         controlled_series::check_resume(&mut runtime);
             if runtime.last_status_write.elapsed() >= Duration::from_millis(500) {
+                if !runtime.economic_restore_complete && !runtime.restore.personal_review_ready && runtime.restore.reconciled_in_memory
+                    && runtime.journal.durable_prefix() >= runtime.restore.correction_end
+                    && runtime.journal_integrity_fault.is_none() && !runtime.journal_invalid_batch
+                {
+                    publish_recovery_progress(&mut runtime);
+                }
+                // Retry an eligible PAPER reservation when the outbox becomes idle.
+                client_session::advance(&mut runtime, &[]);
+                recovery_review::poll(&mut runtime);
                 operator::finish_if_clear(&mut runtime);
                 write_status(&runtime);
                 runtime.last_status_write = Instant::now();
             }
             lifecycle::poll_workers(&mut runtime, &tx);
             capital::maintenance(&mut runtime);
+            independent_spot::poll(&mut runtime);
             personal::advance(&mut runtime);
             durable_maintenance(&mut runtime);
-            if eviction_enabled { order_archive::retire_batch(&mut runtime); }
+            if eviction_enabled && !runtime.shutdown.active() { order_archive::retire_batch(&mut runtime); }
         }
         #[cfg(feature = "polymarket-native")]
         if let Some(redemption) = &mut managed_redemption {
             redemption.tick(&mut runtime);
+            runtime.shutdown.redemption_pending = redemption.drain_pending();
         }
         risk_dispatch::schedule(&mut runtime, &urgent);
         let next = match priority_rx.try_recv() {
@@ -10573,6 +12447,9 @@ fn run_lane(
                     pin.fence_series_books(None, true, &runtime.gateway);
                 }
                 runtime.market_stats.gap_events += 1;
+                // A discarded frame may contain an execution gap even when
+                // the last accepted price came from another Reader.
+                independent_spot::invalidate(&mut runtime);
                 let instruments: Vec<_> = runtime.execution_book_sources.iter()
                     .filter(|(_, (owner, _))| *owner == session_id)
                     .map(|(instrument, _)| instrument.clone()).collect();
@@ -10600,9 +12477,12 @@ fn run_lane(
             Ok(Event::HistoricalOrderLoaded(_)) => unreachable!("lookup completion consumed above"),
             Ok(Event::ReaderIngressOverflow { .. }) => unreachable!("Reader overflow consumed above"),
             Ok(Event::FinancialReady) => archive_lane.drained_wake(),
+            Ok(Event::WritersDrained) => runtime.shutdown.writers_drained(),
+            Ok(Event::ReportsDrained(result)) => runtime.shutdown.reports_drained(result),
             Ok(Event::UrgentIngressReady) => urgent.armed.store(false, Ordering::Release),
             Ok(Event::ManagedWorkerLaunched(id, ticket, result)) => lifecycle::launched(&mut runtime, id, ticket, result),
             Ok(Event::CapitalVerified(verified)) => capital::verified(&mut runtime, verified),
+            Ok(Event::CapitalExtensionVerified(v)) => capital::extension::verified(&mut runtime, v),
             Ok(Event::CapitalUsdMWalletScopeChecked(deadline, evidence)) => capital::usd_m_wallet_scope_checked(&mut runtime, deadline, evidence),
             Ok(Event::CapitalUsdMFunding(revision, evidence)) => capital::usd_m_funding_result(&mut runtime, revision, evidence),
             Ok(Event::CapitalWorkerLaunched(id, ticket, result)) => capital::launched(&mut runtime, id, ticket, result),
@@ -10612,16 +12492,18 @@ fn run_lane(
                     sample.dispatched();
                 }
                 handle_session_message(&mut runtime, id, &message);
+                if runtime.shutdown.committed() { break; }
             }
             Ok(Event::VenueReport(report,mono)) => {
                 let logical=runtime.visible_time(&mono,Some(&report.time));
+                runtime.gateway.invalidate_independent_spot();
                 let domain = runtime.domains.resolve_report_domain(&report, &logical, &mono);
                 let prior = runtime.core().order_by_client_id(&report.client_order_id)
                     .map(|order| (order.id, order.fills.len(), order.state.as_str() == "UNKNOWN" || runtime.gateway.is_stopped()));
                 // I05: route the venue report to the lane that owns its order identity (an
                 // explicit wrong-domain report is refused by the multi-domain owner).
                 let result = domain.and_then(|domain| {
-                    let applied = runtime.domains.apply_report(&domain, &report, &logical, &mono);
+                    let applied = runtime.apply_venue_report(&domain, &report, &logical, &mono);
                     runtime.domains.core(&domain)
                         .ok_or(myrmeon_core::error::EconError::NotFound { what: "report domain" })?
                         .report_outcome(&report, applied)
@@ -10629,6 +12511,10 @@ fn run_lane(
                 // A pending quote is safely tracked. The core still owns the
                 // reservation and blocks new risk until native proof arrives.
                 let applied = result.is_ok();
+                #[cfg(test)]
+                paper_recovery_cuts::repeated::observed(&runtime, &report, applied);
+                #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                if applied { spot_receipts::observed(&mut runtime, &report); }
                 if let Err(err) = result {
                     runtime.backpressure = true;
                     write_fault(&runtime, runtime.faults.observe("GATEWAY", "VENUE_REPORT",
@@ -10669,16 +12555,43 @@ fn run_lane(
                 if let Some(id) = reported {
                     runtime.observe_scoped_responsibility(id);
                 }
+                if !archive_lane.replaying_previous_writer() {
+                    runtime.shutdown.applied_report(applied);
+                }
                 archive_lane.financial_result(&mut runtime, applied, &logical, &mono);
                 capital::refresh_risk_fence(&mut runtime);
                 flush_core_events_after_observation(&mut runtime, reported);
+            }
+            Ok(Event::RefusedCancelOpen(proof)) => {
+                // The refusal and observation share a FIFO. A fill or terminal
+                // may win the race. Recheck ownership and exact quantity now.
+                let mono = runtime.authority.now();
+                let logical = runtime.visible_time(&mono, None);
+                let applied = install_refused_cancel_open(&mut runtime, &proof, &logical, &mono);
+                if applied {
+                    runtime.observe_scoped_responsibility(proof.order);
+                    capital::refresh_risk_fence(&mut runtime);
+                    flush_core_events(&mut runtime);
+                } else {
+                    write_fault(&runtime, runtime.faults.observe("GATEWAY", "ORDER_TRANSPORT",
+                        "OBSERVED", "CANCEL_OPEN_PROOF_NOT_APPLIED")
+                        .set("evidence", Json::object().set("logical_order_id", Json::str(proof.order.hex()))));
+                }
             }
             Ok(Event::GatewayFact(fact)) => {
                 let mono=runtime.authority.now();
                 let logical=runtime.visible_time(&mono,None);
                 // I05: route the actual-writer fact to the lane that owns the logical order.
+                runtime.gateway.invalidate_independent_spot();
+                independent_spot::writer_observed(&mut runtime, fact.logical_order_id);
+                if runtime.config.mode == Mode::Paper && fact.kind == myrmeon_core::event::TransportKind::ProvenNotSent {
+                    lifecycle::resume::close_failed_review(&mut runtime);
+                }
                 let result = runtime.domains.route_transport_fact(&fact, &logical, &mono);
                 let applied = result.is_ok();
+                if applied && runtime.config.mode == Mode::Paper && fact.kind == myrmeon_core::event::TransportKind::ProvenNotSent {
+                    lifecycle::resume::record_unsent(&mut runtime, fact.logical_order_id);
+                }
                 if let Err(err) = result {
                     if runtime.core().archived_id_known(fact.logical_order_id) {
                         runtime.backpressure = true;
@@ -10702,6 +12615,7 @@ fn run_lane(
                         K::CancelProvenNotSent => Some(("CANCEL", "PROVEN_NOT_SENT")),
                         K::PossiblySent => Some(("ORDER", "UNKNOWN")),
                         K::CancelPossiblySent => Some(("CANCEL", "UNKNOWN")),
+                        K::CancelRefused => Some(("CANCEL", "REFUSED")),
                         _ => None,
                     };
                     if let Some((operation, disposition)) = disposition {
@@ -10713,6 +12627,9 @@ fn run_lane(
                                 .set("operation", Json::str(operation))
                                 .set("writer_sequence", Json::int(fact.writer_sequence as i64))));
                     }
+                }
+                if !archive_lane.replaying_previous_writer() {
+                    runtime.shutdown.applied_writer(applied, fact.writer_sequence);
                 }
                 archive_lane.financial_result(&mut runtime, applied, &logical, &mono);
                 runtime.observe_scoped_responsibility(fact.logical_order_id);
@@ -10730,18 +12647,13 @@ fn run_lane(
             }
             Ok(Event::JournalAckFrame(frame)) => {
                 handle_journal_ack_frame(&mut runtime, &frame);
+                #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                paper_recovery_cuts::observed_zero_ack(&runtime);
             }
             Ok(Event::JournalSessionLost) => {
                 handle_journal_session_lost(&mut runtime);
             }
-            Ok(Event::JournalError) => {
-                runtime.journal_blocked = true;
-                observe_journal_failure(&mut runtime, "JOURNAL_REPORTED_ERROR");
-                runtime.diagnostics.append(runtime.config.status_file.with_extension("install-errors.log"),
-                    &Json::object()
-                        .set("kind", Json::str("JOURNAL_ERROR")),
-                );
-            }
+            Ok(Event::JournalError(reason)) => handle_journal_error(&mut runtime, reason),
             Ok(Event::GatewayLink(connected)) => {
                 // The adapter enqueues verified missing reports before this recovery edge.
                 // Changing transport availability does not modify any financial or STOP grant.
@@ -10757,6 +12669,7 @@ fn run_lane(
                 write_fault(&runtime, runtime.faults.observe("GATEWAY", "VENUE_RECONCILIATION", "INTERRUPTED", &reason));
             }
             Ok(Event::GatewayError(reason)) => {
+                runtime.shutdown.delivery.reject();
                 runtime.backpressure = true;
                 capital::refresh_risk_fence(&mut runtime);
                 write_fault(&runtime, runtime.faults.observe("GATEWAY", "VENUE_TRANSPORT",
@@ -10776,7 +12689,6 @@ fn run_lane(
                     continue;
                 }
                 let session = Session {
-                    #[cfg(feature="interval")]
                     reader_closed:_closed,
                     #[cfg(feature="interval")]
                     managed_reader:_managed_reader,
@@ -10895,10 +12807,90 @@ fn run_lane(
     Ok(())
 }
 
+#[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+mod transfer_observer;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use myrmeon_core::ids::{InstrumentId, VenueId};
+
+    // Configuration parsing only. No venue client or service is started.
+    const REVIEWED_ACCOUNT: &str = r#"{
+            "mode":"LIVE","account_schema":"myrmeon-account/2","bind":"127.0.0.1:1111",
+            "token":"fixture","control_token":"separate","boot_file":"boot","logical_run":"run",
+            "timeline":"timeline","order_deadline_ns":500000,"client_namespace":"test",
+            "domain":{"venue":"binance","domain_id":"d","risk_domain":"risk","product":"SPOT",
+                      "instrument":"BTCUSDT","account":"example"},
+            "venue":{"adapter":"BINANCE_NATIVE_LIVE","credential_ref":"example","credential_revision":1},
+            "journal":{"addr":"127.0.0.1:2222","token":"test"},"recovery":{},
+            "risk_contract_version":"myrmeon-risk/2","base":"BTC","quote":"USDT",
+            "fee_bps":10,"balances":{"USDT":"50"},"capital":{"policy":"FIXED_CAPITAL","cap":"50"},
+            "limits":{"max_order_notional":"50","min_order_notional":"0","max_in_flight_notional":"50",
+                      "max_open_orders":COUNT,"price_band_bps":null},
+            "ready_file":"ready","status_file":"status","stop_file":"stop",
+            "execution_authorizations":[],"allocations":[{"strategy":"desk-tickets","asset":"USDT","amount":"50"}],
+            "execution_risk":{"manual_operator":"private-operator","account_watch":true},
+            "account_policy":{"schema":"personal-policy/1","sources":{"capital.cap":"EXPLICIT",
+                "max_order_notional":"EXPLICIT","min_order_notional":"EXPLICIT","max_in_flight_notional":"EXPLICIT",
+                "max_open_orders":"SOURCE","price_band_bps":"EXPLICIT"}}
+        }"#;
+    #[test]
+    fn account_count_live_config_preserves_zero_and_exact_integers() {
+        let template = REVIEWED_ACCOUNT;
+        let dir = std::env::temp_dir().join(format!("account-count-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("service.json");
+        let load = |source: &str, raw: &str| {
+            std::fs::write(&path, template.replace("SOURCE", source).replace("COUNT", raw)).unwrap();
+            ServiceConfig::load(&path).map(|config| config.limits.max_open_orders)
+        };
+        for source in ["DEFAULT", "EXPLICIT", "UNKNOWN"] {
+            for count in [0, 2, 9_007_199_254_740_993, i64::MAX] {
+                let result = load(source, &count.to_string());
+                if let Ok(expected) = usize::try_from(count) {
+                    assert_eq!(result.unwrap(), expected);
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+        for invalid in ["-1", "9223372036854775808", "null", "false", "1.5"] {
+            assert!(load("DEFAULT", invalid).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(feature = "polymarket-native")]
+    #[test]
+    fn l5_manual_cash_uses_wallet_scope_independently_of_limit_text() {
+        let dir = std::env::temp_dir().join(format!("wallet-scope-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("service.json");
+        let template = REVIEWED_ACCOUNT.replace("COUNT", "2").replace("SOURCE", "DEFAULT")
+            .replace("BTCUSDT", "outcome-A").replace("BTC", "outcome-A")
+            .replace("USDT", "pUSD").replace("binance", "polymarket")
+            .replace("BINANCE_NATIVE_LIVE", "POLYMARKET_NATIVE_LIVE")
+            .replace("SPOT", "PREDICTION_CLAIM");
+        for source in ["DEFAULT", "EXPLICIT", "UNKNOWN"] {
+            for cap in ["50", "50.00000000", "120", "999999999999999999.99999999"] {
+                let row = template.replace(r#""capital.cap":"EXPLICIT""#, &format!(r#""capital.cap":"{source}""#))
+                    .replace(r#""cap":"50""#, &format!(r#""cap":"{cap}""#));
+                for (scope, expected) in [
+                    ("", false), (r#""wallet_scope":"PERSONAL","#, true),
+                    (r#""wallet_scope":"UNKNOWN","#, false), (r#""wallet_scope":null,"#, false),
+                ] {
+                    std::fs::write(&path, row.replace(r#""sources":"#, &format!(r#"{scope}"sources":"#))).unwrap();
+                    let config = ServiceConfig::load(&path).unwrap();
+                    assert_eq!(config.personal_wallet_cash, expected, "{source} {cap} {scope}");
+                    assert_eq!(config.capital.cap, Cash::parse(cap).unwrap());
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn maintenance_deadline_runs_under_continuous_ingress() {
@@ -10976,6 +12968,25 @@ mod tests {
         Json::object()
             .set("type", Json::str("STOP_ACK"))
             .set("status", Json::str("STOPPED"))
+    }
+
+    #[test]
+    fn recovery_proof_survives_correction_ack_without_widening_authority() {
+        let mut state = RestoreState { epoch: 2, personal_liability_only: true,
+            reconciled_in_memory: true, ..Default::default() };
+        assert_eq!(state.recovery_status(), "AWAITING_JOURNAL");
+        for durable in [false, true] {
+            state.restore_complete = durable;
+            let projected = state.with_proof(Json::object());
+            assert_eq!(projected.str_field("recovery_basis").unwrap(), "PERSONAL_LIABILITY_ONLY");
+            assert!(projected.bool_field("current_resources_required").unwrap());
+        }
+        assert_eq!(state.recovery_status(), "LIABILITY_RECOVERED");
+        assert_eq!(state.progress_reason("RESTORE_CORRECTIONS_DURABLE"), PERSONAL_RECOVERY_REASON);
+        state.personal_liability_only = false;
+        assert_eq!(state.progress_reason("RESTORE_CORRECTIONS_DURABLE"), "RESTORE_CORRECTIONS_DURABLE");
+        assert!(state.with_proof(Json::object()).get("recovery_basis").is_none());
+        assert_eq!(state.recovery_status(), "RESTORED");
     }
 
     #[test]
@@ -11111,7 +13122,7 @@ mod tests {
         (SessionWriter::spawn(socket, audit), peer, read_clone)
     }
 
-    fn assert_writer_peer_closed(peer: &mut TcpStream) {
+    pub(super) fn assert_writer_peer_closed(peer: &mut TcpStream) {
         use std::io::Read;
         let mut byte = [0u8; 1];
         match peer.read(&mut byte) {
@@ -11449,12 +13460,49 @@ mod i05_merge_tests {
 
     const TIMELINE: &str = "tl-i05-service-test";
 
+    #[cfg(feature = "polymarket-native")]
+    mod prediction_registry {
+        include!("service/prediction_registry_tests.rs");
+    }
+
     mod operator_sim {
         include!("service/operator_sim_tests.rs");
+        mod shared_paper_stop_tests {
+            include!("service/shared_paper_stop_tests.rs");
+        }
+        include!("service/journal_admission_tests.rs");
+        mod paper_client_renewal {
+            include!("service/client_session/renewal_tests.rs");
+        }
+        mod paper_client_handoff {
+            include!("service/client_session/handoff_tests.rs");
+        }
         include!("service/account_format_tests.rs");
         include!("service/exit_journal_tests.rs");
         include!("service/exit_guard_tests.rs");
         include!("service/risk_dispatch_tests.rs");
+    }
+
+    #[test]
+    fn paper_split_settlement_policy_is_pinned_before_first_fill() {
+        let mut config = service_config("fee-policy", "simulated", "BTCUSDT");
+        let old = config.epoch_record(1);
+        assert!(old.get("paper_fee_policy").is_none());
+        config.split_buy_fee = true;
+        let pinned = config.epoch_record(1);
+        assert_eq!(pinned.str_field("paper_fee_policy"), Ok("SPLIT_BUY_TERMINAL_V1"));
+        assert_eq!(pinned, old.set("paper_fee_policy", Json::str("SPLIT_BUY_TERMINAL_V1")));
+        let dir = std::env::temp_dir().join(format!("fee-policy-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        config.status_file = dir.join("status.json");
+        let path = config.status_file.with_extension("epoch");
+        std::fs::write(&path, pinned.canonical_bytes()).unwrap();
+        assert_eq!(config.read_epoch().unwrap(), 1);
+        config.split_buy_fee = false;
+        assert!(config.read_epoch().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), pinned.canonical_bytes());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -11548,6 +13596,7 @@ mod i05_merge_tests {
             paper_service_digest: None,
             live_opening_digest: None,
             account_origin: Digest::ZERO,
+            split_buy_fee: false,
             live_programs: BTreeMap::new(),
             live_strategy_expiries: BTreeMap::new(),
             single_contract: None,
@@ -11568,6 +13617,7 @@ mod i05_merge_tests {
             recovery_approval_file: None,
             strategy_management: None,
             opening_book: None,
+            controlled_spot_digest: None,
             #[cfg(feature = "capital-controlled-fixtures")]
             capital_fixture: None,
             market_sources: Vec::new(),
@@ -11625,6 +13675,44 @@ mod i05_merge_tests {
         assert!(view.compare(&core,None).is_err());
         view.retired.insert(held.as_str().into());
         assert!(view.compare(&core,None).is_err());
+    }
+
+    #[test]
+    fn independent_sale_lane_requires_matching_adapter_and_opening() {
+        // Parse configuration only. No account is opened or contacted.
+        let mut config = service_config("isolated", "book_7", "BTCUSDT");
+        let reference = Json::object()
+            .set("credential_ref", Json::str("book_7"))
+            .set("credential_revision", Json::int(2));
+        let local = reference.clone().set("adapter", Json::str("BINANCE_NATIVE_LOOPBACK"))
+            .set("addr", Json::str("127.0.0.1:8001")).set("ca_der", Json::str("unused"));
+        config.venue_name = "binance".into();
+        config.mode = Mode::LiveControlled;
+        config.binance = crate::binance::NativeConfig::from_target(&local, None).unwrap();
+        config.account_origin = Digest::of(b"origin");
+        config.controlled_spot_digest = Some(Digest::of(b"local"));
+        assert!(!independent_spot::approved_lane(&config));
+        config.opening_book = Some(OpeningBook::Static(strategy_of(&config)));
+        assert!(independent_spot::approved_lane(&config));
+        config.opening_book = Some(OpeningBook::DeskTickets);
+        assert!(independent_spot::approved_lane(&config));
+        config.mode = Mode::Live;
+        config.live_config_digest = Some(Digest::of(b"native"));
+        config.live_opening_digest = Some(config.account_origin);
+        config.controlled_spot_digest = None;
+        assert!(!independent_spot::approved_lane(&config));
+        let official = reference.set("adapter", Json::str("BINANCE_NATIVE_LIVE"));
+        config.binance = crate::binance::NativeConfig::from_target(
+            &official, Some(crate::native_http::ProductionVenue::BinanceSpot),
+        ).unwrap();
+        assert!(independent_spot::approved_lane(&config));
+        config.live_opening_digest = Some(Digest::of(b"other"));
+        assert!(!independent_spot::approved_lane(&config));
+        config.mode = Mode::LiveControlled;
+        config.live_opening_digest = None;
+        config.live_config_digest = None;
+        config.controlled_spot_digest = Some(Digest::of(b"local"));
+        assert!(!independent_spot::approved_lane(&config));
     }
 
     #[test]
@@ -12379,8 +14467,7 @@ mod durable_worker_tests {
     }
 
     fn managed_pending_digest() -> String {
-        let pending = Json::object().set("decision-a", Json::str(Digest::of(b"pending-a").hex()));
-        Digest::of_json(&pending).hex()
+        crate::worker::receipts::pending_digest(&std::collections::BTreeMap::new()).hex()
     }
 
     fn managed_receipt_digest() -> String {
@@ -12397,6 +14484,8 @@ mod durable_worker_tests {
             .set("owner_session", Json::int(TEST_OWNER_SESSION as i64))
             .set("auth_generation", Json::int(TEST_AUTH_GENERATION as i64))
             .set("program_digest", Json::str(test_program().hex()))
+            .set("accepted_cursor", Json::int(accepted as i64))
+            .set("pending_decisions", Json::object())
             .set("pending_digest", Json::str(managed_pending_digest()))
             .set("receipt_digest", Json::str(receipts.hex()))
             .set("clean_close", Json::Bool(clean_close));
@@ -12430,7 +14519,7 @@ mod durable_worker_tests {
     }
 
     fn frame_bytes(seq: u64) -> Vec<u8> {
-        format!("{{\"type\":\"MARKET_EVENT\",\"seq\":{seq}}}").into_bytes()
+        format!("{{\"worker_input_cursor\":{seq},\"type\":\"MARKET_EVENT\",\"seq\":{seq}}}").into_bytes()
     }
 
     fn history_with_frames(frames: usize) -> Arc<Mutex<WorkerInputHistory>> {
@@ -12447,13 +14536,52 @@ mod durable_worker_tests {
         history
     }
 
-    fn supervisor(dir: &Path, history: Arc<Mutex<WorkerInputHistory>>) -> DurableWorkerSupervisor {
+    fn empty_supervisor(dir: &Path, history: Arc<Mutex<WorkerInputHistory>>) -> DurableWorkerSupervisor {
         DurableWorkerSupervisor::new(test_identity(), dir.to_path_buf(), history, 1024, 8 * 1024 * 1024)
             .unwrap()
     }
 
+    fn supervisor(dir: &Path, history: Arc<Mutex<WorkerInputHistory>>) -> DurableWorkerSupervisor {
+        let owner = empty_supervisor(dir, history.clone());
+        for (index, frame) in history.lock().unwrap().after(0).unwrap().iter().enumerate() {
+            assert!(owner.suffix.lock().unwrap().append(index as u64 + 1, frame));
+        }
+        owner
+    }
+
+    #[test]
+    fn paper_pending_checkpoint_cannot_pass_missing_or_unremovable_suffix() {
+        for missing in [true, false] {
+            let dir = test_dir("pending-checkpoint");
+            let history = history_with_frames(2);
+            let mut owner = if missing {
+                empty_supervisor(&dir, history.clone())
+            } else {
+                supervisor(&dir, history.clone())
+            };
+            let ack = commit_checkpoint(&dir, 1, 2, 0, false);
+            let AckDecision::Verify(job) = owner.submit_checkpoint_ack(&ack, 0, false) else { panic!("verify") };
+            let result = verified_result(job.key.clone(), 1, run_job(&job));
+            assert!(result.outcome.is_ok());
+            if !missing {
+                let mut suffix = owner.suffix.lock().unwrap();
+                suffix.flush().unwrap();
+                // Force a deletion error without modifying the saved segment.
+                suffix.active.as_mut().unwrap().path = dir.clone();
+            }
+            let reply = owner.on_verification_result(&result, Instant::now()).unwrap();
+            assert_eq!(reply.str_field("reason"), Ok("CHECKPOINT_SUFFIX_UNAVAILABLE"));
+            assert!(owner.fence.is_some() && owner.delivery.is_none());
+            assert_eq!(owner.verified_input_cursor, 0);
+            assert_eq!(history.lock().unwrap().after(0).unwrap().len(), 2);
+            assert_eq!(owner.suffix.lock().unwrap().counters.evicted, 0);
+            assert!(matches!(owner.submit_checkpoint_ack(&ack, 0, false), AckDecision::Rejected(_)));
+            assert!(owner.tick(Instant::now() + CHECKPOINT_REPLY_INTERVAL * 2).0.is_empty());
+        }
+    }
+
     fn verified_result(key: DurableWorkerKey, generation: u64, outcome: std::result::Result<Json, String>) -> CheckpointVerificationResult {
-        CheckpointVerificationResult { key, owner_session: TEST_OWNER_SESSION, generation, outcome }
+        CheckpointVerificationResult { key, owner_session: TEST_OWNER_SESSION, generation, catch_up_expected: None, outcome }
     }
 
     fn run_job(job: &CheckpointVerificationJob) -> std::result::Result<Json, String> {
@@ -12470,6 +14598,115 @@ mod durable_worker_tests {
 
     fn service_counter(supervisor: &DurableWorkerSupervisor, key: &str) -> i64 {
         supervisor.status_json().get("service_counters").unwrap().int_field(key).unwrap()
+    }
+
+    fn pending_refusal_frame() -> Json {
+        protocol::receipt_message(&DecisionReceipt {
+            decision_key: "fixture-key".into(),
+            disposition: Disposition::Rejected {
+                code: lifecycle::resume::UNSENT_COMMIT_PENDING.into(),
+            },
+            accepted_cursor: 28,
+            economic_revision: 6,
+            order_refs: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn paper_pending_refusal_syncs_the_ordered_prefix_before_delivery() {
+        use super::tests::{market_frame, writer_test_pair};
+        let dir = test_dir("pending-refusal");
+        let history = history_with_frames(0);
+        let owner = supervisor(&dir, history.clone());
+        let (mut writer, mut peer, _reader) = writer_test_pair();
+        writer.ordered_worker_inputs = true;
+        *writer.shared.worker_history.lock().unwrap() = Some((TEST_OWNER_SESSION, history.clone()));
+        *writer.shared.durable_suffix.lock().unwrap() = Some((TEST_OWNER_SESSION, owner.suffix.clone()));
+        let root = dir.join("input-suffix");
+        assert!(writer.send_market(&market_frame(1)));
+        assert!(writer.send_control(&protocol::message(protocol::DECISION_RECEIPT)));
+        for n in 1..=2 {
+            assert_eq!(read_frame(&mut peer).unwrap().int_field("worker_input_cursor"), Ok(n));
+        }
+        assert_eq!(InputSuffixStore::read_meta(&root).unwrap(), None);
+        assert!(writer.send_market(&market_frame(3)));
+        let refusal = pending_refusal_frame();
+        let payload = Digest::of(b"competing-proposal");
+        assert!(writer.send_pending_refusal(&refusal, payload));
+        assert_eq!(read_frame(&mut peer).unwrap().int_field("worker_input_cursor"), Ok(3));
+        assert_eq!(read_frame(&mut peer).unwrap(), refusal.set("worker_input_cursor", Json::int(4)));
+        assert_eq!(InputSuffixStore::read_meta(&root).unwrap(), Some((4, 4)));
+        assert_eq!(history.lock().unwrap().durable_cursor, 0);
+        let expected = history.lock().unwrap().after(0).unwrap();
+        let mut reopened = InputSuffixStore::open(&root, 1024, 8 << 20).unwrap();
+        assert_eq!(reopened.recover_after(0).unwrap().frames, expected);
+        {
+            let mut h = history.lock().unwrap();
+            let mut rows = vec![];
+            let replay = h.after(3).unwrap();
+            assert!(h.replay_refusals(3, &replay, &mut rows, 2 << 20).is_none());
+            assert!(rows.is_empty());
+            assert!(h.replay_refusals(3, &expected[..1], &mut rows, 0).is_none());
+            assert!(h.replay_refusals(3, &[], &mut rows, 0).is_none());
+            h.replay_refusals(3, &replay, &mut rows, 0).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get("receipt"), pending_refusal_frame().get("receipt"));
+            assert_eq!(rows[0].str_field("payload_digest").unwrap(), payload.hex());
+            assert!(h.replay_refusals(3, &replay, &mut rows, 0).is_none());
+            assert_eq!(rows.len(), 1);
+            let mut past = Vec::new();
+            h.replay_refusals(4, &[], &mut past, 0).unwrap();
+            assert!(past.is_empty());
+            assert!(h.acknowledge(TEST_OWNER_SESSION, 3));
+            assert_eq!(h.pending_refusals.len(), 1);
+            assert!(h.acknowledge(TEST_OWNER_SESSION, 4));
+            assert!(h.pending_refusals.is_empty());
+        }
+        writer.close();
+    }
+
+    #[test]
+    fn paper_pending_refusal_metadata_failure_closes_without_send_or_checkpoint_credit() {
+        use super::tests::{market_frame, writer_test_pair};
+        let dir = test_dir("pending-refusal-failed");
+        let history = history_with_frames(0);
+        let mut owner = supervisor(&dir, history.clone());
+        let (mut writer, mut peer, _reader) = writer_test_pair();
+        writer.ordered_worker_inputs = true;
+        *writer.shared.worker_history.lock().unwrap() = Some((TEST_OWNER_SESSION, history.clone()));
+        let refusal = pending_refusal_frame();
+        assert!(!writer.send_pending_refusal(&refusal, Digest::of(b"proposal")));
+        assert_eq!(history.lock().unwrap().cursor, 0);
+        *writer.shared.durable_suffix.lock().unwrap() = Some((TEST_OWNER_SESSION, owner.suffix.clone()));
+        assert!(writer.send_market(&market_frame(1)));
+        assert_eq!(read_frame(&mut peer).unwrap().int_field("worker_input_cursor"), Ok(1));
+        let ack = commit_checkpoint(&dir, 1, 1, 0, false);
+        let AckDecision::Verify(job) = owner.submit_checkpoint_ack(&ack, 0, false) else { panic!("verify") };
+        let result = verified_result(job.key.clone(), 1, run_job(&job));
+        assert!(result.outcome.is_ok());
+        // Force the metadata rename to fail after the segment has been written.
+        let root = dir.join("input-suffix");
+        std::fs::create_dir(InputSuffixStore::meta_path(&root)).unwrap();
+        assert!(writer.send_pending_refusal(&refusal, Digest::of(b"proposal")));
+        assert!(wait_session_writer(&writer.shared, Duration::from_secs(5)));
+        super::tests::assert_writer_peer_closed(&mut peer);
+        {
+            let mut suffix = owner.suffix.lock().unwrap();
+            assert_eq!(suffix.fence_reason(), Some("SUFFIX_FLUSH_FAILED"));
+            assert_eq!((suffix.flushed_cursor, suffix.last_cursor), (0, 2));
+            assert_eq!(suffix.counters.flushed, 0);
+            let path = suffix.active.as_ref().unwrap().path.clone();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!bytes.is_empty());
+            assert!(suffix.flush().is_err());
+            assert!(suffix.evict_through(2).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        let response = owner.on_verification_result(&result, Instant::now()).unwrap();
+        assert!(response.canonical_string().contains("CHECKPOINT_SUFFIX_UNAVAILABLE"));
+        assert_eq!(owner.verified_input_cursor, 0);
+        assert_eq!(history.lock().unwrap().after(0).unwrap().len(), 2);
+        writer.close();
     }
 
     #[test]
@@ -12537,12 +14774,85 @@ mod durable_worker_tests {
 
 
     #[test]
+    fn catch_up_checkpoint_outbox_holds_more_than_a_worker_fifo_until_control() {
+        use super::tests::{market_frame, writer_test_pair};
+        let (mut writer, mut peer, _reader) = writer_test_pair();
+        let barrier = protocol::message("MANAGED_WORKER_CATCH_UP");
+        assert!(writer.send_market(&market_frame(1)));
+        assert!(writer.enqueue_encoded(encode_frame(&barrier).into(), true, false, None, true));
+        assert_eq!(read_frame(&mut peer).unwrap(), market_frame(1));
+        assert_eq!(read_frame(&mut peer).unwrap(), barrier);
+        for n in 2..=1027 { assert!(writer.send_market(&market_frame(n))); }
+        let reply = protocol::message("WORKER_CHECKPOINT_VERIFIED");
+        assert!(writer.send_control(&reply));
+        assert_eq!(read_frame(&mut peer).unwrap(), reply);
+        assert_eq!(writer.shared.outbox.lock().unwrap().market.len(), 1026);
+        writer.release_catch_up();
+        for n in 2..=1027 { assert_eq!(read_frame(&mut peer).unwrap(), market_frame(n)); }
+        writer.close();
+    }
+
+    #[test]
+    fn catch_up_checkpoint_pins_report_file_and_terminal_attempt() {
+        for failure in ["timeout", "queue", "digest", "anchor", "pending", "receipt", "valid"] {
+            let dir = test_dir(failure);
+            let history = history_with_frames(3);
+            let mut owner = supervisor(&dir, history.clone());
+            owner.catch_up = Some(CatchUpCheckpoint::AwaitingReport);
+            let raw = b"{}".to_vec();
+            let pending = Json::object().set("schema", Json::str("myrmeon-worker-pending-identity/1"))
+                .set("pending_decisions", Json::object());
+            let receipts = Json::object().set("schema", Json::str("myrmeon-worker-receipt-identity/1"))
+                .set("last_decision_key", Json::str("decision-a")).set("accepted_cursor", Json::int(17))
+                .set("receipts", Json::array(Vec::new()));
+            let base = managed_metadata(2, 17, false);
+            let resume = base.get("resume").unwrap().clone()
+                .set("last_decision_key", Json::str("decision-a")).set("accepted_cursor", Json::int(17))
+                .set("pending_decisions", Json::object())
+                .set("pending_digest", Json::str(if failure == "pending" { Digest::ZERO } else { Digest::of_json(&pending) }.hex()))
+                .set("receipt_digest", Json::str(if failure == "receipt" { Digest::ZERO } else { Digest::of_json(&receipts) }.hex()));
+            let ack = crate::worker_checkpoint::PreparedCheckpoint::new(base.set("resume", resume), raw.clone())
+                .encode_generation(3).unwrap().commit(&owner.state_file).unwrap().ack.unwrap();
+            assert!(matches!(owner.submit_checkpoint_ack(&ack, 17, false), AckDecision::Rejected(_)));
+            owner.catch_up_anchor = Some(if failure == "anchor" { "other" } else { "decision-a" }.into());
+            owner.catch_up = Some(CatchUpCheckpoint::Reported { input: 2, accepted: 17,
+                digest: if failure == "digest" { Digest::ZERO } else { Digest::of(&raw) } });
+            for wrong in [ack.clone().set("accepted_cursor", Json::int(16)), ack.clone().set("input_cursor", Json::int(3)),
+                ack.clone().set("clean_close", Json::Bool(true))] {
+                assert!(matches!(owner.submit_checkpoint_ack(&wrong, 17, false), AckDecision::Rejected(_)));
+            }
+            let AckDecision::Verify(job) = owner.submit_checkpoint_ack(&ack, 17, false) else { panic!() };
+            let different = ack.clone().set("checkpoint_generation", Json::int(4));
+            assert!(matches!(owner.submit_checkpoint_ack(&different, 17, false), AckDecision::Rejected(_)));
+            let mut result = verified_result(job.key.clone(), 3, run_job(&job));
+            result.catch_up_expected = Some(job.expected.clone());
+            if failure == "timeout" || failure == "queue" {
+                if failure == "queue" { owner.fail_pending("CHECKPOINT_VERIFICATION_QUEUE_FULL"); }
+                else {
+                    owner.pending.as_mut().unwrap().attempts = CHECKPOINT_VERIFY_MAX_ATTEMPTS;
+                    owner.tick(Instant::now() + Duration::from_secs(600));
+                }
+                assert!(matches!(owner.catch_up, Some(CatchUpCheckpoint::Failed)));
+                assert!(matches!(owner.submit_checkpoint_ack(&ack, 17, false), AckDecision::Rejected(_)));
+                assert!(owner.on_verification_result(&result, Instant::now()).is_none());
+            } else {
+                let reply = owner.on_verification_result(&result, Instant::now()).unwrap();
+                assert_eq!(reply.str_field("type") == Ok("WORKER_CHECKPOINT_VERIFIED"), failure == "valid", "{failure}");
+            }
+            assert_eq!(history.lock().unwrap().durable_cursor, if failure == "valid" { 2 } else { 0 });
+            drop(owner);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn task02_service_replacement_keeps_unflushed_suffix_and_persists_missing_replay() {
         use super::tests::{market_frame, writer_test_pair};
         let dir = test_dir("live-suffix-handoff");
-        let history = history_with_frames(3);
+        let history = history_with_frames(2);
+        assert!(history.lock().unwrap().record(TEST_OWNER_SESSION, &encode_frame(&pending_refusal_frame())).is_some());
         let original = history.lock().unwrap().after(0).unwrap();
-        let first = supervisor(&dir, history.clone());
+        let first = empty_supervisor(&dir, history.clone());
         assert!(first.suffix.lock().unwrap().append(1, &original[0]));
         assert_eq!(first.suffix.lock().unwrap().flushed_cursor, 0);
         let next_owner = TEST_OWNER_SESSION + 1;
@@ -12559,12 +14869,13 @@ mod durable_worker_tests {
         *writer.shared.worker_history.lock().unwrap() = Some((next_owner, history.clone()));
         *writer.shared.durable_suffix.lock().unwrap() = Some((next_owner, replacement.suffix.clone()));
         for (cursor, frame) in [2, 3].into_iter().zip(original.into_iter().skip(1)) {
-            assert!(writer.enqueue_encoded(frame, false, false, Some((next_owner, cursor))));
+            assert!(writer.enqueue_encoded(frame, false, false, Some((next_owner, cursor)), false));
         }
         assert!(writer.send_market(&market_frame(4)));
         for cursor in 2..=4 {
             assert_eq!(read_frame(&mut peer).unwrap().int_field("worker_input_cursor"), Ok(cursor));
         }
+        assert_eq!(InputSuffixStore::read_meta(&dir.join("input-suffix")).unwrap(), Some((3, 3)));
         replacement.suffix.lock().unwrap().flush().unwrap();
         let mut reopened = InputSuffixStore::open(&dir.join("input-suffix"), 1024, 8 << 20).unwrap();
         assert_eq!(reopened.recover_after(0).unwrap().frames, history.lock().unwrap().after(0).unwrap());
@@ -12626,7 +14937,11 @@ mod durable_worker_tests {
         assert_eq!(service_counter(&supervisor, "verify_ok"), 1);
         let status = supervisor.status_json();
         assert_eq!(status.get("verified").unwrap().int_field("accepted_cursor").unwrap(), 17);
-        assert_eq!(status.get("suffix").unwrap().int_field("flushed_cursor").unwrap(), 0);
+        // All four writer inputs were persisted together. The readback covers
+        // only three. Reopen the store to verify the fourth remains replayable.
+        assert_eq!(status.get("suffix").unwrap().int_field("flushed_cursor").unwrap(), 4);
+        let mut disk = InputSuffixStore::open(&dir.join("input-suffix"), 1024, 8 << 20).unwrap();
+        assert_eq!(disk.recover_after(3).unwrap().frames, history.lock().unwrap().after(3).unwrap());
     }
 
     #[test]
@@ -12755,6 +15070,132 @@ mod durable_worker_tests {
         assert_eq!(service_counter(&supervisor, "ack_ahead"), 1);
         assert_eq!(service_counter(&supervisor, "ack_accepted_cursor_ahead"), 1);
         assert_eq!(service_counter(&supervisor, "ack_identity_mismatch"), 3);
+    }
+
+    fn paused_checkpoint_fixture(dir: &Path) -> (DurableWorkerSupervisor, Json) {
+        let mut owner = supervisor(dir, history_with_frames(4));
+        let account = Json::object().set("cash_free", Json::str("199")).set("base_free", Json::str("1"))
+            .set("position", Json::str("1")).set("projected_position", Json::str("1")).set("economic_revision", Json::int(41));
+        let pending = Json::object().set("schema", Json::str("myrmeon-worker-pending-identity/1"))
+            .set("pending_decisions", Json::object());
+        let receipts = Json::object().set("schema", Json::str("myrmeon-worker-receipt-identity/1"))
+            .set("last_decision_key", Json::str("decision-a")).set("accepted_cursor", Json::int(17))
+            .set("receipts", Json::array(Vec::new()));
+        let base = managed_metadata(3, 17, false).set("account", account.clone())
+            .set("source_cuts", Json::array(vec![]))
+            .set("dedup", Json::object().set("duplicate_events", Json::int(0))
+                .set("stale_generation_events", Json::int(0)).set("window", Json::int(8192))
+                .set("last_by_source", Json::object()).set("recent", Json::array(vec![])))
+            .set("quality", Json::object().set("schema", Json::str("myrmeon-worker-gap-checkpoint/1"))
+                .set("manifest", Json::str(test_manifest().hex())).set("gaps", Json::array(vec![]))
+                .set("repairs", Json::object()));
+        owner.paused_continuity = Some(crate::worker_checkpoint::paused_continuity_digest(&base).unwrap());
+        let resume = base.get("resume").unwrap().clone()
+            .set("last_decision_key", Json::str("decision-a")).set("accepted_cursor", Json::int(17))
+            .set("pending_decisions", Json::object())
+            .set("pending_digest", Json::str(Digest::of_json(&pending).hex()))
+            .set("receipt_digest", Json::str(Digest::of_json(&receipts).hex()));
+        let ack = crate::worker_checkpoint::PreparedCheckpoint::new(base.set("resume", resume), b"{}".to_vec())
+            .encode_generation(1).unwrap().commit(&owner.state_file).unwrap().ack.unwrap();
+        owner.catch_up_anchor = Some("decision-a".into());
+        owner.catch_up = Some(CatchUpCheckpoint::AwaitingReady);
+        assert!(matches!(owner.submit_checkpoint_ack(&ack, 20, false), AckDecision::Rejected(_)));
+        assert!(owner.pending.is_none());
+        owner.paused_account = Some(account);
+        owner.catch_up = Some(CatchUpCheckpoint::AwaitingReport);
+        assert!(matches!(owner.submit_checkpoint_ack(&ack, 20, false), AckDecision::Rejected(_)));
+        assert!(owner.pending.is_none());
+        owner.catch_up = Some(CatchUpCheckpoint::Reported { input: 3, accepted: 17, digest: Digest::of(b"{}") });
+        (owner, ack)
+    }
+
+    #[test]
+    fn shared_paper_same_generation_needs_the_reported_verification_job() {
+        for change in ["early", "result", "foreign", "account", "history", "digest", "cursor", "anchor"] {
+            let dir = test_dir(change);
+            let (mut owner, ack) = paused_checkpoint_fixture(&dir);
+            let report = owner.catch_up;
+            let account = owner.paused_account.clone();
+            if change == "early" {
+                owner.catch_up = None;
+                owner.paused_account = None;
+            }
+            let AckDecision::Verify(job) = owner.submit_checkpoint_ack(&ack, 20, false) else { panic!() };
+            let mut result = verified_result(job.key.clone(), 1, Ok(run_job(&job).unwrap()));
+            owner.catch_up = report;
+            owner.paused_account = account;
+            if change != "early" && change != "result" {
+                result.catch_up_expected = Some(job.expected);
+            }
+            match change {
+                "foreign" => result.catch_up_expected = Some(result.catch_up_expected.take().unwrap()
+                    .set("file_digest", Json::str(Digest::ZERO.hex()))),
+                "account" => owner.paused_account = Some(owner.paused_account.take().unwrap().set("cash_free", Json::str("198"))),
+                "digest" => owner.catch_up = Some(CatchUpCheckpoint::Reported { input: 3, accepted: 17, digest: Digest::ZERO }),
+                "cursor" => owner.catch_up = Some(CatchUpCheckpoint::Reported { input: 3, accepted: 18, digest: Digest::of(b"{}") }),
+                "anchor" => owner.catch_up_anchor = None,
+                "history" => owner.paused_continuity = None,
+                _ => {}
+            }
+            let reply = owner.on_verification_result(&result, Instant::now()).unwrap();
+            assert_eq!(reply.str_field("reason"), Ok("CATCH_UP_CHECKPOINT_BINDING_CHANGED"), "{change}");
+            assert!(owner.pending.is_none() && owner.delivery.is_none());
+            assert!(matches!(owner.catch_up, Some(CatchUpCheckpoint::Failed)));
+            assert_eq!(owner.verified_generation, 0);
+            assert_eq!(owner.history.lock().unwrap().durable_cursor, 0);
+            assert!(owner.on_verification_result(&result, Instant::now()).is_none());
+            assert!(matches!(owner.submit_checkpoint_ack(&ack, 20, false), AckDecision::Rejected(_)));
+            drop(owner);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_paper_no_account_refresh_without_original_input_history() {
+        let dir = test_dir("paused-input-history");
+        let (mut owner, ack) = paused_checkpoint_fixture(&dir);
+        owner.paused_continuity = None;
+        let AckDecision::Rejected(reply) = owner.submit_checkpoint_ack(&ack, 20, false) else { panic!() };
+        assert_eq!(reply.str_field("reason"), Ok("PAUSED_INPUT_HISTORY_UNVERIFIED"));
+        assert!(owner.pending.is_none() && owner.delivery.is_none());
+        assert_eq!(owner.verified_generation, 0);
+        drop(owner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_paper_verified_file_cannot_arm_delivery_before_persisted_head() {
+        let dir = test_dir("paused-reply-boundary");
+        let (mut supervisor, ack) = paused_checkpoint_fixture(&dir);
+        let AckDecision::Verify(job) = supervisor.submit_checkpoint_ack(&ack, 20, false) else {
+            panic!("queued");
+        };
+        let now = Instant::now();
+        let mut result = verified_result(job.key.clone(), 1, run_job(&job));
+        result.catch_up_expected = Some(job.expected.clone());
+        let reply = supervisor.on_verification_result(&result, now).unwrap();
+        assert_eq!(reply.str_field("type"), Ok("WORKER_CHECKPOINT_VERIFIED"));
+        assert!(supervisor.delivery.is_none());
+        assert_eq!(service_counter(&supervisor, "reply_sent"), 0);
+        assert!(supervisor.tick(now + CHECKPOINT_REPLY_INTERVAL * 2).0.is_empty());
+        let AckDecision::Rejected(rejected) = supervisor.submit_checkpoint_ack(&ack, 20, false) else {
+            panic!("a duplicate cannot publish an unbound acknowledgement");
+        };
+        assert_eq!(rejected.str_field("reason"), Ok("PAUSED_CHECKPOINT_NOT_PUBLISHED"));
+        use crate::worker_checkpoint::matches_verified_file;
+        matches_verified_file(&job.path, &reply).unwrap();
+        let mut bytes = std::fs::read(&job.path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&job.path, &bytes).unwrap();
+        assert!(matches_verified_file(&job.path, &reply).is_err());
+        bytes[0] ^= 1;
+        bytes.push(b' ');
+        std::fs::write(&job.path, &bytes).unwrap();
+        assert!(matches_verified_file(&job.path, &reply).is_err());
+        std::fs::write(&job.path, &bytes[..bytes.len()-2]).unwrap();
+        assert!(matches_verified_file(&job.path, &reply).is_err());
+        drop(supervisor);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -12905,6 +15346,48 @@ mod durable_worker_tests {
     }
 
     #[test]
+    fn task02_service_suffix_preserves_corrupt_records_and_checks_the_retained_prefix() {
+        let root = test_dir("suffix-corrupt").join("input-suffix");
+        let open = || InputSuffixStore::open(&root, 1024, 8 * 1024 * 1024);
+        let mut store = open().unwrap();
+        for n in 1..=2 { assert!(store.append(n, &frame_bytes(n))); }
+        store.flush().unwrap();
+        let path = root.join(suffix_segment_name(1));
+        let first = suffix_line(1, &frame_bytes(1));
+        let second = suffix_line(2, &frame_bytes(2));
+        let good = std::fs::read(&path).unwrap();
+        for bad in [
+            [first.clone(), b"bad\n".to_vec()].concat(),
+            [first.clone(), b"unfinished".to_vec()].concat(),
+            [first.clone(), suffix_line(2, &frame_bytes(1))].concat(),
+            [suffix_line(1, &frame_bytes(2)), second.clone()].concat(),
+            [good.clone(), suffix_line(3, &frame_bytes(3))].concat(),
+            [good.clone(), b"\n".to_vec()].concat(),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(store.recover_after(2).is_err());
+            assert!(open().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+        std::fs::write(&path, &good).unwrap();
+        let meta = InputSuffixStore::meta_path(&root);
+        let saved = std::fs::read(&meta).unwrap();
+        std::fs::remove_file(&meta).unwrap();
+        assert!(open().is_err());
+        std::fs::write(&meta, saved).unwrap();
+        assert_eq!(open().unwrap().recover_after(1).unwrap().frames.len(), 1);
+        store.evict_through(2).unwrap();
+        let torn = root.join(suffix_segment_name(3));
+        std::fs::write(&torn, b"{").unwrap();
+        let mut after = open().unwrap();
+        assert!(after.recover_after(1).is_err());
+        assert!(after.recover_after(2).unwrap().frames.is_empty());
+        assert!(after.append(3, &frame_bytes(3)));
+        after.flush().unwrap();
+        assert_eq!(open().unwrap().recover_after(2).unwrap().frames.len(), 1);
+    }
+
+    #[test]
     fn task02_service_suffix_budget_fences_only_the_affected_scope() {
         let affected_root = test_dir("suffix-budget-affected");
         let mut affected = InputSuffixStore::open_budgeted(&affected_root, 1024, 8 * 1024 * 1024, 2048).unwrap();
@@ -13052,7 +15535,7 @@ mod durable_worker_tests {
     #[test]
     fn task03_normal_stop_needs_final_boundary_verified_checkpoint_and_pid_exit() {
         let dir = test_dir("final-normal");
-        let mut supervisor = supervisor(&dir, history_with_frames(3));
+        let mut supervisor = empty_supervisor(&dir, history_with_frames(3));
         {
             let suffix = supervisor.suffix().clone();
             let mut suffix = suffix.lock().unwrap();
@@ -13197,7 +15680,7 @@ mod durable_worker_tests {
     #[test]
     fn task03_cross_service_clean_restore_re_verifies_real_files() {
         let dir = test_dir("cross-service");
-        let mut first = supervisor(&dir, history_with_frames(3));
+        let mut first = empty_supervisor(&dir, history_with_frames(3));
         {
             let suffix = first.suffix().clone();
             let mut suffix = suffix.lock().unwrap();
@@ -13238,7 +15721,7 @@ mod durable_worker_tests {
     #[test]
     fn task03_abnormal_crash_or_missing_suffix_never_accepts_clean_restore() {
         let dir = test_dir("abnormal");
-        let mut first = supervisor(&dir, history_with_frames(3));
+        let mut first = empty_supervisor(&dir, history_with_frames(3));
         assert!(first.begin_final_boundary(final_boundary_message(3, 17), 3, 17));
         // An abnormal/EOF final save is not a clean-close commit: no final proof facts.
         let ack = commit_checkpoint(&dir, 1, 3, 17, false);

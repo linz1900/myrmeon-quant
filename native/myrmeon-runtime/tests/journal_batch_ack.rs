@@ -27,16 +27,13 @@ use myrmeon_core::event::{DomainEvent, DomainEventType};
 use myrmeon_core::ids::{Digest, LogicalRunId, RiskDomainId};
 use myrmeon_core::json::Json;
 use myrmeon_core::time::{LogicalTime, MonoTime, TimelineId};
-use myrmeon_platform::clock::boot_namespace;
-use myrmeon_platform::ipc::{handshake_client, read_frame, set_timeouts, write_frame, PeerRole};
+use myrmeon_platform::ipc::{read_frame, write_frame};
 use myrmeon_platform::pg::{self, PgConfig, PgConnection};
 use myrmeon_runtime::journal::{AckReject, JournalOutbox};
-use myrmeon_runtime::jsonutil;
 use myrmeon_runtime::protocol;
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // -----------------------------------------------------------------------------------
 /// Real-PostgreSQL tests in this binary are serialized: schema creation / journal-process
@@ -98,152 +95,9 @@ fn temp_dir(test: &str) -> PathBuf {
 // Real myrmeon-journal process
 // -----------------------------------------------------------------------------------
 
-struct JournalProcess {
-    child: Child,
-    config_path: PathBuf,
-    ready_path: PathBuf,
-    token: String,
-    boot: String,
-    addr: String,
-    stderr_path: PathBuf,
-}
-
-impl JournalProcess {
-    fn start(dir: &Path, pg: &PgConfig) -> JournalProcess {
-        Self::start_with_prefix(dir, pg, false)
-    }
-
-    fn start_with_prefix(dir: &Path, pg: &PgConfig, rolling_prefix: bool) -> JournalProcess {
-        std::fs::create_dir_all(dir).expect("journal dir");
-        let token = format!("jr2-token-{}", unique_tag("token"));
-        let boot_file = dir.join("boot-namespace.txt");
-        let boot = boot_namespace(&boot_file).expect("boot namespace");
-        let ready_path = dir.join("journal-ready.json");
-        let config_path = dir.join("journal.json");
-        let pg_json = Json::object()
-            .set("host", Json::str(pg.host.clone()))
-            .set("port", Json::int(pg.port as i64))
-            .set("user", Json::str(pg.user.clone()))
-            .set("password", Json::str(pg.password.clone()))
-            .set("database", Json::str(pg.database.clone()));
-        let config = Json::object()
-            .set("bind", Json::str("127.0.0.1:0"))
-            .set("token", Json::str(token.clone()))
-            .set(
-                "boot_file",
-                Json::str(boot_file.to_string_lossy().to_string()),
-            )
-            .set(
-                "state_dir",
-                Json::str(dir.join("journal-state").to_string_lossy().to_string()),
-            )
-            .set(
-                "ready_file",
-                Json::str(ready_path.to_string_lossy().to_string()),
-            )
-            .set("max_received", Json::int(10_000))
-            .set("rolling_prefix", Json::Bool(rolling_prefix))
-            .set("identity_index", Json::object().set("enabled", Json::Bool(rolling_prefix)))
-            .set("pg", pg_json);
-        jsonutil::save(&config_path, &config).expect("journal config");
-        let stderr_path = dir.join("journal-stderr.log");
-        let ready = Json::object()
-            .set("dir", Json::str(dir.to_string_lossy().to_string()))
-            .set("config", Json::str(config_path.to_string_lossy().to_string()))
-            .set("token", Json::str(token.clone()))
-            .set("boot", Json::str(boot.clone()))
-            .set("ready", Json::str(ready_path.to_string_lossy().to_string()))
-            .set("stderr", Json::str(stderr_path.to_string_lossy().to_string()));
-        let mut journal = JournalProcess {
-            child: Self::spawn(&ready),
-            config_path,
-            ready_path,
-            token,
-            boot,
-            addr: String::new(),
-            stderr_path,
-        };
-        journal.wait_ready();
-        journal
-    }
-
-    fn spawn(ready: &Json) -> Child {
-        let config_path = PathBuf::from(ready.str_field("config").expect("config path"));
-        let stderr_path = PathBuf::from(ready.str_field("stderr").expect("stderr path"));
-        let stderr = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(stderr_path)
-            .expect("journal stderr log");
-        Command::new(env!("CARGO_BIN_EXE_myrmeon-journal"))
-            .arg("--config")
-            .arg(&config_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .expect("spawn myrmeon-journal")
-    }
-
-    fn wait_ready(&mut self) {
-        let ready_path = self.ready_path.clone();
-        for _ in 0..500 {
-            if let Ok(value) = jsonutil::load(&ready_path) {
-                if value.str_field("status").unwrap_or("") == "READY" {
-                    self.addr = value.str_field("bind").expect("journal bind").to_string();
-                    return;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!(
-            "journal did not become READY; stderr: {}",
-            std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
-        );
-    }
-
-    fn connect(&self) -> (TcpStream, Json) {
-        let mut stream = TcpStream::connect(&self.addr).expect("connect journal");
-        set_timeouts(&stream, 10_000, 10_000).expect("journal socket timeouts");
-        let welcome = handshake_client(
-            &mut stream,
-            PeerRole::Journal,
-            &self.token,
-            &self.boot,
-            "jr2-test-service",
-        )
-        .expect("journal handshake");
-        assert_eq!(welcome.str_field("type").unwrap(), protocol::WELCOME);
-        assert!(
-            welcome.str_field("session").unwrap_or("").len() > 0,
-            "journal WELCOME must carry the session id"
-        );
-        (stream, welcome)
-    }
-
-    /// Kill the Journal process and start a new incarnation over the SAME PostgreSQL and
-    /// state directory. The new process must read the absolute durable prefix back from PG.
-    fn restart(&mut self) {
-        self.kill();
-        let _ = std::fs::remove_file(&self.ready_path);
-        let ready = Json::object()
-            .set("config", Json::str(self.config_path.to_string_lossy().to_string()))
-            .set("stderr", Json::str(self.stderr_path.to_string_lossy().to_string()));
-        self.child = Self::spawn(&ready);
-        self.wait_ready();
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for JournalProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+#[path = "support/journal_process.rs"]
+mod journal_process;
+use journal_process::JournalProcess;
 
 // -----------------------------------------------------------------------------------
 // PG helpers (verification/readback only; the Journal is the only writer in production)
@@ -337,6 +191,10 @@ fn domain_of(stream_id: &str) -> &str {
 }
 
 fn event(stream_id: &str, epoch: u64, sequence: u64) -> DomainEvent {
+    decision_event(stream_id, epoch, sequence, format!("dk-{epoch}-{sequence}"))
+}
+
+fn decision_event(stream_id: &str, epoch: u64, sequence: u64, key: String) -> DomainEvent {
     let domain = domain_of(stream_id);
     let timeline = TimelineId::new("tl-jr2").unwrap();
     DomainEvent::issue(
@@ -347,7 +205,7 @@ fn event(stream_id: &str, epoch: u64, sequence: u64) -> DomainEvent {
         Json::object()
             .set(
                 "decision_key",
-                Json::str(format!("dk-{epoch}-{sequence}")),
+                Json::str(key),
             )
             .set("payload_digest", Json::str("00".repeat(32))),
         None,
@@ -560,6 +418,64 @@ fn commit_ack_loss_and_duplicate_resend_are_idempotent() {
     clean_stream(&pg_config, &stream_id);
     drop(journal);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Keep two independent Journal processes open on the same synthetic PG stream.
+/// The second sees a stale D, followed by a conflicting interior row on readback.
+#[test]
+fn b2_conflicting_writer_with_matching_terminal_digest_cannot_replace_an_interior_row() {
+    let _serial = serial_pg();
+    let Some(pg) = pg_config() else {
+        eprintln!("SKIP b2_conflicting_writer: MYRMEON_TEST_PG_PORT not set");
+        return;
+    };
+    eprintln!("LIVE_PG journal_batch_ack::b2_conflicting_writer starting");
+    let dir = temp_dir("competing");
+    let a = JournalProcess::start(&dir.join("a"), &pg);
+    let b = JournalProcess::start(&dir.join("b"), &pg);
+    let stream = new_stream("competing");
+    let (mut first, _) = a.connect();
+    let (mut second, _) = b.connect();
+    let canonical = events(&stream, 1, 1..=3);
+    let send = |socket: &mut TcpStream, events: &[DomainEvent]| {
+        write_frame(socket, &protocol::journal_append(&stream, 1, events)).unwrap();
+        read_frame(socket).unwrap()
+    };
+    for socket in [&mut first, &mut second] {
+        let ack = protocol::journal_ack_from(&send(socket, &canonical[..1])).unwrap();
+        assert_eq!(ack.durable_prefix, 1);
+    }
+    let ack = protocol::journal_ack_from(&send(&mut first, &canonical[1..])).unwrap();
+    assert_eq!(ack.durable_prefix, 3);
+    let other = [
+        decision_event(&stream, 1, 2, "different-decision".into()),
+        canonical[2].clone(),
+    ];
+    assert_ne!(other[0].event_id, canonical[1].event_id);
+    let stale = send(&mut second, &other);
+    assert_eq!(stale.str_field("type"), Ok(protocol::ERROR));
+    drop(second);
+    for _ in 0..2 {
+        let (mut fresh, welcome) = b.connect();
+        let refusal = send(&mut fresh, &other);
+        assert_eq!(refusal.str_field("code"), Ok("CONFLICT"));
+        // This trailing ACK describes the database, not the refused append.
+        // The production Service retires the socket without reading it.
+        let trailing = protocol::journal_ack_from(&read_frame(&mut fresh).unwrap()).unwrap();
+        assert_eq!(trailing.session_id, welcome.str_field("session").unwrap());
+        assert_eq!(trailing.durable_prefix, 3);
+        assert_eq!(trailing.verified_digest, other[1].event_id);
+        assert_eq!(stored_last_event_id(&pg, &stream, 2), Some(canonical[1].event_id.hex()));
+    }
+    let (mut identical, _) = b.connect();
+    let ack = protocol::journal_ack_from(&send(&mut identical, &canonical[1..])).unwrap();
+    assert_eq!(ack.durable_prefix, 3);
+    assert_eq!(stored_sequences(&pg, &stream), vec![1, 2, 3]);
+    eprintln!("PASS competing writers: initial={} conflict_sessions=2 rows=3 D=3",
+        stale.str_field("code").unwrap());
+    drop((first, identical, a, b));
+    clean_stream(&pg, &stream);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The Journal process dies independently while the Trading Service (producer) is alive. The

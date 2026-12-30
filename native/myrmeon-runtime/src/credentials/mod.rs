@@ -1020,6 +1020,7 @@ fn apply_local(store: &Store, request: &Json, refresh_scope: bool, verified: boo
         .set("revision", Json::int(next))
         .set("state", Json::str(state))
         .set("live_origin", old.and_then(|row|row.get("live_origin")).cloned().unwrap_or(Json::Null))
+        .set("native_client_frontier", old.and_then(|row| row.get("native_client_frontier")).cloned().unwrap_or(Json::Null))
         .set("owner", owner)
         .set("slots", Json::array(slots))
         .set("last_command_id", Json::str(command))
@@ -1148,7 +1149,8 @@ pub fn operator_command(action: &str, stdin: impl Read) -> Result<Json> {
                 }
                 let path = std::path::Path::new(string(&request.0,"service_config")?);
                 let lane = crate::service::ServiceConfig::load(path)?;
-                if lane.live_config_digest!=Some(Digest::of_json(&doc_for_grant)) {
+                let digest = lane.live_config_digest.ok_or_else(|| error("LIVE_CONFIG_REQUIRED"))?;
+                if digest != Digest::of_json(&doc_for_grant) {
                     return Err(error("LIVE_SERVICE_CONFIGURATION_CHANGED"));
                 }
                 let reference = lane.live_credential_ref().ok_or_else(||error("LIVE_CONFIG_REQUIRED"))?;
@@ -1274,6 +1276,7 @@ impl Reference {
             .ok_or_else(|| error("INVALID_CREDENTIAL_CATALOGUE"))?;
         check_material(bind, material)?;
         Ok(Lease {
+            has_native_frontier: account.get("native_client_frontier").is_some_and(|v| v != &Json::Null),
             _lock: lock,
             _funds_lock: store.funds_lock(bind)?,
             store: Store {
@@ -1291,6 +1294,7 @@ impl Reference {
 }
 
 pub(crate) struct Lease {
+    pub(crate) has_native_frontier: bool,
     _lock: File,
     _funds_lock: File,
     store: Store,
@@ -1317,6 +1321,30 @@ impl Lease {
             return Err(error("NATIVE_VENUE_ACCOUNT_SCOPE_MISMATCH"));
         }
         Ok(())
+    }
+
+    /// Compare-and-advance the range evidence while the existing account
+    /// and funds leases are held. A retry may only repeat the same event.
+    /// No per-order write, credential material or global trading lock.
+    pub(crate) fn check_client_frontier(&self, expected: Option<&Json>, next: Option<&Json>) -> Result<()> {
+        let reject = || error("NATIVE_CLIENT_FRONTIER_UNVERIFIED");
+        let _edit = self.store.edit_lock()?;
+        let mut catalogue = self.store.read()?;
+        let row = catalogue.rows_mut()?.get_mut(&self.reference.id).ok_or_else(reject)?;
+        if !self.can_write || row.str_field("owner")? != self.owner
+            || row.int_field("revision")? != self.reference.revision || row.str_field("state")? != CONFIGURED
+        { return Err(reject()); }
+        let actual = row.get("native_client_frontier").filter(|v| **v != Json::Null);
+        if actual == next { return Ok(()); }
+        if actual != expected { return Err(reject()); }
+        let value = next.ok_or_else(reject)?;
+        if let Some(old) = actual {
+            if value.int_field("end_exclusive")? <= old.int_field("end_exclusive")?
+                || old.get("opening") != value.get("opening") || old.get("seed") != value.get("seed")
+            { return Err(reject()); }
+        }
+        object(row)?.insert("native_client_frontier".into(), value.clone());
+        self.store.save(&catalogue)
     }
 
     pub(crate) fn bind_live_origin(&self, fresh: bool, opening: Digest) -> Result<()> {

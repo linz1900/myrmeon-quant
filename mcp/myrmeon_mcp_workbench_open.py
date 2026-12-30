@@ -71,10 +71,32 @@ def state_directory(config_root: Path, environ: Mapping[str, str] | None = None)
     return Path(config_root).expanduser() / "desktop"
 
 
-def _pointer_target(prefix: Path) -> Path:
+def require_settled_selection(prefix: Path) -> None:
+    """Only absence of the installer's marker permits using the selection."""
+    try:
+        (prefix / "selection.pending.json").lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise BridgeError("WORKBENCH_UNAVAILABLE", "Cannot verify Myrmeon installation selection.") from error
+    raise BridgeError("WORKBENCH_UNAVAILABLE", "Myrmeon installation selection is pending.")
+
+
+def _unique_fields(pairs):
+    # PowerShell and Python must see the same unambiguous selection.
+    if len({key.casefold() for key, _ in pairs}) != len(pairs):
+        raise ValueError("Duplicate installation pointer field")
+    return dict(pairs)
+
+
+def selected_program(prefix: Path) -> Path:
+    """Validate only this install prefix, without environment or user fallback."""
+    require_settled_selection(prefix)
     pointer = prefix / "current.json"
     try:
-        document = json.loads(pointer.read_text(encoding="utf-8-sig"))
+        if pointer.is_symlink():
+            raise ValueError("Linked installation pointer")
+        document = json.loads(pointer.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_fields)
     except (OSError, ValueError) as error:
         raise BridgeError("WORKBENCH_UNAVAILABLE", "The active Myrmeon installation pointer is unreadable.") from error
     if not isinstance(document, dict) or document.get("schema") != POINTER_SCHEMA:
@@ -91,16 +113,22 @@ def _pointer_target(prefix: Path) -> Path:
         program.relative_to(versions)
     except ValueError as error:
         raise BridgeError("WORKBENCH_UNAVAILABLE", "The active Myrmeon installation pointer leaves the versions directory.") from error
-    if not program.is_dir():
+    if program.parent != versions or program.name != Path(directory).name or not program.is_dir():
         raise BridgeError("WORKBENCH_UNAVAILABLE", "The active Myrmeon installation directory does not exist.")
+    require_settled_selection(prefix)
     return program
+
+
+def _check_selected_program(program: Path) -> None:
+    if program.parent.name.lower() == "versions" and selected_program(program.parent.parent) != program:
+        raise BridgeError("WORKBENCH_UNAVAILABLE", "Myrmeon installation changed during workbench startup.")
 
 
 def resolve_program(*, root: Path | None, data_root: Path | None = None,
                     environ: Mapping[str, str] | None = None) -> Path:
     """Resolve the *active* installed version through the installation pointer.
 
-    Installed layout: <prefix>/versions/<version> is ROOT and <prefix>/current.json
+    Installed layout: <prefix>/versions/<slot> is ROOT and <prefix>/current.json
     names the active version.  A source checkout has no relative relation to its
     installation prefix, so it supplies MYRMEON_INSTALL_PREFIX (or uses the
     conventional per-user installation below).  ``root`` is only used as a
@@ -127,9 +155,12 @@ def resolve_program(*, root: Path | None, data_root: Path | None = None,
         if key in seen:
             continue
         seen.add(key)
+        # A first installation may have a marker before it has a pointer.
+        # Never fall through to a different installation during selection.
+        require_settled_selection(prefix)
         pointer = prefix / "current.json"
         if pointer.is_file():
-            return _pointer_target(prefix)
+            return selected_program(prefix)
     raise BridgeError(
         "WORKBENCH_UNAVAILABLE",
         "No active Myrmeon installation pointer was found. Set MYRMEON_INSTALL_PREFIX for a development checkout.",
@@ -216,6 +247,7 @@ def open_workbench(*, page: str, focus: bool, state_dir: Path, program: Path,
         "created_at_ns": time.time_ns(),
     }
     request_path = Path(state_dir) / REQUEST_FILE
+    _check_selected_program(program)
     try:
         atomic_write_text(request_path, json.dumps(document, separators=(",", ":"), sort_keys=True))
     except OSError as error:
@@ -227,6 +259,7 @@ def open_workbench(*, page: str, focus: bool, state_dir: Path, program: Path,
     if os.name == "nt":
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     try:
+        _check_selected_program(program)
         process = subprocess.Popen(
             [str(executable)],
             cwd=str(program),
@@ -237,13 +270,15 @@ def open_workbench(*, page: str, focus: bool, state_dir: Path, program: Path,
             close_fds=True,
             creationflags=flags,
         )
-    except OSError as error:
+    except (OSError, BridgeError) as error:
         try:
             current = json.loads(request_path.read_text(encoding="utf-8"))
-            if current.get("request_id") == request_id:
+            if isinstance(current, dict) and current.get("request_id") == request_id:
                 request_path.unlink()
         except (OSError, ValueError):
             pass
+        if isinstance(error, BridgeError):
+            raise
         raise BridgeError("WORKBENCH_UNAVAILABLE", "Cannot start the desktop workbench executable.") from error
     return {
         "page": page,

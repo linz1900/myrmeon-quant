@@ -1,0 +1,9 @@
+Component: concurrent-queue 2.5.0
+Ecosystem: cargo-tauri-desktop
+License: Apache-2.0 OR MIT
+Authors: Stjepan Glavina <stjepang@gmail.com>; Taiki Endo <te316e89@gmail.com>; John Nunley <dev@notgull.net>
+Source: https://github.com/smol-rs/concurrent-queue
+Package: https://crates.io/crates/concurrent-queue/2.5.0
+
+This component is redistributed inside the Myrmeon Quant Windows x64 package.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

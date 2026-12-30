@@ -7,6 +7,7 @@ import type { Language } from "../../i18n";
 import { databaseNotice, faultMessage, serviceStatusLabel } from "../../personalAccounts";
 import { useEconomicRefresh, useAutoQuery, useRefreshSettings } from "../../refresh";
 import { FundingFlow } from "./FundingFlow";
+import { allocationTotal, positionExit } from "./FundingForm";
 import { FundingPerformance } from "./FundingPerformance";
 import { percent, strategyProfit } from "./fundingReturns";
 import "./Funding.css";
@@ -195,10 +196,12 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
       ? t("请在设置中恢复账户服务。", "Resume the account service in Settings.")
       : t("请在设置中核对账户服务状态。", "Check the account service in Settings."),
     CHECK_SYNC: t("请核对余额同步，待同步完成后刷新。", "Verify balance synchronization and refresh once complete."),
-    CHECK_ACTIVITY: t("请在交易记录中核对订单与成交。", "Review orders and fills in Transaction records."),
+    CHECK_ACTIVITY: t("请在「我的订单」核对订单与成交。", "Review orders and fills in My orders."),
   };
   const yesNo = (value: boolean | null) => value == null ? "—" : value ? t("是", "Yes") : t("否", "No");
   const grant = view?.grant;
+  const inactiveGrant = (grant?.revoked || grant?.expired) && view?.blocked_reasons.includes("GRANT_INACTIVE");
+  const issues = view?.blocked_reasons.filter(code => !inactiveGrant || code !== "GRANT_INACTIVE") ?? [];
   const books = view?.books ?? [];
   const book = selected ? books.find(b => b.allocation_id === selected)
     : strategyId ? books.find(b => b.strategy_id === strategyId) : books[0];
@@ -255,20 +258,24 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
   const verified = !stale && view?.stage === "READY";
   const realized = verified ? strategyProfit(books) : null;
   const labels: Record<FundingAction, string> = {
-    authorize: t("设置授权", "Set up grant"), renew: t("调整预算与期限", "Budget and expiry"), revoke: t("撤销授权", "Revoke grant"),
+    authorize: t("设置授权", "Set up grant"), renew: grant?.principal_limit_disabled
+      ? t("延长授权期限", "Extend grant deadline") : t("调整预算与期限", "Budget and expiry"), revoke: t("撤销授权", "Revoke grant"),
     allocate: t("从 Manual 划入", "Allocate principal"), add: t("从 Manual 追加", "Add principal"),
     split: t("转给其他策略", "Transfer to strategies"), return: t("转回 Manual", "Return to Manual"), exit: t("转回 Manual", "Return to Manual"),
+    exit_position: t("归还持仓", "Return holdings"),
     risk_set: t("调整阈值", "Adjust threshold"), risk_disable: t("停用单项", "Disable metric"), risk_resume: t("申请恢复", "Request resumption"), risk_select: t("收紧保护", "Tighten protection"),
     contract_check: t("检查合同", "Check contract"), paper_recovery: t("模拟恢复", "Paper recovery"),
     paper_activate: t("启动持续合同", "Activate continuous contract"), paper_once: t("运行一次", "Run once"),
   };
   const stages: Record<string, string> = {
-    DURABLE: t("已持久记录", "Recorded"), REJECTED: t("已拒绝", "Rejected"),
+    UNCHANGED: t("无变更", "Unchanged"), DURABLE: t("已持久记录", "Recorded"), REJECTED: t("已拒绝", "Rejected"),
     STALE: t("已过期", "Expired"), UNKNOWN: t("结果未知", "Unknown outcome"), PENDING: t("等待原操作回执", "Awaiting original receipt"),
     PARTIAL: t("部分完成", "Partially completed"), BLOCKED: t("受限", "Blocked"),
   };
   function action(name: FundingAction, target?: FundingBook, primary = false, label?: string) {
     if (!view || readOnly || (!paper && name.startsWith("paper_"))) return null;
+    if (name === "renew" && (grant?.deadline_disabled || grant?.expires_at_ms == null)) return null;
+    if (name === "exit_position" && (!controlled || !positionExit(view, target))) return null;
     const allowed = target?.allowed_actions ?? view.allowed_actions;
     if (!allowed.includes(name)) return null;
     return <button key={name} className={primary ? "fund-primary" : "ghost"}
@@ -321,7 +328,7 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
         return <div key={id}>{id} · {stage ? stages[stage] ?? stage : "—"}</div>;
       })}
       <small>{t("提交回执不能证明订单已成交。", "A submission receipt does not confirm a fill.")}</small>
-      <button className="ghost" onClick={refresh}>{t("核对原流程", "Recheck operation")}</button>
+      {operation.stage !== "UNCHANGED" && <button className="ghost" onClick={refresh}>{t("核对原流程", "Recheck operation")}</button>}
     </details>}
     {personal?.database_issue && <p className="fund-warning" role="alert">{databaseNotice(personal.database_issue, language)}</p>}
     {snapshot && (!readOnly || snapshot.observed_at_ms != null) && <details className="panel" open={!!readOnly}>
@@ -367,7 +374,7 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
         {(!personal.database_issue || personal.next_step !== "CHECK_SERVICE") && nextStep[personal.next_step]}
         {["CHECK_SETTINGS","CHECK_BINDING","CHECK_SERVICE","REINITIALIZE_REQUIRED"].includes(personal.next_step)
           ? <a href="#/settings">{t("打开设置", "Open Settings")}</a>
-          : <button className="ghost" onClick={onActivity}>{t("查看交易记录", "View transaction records")}</button>}
+          : <button className="ghost" onClick={onActivity}>{t("查看交易记录", "View trading records")}</button>}
       </div>
       <details><summary>{t("状态明细", "Status details")}</summary>
         <Numbers rows={[[t("凭据", "Credentials"), personal.credential_state],[t("服务", "Service"), serviceStatusLabel(personal.service_status, language)]]}/>
@@ -376,10 +383,13 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
     {view && !readOnly && <>
       {operation?.stage === "DURABLE" && operation.action === "authorize" &&
         <p role="status">{t("资金权限已确认，尚未划款。请核对最新余额后单独确认划拨。","Funding permission recorded. No money moved. Check the refreshed balance and confirm your transfer separately.")}</p>}
-      {(view.blocked_reasons.length > 0 || view.missing_evidence.length > 0) &&
-        <details className="fund-warning" open={view.blocked_reasons.length > 0}>
+      {inactiveGrant && <p role="status">{grant?.revoked
+        ? t("授权已撤销，不能再分配或追加资金。闲置资金自动共享，无需手动转回。", "Grant revoked. New allocations and top-ups are disabled. Idle cash returns to the pool automatically.")
+        : t("授权已到期，不能再分配或追加资金。", "Grant expired. New allocations and top-ups are disabled.")}</p>}
+      {(issues.length > 0 || view.missing_evidence.length > 0) &&
+        <details className="fund-warning" open={issues.length > 0}>
           <summary>{t("查看待核事项", "Review missing evidence")}</summary>
-          {reasons([...view.blocked_reasons, ...view.missing_evidence], t)}
+          {reasons([...issues, ...view.missing_evidence], t)}
         </details>}
       {grant && strategyId && !paper && !view.strategies.includes(strategyId) &&
         <p className="fund-warning">{t("预选策略不在当前授权范围内，请核对授权。", "The selected strategy is outside this grant. Check its scope.")}</p>}
@@ -403,13 +413,21 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
         <div className={stale ? "fund-kpi stale" : "fund-kpi"}>
           <Numbers rows={[
             [t("Manual 可用", "Manual free"), amount(view.manual_free)],
-            [t("授权余量", "Grant remaining"), amount(grant?.remaining)],
+            [inactiveGrant ? t("未用额度（不可用）", "Unused grant (inactive)") : t("授权余量", "Grant remaining"),
+              grant?.principal_limit_disabled ? t("总额上限已关闭","Total cap off") : amount(grant?.remaining)],
             [t("策略在管本金", "Managed principal"), amount(view.managed_principal)],
             [t("策略合计已实现净收益", "Strategy net realized P&L"), <Profit value={realized}/>],
             [t("组合日收益率 · UTC 暂估", "Portfolio daily return · UTC estimate"), stale ? "—" : rate(view.risk?.day_return_bps ?? undefined)],
-            [t("本次最多可分", "Allocatable now"), stale ? "—" : amount(view.allocatable)],
+            [t("符合条件的任务合计可分配", "Total allocatable across eligible Tasks"), stale ? "—" : amount(allocationTotal(view))],
           ]}/>
         </div>
+        {grant && <Numbers rows={[
+          [t("投入预算", "Funding budget"), grant.principal_limit_disabled ? t("总额上限已关闭","Total cap off") : amount(grant.principal_limit)],
+          [t("已占额度（含历史亏损）", "Committed, including historical losses"), amount(grant.committed)],
+          [t("到期时间", "Grant expiry"), grant.deadline_disabled ? t("授权不设期限","No grant deadline") : localTime(grant.expires_at_ms)],
+          [t("交易范围", "Markets"), grant.instruments?.join(", ")],
+          [t("策略范围", "Strategies"), view.strategies.join(", ") || null],
+        ]}/>}
         {books.length > 0 && <p className="muted fund-profit-note">{realized == null
           ? t("分账数据尚未全部核实，暂不显示合计。", "The total is unavailable until all strategy books are verified.")
           : t("合计仅含本账户策略分账，不含手单、划拨和未实现损益。", "Includes this account’s strategy books only. Excludes manual trades, transfers and unrealized P&L.")}</p>}
@@ -423,17 +441,15 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
             [t("资金来源", "Funding source"), view.manual_free == null ? null : "Manual"],
             [t("已预留", "Reserved"), amount(view.reserved)],
             [t("待结算", "Settlement due"), amount(view.settlement_due)],
-            [t("投入预算", "Funding budget"), amount(grant?.principal_limit)],
-            [t("已占额度（含历史亏损）", "Committed, including historical losses"), amount(grant?.committed)],
-            [t("到期时间", "Grant expiry"), localTime(grant?.expires_at_ms)],
-            [t("交易范围", "Markets"), grant?.instruments?.join(", ")],
-            [t("策略范围", "Strategies"), view.strategies.join(", ") || null],
           ]}/>
           {Object.entries(grant?.groups ?? {}).map(([task, group])=><div key={task}>
             {!grant?.shared_budget && <strong>{group.strategies.join(", ")} · {t("分组上限","Group limit")} {group.max_principal} {view.asset} · {t("已占额度","Committed")} {group.committed ?? "—"} {view.asset}</strong>}
             <Numbers rows={[
               [t("允许追加及向已有分账划入","Allow top-ups and transfers into existing books"), yesNo(group.allow_additional_principal)],
               [t("允许在本组名单内调配","Transfers within this group"), yesNo(group.allow_rotation)],
+              [t("本组累计名义金额上限", "Cumulative turnover limit"),
+                "max_cumulative_notional" in group ? amount(group.max_cumulative_notional)
+                  : t("未设额外上限", "No extra limit")],
             ]}/>
           </div>)}
           <div className="toolbar">{action("renew")}{action("revoke")}
@@ -467,7 +483,7 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
           <div className="fund-head">
             <h3>{book.strategy_id}</h3>
             <div className="toolbar">
-              {action("add", book)}{action("split", book)}{action("return", book)}{action("exit", book)}
+              {action("add", book)}{action("split", book)}{action("return", book)}{action("exit", book)}{action("exit_position", book)}
             </div>
           </div>
           {book.blocked_reasons.length > 0 && <p className="fund-warning">{reasons(book.blocked_reasons, t)}</p>}

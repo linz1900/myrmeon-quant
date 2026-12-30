@@ -1,0 +1,14 @@
+{
+  "schema": "myrmeon-fee/1",
+  "revision": 7,
+  "from_ns": 100,
+  "until_ns": 500,
+  "available_ns": 125,
+  "asset": "USD",
+  "notional_asset": "USD",
+  "scope": "ORDER",
+  "tiers": [
+    {"volume": "0", "maker_bps": 3, "taker_bps": 5, "per_unit": "0", "fixed": "0", "minimum": "0"},
+    {"volume": "1000", "maker_bps": 1, "taker_bps": 2, "per_unit": "0.01", "fixed": "0.01", "minimum": "0.06"}
+  ]
+}

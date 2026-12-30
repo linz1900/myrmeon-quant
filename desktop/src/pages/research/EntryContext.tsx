@@ -23,6 +23,8 @@ export type StudyPage = {
 };
 
 const reasons: Record<string, [string, string]> = {
+  PENDING_QUOTE: ["前笔仍在等待报价", "Prior order awaiting quote"],
+  AMBIGUOUS_TRADE: ["同刻成交顺序不明", "Trade order at this timestamp is ambiguous"],
   ESTIMATED: ["估算买入", "Estimated buy"], PENDING_SETTLEMENT: ["前笔尚未结算", "Prior position unsettled"],
   STOP_TARGET: ["已到停止目标", "Stop target reached"], NO_BOOK: ["缺少盘口", "No book"],
   NO_TRADE: ["缺少成交样本", "No trade sample"], GAP: ["行情有缺口", "Data gap"],

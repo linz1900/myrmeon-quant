@@ -211,6 +211,15 @@ fn repair_only_snapshot_invalidates_its_producer_but_preserves_independent_fundi
     // as repair-only evidence and does not pass it into ordinary component updates.
     let mut repair = book_event(spot_book(0), 2, t0 + 1_000_000_000, "100.00", "101.00");
     repair.source_generation = 17;
+    let before = engine.snapshot(&WorkerState::default());
+    let mut wrong_schema = repair.clone();
+    wrong_schema.binding.schema_version = "other/1".into();
+    assert!(engine.observe_source_generation(&wrong_schema).is_err());
+    let mut wrong_channel = repair.clone();
+    wrong_channel.binding.channel = ChannelKind::BookDelta;
+    assert!(engine.observe_source_generation(&wrong_channel).is_err());
+    assert_eq!(engine.snapshot(&WorkerState::default()), before,
+        "a contradictory sibling must not advance generation or invalidate cached facts");
     assert!(engine.observe_source_generation(&repair).unwrap());
     let at = t0 + 2_000_000_000;
     assert_eq!(engine.evaluate_rule_truths(&trade_input(at), at).unwrap(),

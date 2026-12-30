@@ -20,6 +20,7 @@ export type ManualLivePage = "order" | "import" | "inbox" | "manage" | "history"
 
 export type WorkbenchRoute = {
   page: TopPage;
+  panel?: "local" | "accounts";
   tab?: StrategyTab;
   livePage?: ManualLivePage;
   /** Request id of an MCP open request; remounts the destination even if it is already shown. */
@@ -75,6 +76,8 @@ export function routeForPage(page: WorkbenchPage, navigation?: string): Workbenc
 export function routeFromHash(hash: string): WorkbenchRoute {
   const value = hash.replace(/^#\/?/, "");
   const top = value.split(/[/?]/, 1)[0] ?? "";
+  if (value === "capture/local") return { page: "capture", panel: "local" };
+  if (value === "settings/accounts") return { page: "settings", panel: "accounts" };
   if (top === "research") return routeForPage("strategies");
   if (top === "capture") return routeForPage("home");
   return isWorkbenchPage(top) ? routeForPage(top) : routeForPage("home");

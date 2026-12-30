@@ -165,12 +165,33 @@ function Get-CandidateSourceDigest {
         $tree = Get-TreeDigest -BaseDir $baseDir -Extensions $spec.ext -ExcludeRegex $spec.exclude
         foreach ($entry in $tree.entries) { $lines.Add(('{0}/{1}' -f $spec.dir, $entry)) }
     }
-    foreach ($relative in @('mcp/research-catalog.json','mcp/backtest-presets.json')) {
+    # Use the shipped templates, never a mutable local catalog or presets.
+    # Pin the exact allowlist, desktop build inputs and release provenance.
+    $extra = @(
+        'release/runtime-files.txt', 'release/third-party-manifest.json',
+        'release/THIRD-PARTY-NOTICES.md',
+        'desktop/build-release.ps1', 'desktop/package.json', 'desktop/pnpm-lock.yaml',
+        'desktop/index.html', 'desktop/vite.config.ts', 'desktop/tsconfig.json',
+        'desktop/src-tauri/Cargo.toml', 'desktop/src-tauri/Cargo.lock',
+        'desktop/src-tauri/tauri.conf.json', 'desktop/src-tauri/build.rs', 'LICENSE'
+    )
+    foreach ($line in Get-Content -LiteralPath (Join-Path $CandidateRoot 'release/runtime-files.txt') -Encoding UTF8) {
+        $line = $line.Trim()
+        if (!$line -or $line.StartsWith('#')) { continue }
+        $item = ($line -split ' => ')[0]
+        if ($item -notmatch '\A[a-z0-9_./-]+\z' -or $item -match '^/|//|\.(/|$)|/$') { throw "Invalid release input: $item" }
+        $extra += $item
+    }
+    foreach ($folder in @('desktop/src','desktop/src-tauri/src','desktop/src-tauri/icons','desktop/src-tauri/capabilities','release/sql','release/templates')) {
+        $tree = Get-TreeDigest -BaseDir (Join-Path $CandidateRoot $folder) -Extensions @() -ExcludeRegex @()
+        foreach ($entry in $tree.entries) { $lines.Add(('{0}/{1}' -f $folder, $entry)) }
+    }
+    foreach ($relative in ($extra | Sort-Object -Unique)) {
         $file = Join-Path $CandidateRoot $relative
         $digest = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
         $lines.Add(("{0}|{1}" -f $relative, $digest))
     }
-    $lines = [System.Collections.Generic.List[string]]($lines | Sort-Object)
+    $lines = [System.Collections.Generic.List[string]]($lines | Sort-Object -Unique)
     $payload = ($lines -join "`n") + "`n"
     return [pscustomobject]@{
         digest = Get-TextSha256 -Text $payload

@@ -1,4 +1,8 @@
 mod common;
+#[path = "capital_management/funding_coverage.rs"]
+mod funding_coverage;
+#[path = "capital_management/shared_cash.rs"]
+mod shared_cash;
 
 use common::*;
 use myrmeon_core::{
@@ -97,7 +101,7 @@ fn flat_profit(f: &Fixture, owner: &str) -> String {
     view.str_field("net_realized_profit").unwrap().to_owned()
 }
 
-fn submit(f: &mut Fixture, mut row: Json) -> myrmeon_core::Result<CapitalSubmission> {
+fn prepared_command(f: &Fixture, mut row: Json) -> myrmeon_core::Result<CapitalCommand> {
     let instrument = f.core.config().descriptor.instrument.as_str();
     if row.str_field("action") == Ok("AUTHORIZE") && row.get("instruments").is_none() {
         row = row.set("instruments", Json::array(vec![Json::str(instrument)]));
@@ -116,8 +120,12 @@ fn submit(f: &mut Fixture, mut row: Json) -> myrmeon_core::Result<CapitalSubmiss
             row = row.set("contract", contract);
         }
     }
-    f.core
-        .propose_capital_command(&CapitalCommand::from_json(&row)?, 100, &f.logical, &f.mono)
+    CapitalCommand::from_json(&row)
+}
+
+fn submit(f: &mut Fixture, row: Json) -> myrmeon_core::Result<CapitalSubmission> {
+    let command = prepared_command(f, row)?;
+    f.core.propose_capital_command(&command, 100, &f.logical, &f.mono)
 }
 
 fn pending(f: &mut Fixture, row: Json) -> CapitalReceipt {
@@ -210,7 +218,7 @@ fn pool_split_and_matched_ack_interleave_with_existing_resting_fill() {
     committed(&mut f, grant("500", true, None));
     committed(&mut f, allocate("initial", "source", "100", "main-task"));
     assert_eq!(f.core.ledger().unallocated(&usdt), cash("4900"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("400"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("400")));
     assert!(submit(
         &mut f,
         allocate("overspend", "overspend", "401", "main-task")
@@ -255,7 +263,7 @@ fn pool_split_and_matched_ack_interleave_with_existing_resting_fill() {
         f.core.capital().allocation("right").unwrap().principal,
         cash("40")
     );
-    assert_eq!(f.core.capital().remaining_principal(), cash("400"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("400")));
     assert_eq!(f.core.ledger().total(&usdt).unwrap(), cash("5000"));
 
     committed(&mut f, activate("left-v1", "left", 1, None));
@@ -381,7 +389,7 @@ fn pool_split_and_matched_ack_interleave_with_existing_resting_fill() {
     );
     ack(&mut f, &topup_receipt);
     assert_eq!(f.core.to_state_json(), after_commit.to_state_json());
-    assert_eq!(f.core.capital().remaining_principal(), cash("390"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("390")));
     let snapshot =
         EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
     assert_eq!(snapshot.to_state_json(), after_commit.to_state_json());
@@ -468,7 +476,7 @@ fn resting_order_carries_its_original_owner_and_reservation_across_contract_hand
             .reserved,
         second.reserved_cash
     );
-    assert_eq!(f.core.capital().remaining_principal(), cash("450"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("450")));
     let mut recovered = EconomicCore::from_state_json(&opening).unwrap();
     recovered.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(recovered.to_state_json(), f.core.to_state_json());
@@ -491,7 +499,7 @@ fn principal_uses_actual_unallocated_cash_and_respects_stable_task_limits() {
         .allocate(&strategy("A"), &asset("USDT"), cash("10"))
         .is_err());
     committed(&mut f, allocate("separate-task", "B", "25", "second-task"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("450"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("450")));
     assert_eq!(
         f.core
             .ledger()
@@ -527,7 +535,7 @@ fn realized_profit_is_cash_without_increasing_the_default_trading_limit() {
         let book = f.core.ledger().strategy(&strategy("A")).unwrap();
         assert_eq!(book.assets.balance(&usdt).free, cash("50").checked_add(cash(net)).unwrap());
         assert_eq!(f.core.ledger().total(&usdt).unwrap(), cash("10000").checked_add(cash(net)).unwrap());
-        assert_eq!(f.core.capital().remaining_principal(), cash("450"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("450")));
         assert_eq!(
             admit(&mut f, "A", slot + 2, Side::Buy, "51", "1").disposition.code(),
             Some("CAPITAL_AUTHORIZATION")
@@ -536,6 +544,133 @@ fn realized_profit_is_cash_without_increasing_the_default_trading_limit() {
     let mut recovered = EconomicCore::from_state_json(&opening).unwrap();
     recovered.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(recovered.to_state_json(), f.core.to_state_json());
+}
+
+#[test]
+fn l7_turnover_is_optional_unsigned_and_independent_of_principal() {
+    for limit in [None, Some("0"), Some("0.00000001"), Some("999999999999999999.99999998")] {
+        let mut f = spot_core();
+        let opening = f.core.to_state_json();
+        let terms = grant("500", true, limit);
+        committed(&mut f, terms.clone());
+        committed(&mut f, terms.set("command_id", Json::str("renew"))
+            .set("grant_generation", Json::int(2)).set("expires_at_ms", Json::int(2000)));
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert_eq!(replay.to_state_json(), f.core.to_state_json());
+        assert_eq!(replay.capital().grant().unwrap().task_limits["main-task"].max_cumulative_notional,
+            limit.map(cash));
+        f.core = replay;
+        committed(&mut f, allocate("fund", "A", "60", "main-task").set("grant_generation", Json::int(2)));
+        committed(&mut f, activate("first", "A", 1, None).set("grant_generation", Json::int(2)));
+        let decision = admit(&mut f, "A", 1, Side::Buy, "20", "1");
+        if matches!(limit, Some("0" | "0.00000001")) {
+            assert_eq!(decision.disposition.code(), Some("CAPITAL_AUTHORIZATION"));
+        } else {
+            assert_eq!(decision.disposition, Disposition::Accepted);
+        }
+    }
+}
+
+#[test]
+fn l7_bad_turnover_on_one_task_rejects_the_entire_grant_and_renewal() {
+    let mut f = spot_core();
+    for generation in [1, 2] {
+        if generation == 2 {
+            committed(&mut f, grant("500", true, None));
+        }
+        let before = f.core.to_state_json();
+        let base = grant("500", true, None).set("command_id", Json::str("candidate"))
+            .set("grant_generation", Json::int(generation)).set("expires_at_ms", Json::int(2000))
+            .set("instruments", Json::array(vec![Json::str(f.core.config().descriptor.instrument.as_str())]));
+        let tasks = base.get("task_limits").unwrap();
+        for value in ["", "-1", "-0", "+1", "01", ".1", "1.", "1e2", " 1", "1 ", "0.000000001",
+            "999999999999999999.99999999", "1000000000000000000", "99999999999999999999999999999999999"]
+            .into_iter().map(Json::str).chain([Json::Null, Json::int(0), Json::Bool(false)])
+        {
+            let task = tasks.get("second-task").unwrap().clone().set("max_cumulative_notional", value);
+            let row = base.clone().set("task_limits", tasks.clone().set("second-task", task));
+            assert!(CapitalCommand::from_json(&row).is_err(), "{row:?}");
+            assert!(submit(&mut f, row).is_err());
+        }
+        // A caller can also construct a typed command without parsing JSON first.
+        let mut typed = CapitalCommand::from_json(&base).unwrap();
+        let myrmeon_core::capital::CapitalAction::Authorize(g) = &mut typed.action else { unreachable!() };
+        g.task_limits.get_mut("second-task").unwrap().max_cumulative_notional = Some(cash("999999999999999999.99999999"));
+        assert!(f.core.preflight_capital_command(&typed, 100).is_err());
+        assert!(f.core.propose_capital_command(&typed, 100, &f.logical, &f.mono).is_err());
+        assert_eq!(f.core.to_state_json(), before);
+    }
+}
+
+#[test]
+fn l7_filled_turnover_survives_renewal_and_journal_replay() {
+    let mut f = spot_core();
+    let terms = grant("500", true, Some("30"));
+    committed(&mut f, terms.clone());
+    committed(&mut f, allocate("fund", "A", "60", "main-task"));
+    committed(&mut f, activate("first", "A", 1, None));
+    let checkpoint = f.core.to_state_json();
+    let _ = f.core.drain_events();
+    let buy = order(&mut f, "A", 1, Side::Buy, "20", "1");
+    post(&mut f, &buy, "20", "1", "0", "used");
+    committed(&mut f, terms.set("command_id", Json::str("renew"))
+        .set("grant_generation", Json::int(2)).set("expires_at_ms", Json::int(2000)));
+    committed(&mut f, activate("second", "A", 2, None).set("grant_generation", Json::int(2)));
+    let mut replay = EconomicCore::from_state_json(&checkpoint).unwrap();
+    replay.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    f.core = replay;
+    assert_eq!(admit(&mut f, "A", 2, Side::Buy, "10.00000001", "1").disposition.code(),
+        Some("CAPITAL_AUTHORIZATION"));
+    let _exact_remaining = order(&mut f, "A", 3, Side::Buy, "10", "1");
+}
+
+#[test]
+fn l7_only_committed_history_can_restore_legacy_turnover() {
+    let mut f = spot_core();
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant("500", true, None));
+    let original = f.core.drain_events().remove(0);
+    for text in ["999999999999999999.99999999", "1000000000000000000", "-1", "0.000000001"] {
+        // A current authorization must satisfy the same ceilings as new admission.
+        let mut event = original.clone();
+        let tasks = grant("500", true, Some(text)).get("task_limits").unwrap().clone();
+        let command = event.payload.get("command").unwrap().clone().set("task_limits", tasks);
+        assert!(CapitalCommand::from_json(&command).is_err());
+        event.payload = event.payload.set("command", command.clone());
+        event.payload_digest = Digest::of_json(&event.payload);
+        event.event_id = event.compute_event_id();
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        assert_eq!(event.payload.str_field("schema"), Ok("myrmeon-capital-authorization/1"));
+        assert!(replay.replay_event(&event).is_err());
+        assert_eq!(replay.to_state_json(), opening);
+        // Only the historical schema has the pre-ceiling compatibility rule.
+        let Json::Object(mut effect) = event.payload.get("effect").unwrap().clone() else { unreachable!() };
+        effect.remove("financial_revision_before");
+        effect.remove("financial_revision_after");
+        event.payload = event.payload
+            .set("schema", Json::str("myrmeon-capital-management/6"))
+            .set("effect", Json::Object(effect));
+        event.payload_digest = Digest::of_json(&event.payload);
+        event.event_id = event.compute_event_id();
+        if matches!(text, "-1" | "0.000000001") {
+            assert!(replay.replay_event(&event).is_err());
+            assert_eq!(replay.to_state_json(), opening);
+            continue;
+        }
+        replay.replay_event(&event).unwrap();
+        let checkpoint = replay.to_state_json();
+        f.core = EconomicCore::from_state_json(&checkpoint).unwrap();
+        assert_eq!(f.core.to_state_json(), checkpoint);
+        assert_eq!(f.core.capital().grant().unwrap().task_limits["main-task"].max_cumulative_notional,
+            Some(cash(text)));
+        let renewal = command.set("command_id", Json::str("renew")).set("grant_generation", Json::int(2))
+            .set("expires_at_ms", Json::int(2000));
+        assert!(submit(&mut f, renewal).is_err());
+        assert_eq!(f.core.to_state_json(), checkpoint);
+        committed(&mut f, allocate("fund", "A", "60", "main-task"));
+    }
 }
 
 #[test]
@@ -660,7 +795,7 @@ fn unknown_order_and_revoke_preserve_old_generation_and_execution_responsibility
             .generation,
         2
     );
-    assert_eq!(f.core.capital().remaining_principal(), cash("450"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("450")));
     let history = f.core.drain_events();
     let mut replay = EconomicCore::from_state_json(&opening).unwrap();
     replay.replay_events(&history).unwrap();
@@ -746,7 +881,7 @@ fn usd_m_wallet_liability_does_not_increase_tradable_principal() {
     committed(&mut f, allocate("margin", "A", "100", "main-task"));
     committed(&mut f, activate("reviewed-perp", "A", 1, None));
     assert_eq!(f.core.capital().grant().unwrap().account_liability, CapitalAccountLiability::FullUsdMWallet);
-    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
     assert_eq!(f.core.ledger().available_unallocated(&asset("USDT")).unwrap(), cash("400"));
     assert!(f.core.capital().active_contract(&strategy("A"), 499).is_some());
     assert!(f.core.capital().active_contract(&strategy("A"), 500).is_none());
@@ -987,6 +1122,7 @@ fn perp_profit_counts_attributed_funding_and_preserves_the_single_margin_owner()
                 .set("qty", Json::str("0"))
                 .set("margin", Json::str("0"))]),
         );
+    funding_coverage::verify_missing_payment(&f, &witness);
     let problems = f
         .core
         .reconcile_account_witness(&witness, &f.logical, &f.mono)
@@ -1174,7 +1310,7 @@ fn split_moves_only_transferable_principal_and_keeps_confirmed_order_reserve() {
             .reserved,
         resting.reserved_cash
     );
-    assert_eq!(f.core.capital().remaining_principal(), cash("400"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("400")));
     assert_eq!(f.core.ledger().total(&usdt).unwrap(), cash("10000"));
 }
 
@@ -1496,18 +1632,18 @@ fn distinct_account_grant_task_and_draw_limits_survive_renewal() {
     assert_eq!(submit(&mut f, first).unwrap(), CapitalSubmission::Durable(receipt));
     let quote = asset("USDT");
     assert_eq!(f.core.ledger().available_unallocated(&quote).unwrap(), cash("9200"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("2200"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("2200")));
     let excess = allocate("too-much", "B", "1200.00000001", "main-task");
     assert!(submit(&mut f, excess).is_err());
     committed(&mut f, terms.set("command_id", Json::str("renew-same-terms"))
         .set("grant_generation", Json::int(2)).set("expires_at_ms", Json::int(2000)));
     let renewed = f.core.capital().grant().unwrap();
-    assert_eq!(renewed.principal_limit, cash("3000"));
+    assert_eq!(renewed.principal_limit, Some(cash("3000")));
     assert_eq!(renewed.task_limits["main-task"].max_principal, cash("2000"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("2200"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("2200")));
     committed(&mut f, allocate("remaining-1200", "B", "1200", "main-task")
         .set("grant_generation", Json::int(2)));
-    assert_eq!(f.core.capital().remaining_principal(), cash("1000"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("1000")));
     let mut replay = EconomicCore::from_state_json(&opening).unwrap();
     replay.replay_events(&f.core.drain_events()).unwrap();
     assert_eq!(replay.to_state_json(), f.core.to_state_json());
@@ -1576,4 +1712,48 @@ fn decisions_without_orders_do_not_install_strategy_books() {
         assert_eq!(core.semantic_digest(), f.core.semantic_digest());
         assert_eq!(core.to_state_json(), f.core.to_state_json());
     }
+}
+
+// N2 requires owner evidence even when the observed change happens to be one.
+#[test]
+fn n2_authorization_receipt_binds_both_revisions_and_preserves_legacy_effect() {
+    let mut f = spot_core();
+    let opening = f.core.to_state_json();
+    let before = f.core.financial_revision();
+    let request = grant("500", true, None);
+    let receipt = committed(&mut f, request.clone());
+    let after = f.core.financial_revision();
+    assert!(after > before);
+    assert_eq!(receipt.effect.uint_field::<u64>("financial_revision_before"), Ok(before));
+    assert_eq!(receipt.effect.uint_field::<u64>("financial_revision_after"), Ok(after));
+    assert_eq!(submit(&mut f, request), Ok(CapitalSubmission::Durable(receipt.clone())));
+    assert_eq!(f.core.financial_revision(), after);
+    let events = f.core.drain_events();
+    assert_eq!(events.len(), 1);
+    let reseal = |effect: Json, schema: &str| {
+        let mut row = events[0].clone();
+        row.payload = row.payload.set("effect", effect).set("schema", Json::str(schema));
+        row.payload_digest = Digest::of_json(&row.payload);
+        row.event_id = row.compute_event_id();
+        row
+    };
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    for key in ["financial_revision_before", "financial_revision_after"] {
+        let altered = receipt.effect.clone().set(key, Json::int(900));
+        assert!(replay.replay_event(&reseal(altered, "myrmeon-capital-authorization/1")).is_err());
+        assert_eq!(replay.to_state_json(), opening);
+    }
+    let Json::Object(mut fields) = receipt.effect.clone() else { unreachable!() };
+    fields.remove("financial_revision_before");
+    fields.remove("financial_revision_after");
+    let legacy = Json::Object(fields);
+    let stripped = reseal(legacy.clone(), "myrmeon-capital-authorization/1");
+    assert!(replay.replay_event(&stripped).is_err());
+    replay.replay_event(&events[0]).unwrap();
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
+    let mut historical = EconomicCore::from_state_json(&opening).unwrap();
+    let old = reseal(legacy.clone(), "myrmeon-capital-management/6");
+    historical.replay_event(&old).unwrap();
+    assert_eq!(historical.financial_revision(), after);
+    assert_eq!(historical.capital().receipt(&receipt.command_id).unwrap().effect, legacy);
 }

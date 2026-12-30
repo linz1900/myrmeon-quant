@@ -4,7 +4,7 @@ use myrmeon_core::error::Result;
 use myrmeon_core::json::Json;
 
 pub const CHAIN: u64 = 137;
-pub const COLLATERAL: &str = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB";
+pub use myrmeon_core::prediction_receipt::COLLATERAL;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Route {

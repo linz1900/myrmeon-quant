@@ -6,4 +6,4 @@ Source: https://github.com/rust-postgres/rust-postgres
 Package: https://crates.io/crates/tokio-postgres/0.7.18
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

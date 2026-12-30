@@ -60,6 +60,26 @@ def auto_interval(start_ns, end_ns):
     return next((step for step in CHART_INTERVALS.values() if step >= width), 86_400_000)
 
 
+def _source_gaps_ms(intervals, start, end):
+    """Clip and union reported source interruptions on the chart's ms clock.
+
+    Multiple observations can cover the same time. Empty trade buckets by
+    themselves carry no evidence of a source interruption.
+    """
+    if start is None or end is None:
+        return ()
+    spans = []
+    for a, b in sorted(intervals):
+        left, right = max(a, start) // 1_000_000, min(b, end) // 1_000_000
+        if left >= right:
+            continue
+        if spans and left <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(right, spans[-1][1]))
+        else:
+            spans.append((left, right))
+    return tuple(spans)
+
+
 def _decimal(value, name, *, positive=False):
     if not isinstance(value, str) or not _DECIMAL.fullmatch(value):
         raise ValueError("INVALID_MARKET_TRADE_" + name)
@@ -302,8 +322,7 @@ class RecordedBars:
             statuses.add("GAP")
             issues.add("NATIVE_TRADE_ID_GAP")
         status = "GAP" if "GAP" in statuses else "UNKNOWN" if not statuses or "UNKNOWN" in statuses else "PARTIAL" if "PARTIAL" in statuses else "COMPLETE"
-        gaps = tuple((max(a, start) // 1_000_000, min(b, end) // 1_000_000) for a, b in sorted(self._gaps)
-                     if start is not None and end is not None and max(a, start) < min(b, end))
+        gaps = _source_gaps_ms(self._gaps, start, end)
         series = CandleSeries(str(ref.get("dataset_id") or ref.get("capture_id") or ref.get("id") or "market"),
                               (asof or 0) // 1_000_000, step, tuple(candles), gaps) if candles else None
         reason = None

@@ -6,4 +6,4 @@ Source: https://github.com/unicode-org/icu4x
 Package: https://crates.io/crates/icu_properties_data/2.4.0
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

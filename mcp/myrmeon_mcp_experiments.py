@@ -6,7 +6,7 @@ import json
 import re
 import time
 
-from myrmeon_mcp_ledger import atomic_write_text, canonical_json, file_lock, sha256_text
+from myrmeon_mcp_ledger import atomic_write_text, backtest_presentation, canonical_json, file_lock, sha256_text
 from myrmeon_mcp_rustbridge import BridgeError
 
 
@@ -37,17 +37,18 @@ SCHEMAS = {
                                          "strategy_id": TEXT}, FIELDS),
     "list_research_experiments": obj({
         "source": {"enum": ["ALL", "EXTERNAL", "NATIVE"]},
-        "report_id": TEXT, "task_id": TEXT,
+        "report_id": TEXT, "report_sha256": DIGEST, "task_id": TEXT,
         "before": obj({"created_at_ns": {"type": "integer", "minimum": 0}, "id": TEXT}),
         "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, []),
     "read_research_experiment": obj({"experiment_id": KEY, "ledger_page": obj({
         "evidence": {"type": "integer", "minimum": 0, "maximum": 31}, "group": DIGEST,
-        "offset": {"type": "integer", "minimum": 0}}, ["evidence"])}, ["experiment_id"]),
+        "offset": {"type": "integer", "minimum": 0}}, ["evidence"]),
+        "portfolio": obj({"evidence": {"type": "integer", "minimum": 0, "maximum": 31}})}, ["experiment_id"]),
 }
 DESCRIPTIONS = {
     "register_research_experiment": "Preview or register an immutable external simulation. References are relative to research-reports. Use parent_id for revisions, explicit UTC and SHA-256. Never creates a Backtest task.",
     "list_research_experiments": "Page external simulations or a combined ALL timeline with native Backtests by exact principal, report or task.",
-    "read_research_experiment": "Read an external simulation and reverify its report and evidence against pinned bytes. Optional ledger_page.evidence selects a ZIP by index. Choose an explicit group from the response to page 20 archived rows. Shared evidence can include unrelated scenarios.",
+    "read_research_experiment": "Read an external simulation and reverify its report and evidence against pinned bytes. Optional ledger_page.evidence selects a ZIP by index. Choose an explicit group from the response to page 20 archived rows. Shared evidence can include unrelated scenarios. Alternatively select portfolio.evidence by index to aggregate a registered .portfolio.json and its pinned source reports. Returns net gains, Modified Dietz returns and missing evidence by strategy, account and venue.",
 }
 
 
@@ -152,21 +153,23 @@ def timeline(product, args, ledger):
                 row = load(product, path.stem)
                 if "report_id" in args and args["report_id"] != row["report"]["id"]:
                     continue
+                if "report_sha256" in args and args["report_sha256"] != row["report"]["sha256"]:
+                    continue
                 if "task_id" in args and args["task_id"] not in row["task_ids"]:
                     continue
                 yield {k: row[k] for k in ("source", "created_at_ns", "experiment_id", "status", "market",
                                             "sample_size", "result", "hypothesis", "revision")}
-        if source != "EXTERNAL" and "report_id" not in args:
+        if source != "EXTERNAL" and "report_id" not in args and "report_sha256" not in args:
             for task in ledger.iter_tasks():
                 if task.get("principal") != product.principal or task.get("task_type") != "BACKTEST":
                     continue
                 if "task_id" in args and args["task_id"] != task["task_id"]:
                     continue
+                presentation = backtest_presentation(task)
                 yield {"source": "NATIVE", "task_id": task["task_id"], "created_at_ns": task["created_at_ns"],
                        "market": (task.get("execution_scope") or {}).get("instrument"),
                        "status": task.get("state"),
-                       "result": ("INCOMPLETE_COVERAGE" if task.get("outcome_status") == "COMPLETE"
-                                  and task.get("result_may_be_presented_as_complete") is False else task.get("outcome_status")),
+                       **presentation, "result": presentation["result_verdict"],
                        "hypothesis": task.get("strategy_id"), "sample_size": (task.get("result") or {}).get("market_events")}
 
     def position(row):
@@ -265,6 +268,11 @@ def call(product, name, args, ledger):
     if name == "list_research_experiments":
         return timeline(product, args, ledger)
     row = load(product, args["experiment_id"])
+    if "portfolio" in args:
+        if "ledger_page" in args:
+            raise BridgeError("INVALID_RESEARCH_REFERENCE", "Select one evidence view")
+        import myrmeon_mcp_portfolio
+        return myrmeon_mcp_portfolio.read(product, row, args["portfolio"], verified)
     if "ledger_page" in args:
         return archive_entries(product, row, args["ledger_page"])
     return {"experiment": row, "integrity": integrity(product, row)}

@@ -62,6 +62,7 @@ pub(super) struct TestFitControl {
     fail_from_call: u64,
     fail_until_call: u64,
     pub calls: std::sync::atomic::AtomicU64,
+    hold: Option<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 #[cfg(test)]
@@ -70,6 +71,7 @@ impl TestFitControl {
         Self {
             block_from_call,
             block_ms,
+            hold: None,
             fail_from_call: u64::MAX,
             fail_until_call: u64::MAX,
             calls: std::sync::atomic::AtomicU64::new(0),
@@ -82,6 +84,7 @@ impl TestFitControl {
             block_ms: 0,
             fail_from_call: 0,
             fail_until_call: fail_count,
+            hold: None,
             calls: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -93,8 +96,22 @@ impl TestFitControl {
             block_ms: 0,
             fail_from_call: from,
             fail_until_call: until,
+            hold: None,
             calls: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn hold_second() -> Self {
+        Self {
+            hold: Some((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            ..Self::block_then_pass(u64::MAX, 0)
+        }
+    }
+
+    pub fn release(&self) {
+        let (released, wake) = self.hold.as_ref().expect("no pending test barrier");
+        *released.lock().unwrap() = true;
+        wake.notify_all();
     }
 
     /// Returns true when this fit invocation must fail after any configured block.
@@ -102,6 +119,12 @@ impl TestFitControl {
         let call = self
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let (1, Some((released, wake))) = (call, &self.hold) {
+            let (flag, _) = wake.wait_timeout_while(
+                released.lock().unwrap(), std::time::Duration::from_secs(5), |flag| !*flag,
+            ).unwrap();
+            assert!(*flag, "second fit was never released");
+        }
         if call >= self.block_from_call && self.block_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(self.block_ms));
         }

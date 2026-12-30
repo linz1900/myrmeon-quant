@@ -96,7 +96,7 @@ pub(super) fn verify_wallet(wallet: Wallet, key: &SigningKey, clob: &Clob, polyg
         Some(polygon)
     };
     let now = account_time()?;
-    clob.verify_l2_api_key(now).map_err(|_| invalid("CLOB_SIGNER_API_KEY_ASSOCIATION_UNVERIFIED"))?;
+    clob.verify_l2_api_key(now).map_err(|reason| invalid(reason))?;
     let balance = clob.collateral_balance(wallet, now).map_err(|_| invalid("CLOB_COLLATERAL_BALANCE_UNAVAILABLE"))?;
     if let Some(polygon) = funding_proof {
         if polygon.collateral(wallet)?.to_string() != balance {
@@ -142,7 +142,9 @@ pub(crate) fn account_read(
     });
     let now = account_time()?;
     let clob = clob.filter(|_| local_signer == wallet.signer);
-    let authenticated = clob.is_some_and(|clob| clob.verify_l2_api_key(now).is_ok());
+    let authentication = clob.ok_or("CLOB_SIGNER_API_KEY_ASSOCIATION_UNVERIFIED")
+        .and_then(|client| client.verify_l2_api_key(now));
+    let authenticated = authentication.is_ok();
     let balance = clob.filter(|_| authenticated).and_then(|clob| clob.collateral_balance(wallet, now).ok());
     let collateral = match balance {
         Some(balance) if wallet.kind == Kind::Eoa || polygon_balance.as_ref() == Some(&balance) =>
@@ -165,7 +167,7 @@ pub(crate) fn account_read(
         .set("wallet_authority", authority)
         .set("funding_wallet", read_observed(Json::str(format!("{:#x}", wallet.funder))))
         .set("private_authentication", if authenticated { read_observed(Json::str("CLOB_SIGNER_API_KEY_VERIFIED")) }
-            else { read_unavailable("CLOB_SIGNER_API_KEY_ASSOCIATION_UNVERIFIED") })
+            else { read_unavailable(authentication.unwrap_err()) })
         .set("balances", collateral)
         .set("polygon_collateral", polygon_balance.map_or_else(|| read_unavailable("POLYGON_FUNDING_WALLET_BALANCE_UNAVAILABLE"),
             |amount| read_observed(Json::object().set("collateral_base_units", Json::str(amount)).set("decimals", Json::int(6)))))
@@ -364,12 +366,22 @@ impl Clob {
         Ok(())
     }
 
-    fn verify_l2_api_key(&self, time: u64) -> io::Result<()> {
-        let mut response = self.get("/auth/api-keys", time)?;
-        let matched = response.status == 200 && response.body.get("apiKeys").and_then(Json::as_array)
-            .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(self.owner())));
+    fn verify_l2_api_key(&self, time: u64) -> Result<(), &'static str> {
+        let mut response = self.get("/auth/api-keys", time)
+            .map_err(|_| "CLOB_AUTH_RESPONSE_UNAVAILABLE")?;
+        let result = match response.status {
+            200 => match response.body.get("apiKeys").and_then(Json::as_array) {
+                Some(keys) if keys.iter().any(|key| key.as_str() == Some(self.owner())) => Ok(()),
+                Some(keys) if keys.iter().all(|key| key.as_str().is_some()) => Err("CLOB_SIGNER_KEY_NOT_LISTED"),
+                _ => Err("CLOB_AUTH_RESPONSE_UNAVAILABLE"),
+            },
+            401 => Err("CLOB_AUTH_REJECTED"),
+            403 | 451 => Err("CLOB_AUTH_ACCESS_DENIED"),
+            429 => Err("CLOB_AUTH_RATE_LIMITED"),
+            _ => Err("CLOB_AUTH_RESPONSE_UNAVAILABLE"),
+        };
         crate::credentials::clear(&mut response.body);
-        if matched { Ok(()) } else { Err(io::Error::other("CLOB signer API key association unavailable")) }
+        result
     }
 
     /// Live orders on the deposit wallet, used only to report locked collateral.
@@ -456,6 +468,7 @@ impl Clob {
         fence: &mut FirstWrite<'_>,
     ) -> io::Result<Pending> {
         self.request(
+            self.http.connect_order()?,
             Method::POST,
             "/order",
             order.body.as_bytes(),
@@ -471,22 +484,28 @@ impl Clob {
         fence: &mut FirstWrite<'_>,
     ) -> io::Result<Pending> {
         let body = Json::object().set("orderID", Json::str(format!("{order_hash:#x}"))).canonical_string();
-        self.request(Method::DELETE, "/order", body.as_bytes(), timestamp_s, Some(fence))
+        // Repeated cancellations can target the same hash. A fresh channel
+        // keeps an earlier attempt's reply from proving this refusal.
+        self.request(self.http.connect()?, Method::DELETE, "/order", body.as_bytes(), timestamp_s, Some(fence))
     }
 
     pub(crate) fn get(&self, path: &str, time_s: u64) -> io::Result<crate::native_http::Response> {
-        self.request(Method::GET, path, &[], time_s, None)?.read()
+        self.request(self.connect(path)?, Method::GET, path, &[], time_s, None)?.read()
+    }
+
+    pub(super) fn cancel_get(&self, path: &str, time_s: u64) -> io::Result<crate::native_http::Response> {
+        self.request(self.http.connect()?, Method::GET, path, &[], time_s, None)?.read_placement()
     }
 
     fn request(
         &self,
+        session: Session,
         method: Method,
         path: &str,
         body: &[u8],
         timestamp: u64,
         gate: Option<&mut FirstWrite<'_>>,
     ) -> io::Result<Pending> {
-        let session = if gate.is_some() { self.http.connect_order()? } else { self.connect(path)? };
         // Bind the live L2 authorization after network waits. Controlled
         // signatures use their fixed fixture clock.
         let timestamp = if matches!(self.http.target, crate::native_http::Target::Production(_)) {
@@ -526,7 +545,12 @@ pub(crate) mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
 
-    pub(in crate::polymarket) fn peer(tcp: TcpStream) -> rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    pub(crate) fn enable_test_write_reuse(clob: &Clob) {
+        assert!(matches!(clob.http.target, crate::native_http::Target::Controlled(a) if a.ip().is_loopback()));
+        assert!(clob.http.write_slot.set(Some(Default::default())).is_ok());
+    }
+
+    pub(crate) fn peer(tcp: TcpStream) -> rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let certificate = CertificateDer::from_pem_slice(include_bytes!(
             "../../tests/binance_fixture/localhost.pem"
@@ -631,7 +655,7 @@ pub(crate) mod tests {
         snapshot
     }
 
-    pub(in crate::polymarket) fn request_head(stream: &mut impl Read) -> String {
+    pub(crate) fn request_head(stream: &mut impl Read) -> String {
         let mut head = Vec::new();
         let mut value = [0; 1];
         while !head.ends_with(b"\r\n\r\n") {
@@ -641,7 +665,7 @@ pub(crate) mod tests {
         String::from_utf8(head).unwrap()
     }
 
-    pub(in crate::polymarket) fn respond(stream: &mut impl Write, status: &str, body: &str) {
+    pub(crate) fn respond(stream: &mut impl Write, status: &str, body: &str) {
         write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         stream.flush().unwrap();
     }

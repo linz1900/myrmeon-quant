@@ -1,8 +1,10 @@
 """Regression tests for intentional Parent entry. No network, trading or real workspace."""
+import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 import myrmeon_mcp_server as server
@@ -144,6 +146,144 @@ class SessionEntryTests(TestCase):
         self.assertEqual(info["active_tasks_count"], 0)
         self.assertIsNone(self.api.startup)
 
+    def test_installed_session_tracks_pending_selection_and_same_version_reinstall(self):
+        prefix = self.root / "installation"
+        program = prefix / "versions" / "2.5.0-test"
+        program.mkdir(parents=True)
+        for name in ("AGENTS.md", "RSI-CHARTER.md"):
+            (program / name).write_bytes((rsi.PROGRAM_ROOT / name).read_bytes())
+        pointer = prefix / "current.json"
+        marker = prefix / "selection.pending.json"
+        document = {"schema": "myrmeon-install-current/1", "dir": "versions/" + program.name}
+        pointer.write_text(json.dumps(document))
+        with patch.object(rsi, "PROGRAM_ROOT", program):
+            self.assertTrue(self.session()["parent_ready"])
+            marker.touch()
+            pending = self.session()
+            self.assertFalse(pending["parent_ready"])
+            self.assertIn("INSTALL_IDENTITY_UNVERIFIED", pending["critical_alerts"])
+            document["dir"] += "-g" + "b" * 32
+            (prefix / document["dir"]).mkdir()
+            pointer.write_text(json.dumps(document))
+            marker.unlink()
+            stale = self.session()
+            self.assertFalse(stale["parent_ready"])
+            self.assertEqual(stale["critical_alerts"], ["RECONNECT_AFTER_UPGRADE"])
+            self.assertEqual(stale["program_root"], str(program))
+
+    def installed(self):
+        prefix = self.root / "installation"
+        root = prefix / "versions" / "2.5.0-test"
+        root.mkdir(parents=True)
+        pointer = prefix / "current.json"
+        document = {"schema": "myrmeon-install-current/1", "dir": "versions/" + root.name}
+        pointer.write_text(json.dumps(document), encoding="utf-8-sig")
+        self.enterContext(patch.object(rsi, "PROGRAM_ROOT", root))
+        return pointer, prefix / "selection.pending.json", document
+
+    def test_selection_fences_public_and_workbench_calls_before_recovery(self):
+        pointer, marker, document = self.installed()
+        activate = dict(action="activate", objective_id="synthetic", title="Synthetic", expected_revision=0)
+        self.assertTrue(server.dispatch_tool("update_research_objective", activate).structured_content["ok"])
+        marker.touch()
+        with patch.object(self.api, "ensure_recovered", side_effect=AssertionError), \
+                patch.object(server, "_dispatch", side_effect=AssertionError):
+            for local, names in ((False, server.PUBLIC_TOOLS), (True, server.WORKBENCH_TOOLS)):
+                with patch.object(self.api, "local_workbench", local):
+                    for name in names - {"get_session_context"}:
+                        with self.subTest(local=local, tool=name):
+                            blocked = server.dispatch_tool(name, {})
+                            self.assertTrue(blocked.is_error)
+                            self.assertEqual(blocked.structured_content["error"], "INSTALL_IDENTITY_UNVERIFIED")
+                            self.assertIn("reconnect", blocked.content[0].text)
+                            if name == "request_stop":
+                                self.assertIn("STOP", blocked.content[0].text)
+            document["dir"] += "-g" + "a" * 32
+            (pointer.parent / document["dir"]).mkdir()
+            pointer.write_text(json.dumps(document))
+            marker.unlink()
+            blocked = server.dispatch_tool("update_research_objective", dict(activate, expected_revision=1))
+            self.assertEqual(blocked.structured_content["error"], "RECONNECT_AFTER_UPGRADE")
+        self.assertIsNone(self.api.startup)
+
+    def test_stale_context_skips_documents_locks_and_control(self):
+        _, marker, _ = self.installed()
+        marker.touch()
+        self.grant("paper")
+        server.CONTROL_CONFIG.touch()
+        with patch.object(self.api, "_trusted_status", side_effect=AssertionError), \
+                patch.object(self.api.ledger, "backtest_service_online", side_effect=AssertionError), \
+                patch.object(self.api.ledger, "session_activity", side_effect=AssertionError), \
+                patch.object(server.session_entry, "core_documents", side_effect=AssertionError):
+            response = server.dispatch_tool("get_session_context", {"text_only": True})
+            data = json.loads(response.content[0].text)
+            self.assertFalse(data["parent_ready"])
+            self.assertNotIn("documents", data)
+            self.assertIn("reconnect", data["detail"])
+            self.assertEqual(data["critical_alerts"], ["INSTALL_IDENTITY_UNVERIFIED"])
+
+    def test_unverified_selector_fences_cold_start_and_stdio_calls(self):
+        pointer, _, document = self.installed()
+        before = server.AUDIT_LOG.read_bytes()
+        request = server.CallToolRequestParams(name="submit_backtest", arguments={})
+        with patch.object(server, "FACADE", None), patch.object(server, "ManagementFacade", side_effect=AssertionError):
+            pointer.unlink()
+            with self.assertLogs(server.LOG, level="ERROR") as messages:
+                self.assertEqual(server.main(), 2)
+            self.assertIn("reconnect", messages.output[0])
+            asyncio.run(server.on_list_tools(None, None))
+            blocked = asyncio.run(server.on_call_tool(None, request))
+            self.assertEqual(blocked.structured_content["error"], "INSTALL_IDENTITY_UNVERIFIED")
+            for invalid in ("{", "null", json.dumps(dict(document, schema="unknown")),
+                            '{"dir":"versions/old",' + json.dumps(document)[1:],
+                            json.dumps(dict(document, Dir="versions/other")),
+                            json.dumps(dict(document, dir="versions/../" + document["dir"])),
+                            json.dumps(dict(document, dir="versions/missing"))):
+                with self.subTest(pointer=invalid):
+                    pointer.write_text(invalid)
+                    result = server.dispatch_tool("get_task", {})
+                    self.assertEqual(result.structured_content["error"], "INSTALL_IDENTITY_UNVERIFIED")
+            pointer.write_text(json.dumps(document))
+            with patch.object(Path, "open", side_effect=PermissionError):
+                result = server.dispatch_tool("get_task", {})
+                self.assertEqual(result.structured_content["error"], "INSTALL_IDENTITY_UNVERIFIED")
+            with patch.object(Path, "lstat", side_effect=PermissionError):
+                result = server.dispatch_tool("get_task", {})
+                self.assertEqual(result.structured_content["error"], "INSTALL_IDENTITY_UNVERIFIED")
+        self.assertEqual(server.AUDIT_LOG.read_bytes(), before)
+
+    @skipUnless(os.name == "nt", "Windows installer uses atomic replacement or deletion")
+    def test_selector_pinned_through_recovery_and_dispatch_only(self):
+        pointer, _, _ = self.installed()
+        candidate = pointer.with_name("candidate.json")
+
+        def assert_pinned(*_):
+            with self.assertRaises(PermissionError):
+                candidate.replace(pointer)
+            with self.assertRaises(PermissionError):
+                pointer.unlink()
+
+        def check_dispatch(*_):
+            assert_pinned()
+            raise RuntimeError("synthetic tool failure")
+
+        candidate.write_bytes(pointer.read_bytes())
+        with patch.object(self.api, "ensure_recovered", side_effect=assert_pinned), \
+                patch.object(self.api, "tool_submit_backtest", side_effect=check_dispatch):
+            with self.assertRaisesRegex(RuntimeError, "synthetic tool failure"):
+                server.dispatch_tool("submit_backtest", {})
+        candidate.replace(pointer)
+        server.dispatch_tool("get_session_context", {})
+        pointer.unlink()
+
+    def test_selection_rechecked_after_recovery_and_for_internal_dispatch(self):
+        _, marker, _ = self.installed()
+        with patch.object(self.api, "ensure_recovered", side_effect=marker.touch), \
+                patch.object(self.api, "tool_submit_backtest", side_effect=AssertionError):
+            for result in (server.dispatch_tool("submit_backtest", {}),
+                           server._dispatch(self.api, "submit_backtest", {})):
+                self.assertEqual(result.structured_content["error"], "INSTALL_IDENTITY_UNVERIFIED")
+
     def test_repeat_refresh_grants_and_text_clients(self):
         first = self.session()
         key = first["known_context"]
@@ -253,6 +393,126 @@ class SessionEntryTests(TestCase):
                             <=set(first["critical_alerts"]))
             self.assertIn("CONTROL_STATUS_UNAVAILABLE",self.session(
                 known_context=first["known_context"])["critical_alerts"])
+
+    @staticmethod
+    def account_status(**changes):
+        row = dict(schema="myrmeon-responsibilities/1", scope="account", as_of_ns=123,
+                   sending_stopped=False, stop_durable=None, orders_state="CLEAR", economic_state="CLEAR",
+                   order_count=0, unknown_count=0, terminal_missing=0, position_count=0,
+                   pending_fills=0, pending_installations=0, settlement_pending=False,
+                   journal_durable=9, economic_sequence=9, orders=[], positions=[], reserved=[],
+                   risk={"private": "hidden"})
+        row.update(changes)
+        return dict(stopped=False, open_orders=0, send_control="AUTHORIZED",
+                    unresolved_settlement=False, responsibilities=row)
+
+    def test_account_liabilities_with_no_open_orders_and_rechecked_zero(self):
+        self.grant("paper")
+        server.CONTROL_CONFIG.touch()
+        settlement = self.account_status(orders_state="UNKNOWN", economic_state="PENDING",
+                                         settlement_pending=True, pending_installations=0)
+        settlement["unresolved_settlement"] = True
+        unknown = self.account_status(orders_state="PENDING", economic_state="PENDING",
+                                      unknown_count=1, order_count=1, sending_stopped=True,
+                                      orders=[{"order_id": "private-order"}])
+        unknown["send_control"] = "UNKNOWN_CONTROL"
+        pending = self.account_status(orders_state="PENDING", economic_state="PENDING",
+                                      pending_installations=1, settlement_pending=True)
+        uncertain = self.account_status(orders_state="UNKNOWN", economic_state="UNKNOWN")
+        replies = [settlement, unknown, pending, uncertain, self.account_status(), None]
+        with patch.object(self.api, "_trusted_status", side_effect=[(row, "") for row in replies]), \
+             patch.object(self.api.lifecycle, "query", side_effect=AssertionError):
+            first = self.session()
+            known = dict(known_context=first["known_context"])
+            self.assertEqual(first["control"]["open_orders"], 0)
+            self.assertEqual(first["control"]["liability_state"], "PENDING")
+            self.assertTrue({"SETTLEMENT_PENDING", "UNRESOLVED_LIABILITIES"} <= set(first["critical_alerts"]))
+            self.assertIsNone(first["control"]["unresolved_liabilities"])
+            second = self.session(**known)
+            self.assertTrue({"STOP", "UNKNOWN_CONTROL", "UNKNOWN_ORDERS", "UNRESOLVED_LIABILITIES"}
+                            <= set(second["critical_alerts"]))
+            self.assertEqual(second["control"]["unknown_orders"], 1)
+            self.assertNotIn("private-order", json.dumps(second["control"]))
+            self.assertNotIn("risk", second["control"]["responsibilities"])
+            third = self.session(**known)
+            self.assertIn("SETTLEMENT_PENDING", third["critical_alerts"])
+            self.assertEqual(third["control"]["responsibilities"]["pending_installations"], 1)
+            fourth = self.session(**known)
+            self.assertEqual(fourth["control"]["liability_state"], "UNKNOWN")
+            self.assertIn("LIABILITIES_UNKNOWN", fourth["critical_alerts"])
+            clear = self.session(**known)
+            control = clear["control"]
+            self.assertEqual((control["state"], control["liability_state"]), ("ONLINE", "CLEAR"))
+            self.assertEqual(control["unknown_orders"], 0)
+            self.assertIs(control["responsibilities"]["settlement_pending"], False)
+            self.assertEqual(control["responsibilities"]["as_of_ns"], 123)
+            self.assertFalse(clear["critical_alerts"])
+            offline = self.session(**known)
+            self.assertEqual(offline["control"]["liability_state"], "UNAVAILABLE")
+            self.assertIn("CONTROL_STATUS_UNAVAILABLE", offline["critical_alerts"])
+
+    def test_legacy_counts_and_malformed_responsibilities_never_imply_clear(self):
+        self.grant("paper")
+        server.CONTROL_CONFIG.touch()
+        legacy = dict(stopped=False, open_orders=0, unknown_orders=2, unresolved_unknown_orders=1,
+                      unresolved_liabilities=3, unresolved_settlement=True, send_control="UNKNOWN")
+        with patch.object(self.api, "_trusted_status", return_value=(legacy, "")):
+            info = self.session()
+            self.assertEqual(info["control"]["unknown_orders"], 2)
+            self.assertEqual(info["control"]["liability_state"], "UNAVAILABLE")
+            self.assertTrue({"UNKNOWN", "UNKNOWN_ORDERS", "UNRESOLVED_UNKNOWN_ORDERS", "SETTLEMENT_PENDING",
+                             "UNRESOLVED_LIABILITIES", "LIABILITIES_UNAVAILABLE"} <= set(info["critical_alerts"]))
+        missing = self.account_status()
+        del missing["responsibilities"]["unknown_count"]
+        incomplete = self.account_status()
+        del incomplete["responsibilities"]["settlement_pending"]
+        for reply in (
+            dict(stopped=False, open_orders=0), dict(stopped=False, responsibilities=[]),
+            self.account_status(scope="one-strategy"), self.account_status(schema="future-schema"),
+            missing, incomplete, self.account_status(unknown_count=False), self.account_status(unknown_count=-1),
+            self.account_status(orders_state=[]), self.account_status(settlement_pending=0),
+            self.account_status(pending_fills="0"), self.account_status(order_count=1),
+        ):
+            with self.subTest(reply=reply), patch.object(self.api, "_trusted_status", return_value=(reply, "")):
+                info = self.session(known_context=info["known_context"])
+                self.assertEqual(info["control"]["state"], "ONLINE")
+                self.assertEqual(info["control"]["liability_state"], "UNAVAILABLE")
+                self.assertIn("LIABILITIES_UNAVAILABLE", info["critical_alerts"])
+                view = info["control"]["responsibilities"]
+                if view is None or view["unknown_count"] is None:
+                    self.assertIsNone(info["control"]["unknown_orders"])
+        conflict = dict(self.account_status(), unknown_orders=2)
+        with patch.object(self.api, "_trusted_status", return_value=(conflict, "")):
+            info = self.session(known_context=info["known_context"])
+            self.assertIsNone(info["control"]["unknown_orders"])
+            self.assertIn("UNKNOWN_ORDERS", info["critical_alerts"])
+            self.assertEqual(info["control"]["liability_state"], "UNAVAILABLE")
+
+    def test_liability_only_requires_fresh_resources_even_after_durable_progress(self):
+        self.grant("paper")
+        server.CONTROL_CONFIG.touch()
+        narrow = dict(stopped=False, economic_restore_complete=True, recovery_basis="PERSONAL_LIABILITY_ONLY",
+                      recovery_proof=dict(local_order_coverage=True, account_history=False,
+                                          reverse_inventory=False, private="omit"))
+        legacy = dict(stopped=False, economic_restore_complete=True,
+                      restore_reason="PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED")
+        strict = dict(stopped=False, economic_restore_complete=True)
+        states = [dict(narrow, economic_restore_complete=False), narrow, legacy, strict]
+        with patch.object(self.api, "_trusted_status", side_effect=[(row, "") for row in states]):
+            first = self.session()
+            self.assertTrue({"RECOVERY_INCOMPLETE", "CURRENT_RESOURCES_REQUIRED"} <= set(first["critical_alerts"]))
+            for i in range(2):
+                result = self.session(known_context=first["known_context"])
+                self.assertNotIn("RECOVERY_INCOMPLETE", result["critical_alerts"])
+                self.assertIn("CURRENT_RESOURCES_REQUIRED", result["critical_alerts"])
+                self.assertTrue(result["control"]["current_resources_required"])
+                self.assertEqual(result["control"]["recovery_basis"], "PERSONAL_LIABILITY_ONLY")
+                if i == 0:
+                    self.assertEqual(result["control"]["recovery_proof"],
+                                     dict(local_order_coverage=True, account_history=False, reverse_inventory=False))
+            last = self.session(known_context=first["known_context"])
+            self.assertNotIn("CURRENT_RESOURCES_REQUIRED", last["critical_alerts"])
+            self.assertNotIn("recovery_basis", last["control"])
 
     def test_unresolved_control_and_recovery_barrier(self):
         self.grant("paper")

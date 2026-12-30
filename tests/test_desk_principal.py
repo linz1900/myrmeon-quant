@@ -43,6 +43,20 @@ class DeskPosting(unittest.TestCase):
             return cli.desk_principal_plan(self.svc, self.status, command_id="post", action=action,
                                            allocation_id=allocation_id, amount=amount, **kwargs)
 
+    def test_local_review_deadline_does_not_wait_for_expired_projection(self):
+        for total_off in (False, True):
+            if total_off:
+                self.cap["grant"]["principal_limit"] = self.cap["remaining_principal"] = {"mode": "OFF"}
+            self.cap["grant"]["expires_at_ms"] = 20000
+            self.plan(now_ms=19999)
+            with self.assertRaises(ValueError):
+                self.plan(now_ms=20000)
+        self.cap["grant"]["expires_at_ms"] = {"mode": "OFF"}
+        self.plan(now_ms=20000)
+        self.cap["grant_expired"] = True
+        with self.assertRaises(ValueError):
+            self.plan(now_ms=20000)
+
     def book(self):
         self.cap.update(allocated_principal="800", remaining_principal="2200",
                         task_committed={"trend":"800"}, task_remaining={"trend":"1200"})
@@ -54,6 +68,64 @@ class DeskPosting(unittest.TestCase):
                    revolving=dict(net="-100", other_in="0", principal_loss="100", deficit="0", other_returned="0", closed_contract_generation=0))
         self.cap["allocations"] = [row]
         return row
+
+    def inventory(self):
+        row = dict(task_id="trend", strategy_id="B", allocation_id="book-B", allow_additional_principal=False,
+                   principal="0", free_cash="0", managed_principal="0", trading_limit="0",
+                   cash_within_book_limit="0", deployed_capital="1.6", net_realized_profit=None,
+                   net_inflow="0", surplus="0", financial_revision=4, first_inventory_funding=True,
+                   principal_sources=dict(initial="0", added="0", split_in="0", split_out="0"),
+                   revolving=dict(net="0", other_in="0", other_out="0", principal_loss="0", deficit="0",
+                                  returned_principal="0", other_returned="0", closed_contract_generation=0))
+        self.cap["allocations"] = [row]
+        self.cap["grant"]["task_limits"]["trend"]["allow_additional_principal"] = False
+        self.cap["grant"]["principal_source"]["rotation_tasks"] = []
+        return row
+
+    def test_inventory_alone_allows_a_first_draw_without_granting_top_ups(self):
+        book = self.inventory()
+        initial_a = lambda: self.plan(allow_additional_principal=False)
+        initial_b = lambda: self.plan("ADD_PRINCIPAL", "1", "book-B")
+        for draw in [initial_a, initial_b]:
+            self.assertIsNone(draw()["task_committed"])
+            with patch.dict(self.cap, task_committed={"trend": "0"}), self.assertRaises(ValueError):
+                draw()
+            with patch.dict(self.cap, task_committed={"unknown": "0"}), self.assertRaises(ValueError):
+                draw()
+            with patch.dict(book["principal_sources"], initial="1"), self.assertRaises(ValueError):
+                draw()
+        with patch.dict(book, first_inventory_funding=False), self.assertRaises(ValueError):
+            initial_b()
+        with patch.dict(self.status, workers=[dict(strategy_id="B")]), self.assertRaises(ValueError):
+            initial_b()
+        with patch.dict(book["revolving"], deficit="0.01"), self.assertRaises(ValueError):
+            initial_b()
+        book["principal_sources"]["initial"] = "2"
+        book["revolving"]["returned_principal"] = "2"
+        for committed in ({}, {"trend": "0"}):
+            with patch.dict(self.cap, task_committed=committed):
+                for draw in [initial_a, initial_b]:
+                    with self.assertRaises(ValueError):
+                        draw()
+
+    def test_transfer_settlement_binds_refundable_parts_separately_from_trading_limit(self):
+        row = self.book()
+        row.update(free_cash="699.99", cash_within_book_limit="699.99", refundable_principal="699.99",
+                   refundable_other_cash="0")
+        self.assertEqual(self.plan("RETURN_PRINCIPAL", "1")["request"]["amount"], "1")
+        with self.assertRaises(ValueError):
+            self.plan("RETURN_PRINCIPAL", "700")
+        for invalid in [dict(refundable_principal="700"), dict(refundable_other_cash="0.01"),
+                        dict(cash_within_book_limit="700"), dict(net_realized_profit=None)]:
+            with patch.dict(row, invalid), self.assertRaises(ValueError):
+                self.plan("RETURN_PRINCIPAL", "1")
+        self.setUp()
+        row = self.inventory()
+        row.update(free_cash="2", trading_limit="0.4", surplus="0.4", cash_within_book_limit="0.4",
+                   net_realized_profit="0.4", deployed_capital="0", refundable_principal="0",
+                   refundable_other_cash="2")
+        request = self.plan("RETURN_PRINCIPAL", "2", "book-B")["request"]
+        self.assertEqual((request["amount"], request["other_cash"]), ("0", "2"))
 
     def inactive(self, revoked=False):
         book = self.book()
@@ -67,6 +139,52 @@ class DeskPosting(unittest.TestCase):
                     now_ms=10000, expires_at_ms=70000)
         with patch.object(cli, "native", side_effect=AssertionError("no dispatch")):
             return cli.desk_exit_plan(self.svc, self.status, **dict(args, **changes))
+
+    def test_revoked_position_exit_uses_only_current_free_inventory(self):
+        book = self.inventory()
+        book.update(instrument="BTCUSDT", unrealized_profit="0.3")
+        self.cap["grant"]["revoked"] = True
+        self.cap["source_balance"].update(funding_evidence_ready=False, exit_evidence_ready=True, free="0")
+        self.cap.update(remaining_principal="0", task_remaining={"trend": "0"})
+        inventory = dict(asset="BTC", instrument="BTCUSDT", financial_revision=4,
+                         free_by_strategy={"desk-tickets": "0.04", "A": "0.8", "B": "0.06"})
+        self.status["inventory"] = inventory
+        args = dict(command_id="give-back", allocation_id="book-B", asset="BTC", instrument="BTCUSDT",
+                    quantity="0.02000000", financial_revision=4, now_ms=10000, expires_at_ms=70000)
+
+        def review(**changes):
+            with patch.object(cli, "native", side_effect=AssertionError("no dispatch")):
+                return cli.desk_exit_position_plan(self.svc, self.status, **dict(args, **changes))
+
+        original = deepcopy(self.status)
+        self.assertEqual(cli.desk_exit_position_available(self.svc, self.status, "book-B"),
+                         dict(asset="BTC", instrument="BTCUSDT", available="0.06", financial_revision="4"))
+        plan = review()
+        self.assertEqual(plan["request"], dict(self.common, action="EXIT_POSITION", command_id="give-back",
+                                               allocation_id="book-B", instrument="BTCUSDT", asset="BTC",
+                                               quantity="0.02", financial_revision=4, expires_at_ms=70000))
+        self.assertEqual(plan["inventory"]["free_by_strategy"], {"desk-tickets": "0.04", "B": "0.06"})
+        with self.assertRaises(ValueError):
+            cli.desk_principal_confirmation(plan, plan["review_sha256"])
+        with patch.dict(book, unrealized_profit="-1"):
+            self.assertEqual(plan, review(quantity="0.02"))
+        self.assertNotEqual(plan["review_sha256"], review(quantity="0.06")["review_sha256"])
+        self.assertEqual(original, self.status)
+
+        for changes in (dict(asset="USDT"), dict(instrument="ETHUSDT"), dict(quantity="0"),
+                        dict(quantity="0.06000001"), dict(financial_revision=3), dict(expires_at_ms=70001)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                review(**changes)
+        contract = dict(allocation_id="book-B", strategy_id="B", generation=1, expires_at_ms=20000)
+        for target, changes in ((self.svc, dict(mode="LIVE")), (self.cap["grant"], dict(revoked=False)),
+                                (self.cap, dict(contracts=[contract])), (inventory, dict(financial_revision=3)),
+                                (book, dict(strategy_id="desk-tickets")), (book["revolving"], dict(deficit="0.01")),
+                                (self.cap["source_balance"], dict(exit_evidence_ready=False))):
+            with patch.dict(target, changes), self.subTest(changes=changes), self.assertRaises(ValueError):
+                review()
+        with patch.dict(self.cap["grant"], revoked=False, expires_at_ms=1), patch.dict(self.cap, grant_expired=True):
+            with self.assertRaises(ValueError):
+                cli.desk_exit_position_available(self.svc, self.status, "book-B")
 
     def test_expired_and_revoked_exit(self):
         for revoked in (True, False):

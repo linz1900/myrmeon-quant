@@ -1,4 +1,5 @@
 """Bounded public Reader jobs and scoped, checksum-pinned selection of recorded books."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -96,71 +97,153 @@ def record(folder, binary):
         raise
 
 
+SECOND = 1_000_000_000
+SLOT = 900 * SECOND
+
+
+def expected_windows(start, end, series):
+    windows = []
+    while start < end:
+        slot = start // SLOT * SLOT
+        stop = min(end, slot + SLOT) if series else end
+        windows.append({"slot": slot // SECOND, "planned_start_ns": start,
+                        "planned_end_ns": stop, "state": "PENDING"})
+        start = stop
+    return windows
+
+
+def _coverage(row, start, end):
+    intervals = sorted((part["start_ns"], part["end_ns"]) for part in row.get("segments", [])
+                       if part.get("status") == "REPLAYABLE")
+    cursor = start
+    missing = []
+    for left, right in intervals:
+        if right < cursor or left >= end:
+            continue
+        if left > cursor:
+            missing.append([cursor, left])
+        cursor = max(cursor, right)
+        if cursor >= end:
+            break
+    if cursor < end:
+        missing.append([cursor, end])
+    return {"first_usable_ns": intervals[0][0] if intervals else None,
+            "last_usable_ns": max((hi for _, hi in intervals), default=None),
+            "missing_intervals": len(missing), "missing_ns": sum(b-a for a, b in missing),
+            "first_missing": missing[0] if missing else None}
+
+
+def _window_result(item, target, code):
+    index = target / "capture-result.json"
+    item.update(exit_code=code, state="FAILED")
+    if not index.is_file():
+        item["reason"] = "CAPTURE_INDEX_MISSING"
+        return
+    report = json.loads(index.read_text(encoding="utf-8"))
+    if report.get("market_id") != item["market_id"]:
+        item["reason"] = "MARKET_ID_MISMATCH"
+        return
+    fields = ("outcome", "status", "reason", "reader_status", "reader_reason", "reader_exit",
+              "started_ns", "ended_ns", "recording_duration_ns", "usable_duration_ns",
+              "exclusion_counts", "source_gaps", "reconnects", "missing_archive_evidence",
+              "readable_prefix_records")
+    outcomes = item["outcomes"] = [
+        {**{k: row[k] for k in fields if k in row},
+         **_coverage(row, item["planned_start_ns"], item["planned_end_ns"])}
+        for row in report["captures"]]
+    if (not code and not item.get("capture_exit") and outcomes
+            and all(row["status"] == "READY" and not row["missing_intervals"] for row in outcomes)):
+        item["state"] = "COMPLETE"
+    else:
+        if any(row["status"] in ("READY", "PARTIAL") for row in outcomes):
+            item["state"] = "INCOMPLETE"
+        item["reason"] = next((row["reason"] for row in outcomes if row.get("reason")),
+                              report.get("reason", "WINDOW_NOT_COVERED" if outcomes else "RECORDING_FAILED"))
+
+
 def run_windows(folder, binary, marker):
     from myrmeon_mcp_polymarket import GAMMA, read_public
 
     args = json.loads((folder / "request.json").read_text(encoding="utf-8"))
-    end = time.time() + args["seconds"]
+    start = time.time_ns()
+    end = start + args["seconds"] * SECOND
     series = args["market"].endswith("-15m")
-    progress = {"capture_id": args["capture_id"], "state": "RUNNING", "windows": [],
-                "deadline_ns": int(end * 1e9)}
-    atomic_write_text(marker, canonical_json(progress))
-    while time.time() < end:
-        slot = int(time.time()) // 900 * 900
-        until = min(end, slot + 900) if series else end
-        item = {"started_ns": time.time_ns(), "state": "FAILED"}
-        try:
-            market = args["market"]
-            if series:
-                slug = f"{market[:3]}-updown-15m-{slot}"
-                metadata, _ = read_public(GAMMA, "/markets/slug/" + slug, {})
-                if metadata.get("slug") != slug:
-                    raise ValueError("market binding")
-                market = str(metadata["id"])
-            if not re.fullmatch("[0-9]+", market):
-                raise ValueError("market id")
-            item["market_id"] = market
-            remaining = int(until - time.time()) if series else args["seconds"]
-            if remaining < 1:
-                raise ValueError("window elapsed")
-            target = folder / f"window-{slot}"
-            command = [sys.executable, str(ROOT / "tools/research/polymarket/record_reader.py"),
-                       "--program", str(ROOT), "--reader", str(binary / ("myrmeon-reader" + (".exe" if os.name == "nt" else ""))),
-                       "--replay", str(binary / ("myrmeon-replay" + (".exe" if os.name == "nt" else ""))),
-                       "--seconds", str(remaining), "--depth", str(args.get("depth", 1))]
-            if args.get("outcome"):
-                command.append("--outcome=" + args["outcome"])
-            result = subprocess.run([*command, market, str(target)], stdout=subprocess.DEVNULL,
-                                    timeout=remaining + 180, check=False)
-            item["exit_code"] = result.returncode
-            index = target / "capture-result.json"
-            if not index.is_file():
-                item["reason"] = "CAPTURE_INDEX_MISSING"
-            else:
-                report = json.loads(index.read_text(encoding="utf-8"))
-                fields = ("outcome", "status", "reason", "reader_status", "reader_reason", "reader_exit",
-                          "recording_duration_ns", "usable_duration_ns", "exclusion_counts", "source_gaps", "reconnects")
-                outcomes = [{k: row[k] for k in fields if k in row} for row in report["captures"]]
-                item["outcomes"] = outcomes
-                if not result.returncode and outcomes and all(row["status"] == "READY" for row in outcomes):
-                    item["state"] = "COMPLETE"
-                else:
-                    if any(row["status"] in ("READY", "PARTIAL") for row in outcomes):
-                        item["state"] = "INCOMPLETE"
-                    item["reason"] = next((row["reason"] for row in outcomes if row.get("reason")),
-                                          report.get("reason", "RECORDING_FAILED"))
-        except (OSError, KeyError, ValueError, BridgeError, subprocess.TimeoutExpired) as error:
-            item["reason"] = getattr(error, "code", type(error).__name__)
-        item["ended_ns"] = time.time_ns()
-        progress["windows"].append(item)
+    progress = {"capture_id": args["capture_id"], "state": "RUNNING",
+                "windows": expected_windows(start, end, series), "deadline_ns": end}
+
+    def save():
         atomic_write_text(marker, canonical_json(progress))
-        if not series or (until == end and item.get("exit_code") != 0):
-            break
-        time.sleep(max(0, until - time.time()))
+
+    def project(command, raw, market, target):
+        return subprocess.run([*command, "--from-capture", str(raw), market, str(target)],
+                              stdout=subprocess.DEVNULL, timeout=180, check=False).returncode
+
+    save()
+    pending = []
+    with ThreadPoolExecutor(max_workers=1) as projections:
+        for item in progress["windows"]:
+            wait = item["planned_start_ns"] - time.time_ns()
+            if wait > 0:
+                time.sleep(wait / SECOND)
+            deadline = item["planned_end_ns"]
+            if time.time_ns() >= deadline:
+                item.update(state="MISSED", reason="WINDOW_ELAPSED")
+                save()
+                continue
+            slot = item["slot"]
+            item.update(started_ns=time.time_ns(), state="STARTING")
+            try:
+                market = args["market"]
+                if series:
+                    slug = f"{market[:3]}-updown-15m-{slot}"
+                    metadata, _ = read_public(GAMMA, "/markets/slug/" + slug, {})
+                    if metadata.get("slug") != slug:
+                        raise ValueError("market binding")
+                    market = str(metadata["id"])
+                if not re.fullmatch("[0-9]+", market):
+                    raise ValueError("market id")
+                remaining = deadline - time.time_ns()
+                if remaining <= 0:
+                    item.update(state="MISSED", reason="WINDOW_ELAPSED")
+                    save()
+                    continue
+                target = folder / f"window-{slot}"
+                raw = folder / f"recording-{slot}" if series else target
+                suffix = ".exe" if os.name == "nt" else ""
+                command = [sys.executable, str(ROOT / "tools/research/polymarket/record_reader.py"),
+                           "--program", str(ROOT), "--reader", str(binary / ("myrmeon-reader" + suffix)),
+                           "--replay", str(binary / ("myrmeon-replay" + suffix)),
+                           "--depth", str(args.get("depth", 1))]
+                if args.get("outcome"):
+                    command.append("--outcome=" + args["outcome"])
+                item.update(market_id=market, state="CAPTURING", capture_started_ns=time.time_ns())
+                save()
+                duration = (remaining + SECOND - 1) // SECOND
+                result = subprocess.run([*command, "--seconds", str(duration), "--deadline-ns", str(deadline),
+                                         *(["--capture-only"] if series else []), market, str(raw)],
+                                        stdout=subprocess.DEVNULL, timeout=duration + 180, check=False)
+                item.update(capture_exit=result.returncode, capture_ended_ns=time.time_ns())
+                if series and (raw / "market.json").is_file():
+                    item["state"] = "PROJECTING"
+                    pending.append((item, target, projections.submit(project, command, raw, market, target)))
+                else:
+                    _window_result(item, raw, result.returncode)
+            except (OSError, KeyError, ValueError, BridgeError, subprocess.TimeoutExpired) as error:
+                item.update(state="FAILED", reason=getattr(error, "code", type(error).__name__))
+            if item["state"] != "PROJECTING":
+                item["ended_ns"] = time.time_ns()
+            save()
+        for item, target, future in pending:
+            try:
+                _window_result(item, target, future.result())
+            except (OSError, KeyError, ValueError, subprocess.TimeoutExpired) as error:
+                item.update(state="FAILED", reason=type(error).__name__)
+            item["ended_ns"] = time.time_ns()
+            save()
     progress["ended_ns"] = time.time_ns()
     progress["state"] = "COMPLETE" if progress["windows"] and all(
         row["state"] == "COMPLETE" for row in progress["windows"]) else "INCOMPLETE"
-    atomic_write_text(marker, canonical_json(progress))
+    save()
 
 
 def iterate(folder):

@@ -24,6 +24,8 @@ def main(lock):
             return 1
     import mcp
     import zstandard
+    import psycopg
+    import tzdata
 
     return subprocess.call([sys.executable, "-I", "-B", "-m", "pip", "check"], stdout=subprocess.DEVNULL)
 

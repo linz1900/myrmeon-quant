@@ -538,28 +538,16 @@ impl FrozenJson {
     pub fn materialize(&self) -> Json { (self.0)() }
 }
 
-/// Installed managed Paper semantics. An existing checkpoint retains its decision identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManagedAdoptionProtocol {
-    Legacy,
-    OrderedV2,
-    OrderedV3,
-}
-
-impl ManagedAdoptionProtocol {
-    pub fn wire_name(self) -> Option<&'static str> {
-        match self {
-            Self::Legacy => None,
-            Self::OrderedV2 => Some("ORDERED_AD_V2"),
-            Self::OrderedV3 => Some("ORDERED_AD_V3"),
-        }
-    }
-}
+mod managed_learning;
+pub use managed_learning::{ManagedAdoptionProtocol, ManagedLearning};
 
 pub trait CalculationComponent: Send {
     fn instance_id(&self) -> &str;
     fn descriptor(&self) -> &ComponentDescriptor;
     fn update(&mut self, input: &ComponentInput<'_>) -> Result<ComponentValue>;
+    /// An upstream update can affect availability without supplying the
+    /// direct input required to recompute a mixed component.
+    fn accepts_trigger(&self, _event: &NormalizedMarketEvent) -> bool { true }
     fn uses_decision_clock(&self) -> bool { false }
     fn advance_time(&mut self, _now_ns: i64) -> Option<ComponentValue> { None }
     fn bind_clocked_inputs(&mut self, _inputs: BTreeSet<String>) {}
@@ -571,52 +559,14 @@ pub trait CalculationComponent: Send {
     fn bind_sources(&mut self, _sources: &BTreeMap<String, SourceBinding>) {}
     fn set_dependency_blocked(&mut self, _blocked: bool) {}
     fn set_deterministic_replay(&mut self, _enabled: bool) {}
-    fn enable_managed_adoption_training(&mut self, _ordered_window: bool) {}
-    fn set_managed_adoption_protocol(&mut self, protocol: ManagedAdoptionProtocol) {
-        self.enable_managed_adoption_training(protocol != ManagedAdoptionProtocol::Legacy);
-    }
+    /// Fixed installation capabilities. A large state can require a
+    /// background writer without using a managed model.
     fn asynchronous_checkpoint(&self) -> bool { false }
+    fn managed_learning(&self) -> Option<&dyn ManagedLearning> { None }
+    fn managed_learning_mut(&mut self) -> Option<&mut dyn ManagedLearning> { None }
     fn restored_output(&self) -> Option<&Option<ComponentValue>> { None }
     fn diagnostics(&self) -> Option<Json> { None }
     fn decision_state(&self) -> Json { self.snapshot() }
-    /// Immutable candidate payload identities currently retained for the durable
-    /// checkpoint acknowledgement (`WORKER_CHECKPOINT_COMMITTED`).
-    fn candidate_identities(&self) -> Json { Json::Null }
-    /// Discard a payload that has never become the active model at a clean boundary.
-    fn discard_unadopted_candidate(&mut self) {}
-    /// The Worker observed a committed checkpoint generation that carries this
-    /// exact candidate payload. Only then may a non-deterministic component adopt.
-    fn on_candidate_durable(&mut self, _generation: u64, _candidate_id: &str) -> bool { false }
-    /// Whether this input exposed a candidate that needs a payload checkpoint.
-    fn take_candidate_checkpoint_request(&mut self) -> bool { false }
-    /// Whether the last input created an adoption fact for the Worker to bind.
-    fn adoption_publication_needed(&self) -> bool { false }
-    /// Seal the component's adoption with its ordered Worker identity.
-    fn bind_adoption(&mut self, _fact: &Json) -> Result<()> {
-        Err(EconError::InvalidInput("component cannot bind an adoption".into()))
-    }
-    /// Whether the current compute version may affect the economy at this cursor.
-    fn adoption_blocks(&self, _input_cursor: u64) -> bool { false }
-    /// Adoption facts created at this ordered decision boundary, for the Worker to
-    /// seal in its next private-state generation. Facts are handed out once.
-    fn take_adoptions(&mut self) -> Json { Json::Null }
-    /// Adoption facts recorded but not yet durably confirmed.
-    fn pending_adoptions(&self) -> Json { Json::Null }
-    /// Persistent adoption/confirmation state for restore validation and report.
-    fn adoption_state(&self) -> Option<Json> { None }
-    /// Numbered `WORKER_CHECKPOINT_VERIFIED` confirmation boundary `D` for a
-    /// previously sealed adoption. Must never lower a recorded cursor.
-    fn confirm_adoption(&mut self, _adoption_id: &str, _confirmed_input_cursor: u64, _checkpoint_generation: u64) -> Result<()> { Ok(()) }
-}
-
-/// Flatten component hook output into a fact list. `Null` means "not an async
-/// component"; an array is spliced in; any single object is appended as one fact.
-fn collect_component_facts(value: Json, facts: &mut Vec<Json>) {
-    match value {
-        Json::Null => {}
-        Json::Array(items) => facts.extend(items),
-        other => facts.push(other),
-    }
 }
 
 pub trait ComponentFactory: Send + Sync {
@@ -685,6 +635,8 @@ impl ComponentRegistry {
 /// A compiled plan: instances created once, topological order fixed, only declared
 /// components instantiated.
 pub struct CompiledPlan {
+    background_checkpoint: bool,
+    managed_learning: bool,
     plan: CalculationPlan,
     order: Vec<String>,
     instances: BTreeMap<String, Box<dyn CalculationComponent>>,
@@ -753,14 +705,12 @@ impl CompiledPlan {
         }
     }
 
-    pub(crate) fn set_managed_adoption_protocol(&mut self, protocol: ManagedAdoptionProtocol) {
-        for component in self.instances.values_mut() {
-            component.set_managed_adoption_protocol(protocol);
-        }
+    pub(crate) fn asynchronous_checkpoint(&self) -> bool {
+        self.background_checkpoint
     }
 
-    pub(crate) fn asynchronous_checkpoint(&self) -> bool {
-        self.instances.values().any(|instance| instance.asynchronous_checkpoint())
+    pub(crate) fn has_managed_learning(&self) -> bool {
+        self.managed_learning
     }
 
     pub(crate) fn diagnostics(&self) -> Json {
@@ -866,6 +816,8 @@ impl CompiledPlan {
             }
         }
         let mut compiled = CompiledPlan {
+            background_checkpoint: false,
+            managed_learning: false,
             plan: plan.clone(),
             order,
             instances: BTreeMap::new(),
@@ -901,6 +853,8 @@ impl CompiledPlan {
             compiled
                 .bindings
                 .insert(instance.instance_id.clone(), instance.inputs.clone());
+            compiled.background_checkpoint |= component.asynchronous_checkpoint();
+            compiled.managed_learning |= component.managed_learning().is_some();
             compiled.instances.insert(instance.instance_id.clone(), component);
             compiled.calls.insert(instance.instance_id.clone(), 0);
         }
@@ -983,6 +937,21 @@ impl CompiledPlan {
         value.reason = "QUALITY_DEPENDENCY_NOT_READY".into();
     }
 
+    fn expire_operand(value: &mut ComponentValue, now_ns: i64, sources: &BTreeMap<String, SourceBinding>) {
+        // A zero freshness window is enforced by decision-batch membership.
+        if value.is_ready() && value.source_versions.iter().any(|version| {
+            sources.get(&version.alias).is_none_or(|binding| {
+                binding.freshness_ns > 0 && version.observed_at_ns.is_none_or(|at| {
+                    at > now_ns || now_ns.saturating_sub(at) > binding.freshness_ns
+                })
+            })
+        }) {
+            value.state = ValueState::Unknown;
+            value.numeric = None;
+            value.reason = "UPSTREAM_SOURCE_STALE".into();
+        }
+    }
+
     /// Update only instances whose declared input channel matches this event.
     pub fn update(&mut self, event: &NormalizedMarketEvent) -> Result<Vec<(String, ComponentValue)>> {
         let mut produced = Vec::new();
@@ -1001,6 +970,16 @@ impl CompiledPlan {
                 }
                 continue;
             }
+            if !self.instances[id].accepts_trigger(event) {
+                // Preserve the original operands and their times. A new upstream
+                // quote cannot refresh the spread without its direct quote.
+                if self.sources_bound {
+                    if let Some(value) = self.values.get_mut(id) {
+                        Self::expire_operand(value, event.available_at_ns, &self.declared_sources);
+                    }
+                }
+                continue;
+            }
             // Only declared upstream dependencies participate in this instance's
             // input. Passing every current value would contaminate provenance and
             // freshness with unrelated sources.
@@ -1016,17 +995,8 @@ impl CompiledPlan {
                                 .get(instance_id)
                                 .cloned()
                                 .map(|mut value| {
-                                    // Reject stale operands before they can enter a stateful
-                                    // downstream calculation. Zero freshness is a decision-
-                                    // batch membership test and is checked by the engine.
-                                    if self.sources_bound && value.is_ready() && value.source_versions.iter().any(|version| {
-                                        self.declared_sources.get(&version.alias).is_none_or(|binding|
-                                            binding.freshness_ns > 0 && version.observed_at_ns.is_none_or(|at|
-                                                at > event.available_at_ns || event.available_at_ns.saturating_sub(at) > binding.freshness_ns))
-                                    }) {
-                                        value.state = ValueState::Unknown;
-                                        value.numeric = None;
-                                        value.reason = "UPSTREAM_SOURCE_STALE".into();
+                                    if self.sources_bound {
+                                        Self::expire_operand(&mut value, event.available_at_ns, &self.declared_sources);
                                     }
                                     (instance_id.clone(), value)
                                 }),
@@ -1054,107 +1024,6 @@ impl CompiledPlan {
             produced.push((id.clone(), value));
         }
         Ok(produced)
-    }
-
-    /// Candidate payload identities retained by async-learning components, for
-    /// the Worker's committed-checkpoint ack.
-    pub fn candidate_identities(&self) -> Json {
-        let mut identities = Vec::new();
-        for component in self.instances.values() {
-            collect_component_facts(component.candidate_identities(), &mut identities);
-        }
-        Json::array(identities)
-    }
-
-    pub fn discard_unadopted_candidates(&mut self) {
-        for component in self.instances.values_mut() {
-            component.discard_unadopted_candidate();
-        }
-    }
-
-    /// Mark the exact candidate payload durable after the Worker observed its own
-    /// committed checkpoint generation.
-    pub fn on_candidate_durable(
-        &mut self,
-        instance: &str,
-        generation: u64,
-        candidate_id: &str,
-    ) -> bool {
-        self.instances
-            .get_mut(instance)
-            .is_some_and(|component| component.on_candidate_durable(generation, candidate_id))
-    }
-
-    pub fn take_candidate_checkpoint_request(&mut self) -> bool {
-        let mut requested = false;
-        for component in self.instances.values_mut() {
-            requested |= component.take_candidate_checkpoint_request();
-        }
-        requested
-    }
-
-    pub fn adoption_publication_needed(&self) -> bool {
-        self.instances.values().any(|component| component.adoption_publication_needed())
-    }
-
-    pub fn bind_adoption(&mut self, instance: &str, fact: &Json) -> Result<()> {
-        self.instances
-            .get_mut(instance)
-            .ok_or(EconError::NotFound { what: "component instance" })?
-            .bind_adoption(fact)
-    }
-
-    pub fn adoption_blocks(&self, input_cursor: u64) -> bool {
-        self.instances.values().any(|component| component.adoption_blocks(input_cursor))
-    }
-
-    /// Adoption facts created at the current ordered boundary, handed out once for
-    /// sealing into the Worker's private-state resume records.
-    pub fn take_adoptions(&mut self) -> Json {
-        let mut facts = Vec::new();
-        for component in self.instances.values_mut() {
-            collect_component_facts(component.take_adoptions(), &mut facts);
-        }
-        Json::array(facts)
-    }
-
-    /// Adoption facts recorded but not yet durably confirmed.
-    pub fn pending_adoptions(&self) -> Json {
-        let mut facts = Vec::new();
-        for component in self.instances.values() {
-            collect_component_facts(component.pending_adoptions(), &mut facts);
-        }
-        Json::array(facts)
-    }
-
-    /// Persistent adoption/confirmation state per async-learning component.
-    pub fn adoption_state(&self) -> Json {
-        Json::Object(
-            self.instances
-                .iter()
-                .filter_map(|(id, component)| {
-                    component
-                        .adoption_state()
-                        .map(|state| (id.clone(), state))
-                })
-                .collect(),
-        )
-    }
-
-    /// Apply the numbered durable-verified confirmation boundary `D`.
-    pub fn confirm_adoption(
-        &mut self,
-        instance: &str,
-        adoption_id: &str,
-        confirmed_input_cursor: u64,
-        checkpoint_generation: u64,
-    ) -> Result<()> {
-        self.instances
-            .get_mut(instance)
-            .ok_or(EconError::NotFound {
-                what: "component instance",
-            })?
-            .confirm_adoption(adoption_id, confirmed_input_cursor, checkpoint_generation)
     }
 
     pub fn snapshot(&self) -> Json {
@@ -1416,6 +1285,169 @@ mod tests {
                 qty: Qty::parse("1").unwrap(),
                 side: None,
             },
+        }
+    }
+
+    fn s02_quote(alias: &str, at: u64, ask: &str) -> NormalizedMarketEvent {
+        let mut event = trade_event(at, "100");
+        event.binding.alias = alias.into();
+        event.binding.channel = ChannelKind::Quote;
+        event.binding.required_fields = vec!["best_bid".into(), "best_ask".into()];
+        event.binding.freshness_ns = 5;
+        event.kind = ChannelKind::Quote;
+        event.payload = MarketPayload::Quote {
+            bid: Some(Price::parse(if alias == "a" { "100" } else { "99" }).unwrap()),
+            ask: Some(Price::parse(ask).unwrap()),
+        };
+        event
+    }
+
+    fn s02_plan(kind: &str) -> CompiledPlan {
+        let field = |port: &str, alias: &str, field: &str| InputBinding {
+            port: port.into(),
+            source: InputSource::SourceField { alias: alias.into(), field: field.into() },
+        };
+        let mut plan = CalculationPlan::empty();
+        plan.instances = vec![
+            ComponentInstance {
+                instance_id: "ask".into(),
+                component_id: "raw_field".into(),
+                semantic_version: "1".into(),
+                parameters: Json::object().set("field", Json::str("best_ask")),
+                inputs: vec![field("in", "b", "best_ask")],
+            },
+            ComponentInstance {
+                instance_id: "mixed".into(),
+                component_id: kind.into(),
+                semantic_version: "1".into(),
+                parameters: Json::object(),
+                inputs: vec![field("bid", "a", "best_bid"), InputBinding {
+                    port: "ask".into(),
+                    source: InputSource::Upstream { instance_id: "ask".into(), port: "out".into() },
+                }],
+            },
+        ];
+        let registry = crate::strategy::builtins::registry().unwrap();
+        let mut compiled = CompiledPlan::compile(&plan, &registry, ComponentLimits::default()).unwrap();
+        compiled.bind_sources(&BTreeMap::from([
+            ("a".into(), s02_quote("a", 1, "110").binding),
+            ("b".into(), s02_quote("b", 1, "101").binding),
+        ]));
+        compiled
+    }
+
+    fn s02_resume(kind: &str, live: &CompiledPlan) -> CompiledPlan {
+        let mut resumed = s02_plan(kind);
+        resumed.restore(&live.snapshot()).unwrap();
+        assert_eq!(live.values(), resumed.values());
+        resumed
+    }
+
+    fn s02_step(live: &mut CompiledPlan, resumed: &mut CompiledPlan, event: NormalizedMarketEvent) {
+        assert_eq!(live.update(&event).unwrap(), resumed.update(&event).unwrap());
+        assert_eq!(live.values(), resumed.values());
+        assert_eq!(live.decision_state(), resumed.decision_state());
+    }
+
+    fn s02_check_trigger(kind: &str, initial: i128, updated: i128) {
+        let mut live = s02_plan(kind);
+        live.update(&s02_quote("b", 1, "101")).unwrap();
+        live.update(&s02_quote("a", 2, "110")).unwrap();
+        let saved = live.values()["mixed"].clone();
+        assert_eq!(saved.require_ready().unwrap(), initial);
+        assert_eq!(saved.source_versions.len(), 2);
+        let mut resumed = s02_resume(kind, &live);
+        let event = s02_quote("b", 3, "103");
+        let produced = live.update(&event).unwrap();
+        assert_eq!(produced, resumed.update(&event).unwrap());
+        assert_eq!(produced.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["ask"]);
+        assert_eq!(live.values(), resumed.values());
+        assert_eq!(live.decision_state(), resumed.decision_state());
+        assert_eq!(live.values()["ask"].numeric, Some(10_300_000_000));
+        assert_eq!(live.values()["mixed"], saved);
+        s02_step(&mut live, &mut resumed, s02_quote("a", 4, "110"));
+        let next = &live.values()["mixed"];
+        assert_eq!(next.require_ready().unwrap(), updated);
+        assert_eq!(next.source_versions.len(), 2);
+        for (alias, at) in [("a", 4), ("b", 3)] {
+            assert!(next.source_versions.contains(&SourceVersion {
+                alias: alias.into(), source_generation: 1, source_sequence: at,
+                observed_at_ns: Some(at as i64),
+            }));
+        }
+    }
+
+    #[test]
+    fn s02_mixed_spread_trigger() {
+        s02_check_trigger("spread", 100_000_000, 300_000_000);
+    }
+
+    #[test]
+    fn s02_mixed_spread_ratio_trigger() {
+        s02_check_trigger("spread_ratio", 995_025, 2_955_665);
+    }
+
+    #[test]
+    fn s02_direct_first_waits_for_next_direct_quote() {
+        for kind in ["spread", "spread_ratio"] {
+            let mut live = s02_plan(kind);
+            live.update(&s02_quote("a", 1, "110")).unwrap();
+            let mut resumed = s02_resume(kind, &live);
+            s02_step(&mut live, &mut resumed, s02_quote("b", 2, "101"));
+            assert!(!live.values()["mixed"].is_ready());
+            s02_step(&mut live, &mut resumed, s02_quote("a", 3, "110"));
+            assert!(live.values()["mixed"].is_ready());
+        }
+    }
+
+    #[test]
+    fn s02_upstream_only_expiry_keeps_original_provenance_until_direct_update() {
+        for kind in ["spread", "spread_ratio"] {
+            let mut live = s02_plan(kind);
+            live.update(&s02_quote("b", 1, "101")).unwrap();
+            live.update(&s02_quote("a", 2, "110")).unwrap();
+            let saved = live.values()["mixed"].clone();
+            let mut resumed = s02_resume(kind, &live);
+            s02_step(&mut live, &mut resumed, s02_quote("b", 6, "102"));
+            assert_eq!(live.values()["mixed"], saved);
+            s02_step(&mut live, &mut resumed, s02_quote("b", 8, "103"));
+            let expired = &live.values()["mixed"];
+            assert_eq!(expired.state, ValueState::Unknown);
+            assert_eq!(expired.numeric, None);
+            assert_eq!(expired.source_versions, saved.source_versions);
+            assert_eq!(expired.available_at_ns, saved.available_at_ns);
+            let mut resumed = s02_resume(kind, &live);
+            s02_step(&mut live, &mut resumed, s02_quote("a", 9, "110"));
+            assert!(live.values()["mixed"].is_ready());
+        }
+    }
+
+    #[test]
+    fn s02_gap_and_expired_ask_cannot_resurrect_saved_spread() {
+        for kind in ["spread", "spread_ratio"] {
+            for gap in [true, false] {
+                let mut live = s02_plan(kind);
+                live.update(&s02_quote("b", 1, "101")).unwrap();
+                live.update(&s02_quote("a", 2, "110")).unwrap();
+                assert!(live.values()["mixed"].is_ready());
+                if gap {
+                    live.set_input_untrusted("mixed", true);
+                } else {
+                    // The previous ask is now older than the five-nanosecond limit.
+                    live.update(&s02_quote("a", 7, "110")).unwrap();
+                }
+                assert!(!live.values()["mixed"].is_ready());
+                let mut resumed = s02_resume(kind, &live);
+                if gap {
+                    live.set_input_untrusted("mixed", false);
+                    resumed.set_input_untrusted("mixed", false);
+                }
+                let at = if gap { 3 } else { 8 };
+                s02_step(&mut live, &mut resumed, s02_quote("b", at, "103"));
+                assert!(!live.values()["mixed"].is_ready());
+                s02_step(&mut live, &mut resumed, s02_quote("a", at + 1, "110"));
+                assert!(live.values()["mixed"].is_ready());
+            }
         }
     }
 

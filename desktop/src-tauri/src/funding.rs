@@ -121,7 +121,7 @@ fn preview(input: &Value, environment: &str) -> bool {
     };
     fields.iter().all(|(key, value)| match key.as_str() {
         "action" => match action {
-            "authorize" | "renew" | "revoke" | "allocate" | "add" | "split" | "return" | "exit"
+            "authorize" | "renew" | "revoke" | "allocate" | "add" | "split" | "return" | "exit" | "exit_position"
             | "risk_set" | "risk_disable" | "risk_resume" | "risk_select" => environment == "live",
             "contract_check" => true,
             "paper_recovery" | "paper_activate" | "paper_once" => environment == "paper",
@@ -139,7 +139,18 @@ fn preview(input: &Value, environment: &str) -> bool {
             .as_array()
             .is_some_and(|ids| (1..=128).contains(&ids.len()) && ids.iter().all(reference)),
         "allow_additional_principal" | "allow_rotation" => value.is_boolean(),
+        "max_principal" | "expires_at_ms" if value.is_object() => {
+            action == "authorize" && environment == "live" && value == &serde_json::json!({"mode":"OFF"})
+        }
+        "quantity" => action == "exit_position" && amount(value),
+        "instrument" | "asset" => action == "exit_position" && reference(value),
+        "financial_revision" => action == "exit_position" && value.as_str().is_some_and(digits),
         "amount" | "max_principal" | "task_limit" => amount(value),
+        "max_cumulative_notional" => action == "authorize" && amount(value) && value.as_str().is_some_and(|s| {
+            let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+            whole.len() <= 18 && fraction.len() <= 8 && (whole == "0" || !whole.starts_with('0'))
+                && s != "999999999999999999.99999999"
+        }),
         "expires_at_ms" => value.as_str().is_some_and(digits),
         "allocation_id" | "strategy_id" | "task_id" | "scope" | "metric" | "value"
         | "contract_id" | "execution_id" | "approval_id" | "grant_id" | "contract_kind" => {
@@ -206,6 +217,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn grant_switches_are_explicit_and_limited_to_initial_desk_review() {
+        for field in ["max_principal", "expires_at_ms"] {
+            let mut data = json!({"action":"authorize"});
+            data[field] = json!({"mode":"OFF"});
+            assert!(super::preview(&data, "live"));
+            assert!(!super::preview(&data, "paper"));
+            data["action"] = json!("renew");
+            assert!(!super::preview(&data, "live"));
+            data["action"] = json!("authorize");
+            for bad in [json!(null), json!("OFF"), json!({"mode":"off"}), json!({"mode":"OFF","extra":1})] {
+                data[field] = bad;
+                assert!(!super::preview(&data, "live"));
+            }
+        }
+        assert!(!super::preview(&json!({"action":"authorize","task_limit":{"mode":"OFF"}}), "live"));
+    }
+
+    #[test]
+    fn exit_position_preserves_base_units_and_rejects_destination_override() {
+        let input = json!({"action":"exit_position","allocation_id":"book-B","asset":"BTC",
+                           "instrument":"BTCUSDT","quantity":"0.00000001","financial_revision":"9007199254740993"});
+        assert!(super::preview(&input, "live"));
+        assert!(!super::preview(&input, "paper"));
+        for (key, value) in [("quantity", json!(1)), ("financial_revision", json!("3.1")),
+                             ("destination", json!("another")), ("action", json!("exit"))] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            assert!(!super::preview(&changed, "live"));
+        }
+    }
+
+    #[test]
     fn split_preserves_decimal_strings_and_rejects_untrusted_fields() {
         let request = json!({"environment":"live","account_id":"fixture","input":{
         "action":"split","allocation_id":"source","allocations":[
@@ -231,6 +274,17 @@ mod tests {
             bad.pointer_mut(pointer).unwrap()[key] = value;
             assert!(Preview.validate(&bad).is_err(), "{pointer}/{key}");
         }
+    }
+
+    #[test]
+    fn turnover_is_optional_unsigned_and_independent_from_principal() {
+        for value in ["0", "999999999999999999.99999998"] {
+            assert!(super::preview(&json!({"action":"authorize", "max_cumulative_notional":value}), "live"));
+        }
+        for value in ["-1", "0.000000001", "999999999999999999.99999999", "1000000000000000000"] {
+            assert!(!super::preview(&json!({"action":"authorize", "max_cumulative_notional":value}), "live"));
+        }
+        assert!(!super::preview(&json!({"action":"renew", "max_cumulative_notional":"0"}), "live"));
     }
 
     #[test]

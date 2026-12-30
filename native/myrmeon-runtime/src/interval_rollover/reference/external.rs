@@ -7,7 +7,7 @@ use super::{
 use myrmeon_core::Qty;
 use std::collections::{BTreeMap, VecDeque};
 
-pub(super) fn topic(venue: &str, symbol: &str, book: bool) -> Result<(String, String, String)> {
+pub(crate) fn topic(venue: &str, symbol: &str, book: bool) -> Result<(String, String, String)> {
     let okx = venue.starts_with("okx");
     if symbol.is_empty()
         || symbol.len() > 48
@@ -41,6 +41,16 @@ pub(super) fn topic(venue: &str, symbol: &str, book: bool) -> Result<(String, St
         ch,
     ))
 }
+/// Decode an observed public reference tick without the series runner,
+/// its strategy calendar or its always-on wire archive.
+pub(crate) fn observations(
+    text: &str, symbol: &str, channel: &str, okx: bool, quote: bool,
+) -> Result<Vec<(String, u64, String, Value)>> {
+    Ok(parse(text, symbol, channel, okx, quote)?.into_iter().map(|(key, tick)| {
+        (key, tick.id, tick.facts, json!({"occurred_at_ns":tick.time,"payload":tick.values}))
+    }).collect())
+}
+
 fn ns(value: &Value) -> Result<i64> {
     let v = if let Some(s) = value.as_str() {
         s.parse()?

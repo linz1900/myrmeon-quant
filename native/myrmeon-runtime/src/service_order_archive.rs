@@ -3,19 +3,50 @@ use super::*;
 use myrmeon_core::core::HistoricalOrderReader;
 use myrmeon_core::ids::LogicalOrderId;
 use myrmeon_core::oms::OrderEntry;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Default)]
+pub(super) struct QueueSignals {
+    armed: AtomicBool,
+    pub(super) venue_report_full: AtomicBool,
+}
 
 #[derive(Clone)]
 pub(super) struct FinancialSender {
     fast: UrgentIngress,
     bounded: Option<mpsc::SyncSender<Event>>,
-    armed: Arc<std::sync::atomic::AtomicBool>,
+    signals: Arc<QueueSignals>,
 }
 
 impl FinancialSender {
+    pub(super) fn queue_signals(&self) -> Option<Arc<QueueSignals>> {
+        self.bounded.as_ref().map(|_| self.signals.clone())
+    }
+
     pub(super) fn send(&self, event: Event) -> bool {
         let Some(sender) = &self.bounded else { return self.fast.send(event); };
+        // Batch acceptance precedes enqueue. Record only a real Full on a
+        // venue report, then hand the same event to the blocking FIFO once.
+        let event = if matches!(&event, Event::VenueReport(_, _)) {
+            match sender.try_send(event) {
+                Ok(()) => return self.wake(),
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                Err(mpsc::TrySendError::Full(event)) => {
+                    self.signals.venue_report_full.store(true, Ordering::Release);
+                    #[cfg(test)]
+                    paper_recovery_cuts::pressure::observed_full();
+                    event
+                }
+            }
+        } else {
+            event
+        };
         if sender.send(event).is_err() { return false; }
-        if !self.armed.swap(true, Ordering::AcqRel) {
+        self.wake()
+    }
+
+    fn wake(&self) -> bool {
+        if !self.signals.armed.swap(true, Ordering::AcqRel) {
             let _ = self.fast.normal.send(Event::FinancialReady);
         }
         true
@@ -35,6 +66,7 @@ pub(super) struct Lane {
     requests: Option<mpsc::SyncSender<Key>>,
     pending: Option<(Key, Event)>,
     recovered: Option<Event>,
+    previous_writer: bool,
     dispatching: bool,
     disputed: bool,
     retry_at: Option<Instant>,
@@ -68,13 +100,21 @@ impl Lane {
                 _ => Err(EconError::Conflict { what: "unknown held financial input" }),
             }
         }).transpose()?;
-        Ok(Self { recovered, dispatching: false, disputed: false, sender: FinancialSender { fast, bounded: enabled.then_some(bounded), armed: Default::default() },
+        Ok(Self { recovered, previous_writer: false, dispatching: false, disputed: false, sender: FinancialSender { fast, bounded: enabled.then_some(bounded), signals: Default::default() },
             rx, requests: enabled.then_some(send), pending: None, retry_at: None })
     }
 
-    pub(super) fn drained_wake(&self) { self.sender.armed.store(false, Ordering::Release); }
+    pub(super) fn drained_wake(&self) { self.sender.signals.armed.store(false, Ordering::Release); }
+
+    // The held source from an earlier boot has to apply before a boundary,
+    // but its counters and writer sequence belong to that previous boot.
+    pub(super) fn replaying_previous_writer(&self) -> bool {
+        self.previous_writer && self.dispatching
+    }
 
     pub(super) fn next(&mut self, runtime: &mut Runtime) -> Option<Event> {
+        #[cfg(test)]
+        if paper_recovery_cuts::pressure::held() { return None; }
         let requests = self.requests.as_ref()?;
         if let Some((key, _)) = &self.pending {
             if self.retry_at.is_some_and(|when| Instant::now() >= when) && requests.try_send(key.clone()).is_ok() {
@@ -84,6 +124,7 @@ impl Lane {
         }
         if self.disputed { return None; }
         let recovering = self.recovered.is_some();
+        self.previous_writer = recovering;
         let event = match self.recovered.take() {
             // The immutable held fact carries the original observation's clock. Redelivery
             // runs on this boot's clock, which is the basis of Runtime::visible_time.
@@ -128,6 +169,7 @@ impl Lane {
     pub(super) fn financial_result(&mut self, runtime: &mut Runtime, applied: bool, logical: &LogicalTime, mono: &MonoTime) {
         if !self.dispatching { return; }
         self.dispatching = false;
+        self.previous_writer = false;
         if applied && runtime.core_mut().complete_historical_input(logical, mono).is_ok() {
             runtime.historical_read_pending = false;
         } else {

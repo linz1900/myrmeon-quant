@@ -33,12 +33,12 @@ export function SeriesResult({zh}: {zh: boolean}) {
   const counts = (rows?: Record<string,number>) =>
     Object.entries(rows ?? {}).map(([k,v]) => [k,v].join(" ")).join(" · ") || "—";
   return <details className="panel">
-    <summary>{zh?"连续行情 · 影子与模拟账户":"Continuous markets · Shadow and Paper"}</summary>
+    <summary>{zh?"影子交易与模拟交易结果":"Shadow and paper trading results"}</summary>
     <div className="toolbar">
-      <input aria-label="Run ID" placeholder={zh?"输入运行 ID":"Run ID"} disabled={busy}
+      <input aria-label={zh?"运行 ID":"Run ID"} placeholder={zh?"输入运行 ID":"Run ID"} disabled={busy}
         value={id} onChange={e=>{setId(e.target.value.trim());setData(undefined);setError("");}}/>
       <button type="button" disabled={busy || !/^[0-9a-f]{64}$/.test(id)} onClick={load}>
-        {zh?"读取结果":"Read result"}</button>
+        {zh?"查看结果":"View results"}</button>
     </div>
     {error && <p role="alert">{error}</p>}
     {data && <p>{data.status}</p>}

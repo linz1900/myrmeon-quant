@@ -5,14 +5,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
-from tempfile import NamedTemporaryFile
 from zipfile import ZipFile
 
 
 MANIFEST = "PACKAGE-MANIFEST.json"
 PATCH = "PATCH-MANIFEST.json"
-PARENT_SKILL = "mcp/skills/myrmeon-parent/SKILL.md"
-PARENT_ENTRY = "mcp/skills/myrmeon-parent-entry/SKILL.md"
 
 
 def digest(path):
@@ -46,18 +43,7 @@ def installed_path(program, name):
     return path
 
 
-def replace_file(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        name = Path(stream.name)
-    try:
-        with name.open("wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-    finally:
-        name.unlink(missing_ok=True)
+
 
 
 def affected_processes(program, paths):
@@ -100,19 +86,14 @@ def affected_processes(program, paths):
 
 
 def upgrade(args):
-    from tempfile import gettempdir
-    import sys
-
+    if args.apply:
+        raise ValueError(
+            "In-place upgrade is disabled. Stop the old deployment and use the verified full "
+            "release with scripts/install_release.ps1 in a separate slot. Reconnect after selection."
+        )
+    if args.parent_skill:
+        raise ValueError("Preview cannot update a host Skill. Use the documented separate entry upgrade.")
     program = args.program.resolve(strict=True)
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp"))
-    from myrmeon_mcp_ledger import file_lock
-
-    key = sha256(str(program).casefold().encode("utf-8")).hexdigest()
-    with file_lock(Path(gettempdir()) / f"myrmeon-upgrade-{key}.lock"):
-        return apply_package(args, program)
-
-
-def apply_package(args, program):
     manifest_path = installed_path(program, MANIFEST)
     baseline_bytes = manifest_path.read_bytes()
     baseline_manifest = json.loads(baseline_bytes)
@@ -161,42 +142,7 @@ def apply_package(args, program):
         report["affected_processes"] = affected_processes(program, runtime)
         if report["affected_processes"] or any(not name.lower().endswith(".md") for name in report["preserved"]):
             report["deferred"] = sorted(runtime)
-        if not args.apply:
-            return report
-        for name in pending:
-            if name in report["deferred"]:
-                continue
-            path = installed_path(program, name)
-            before = baseline.get(name, {}).get("sha256")
-            if (digest(path) if path.is_file() else None) != before or (path.exists() and not path.is_file()):
-                report["preserved"].append(name)
-                continue
-            try:
-                if name in removed:
-                    path.unlink()
-                else:
-                    replace_file(path, package.read(name))
-            except PermissionError:
-                report["deferred"].append(name)
-                continue
-            report["applied"].append(name)
-        if not report["deferred"] and not report["preserved"] and baseline_bytes != target_bytes:
-            if manifest_path.read_bytes() != baseline_bytes:
-                raise ValueError("The installed release changed during the upgrade")
-            replace_file(manifest_path, target_bytes)
-            report["applied"].append(MANIFEST)
-        entry = PARENT_ENTRY if PARENT_ENTRY in target else PARENT_SKILL
-        if args.parent_skill and entry in target:
-            skill = args.parent_skill.resolve()
-            before = baseline.get(PARENT_ENTRY, baseline.get(PARENT_SKILL, {})).get("sha256")
-            after = target[entry]["sha256"]
-            actual = digest(skill) if skill.is_file() else None
-            if actual != after:
-                if actual != before and (actual is not None or skill.exists()):
-                    report["preserved"].append(str(skill))
-                elif not skill.exists() or skill.is_file():
-                    data = installed_path(program, entry).read_bytes()
-                    if sha256(data).hexdigest() == after:
-                        replace_file(skill, data)
-                        report["applied"].append(str(skill))
+        # Process observations are advisory. No result authorizes a partial patch.
+        report["mode"] = "preview"
+        report["selection_required"] = True
         return report

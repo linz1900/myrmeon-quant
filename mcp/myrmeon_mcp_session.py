@@ -1,5 +1,6 @@
 """Bounded, read-only entry. Research references never confer operating authority."""
 import json
+from contextlib import contextmanager
 from functools import lru_cache
 import re
 import time
@@ -13,8 +14,9 @@ from myrmeon_mcp_ledger import (
 from myrmeon_mcp_policy import PolicyError
 from myrmeon_mcp_schema import validate
 from myrmeon_mcp_rustbridge import BridgeError
+from myrmeon_mcp_workbench_open import selected_program
 
-REVISION = "2.4.0"
+REVISION = "2.5.0"
 DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 ID = {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$"}
 CONTEXT = {
@@ -197,6 +199,71 @@ def allowed(instance, *scopes):
         return False
 
 
+def liability_summary(reply, alerts):
+    """Summarize the account view without exposing order, position or risk details."""
+    def count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    legacy = ("open_orders", "unknown_orders", "unresolved_unknown_orders", "unresolved_liabilities")
+    summary = {key: count(reply.get(key)) for key in legacy}
+    legacy_pending = any(summary.values()) or reply.get("unresolved_settlement") is True
+    for key in legacy:
+        if summary[key]:
+            alerts.add(key.upper())
+    if legacy_pending:
+        alerts.add("UNRESOLVED_LIABILITIES")
+    # The top-level flag excludes pending installations. A positive is useful
+    # even from older services, but false alone cannot clear settlement.
+    if reply.get("unresolved_settlement") is True:
+        alerts.add("SETTLEMENT_PENDING")
+    summary.update(liability_state="UNAVAILABLE", responsibilities=None)
+    row = reply.get("responsibilities")
+    if (not isinstance(row, dict) or row.get("schema") != "myrmeon-responsibilities/1"
+            or row.get("scope") != "account"):
+        alerts.add("LIABILITIES_UNAVAILABLE")
+        return summary
+
+    counts = ("order_count", "unknown_count", "terminal_missing", "position_count",
+              "pending_fills", "pending_installations")
+    view = {key: count(row.get(key)) for key in (*counts, "as_of_ns", "journal_durable", "economic_sequence")}
+    for key in ("orders_state", "economic_state"):
+        value = row.get(key)
+        view[key] = value if value in ("CLEAR", "PENDING", "UNKNOWN") else None
+    for key in ("settlement_pending", "sending_stopped"):
+        view[key] = row.get(key) if type(row.get(key)) is bool else None
+    complete = None not in view.values()
+    view.update(schema=row["schema"], scope=row["scope"],
+                stop_durable=row.get("stop_durable") if type(row.get("stop_durable")) is bool else None)
+    summary["responsibilities"] = view
+    if view["sending_stopped"]:
+        alerts.add("STOP")
+    if view["unknown_count"] is not None:
+        if summary["unknown_orders"] not in (None, view["unknown_count"]):
+            summary["unknown_orders"] = None
+            complete = False
+        else:
+            summary["unknown_orders"] = view["unknown_count"]
+        if view["unknown_count"]:
+            alerts.add("UNKNOWN_ORDERS")
+    if view["settlement_pending"]:
+        alerts.add("SETTLEMENT_PENDING")
+    states = (view["orders_state"], view["economic_state"])
+    pending = legacy_pending or "PENDING" in states or any(view[key] for key in counts) or view["settlement_pending"]
+    if pending:
+        alerts.add("UNRESOLVED_LIABILITIES")
+    if "UNKNOWN" in states:
+        alerts.add("LIABILITIES_UNKNOWN")
+    if not complete or (pending and states == ("CLEAR", "CLEAR")):
+        alerts.add("LIABILITIES_UNAVAILABLE")
+    elif pending:
+        summary["liability_state"] = "PENDING"
+    elif "UNKNOWN" in states:
+        summary["liability_state"] = "UNKNOWN"
+    else:
+        summary["liability_state"] = "CLEAR"
+    return summary
+
+
 def risk_summary(instance, control_path, alerts):
     if not allowed(instance, "paper"):
         return {"state": "UNAUTHORIZED"}
@@ -208,39 +275,89 @@ def risk_summary(instance, control_path, alerts):
         reply = None
     if not isinstance(reply, dict) or type(reply.get("stopped")) is not bool:
         alerts.add("CONTROL_STATUS_UNAVAILABLE")
-        return {"state": "UNAVAILABLE"}
+        return {"state": "UNAVAILABLE", "liability_state": "UNAVAILABLE"}
     if reply["stopped"] or reply.get("gateway_stopped") or reply.get("send_control") == "PARENT_STOP":
         alerts.add("STOP")
     if reply.get("economic_restore_complete") is False:
         alerts.add("RECOVERY_INCOMPLETE")
     if reply.get("journal_backpressure"):
         alerts.add("JOURNAL_BACKPRESSURE")
-    if reply.get("send_control") == "UNKNOWN":
-        alerts.add("UNKNOWN")
+    if reply.get("send_control") in ("UNKNOWN", "UNKNOWN_CONTROL"):
+        alerts.add(reply["send_control"])
     summary = {"state": "ONLINE"}
-    for field in ("open_orders", "unknown_orders", "unresolved_unknown_orders", "unresolved_liabilities"):
-        value = reply.get(field)
-        summary[field] = value if type(value) is int and value >= 0 else None
-        if summary[field]:
-            alerts.add(field.upper())
+    # Older services only supplied restore_reason. A successful liability
+    # replay never grants permission to rely on stale wallet resources.
+    if (reply.get("recovery_basis") == "PERSONAL_LIABILITY_ONLY"
+            or reply.get("restore_reason") == "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED"
+            or reply.get("current_resources_required") is True):
+        alerts.add("CURRENT_RESOURCES_REQUIRED")
+        summary["current_resources_required"] = True
+        if (reply.get("recovery_basis") == "PERSONAL_LIABILITY_ONLY"
+                or reply.get("restore_reason") == "PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED"):
+            summary["recovery_basis"] = "PERSONAL_LIABILITY_ONLY"
+    proof = reply.get("recovery_proof")
+    if isinstance(proof, dict):
+        summary["recovery_proof"] = {
+            key: proof[key] for key in ("local_order_coverage", "account_history", "reverse_inventory")
+            if type(proof.get(key)) is bool
+        }
+    summary.update(liability_summary(reply, alerts))
     return summary
+
+
+RECONNECT = ("Verify the installation selection, then restart the Myrmeon MCP server and reconnect "
+             "through the selected installation. For an urgent STOP use the authorized STOP control "
+             "for the affected run in the selected installation.")
+
+
+def installation_alert() -> str | None:
+    """Compare the running module's slot with its own settled selector on every call."""
+    root = rsi.PROGRAM_ROOT
+    if root.parent.name.lower() != "versions":
+        return None
+    try:
+        selected = selected_program(root.parent.parent)
+    except (BridgeError, OSError, ValueError, RuntimeError):
+        return "INSTALL_IDENTITY_UNVERIFIED"
+    if selected != root:
+        return "RECONNECT_AFTER_UPGRADE"
+    return None
+
+
+@contextmanager
+def pinned_installation():
+    """On Windows keep the installer from replacing/deleting current.json during a call."""
+    root = rsi.PROGRAM_ROOT
+    if root.parent.name.lower() != "versions":
+        yield None
+        return
+    try:
+        handle = (root.parent.parent / "current.json").open("rb")
+    except OSError:
+        yield "INSTALL_IDENTITY_UNVERIFIED"
+        return
+    with handle:
+        yield installation_alert()
+
+
+def unavailable_context(alert):
+    # Even an advisory backtest probe opens a lock file. Do not consult
+    # workspace documents, the ledger or a control binary from an old slot.
+    return dict(parent_ready=False, critical_alerts=[alert], program_root=str(rsi.PROGRAM_ROOT),
+                detail=RECONNECT)
 
 
 def session(instance, args, data_root, config, control_path, principal):
     grant = instance._authorize("get_session_context")
+    alert = installation_alert()
+    if alert:
+        return unavailable_context(alert)
     workspace = workspace_id(data_root, config)
     root = rsi.PROGRAM_ROOT
     alerts = set()
-    identity = dict(version="2.4.0", build_revision=REVISION, program_root=str(root),
+    identity = dict(version="2.5.0", build_revision=REVISION, program_root=str(root),
                     workspace_id=workspace, principal=principal)
     info = dict(**identity, scopes=grant["granted_scopes"], parent_ready=False)
-    if root.parent.name == "versions":
-        try:
-            pointer = json.loads((root.parent.parent / "current.json").read_bytes())
-            if (root.parent.parent / pointer["dir"]).resolve() != root.resolve():
-                alerts.add("RECONNECT_AFTER_UPGRADE")
-        except (OSError, ValueError, KeyError, TypeError):
-            alerts.add("INSTALL_IDENTITY_UNVERIFIED")
     if allowed(instance, "research"):
         info.update(data_root=str(data_root), research_memory_root=str(data_root / "research-memory"),
                     research_workspace_root=str(data_root / "research-memory" / "work"))

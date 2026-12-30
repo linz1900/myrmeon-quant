@@ -5,26 +5,25 @@ import argparse
 import asyncio
 import base64
 from contextlib import contextmanager
-import ctypes
-from ctypes import wintypes
 from decimal import Decimal
 from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import time
-from urllib.request import ProxyHandler, build_opener
 
 from mcp import Client, StdioServerParameters
 
 PROGRAM = Path(__file__).resolve().parents[1]
 PRINCIPAL = "release-consumer"
-OPENER = build_opener(ProxyHandler({}))
+diagnostics_module = run_path(str(Path(__file__).with_name("Test-Myrmeon.py")))
+windows_job = diagnostics_module["windows_job"]
+desktop_bridge = diagnostics_module["desktop_bridge"]
 
 
 def load(path):
@@ -76,7 +75,7 @@ def literal(value):
 
 def launcher_environment(sandbox, config, data, env):
     setup = (f". {literal(PROGRAM / 'scripts/Use-Myrmeon.ps1')} -Initialize "
-             f"-ConfigRoot {literal(config)} -DataRoot {literal(data)} -Principal {literal(PRINCIPAL)}")
+             f"-Python {literal(sys.executable)} -ConfigRoot {literal(config)} -DataRoot {literal(data)} -Principal {literal(PRINCIPAL)}")
     export = "import json, os; print(json.dumps(dict(os.environ)))"
     command = f"$ErrorActionPreference='Stop'; {setup}; {setup}; & {literal(sys.executable)} -c {literal(export)}"
     return json.loads(subprocess.check_output([powershell(), "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -108,13 +107,25 @@ async def call(client, name, arguments=None, *, denied=None):
     return value
 
 
-def grant(config):
+@contextmanager
+def restricted_research(sandbox, config, env):
+    # Base session discovery is allowed. Test denial with an explicitly
+    # restricted managed grant in the fresh sandbox, then restore its bytes.
     path = config / "grants.json"
-    value = load(path)
-    assert value["principal"] == PRINCIPAL and not value["grants"]
-    value["grants"] = [{"grant_id": "isolated-release-check", "scopes": ["data", "research", "deploy", "control"],
-                        "expires_at_ns": time.time_ns() + 3_600_000_000_000}]
-    save(path, value)
+    if (path.resolve() != sandbox.resolve() / "Consumer Config/grants.json"
+            or Path(env["MYRMEON_MCP_GRANT_FILE"]).resolve() != path.resolve()):
+        raise ValueError("unexpected release-check grant path")
+    original = path.read_bytes()
+    value = json.loads(original)
+    assert value["principal"] == PRINCIPAL
+    grant, = value["grants"]
+    assert grant["grant_id"] == "ai-access" and set(grant["scopes"]) == {"research", "paper"}
+    grant["scopes"] = []
+    try:
+        save(path, value)
+        yield
+    finally:
+        path.write_bytes(original)
 
 
 def stop(process):
@@ -147,30 +158,6 @@ def process(args, cwd, env, log, *, gated=False):
         if child.stdin:
             child.stdin.close()
         stop(child)
-
-
-@contextmanager
-def windows_job():
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
-    kernel.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-    kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    job = kernel.CreateJobObjectW(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-
-    def issue(operation, *arguments):
-        if not operation(job, *arguments):
-            raise ctypes.WinError(ctypes.get_last_error())
-
-    try:
-        yield (lambda child: issue(kernel.AssignProcessToJobObject, int(child._handle)),
-               lambda: issue(kernel.TerminateJobObject, 42))
-    finally:
-        kernel.TerminateJobObject(job, 42)
-        kernel.CloseHandle(job)
 
 
 @contextmanager
@@ -248,82 +235,6 @@ def submit_and_terminate_host(request, sandbox, evidence, env):
     return task
 
 
-@contextmanager
-def workbench(sandbox, env, log):
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        port = listener.getsockname()[1]
-    launcher = PROGRAM / "ui/Start-Myrmeon.ps1"
-
-    def health():
-        with OPENER.open(f"http://127.0.0.1:{port}/_stcore/health", timeout=.5) as response:
-            return response.status == 200 and response.read() == b"ok"
-
-    args = [powershell(), "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", launcher,
-            "-Python", sys.executable, "-Port", port]
-    with owned_process(args, sandbox, env, log):
-        wait_until(health, "loopback workbench health")
-        yield port
-
-
-def workbench_app_test(env, evidence, task_id=None):
-    test = r'''
-from pathlib import Path
-import os
-import sys
-import time
-from streamlit.testing.v1 import AppTest
-
-path = Path("dashboard.py").resolve()
-sys.path.insert(0, str(path.parent))
-
-def app():
-    page = AppTest.from_file(str(path), default_timeout=30)
-    page.query_params["lang"] = "en"
-    return page.run()
-
-if len(sys.argv) > 1:
-    page = AppTest.from_file(str(path), default_timeout=30)
-    page.query_params["page"] = "portfolio"
-    page.query_params["run"] = sys.argv[1]
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        page.run()
-        assert not page.exception, page.exception
-        closing = next((row.value for row in page.metric if row.label == "期末权益"), None)
-        if closing is not None:
-            assert closing == "511 USDT", closing
-            assert any(node.value == "回测结余" for node in page.subheader)
-            assert any("<td>USDT</td><td>511</td>" in node.proto.body for node in page.get("html"))
-            print("Rendered the reference Backtest's 511 USDT closing equity and balance table.")
-            sys.exit(0)
-        time.sleep(.25)
-    raise AssertionError(f"The selected Backtest content did not render: {page.info}, {page.warning}")
-
-page = app()
-assert not page.exception and not page.metric and not page.dataframe
-assert any(node.value == "No strategies or runs are available." for node in page.info)
-os.environ["MYRMEON_UI_VIEWER_TOKEN"] = "A" * 40
-page = app()
-assert len(page.text_input) == 1 and not page.exception
-
-def sign_in(password):
-    page.text_input[0].input(password).run()
-    next(item for item in page.button if item.label == "Sign in").click().run()
-
-sign_in("wrong")
-assert page.warning and page.text_input
-sign_in("A" * 40)
-assert not page.text_input and not page.exception
-page.button(key="workbench-lock").click().run()
-assert page.text_input and not page.exception
-'''
-    name = "ui-populated-app-test.log" if task_id else "ui-app-test.log"
-    args = [task_id] if task_id else []
-    with (evidence / name).open("wb") as output:
-        subprocess.run([sys.executable, "-c", test, *args], cwd=PROGRAM / "ui", env=env, check=True,
-                       stdout=output, stderr=subprocess.STDOUT, timeout=70)
-
-
 def postgres(config):
     import psycopg
 
@@ -382,11 +293,13 @@ def add_disconnect_dataset(catalog_path, submission):
 
 
 async def research(sandbox, config, data, evidence, env):
-    async with server(env) as client:
-        discovered = {tool.name for tool in (await client.list_tools()).tools}
-        assert discovered == set(load(PROGRAM / "interfaces/mcp-tools.json"))
-        await call(client, "list_datasets", denied="PERMISSION_DENIED")
-    grant(config)
+    with restricted_research(sandbox, config, env):
+        async with server(env) as client:
+            discovered = {tool.name for tool in (await client.list_tools()).tools}
+            assert discovered == run_path(str(PROGRAM / "mcp/myrmeon_mcp_policy.py"))["PUBLIC_TOOLS"]
+            restricted = await call(client, "get_session_context")
+            assert restricted["scopes"] == [] and restricted["research"] == "UNAUTHORIZED"
+            await call(client, "list_datasets", denied="PERMISSION_DENIED")
     async with server(env) as client:
         empty = await call(client, "list_datasets")
         assert not empty["datasets"] and not empty["targets"] and not (await call(client, "list_backtest_runs"))["runs"]
@@ -478,8 +391,7 @@ async def research(sandbox, config, data, evidence, env):
         reread = (await call(client, "get_task", {"task_id": task_id}))["task"]
         listed = (await call(client, "list_backtest_runs", {"manifest_digest": manifest_sha}))["runs"]
         assert reread["outcome_status"] == "COMPLETE" and {row["task_id"] for row in listed} == {task_id, retained_id, cancel_id}
-    workbench_app_test(env, evidence, task_id)
-    return {"status": "PASS", "tool_count": len(discovered), "default_scope_denied": True,
+    return {"status": "PASS", "tool_count": len(discovered), "restricted_research_denied": True,
             "initial_catalog_and_runs_empty": True, "cpu_candle_registry": True, "storage": storage,
             "quality": source["quality"]["status"], "history_response_fields": sorted(history),
             "strategy_id": native_identity["strategy_id"], "strategy_version": native_identity["strategy_version"],
@@ -516,8 +428,8 @@ def lane_status(lane, sandbox, env, launch_id=None):
     return status if status["state"] in ("READY", "BLOCKED") and "control" in status else None
 
 
-def lane_stop(lane, sandbox, env, command_id):
-    result = product("stop", "--lane", lane, "--command-id", command_id, "--reason", "isolated release acceptance",
+def lane_stop(lane, sandbox, env, command_id, *, reason="isolated release acceptance"):
+    result = product("stop", "--lane", lane, "--command-id", command_id, "--reason", reason,
                      env=env, cwd=sandbox)
     assert result["durable_ack"] and result["memory_gate_closed"], result
     return result
@@ -529,7 +441,7 @@ def lane_shutdown(lane, sandbox, env, process):
     return result
 
 
-async def paper(sandbox, env, pg, connect, evidence, close_ui):
+async def paper(sandbox, env, pg, connect, evidence, close_bridge):
     lane, prepared = prepare_lane("paper-spot", sandbox, pg, env, lambda _: None, "--delegate-paper-hours", "1")
     start = [sys.executable, PROGRAM / "scripts/Myrmeon.py", "start", "--lane", lane]
     paper_env = {**env, "MYRMEON_MCP_CONTROL_CONFIG": prepared["control_config"],
@@ -541,7 +453,7 @@ async def paper(sandbox, env, pg, connect, evidence, close_ui):
     with owned_process(start, sandbox, env, evidence / "paper-launch.log") as supervisor:
         ready = wait_until(lambda: lane_status(lane, sandbox, env), "Paper lane readiness", seconds=45)
         assert ready["state"] == "READY"
-        close_ui()
+        close_bridge()
         assert supervisor.poll() is None
         async with server(paper_env) as client:
             for _ in range(100):
@@ -574,7 +486,10 @@ async def paper(sandbox, env, pg, connect, evidence, close_ui):
             repeated = await call(client, "request_stop", stop_args)
             assert scoped["reply"]["durable_ack"] and scoped["strategy_stopped"], scoped
             assert repeated["idempotent_replay"] and repeated["command_id"] == scoped["command_id"], repeated
-        stopped = lane_stop(lane, sandbox, env, "release-paper-lane-stop")
+        # This is the planned mid-probe restart. An emergency STOP is sticky
+        # across owners and cannot be reissued as the next writer's drain receipt.
+        stopped = lane_stop(lane, sandbox, env, "release-paper-lane-stop",
+                            reason="maintenance-upgrade-release-acceptance")
         lane_shutdown(lane, sandbox, env, supervisor)
     persisted = wait_until(lambda: journal_fills(connect, risk_domain), "the PostgreSQL FILL_APPLIED row")
     assert len(persisted) == 1 and Decimal(persisted[0]["payload"]["report"]["qty"]) == 1, persisted
@@ -589,13 +504,20 @@ async def paper(sandbox, env, pg, connect, evidence, close_ui):
             assert reconnected["task_id"] == task_id
             retained = (await call(client, "get_paper_strategy", fills_query))["data"]
             assert retained == fills, retained
+        # A restored STOP fences trading. Shutdown also needs a receipt for this boot.
+        assert control["effective_stop_command_id"] == stopped["command_id"] and control["journal_stop_durable"], control
+        assert control["gateway_sent"] == 0, control
+        restarted_stop = lane_stop(lane, sandbox, env, "release-paper-restart-stop")
+        assert restarted_stop["command_id"] != stopped["command_id"] and restarted_stop["gateway_stopped"]
         lane_shutdown(lane, sandbox, env, supervisor)
     result = {"status": "PASS", "scope": prepared["scope"], "worker_ready": True,
               "worker_manifest_sha256": manifest_sha, "install_id": version["install_id"], "task_id": task_id,
               "reader_source_sequence": market["facts"][0]["source_sequence"], "fills": fills,
               "postgres_fill_count": len(persisted), "scoped_stop_durable": True, "lane_stop_durable": stopped["durable_ack"],
-              "ui_closed_before_installation": True, "mcp_reconnected_to_same_installation": True,
-              "restored_stopped": True, "restore_epoch": control["restore_epoch"]}
+              "bridge_closed_before_installation": True, "mcp_reconnected_to_same_installation": True,
+              "restored_stopped": True, "restore_epoch": control["restore_epoch"],
+              "restart_gateway_sent": control["gateway_sent"], "restart_stop_durable": restarted_stop["durable_ack"],
+              "first_stop_reason": stopped["reason"], "restart_stop_reason": restarted_stop["reason"]}
     save(evidence / "paper-results.json", result)
     return result
 
@@ -610,7 +532,7 @@ def journal_fills(connect, domain):
 
 async def controlled_live(sandbox, pg, connect, env, evidence):
     sys.dont_write_bytecode = True
-    from myrmeon_release_fixture import signed_account_peer
+    signed_account_peer = run_path(str(Path(__file__).with_name("myrmeon_release_fixture.py")))["signed_account_peer"]
 
     account = "release-controlled-spot"
     credentials = {name: "fixture-" + secrets.token_hex(18) for name in ("api_key", "hmac_secret")}
@@ -710,15 +632,17 @@ async def native_spot_request(env, *, controlled):
               "required_fields": ["bids", "asks"], "required_depth": 1, "freshness_ns": 0,
               "authorized_scope": "data:controlled:read" if controlled else "data:public:binance-spot"}
     strategy_id = "release-controlled-ioc" if controlled else "release-live-inspection"
-    rules = [{"id": "buy", "when": {"kind": "COMPARE", "left": {"kind": "BASE_FREE"}, "op": "EQ",
+    # The LIVE review needs a pinned IOC program. Keep its predicate permanently false (1 == 0).
+    left = {"kind": "BASE_FREE"} if controlled else {"kind": "CONST", "value": "1"}
+    rules = [{"id": "buy", "when": {"kind": "COMPARE", "left": left, "op": "EQ",
               "right": {"kind": "CONST", "value": "0"}}, "action": {"kind": "TARGET_POSITION_IOC",
-              "price_offset_bps": 0, "quantity": {"kind": "CONST", "value": "1"}}}] if controlled else []
+              "price_offset_bps": 0, "quantity": {"kind": "CONST", "value": "1"}}}]
     async with server(env) as client:
         language = await call(client, "get_strategy_language")
         planned = await call(client, "compose_strategy", {
             "strategy_id": strategy_id, "strategy_version": "v1", "execution_scope": market,
             "component_plan": language["empty_plan"], "source_bindings": [source],
-            "decision_triggers": ["BOOK_DELTA"], "order_deadline_ns": 2_000_000_000,
+            "decision_triggers": ["BOOK_DELTA"], "order_deadline_ns": 2_000_000_000, "native_ioc": not controlled,
             "program": {"schema": "myrmeon-strategy-ir/1", "rules": rules}})
     assert planned["validation"]["ok"], planned
     return planned["request"]
@@ -762,22 +686,22 @@ async def verify(sandbox, evidence, pg):
     env = isolated_environment(sandbox)
     config, data = sandbox / "Consumer Config", sandbox / "Consumer Data"
     env = launcher_environment(sandbox, config, data, env)
-    workbench_app_test(env, evidence)
-    with ExitStack() as ui:
-        port = ui.enter_context(workbench(sandbox, env, evidence / "workbench.log"))
-        diagnostics = json.loads(command([sys.executable, PROGRAM / "scripts/Test-Myrmeon.py", "--ui-port", str(port)],
-                                         env, sandbox).stdout)
-        assert diagnostics["ui_http"] == 200 and diagnostics["activity"]["error"] == "PERMISSION_DENIED"
-        save(evidence / "first-start-diagnostics.json", diagnostics)
+    diagnostics = json.loads(command([sys.executable, PROGRAM / "scripts/Test-Myrmeon.py"],
+                                     env, sandbox, timeout=90).stdout)
+    activity = diagnostics["activity"]
+    assert diagnostics["desktop"]["hello"] and activity["ok"] and activity["parent_ready"]
+    assert activity["principal"] == PRINCIPAL and set(activity["scopes"]) == {"research", "paper"}
+    assert Path(activity["program_root"]).resolve() == PROGRAM and Path(activity["data_root"]).resolve() == data
+    save(evidence / "first-start-diagnostics.json", diagnostics)
+    with ExitStack() as bridge:
+        restarted = bridge.enter_context(desktop_bridge(PROGRAM, env))
         researched = await research(sandbox, config, data, evidence, env)
         paper_result = live_result = {"status": "SKIPPED_NO_EXPLICIT_DISPOSABLE_DATABASE"}
         version = None
         if pg:
             connect, version = postgres(pg)
-            paper_result = await paper(sandbox, env, pg, connect, evidence, ui.close)
+            paper_result = await paper(sandbox, env, pg, connect, evidence, bridge.close)
             live_result = await controlled_live(sandbox, pg, connect, env, evidence)
-    with workbench(sandbox, env, evidence / "workbench-restart.log"):
-        pass
     verify_package(manifest)
     assert diagnostics["tool_count"] == researched["tool_count"]
     save(evidence / "consumer-result.json", {
@@ -785,10 +709,7 @@ async def verify(sandbox, evidence, pg):
         "package_manifest_sha256": digest(PROGRAM / "PACKAGE-MANIFEST.json"), "package_hashes_unchanged": True,
         "python": sys.version.split()[0], "consumer_path_excluded_git_cargo_rustc": True,
         "operator_config_initialized_twice": True, "postgres_server_version_num": version, "research": researched,
-        "ui": {"empty_render": True, "invalid_password_refused": True, "lock_after_unlock": True,
-               "loopback_http": diagnostics["ui_http"], "restart": True,
-               "native_backtest_content": {"task_id": researched["task_id"], "closing_equity": "511 USDT",
-                                           "closing_balances_rendered": True}},
+        "desktop": {"first_start": diagnostics["desktop"], "restart": restarted, "window_tested": False},
         "paper": paper_result, "live_controlled": live_result, "external_venue_requests": False,
     })
 
@@ -803,7 +724,9 @@ def main():
     if args.submit_in_host:
         asyncio.run(submit_in_host(*args.submit_in_host))
         return
-    if os.name != "nt" or sys.version_info[:2] != (3, 12):
+    if not __debug__:
+        parser.error("verification requires Python assertions")
+    if os.name != "nt" or sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32:
         parser.error("use the locked Windows x64 CPython 3.12 environment")
     if not args.sandbox or not args.evidence:
         parser.error("both --sandbox and --evidence are required")

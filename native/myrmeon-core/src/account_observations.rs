@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AccountObservations {
     pub(super) unclaimed: BTreeMap<Digest, Json>,
+    /// Account-level responsibility, keyed by full native identity, never an alias.
+    pub(super) external_orders: BTreeMap<Digest, DomainEvent>,
+    pub(super) spot_inventory: Option<Box<spot_inventory::Inventory>>,
+    /// First contradiction for each proven native binding. No automatic release.
+    pub(super) terminal_disputes: BTreeMap<LogicalOrderId, DomainEvent>,
     // Derived from the unresolved facts. Preserve the original full identity
     // predicate within a native trade-number bucket, including legacy nulls.
     unclaimed_by_trade: BTreeMap<Option<String>, BTreeSet<Digest>>,
@@ -13,6 +18,8 @@ pub(super) struct AccountObservations {
     // fact and allows reconciliation to recover its original traversal order.
     unclaimed_by_client: BTreeMap<(Option<String>, Digest), Option<String>>,
     conflicts: BTreeMap<Digest, Json>,
+    // Receipt evidence only. Gas paid by the wallet is not a strategy attribution.
+    pub(super) reverted_fees: BTreeMap<Digest, Json>,
     pub(super) decision_conflicts: BTreeMap<Digest, Json>,
     settlements: BTreeMap<String, Json>,
     transfers: BTreeMap<AssetId,(Cash,u64,i64)>,
@@ -77,15 +84,24 @@ impl AccountObservations {
 
     pub(super) fn is_empty(&self) -> bool {
         !self.unresolved()
+            && self.spot_inventory.is_none()
             && self.settlements.is_empty()
             && self.decision_conflicts.is_empty()
             && self.last_witness.is_none()
             && self.usdm_origin_ms.is_none()
     }
 
+    pub(super) fn inventory_restricted(&self) -> bool {
+        !self.external_orders.is_empty() || self.spot_inventory.as_deref()
+            .is_some_and(|inventory| inventory.restricted())
+    }
+
     pub(super) fn unresolved(&self) -> bool {
         !(self.unclaimed.is_empty()
+            && !self.inventory_restricted()
+            && self.terminal_disputes.is_empty()
             && self.conflicts.is_empty()
+            && self.reverted_fees.is_empty()
             && self.differences.is_empty()
             && self.external_due.is_empty())
     }
@@ -96,6 +112,47 @@ impl AccountObservations {
             .any(|c| field(c, "fill") == Some(key.hex().as_str()))
     }
 
+    // No settled sale can consume a lot while an earlier claim on that
+    // instrument might still take its place. Unknown scope or ordering blocks.
+    pub(super) fn claim_predecessor_unresolved(
+        &self, key: Digest, instrument: &InstrumentId, at: crate::event::ClaimPosition,
+    ) -> bool {
+        let could_precede = |fact: &Json| {
+            let row = fact.get("competing_claim").unwrap_or(fact);
+            if field(row, "instrument").is_some_and(|id| id != instrument.as_str()) {
+                return false;
+            }
+            crate::event::ClaimPosition::read(row).ok().flatten().is_none_or(|p| {
+                (p.height, p.log_index) <= (at.height, at.log_index)
+                    || (p.height == at.height) != (p.block_hash == at.block_hash)
+            })
+        };
+        self.unclaimed.iter().any(|(id, row)| *id != key && could_precede(row))
+            || self.conflicts.values().any(|entry| {
+                entry.get("original").is_none_or(could_precede)
+                    || entry.get("observed").is_none_or(could_precede)
+            })
+    }
+
+    /// An unassigned or disputed execution is a veto, never proof of ownership.
+    pub(super) fn conflicts_with_zero_rejection(&self, order: &OrderEntry, report: &VenueReport) -> bool {
+        self.conflicts_with_order_identity(order, &report.client_order_id, &report.venue_order_id)
+    }
+
+    pub(super) fn conflicts_with_order_identity(&self, order: &OrderEntry, client: &str, native: &str) -> bool {
+        let overlaps = |fact: &Json| {
+            field(fact, "client_order_id") == Some(client)
+                || field(fact, "venue_order_id") == Some(native)
+                    && field(fact, "instrument").is_none_or(|name| name == order.instrument.as_str())
+        };
+        let id = order.id.hex();
+        self.unclaimed.values().any(overlaps) || self.conflicts.values().any(|conflict| {
+            field(conflict, "order") == Some(id.as_str())
+                || conflict.get("original").is_some_and(overlaps)
+                || conflict.get("observed").is_some_and(overlaps)
+        })
+    }
+
     pub(super) fn blocks_strategy(
         &self,
         strategy: &StrategyId,
@@ -103,6 +160,10 @@ impl AccountObservations {
         client_index: &BTreeMap<String, LogicalOrderId>,
     ) -> bool {
         !self.differences.is_empty()
+            || !self.reverted_fees.is_empty()
+            || self.inventory_restricted()
+            || self.terminal_disputes.keys().any(|id| orders.get(id)
+                .is_none_or(|order| &order.strategy == strategy))
             || !self.external_due.is_empty()
             || self.unclaimed.values().any(|fact| {
                 field(fact, "client_order_id").is_some_and(|client| {
@@ -124,6 +185,20 @@ impl AccountObservations {
             Json::Object(map.iter().map(|(k, v)| (k.hex(), v.clone())).collect())
         };
         let mut state = Json::object();
+        if let Some(inventory) = &self.spot_inventory {
+            state = state.set("spot_inventory_v2", inventory.to_json());
+        }
+        if !self.terminal_disputes.is_empty() {
+            state = state.set("terminal_disputes_v1", Json::Object(self.terminal_disputes.iter()
+                .map(|(id, event)| (id.hex(), event.to_json())).collect()));
+        }
+        if !self.external_orders.is_empty() {
+            state = state.set("external_orders_v1", Json::Object(self.external_orders.iter()
+                .map(|(key, event)| (key.hex(), event.to_json())).collect()));
+        }
+        if !self.reverted_fees.is_empty() {
+            state = state.set("reverted_fees_v1", entries(&self.reverted_fees));
+        }
         if let Some(origin) = self.usdm_origin_ms {
             state = state.set("usdm_funding", Json::object()
                 .set("origin_ms", Json::int(origin as i64))
@@ -207,7 +282,39 @@ impl AccountObservations {
         }
         let mut state = Self {
             unclaimed, unclaimed_by_trade, unclaimed_by_client,
-            conflicts: entries("conflicts")?,
+            spot_inventory: value.get("spot_inventory_v2")
+                .map(spot_inventory::Inventory::from_json).transpose()?.map(Box::new),
+            terminal_disputes: if value.get("terminal_disputes_v1").is_some() {
+                map("terminal_disputes_v1")?.iter().map(|(id, row)| {
+                    let event = DomainEvent::from_json(row)?;
+                    if event.to_json() != *row {
+                        return Err(EconError::InvalidJson("terminal dispute envelope".into()));
+                    }
+                    Ok((LogicalOrderId(Digest::parse_hex(id)?), event))
+                }).collect::<Result<_>>()?
+            } else { BTreeMap::new() },
+            external_orders: if value.get("external_orders_v1").is_some() {
+                map("external_orders_v1")?.iter().map(|(key, value)| {
+                    let event = DomainEvent::from_json(value)?;
+                    if event.to_json() != *value {
+                        return Err(EconError::InvalidJson("external order event envelope".into()));
+                    }
+                    Ok((Digest::parse_hex(key)?, event))
+                }).collect::<Result<_>>()?
+            } else { BTreeMap::new() },
+            conflicts: map("conflicts")?.iter().map(|(id, row)| {
+                // Both the original writer and Journal replay use the full
+                // conflict payload as the resolution key.
+                let identity = Digest::of_json(row);
+                if *id != identity.hex() {
+                    return Err(EconError::Conflict { what: "fill conflict snapshot identity" });
+                }
+                Ok((identity, row.clone()))
+            }).collect::<Result<_>>()?,
+            reverted_fees: match value.get("reverted_fees_v1") {
+                Some(_) => entries("reverted_fees_v1")?,
+                None => BTreeMap::new(),
+            },
             decision_conflicts: entries("decision_conflicts")?,
             settlements: map("settlements")?.clone(),
             transfers:BTreeMap::new(),
@@ -286,6 +393,10 @@ fn field<'a>(doc: &'a Json, name: &str) -> Option<&'a str> {
 /// A later source may add the unknown instrument, side, or fee currency.
 /// Neither observation time nor transport provenance changes an execution's economics.
 pub(super) fn compatible(a: &Json, b: &Json) -> bool {
+    // Later evidence can add a missing chain position, never replace one already observed.
+    if a.get("claim_position_v1").zip(b.get("claim_position_v1")).is_some_and(|(x, y)| x != y) {
+        return false;
+    }
     [
         "venue",
         "account",
@@ -311,6 +422,17 @@ pub(super) fn compatible(a: &Json, b: &Json) -> bool {
     })
 }
 
+#[test]
+fn c8_observation_can_add_but_never_replace_a_claim_position() {
+    let row = Json::object().set("native_trade_id", Json::str(format!("137:0x{}:2", "aa".repeat(32))));
+    let qualified = |height| crate::event::ClaimPosition::attach(row.clone(), Some(crate::event::ClaimPosition {
+        height, log_index: 2, block_hash: Digest::of(b"block"),
+    }));
+    assert!(compatible(&row, &qualified(8)));
+    assert!(compatible(&qualified(8), &qualified(8)));
+    assert!(!compatible(&qualified(8), &qualified(9)));
+}
+
 fn accumulated(map: &mut BTreeMap<AssetId, Cash>, asset: &AssetId, delta: Cash) -> Result<()> {
     let old = map.get(asset).copied().unwrap_or_default();
     map.insert(asset.clone(), old.checked_add(delta)?);
@@ -326,6 +448,18 @@ impl EconomicCore {
     pub fn transfer_cuts(&self)->impl Iterator<Item=(&AssetId,&(Cash,u64,i64))>{
         self.account_observations.transfers.iter()
     }
+    /// Iterate the deduplicated postings with their recorded book, if known.
+    pub fn posted_funding(&self) -> impl Iterator<Item = (Option<&str>, &Json)> {
+        self.account_observations.settlements.iter().filter_map(move |(key, row)| {
+            (field(row, "kind") == Some("FUNDING")).then(|| {
+                let strategy = field(row, "strategy").or_else(|| {
+                    self.account_observations.funding_owners.get(key).map(|id| id.as_str())
+                });
+                (strategy, row)
+            })
+        })
+    }
+
     pub fn usdm_funding_economic_sequence(&self) -> u64 {
         self.account_observations.usdm_economic_sequence
     }
@@ -340,14 +474,17 @@ impl EconomicCore {
     pub(super) fn record_usdm_economic_transition(&mut self, event: &DomainEvent) {
         use DomainEventType::*;
         let changes_economics = match event.event_type {
+            #[cfg(feature = "local-covered-journal")]
+            LocalCoveredTransition => true,
             DecisionAccepted => ["orders", "cancellations"].iter().any(|key| event.payload.get(key)
                 .and_then(Json::as_array).is_some_and(|rows| !rows.is_empty())),
             PersonalRequestChanged => event.payload.get("approved").is_some(),
-            PersonalMarketRegistered | IntervalPairRegistered | RiskProtectionChanged | DecisionRejected | NoOrderRecorded | PaperPerpMarginPolicyInstalled => false,
+            ClientRangeReserved => false,
+            PersonalMarketRegistered | IntervalPairRegistered | RiskProtectionChanged | DecisionRejected | NoOrderRecorded | ShutdownBoundaryRecorded | PaperPerpMarginPolicyInstalled => false,
             RecoveryObserved => event.payload.str_field("disposition") != Ok("USD_M_FUNDING_WINDOW"),
             OrderInstalled | ReservationReleased | TransportInstalled | OrderSent | OrderAcknowledged
-            | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective | PersonalMaintenanceEnded
-            | CapitalManagementInstalled => true,
+            | FillApplied | OrderTerminal | ReconciliationInstalled | ConflictObserved | StopEffective | PersonalMaintenanceEnded => true,
+            CapitalManagementInstalled => event.changes_valuation(),
         };
         if let Some(records)=self.risk_records.as_mut(){
             if event.changes_valuation() {
@@ -373,7 +510,7 @@ impl EconomicCore {
                 .set("placement_position_qty", Json::str(order.qty.to_canonical()))
                 .set("triggered_order_qty", Json::str(order.close_activation_qty.unwrap_or_default().to_canonical())))
             .collect::<Vec<_>>();
-        Json::object()
+        let mut view = Json::object()
             .set("native_close_position_differences", Json::array(native_closes))
             .set(
                 "unclaimed_count",
@@ -448,7 +585,20 @@ impl EconomicCore {
                 "decision_conflict_count",
                 Json::int(observations.decision_conflicts.len() as i64),
             )
-            .set("unresolved", Json::Bool(self.has_unresolved_settlement()))
+            .set("unresolved", Json::Bool(self.has_unresolved_settlement()));
+        if !observations.reverted_fees.is_empty() {
+            view = view
+                .set("reverted_fee_count", Json::int(observations.reverted_fees.len() as i64))
+                .set("reverted_fees", Json::array(observations.reverted_fees.values()
+                    .take(LIMIT).cloned().collect()));
+        }
+        if !observations.terminal_disputes.is_empty() {
+            view = view
+                .set("terminal_dispute_count", Json::int(observations.terminal_disputes.len() as i64))
+                .set("terminal_disputes", Json::array(observations.terminal_disputes.values()
+                    .take(LIMIT).map(|event| event.payload.clone()).collect()));
+        }
+        view
     }
 
     pub fn strategy_identity_conflicted(&self, strategy: &StrategyId) -> bool {
@@ -535,6 +685,7 @@ impl EconomicCore {
         .set("at_ns", Json::int(report.time.ticks_ns))
         .set("source", Json::str(&report.provenance))
         .set("source_report", report.to_json());
+        let fact = crate::event::ClaimPosition::attach(fact, report.claim_position);
         match report.gross_quote {Some(n)=>fact.set("gross_quote",Json::str(n.to_canonical())),None=>fact}
     }
 
@@ -570,6 +721,7 @@ impl EconomicCore {
         )
         .set("at_ns", Json::int(trade.at_ns))
         .set("source", Json::str("venue-account-trade-tape"));
+        let fact = crate::event::ClaimPosition::attach(fact, trade.claim_position);
         match trade.gross_quote {Some(n)=>fact.set("gross_quote",Json::str(n.to_canonical())),None=>fact}
     }
 
@@ -584,6 +736,7 @@ impl EconomicCore {
                 what: "external fill outside real account",
             });
         }
+        crate::event::ClaimPosition::read(fact)?;
         let native = fact.str_field("native_trade_id")?;
         if native.is_empty() {
             return Err(EconError::InvalidInput(
@@ -635,13 +788,14 @@ impl EconomicCore {
                             Json::str(fill.source_report_digest.hex()),
                         );
                     let id=match fill.gross_quote {Some(n)=>id.set("gross_quote",Json::str(n.to_canonical())),None=>id};
+                    let id = crate::event::ClaimPosition::attach(id, fill.claim_position);
                     (self.observation_key(&id) == Ok(key)).then_some(id)
                 })
             })
             .unwrap_or(Json::Null)
     }
 
-    fn observation_deltas(&self, fact: &Json) -> Result<BTreeMap<AssetId, Cash>> {
+    pub(super) fn observation_deltas(&self, fact: &Json) -> Result<BTreeMap<AssetId, Cash>> {
         let mut net = BTreeMap::new();
         let qty = Qty::parse(fact.str_field("qty")?)?;
         let price = Price::parse(fact.str_field("price")?)?;
@@ -772,6 +926,48 @@ impl EconomicCore {
         self.emit(event);
     }
 
+    /// The OMS keeps the buyer after a transfer. A dispute also follows
+    /// the exact transferred fill into books that still bear its economics.
+    /// Only a witnessed onward transfer can remove a recipient's share.
+    /// A sale can leave proceeds and a disputed entry cost in that book.
+    pub(super) fn disputed_spot_transfer(&self, owner: &StrategyId) -> bool {
+        if self.config.descriptor.product != Product::Spot
+            || self.account_observations.conflicts.is_empty()
+        {
+            return false;
+        }
+        let Some(received) = self.capital.transferred_fills.get(owner) else {
+            return false;
+        };
+        self.account_observations.conflicts.values().any(|row| {
+            let Some(key) = field(row, "fill").and_then(|value| Digest::parse_hex(value).ok()) else {
+                return true;
+            };
+            if !received.contains(&key) {
+                return false;
+            }
+            let mut share = Cash::ZERO;
+            for movement in self.capital.position_transfers() {
+                let incoming = &movement.destination_strategy == owner;
+                for source in &movement.sources {
+                    if !incoming && &source.source_strategy != owner {
+                        continue;
+                    }
+                    for leg in source.legs.iter().filter(|leg| leg.fill_ref == key) {
+                        let next = if incoming {
+                            share.checked_add(leg.quantity)
+                        } else {
+                            share.checked_sub(leg.quantity)
+                        };
+                        let Ok(next) = next else { return true };
+                        share = next;
+                    }
+                }
+            }
+            !share.is_zero()
+        })
+    }
+
     /// The trusted independent account adapter may confirm the originally recorded
     /// economics of a disputed fill. Contradictory settled amounts require a separate correction.
     pub fn resolve_fill_conflict(
@@ -782,7 +978,7 @@ impl EconomicCore {
         logical: &LogicalTime,
         mono: &MonoTime,
     ) -> Result<()> {
-        self.verify_fill_resolution(conflict, confirmation)?;
+        self.verify_fill_resolution(conflict, confirmation, verification)?;
         self.account_observations.conflicts.remove(&conflict);
         let payload = Json::object()
             .set("disposition", Json::str("FILL_CONFLICT_RESOLVED"))
@@ -793,7 +989,12 @@ impl EconomicCore {
         Ok(())
     }
 
-    fn verify_fill_resolution(&self, conflict: Digest, confirmation: &Json) -> Result<()> {
+    fn verify_fill_resolution(
+        &self,
+        conflict: Digest,
+        confirmation: &Json,
+        verification: Digest,
+    ) -> Result<()> {
         let stored =
             self.account_observations
                 .conflicts
@@ -805,6 +1006,39 @@ impl EconomicCore {
             what: "original disputed execution",
         })?;
         let key = self.observation_key(confirmation)?;
+        if self.config.descriptor.product == Product::Spot {
+            // Redelivery can omit a payment. Independent evidence resolving
+            // contradictory paid amounts must identify the original one.
+            // A pending or unclaimed execution can also have an order
+            // reference. Only the fill index establishes a posted owner.
+            let posted = if let Some(id) = self.fill_index.get(&key) {
+                let order = self.orders.get(id).ok_or(EconError::NotFound {
+                    what: "posted Spot fill owner",
+                })?;
+                let fact = self.installed_fill_observation(key, order);
+                if fact == Json::Null || stored.str_field("order")? != id.hex()
+                    || !compatible(&fact, original) || !compatible(&fact, confirmation)
+                {
+                    return Err(EconError::Conflict {
+                        what: "Spot dispute differs from posted execution",
+                    });
+                }
+                Some(fact)
+            } else {
+                None
+            };
+            let paid = posted.as_ref().and_then(|fact| field(fact, "gross_quote"))
+                .or_else(|| field(original, "gross_quote"));
+            let disputed_quote = paid.zip(stored.get("observed").and_then(|row| field(row, "gross_quote")))
+                .is_some_and(|(paid, other)| paid != other);
+            if verification == Digest::ZERO
+                || disputed_quote && field(confirmation, "gross_quote") != paid
+            {
+                return Err(EconError::Conflict {
+                    what: "incomplete independent Spot fill confirmation",
+                });
+            }
+        }
         if [
             "client_order_id",
             "venue_order_id",
@@ -819,6 +1053,9 @@ impl EconomicCore {
         .iter()
         .any(|name| field(confirmation, name).is_none() || field(original, name).is_none())
             || stored.str_field("fill")? != key.hex()
+            // An independent confirmation of price alone cannot settle a disputed log position.
+            || original.get("claim_position_v1").is_some()
+                && original.get("claim_position_v1") != confirmation.get("claim_position_v1")
             || !compatible(original, confirmation)
         {
             return Err(EconError::Conflict {
@@ -864,6 +1101,9 @@ impl EconomicCore {
         mono: &MonoTime,
     ) -> Result<()> {
         let key = self.observation_key(&fact)?;
+        if self.restored_spot_trade(&fact)? {
+            return Ok(());
+        }
         if let Some(owner) = self.fill_index.get(&key).copied() {
             let original = self.installed_fill_observation(key, &self.orders[&owner]);
             if !compatible(&original, &fact) {
@@ -882,6 +1122,11 @@ impl EconomicCore {
             for name in ["instrument", "side", "fee_asset","gross_quote"] {
                 if field(old, name).is_none() && field(&fact, name).is_some() {
                     merged = merged.set(name, fact.get(name).unwrap().clone());
+                }
+            }
+            if old.get("claim_position_v1").is_none() {
+                if let Some(position) = fact.get("claim_position_v1") {
+                    merged = merged.set("claim_position_v1", position.clone());
                 }
             }
             if merged == *old {
@@ -963,6 +1208,7 @@ impl EconomicCore {
                 .transpose()?
                 .unwrap_or(order.side);
             trades.push(VenueTrade {
+                claim_position: crate::event::ClaimPosition::read(fact)?,
                 gross_quote: field(fact,"gross_quote").map(Cash::parse).transpose()?,
                 instrument: Some(order.instrument.clone()),
                 side,
@@ -980,6 +1226,12 @@ impl EconomicCore {
     }
 
     pub(super) fn add_account_liabilities(&self, report: &mut ReconcileReport) {
+        for id in self.account_observations.reverted_fees.keys() {
+            report.unresolved_fills.push(format!("unattributed redemption fee {}", id.hex()));
+        }
+        for id in self.account_observations.terminal_disputes.keys() {
+            report.unresolved_fills.push(format!("terminal dispute {}", id.hex()));
+        }
         for ((client, _), id) in &self.account_observations.unclaimed_by_client {
             if let Some(id) = id {
                 if client.as_deref().and_then(|c| self.order_by_client_id(c)).is_some() {
@@ -1025,6 +1277,9 @@ impl EconomicCore {
     pub(super) fn replay_account_observation(&mut self, event: &DomainEvent) -> Result<bool> {
         let p = &event.payload;
         match field(p, "disposition") {
+            Some(terminal_evidence::DISPOSITION) => self.replay_terminal_dispute(event)?,
+            Some("SPOT_INVENTORY_OBSERVED") => self.replay_spot_inventory(event)?,
+            Some("EXTERNAL_ORDER_OBSERVED") => self.replay_external_order(event)?,
             Some("UNCLAIMED_FILL") => {
                 let fact = p.get("fact").ok_or(EconError::NotFound {
                     what: "unclaimed fact",
@@ -1033,6 +1288,7 @@ impl EconomicCore {
                 let prior = field(p, "prior").map(Digest::parse_hex).transpose()?;
                 if Some(key) != event.fill_ref
                     || self.fill_index.contains_key(&key)
+                    || self.restored_spot_trade(fact)?
                     || self.previous_unclaimed(fact, key) != prior
                 {
                     return Err(EconError::Conflict {
@@ -1096,17 +1352,20 @@ impl EconomicCore {
             }
             Some("FILL_CONFLICT_RESOLVED") => {
                 let conflict = Digest::parse_hex(p.str_field("conflict")?)?;
-                let _verification = Digest::parse_hex(p.str_field("verification")?)?;
+                let verification = Digest::parse_hex(p.str_field("verification")?)?;
                 self.verify_fill_resolution(
                     conflict,
                     p.get("confirmation").ok_or(EconError::NotFound {
                         what: "external fill confirmation",
                     })?,
+                    verification,
                 )?;
                 self.account_observations.conflicts.remove(&conflict);
             }
             Some("FILL_CONFLICT") => {
-                if field(p, "fill").map(Digest::parse_hex).transpose()? != event.fill_ref
+                let order = event.order_ref.as_ref().map(|id| Json::str(id.hex())).unwrap_or(Json::Null);
+                if p.get("order") != Some(&order) || event.fill_ref.is_none()
+                    || field(p, "fill").map(Digest::parse_hex).transpose()? != event.fill_ref
                     || self
                         .account_observations
                         .conflicts
@@ -1132,6 +1391,9 @@ impl EconomicCore {
                 self.apply_usdm_funding_window(p, event.sequence)?;
             }
             Some("ACCOUNT_DIFFERENCES") => {
+                if let Some(witness) = p.get("witness").filter(|w| w.get("paper_first_fees").is_some()) {
+                    self.verify_recorded_paper_fees(witness)?;
+                }
                 self.account_observations.last_witness = Some(
                     p.get("witness")
                         .ok_or(EconError::NotFound {
@@ -1174,17 +1436,57 @@ impl EconomicCore {
         if expected_economic_sequence != self.usdm_funding_economic_sequence() || self.capital.pending_receipt().is_some() {
             return Err(EconError::Conflict { what: "USD-M funding observation crossed a financial change" });
         }
-        let evidence = evidence.set("disposition", Json::str("USD_M_FUNDING_WINDOW"));
+        let evidence = evidence
+            .set("disposition", Json::str("USD_M_FUNDING_WINDOW"))
+            .set("funding_coverage", Json::str("native-overlap/1"));
         self.apply_usdm_funding_window(&evidence, self.seq.checked_add(1).ok_or(EconError::Overflow("funding sequence"))?)?;
         self.issue_account_observation(evidence, None, None, logical, mono);
         Ok(())
     }
 
     pub fn usdm_profit_funding_ready(&self, durable: u64, now_ms: u64) -> bool {
-        self.account_observations.usdm_profit_proof.is_some_and(|(sequence, economic_sequence)|
+        !self.has_unresolved_settlement()
+            && self.account_observations.usdm_profit_proof.is_some_and(|(sequence, economic_sequence)|
             durable >= sequence && economic_sequence == self.usdm_funding_economic_sequence())
             && self.account_observations.usdm_through_ms.is_some_and(|through|
                 now_ms >= through && now_ms - through <= 600_000)
+    }
+
+    fn verify_funding_overlap(&self, evidence: &Json, from: u64, through: u64) -> Result<()> {
+        let invalid = || EconError::Conflict {
+            what: "incomplete or ambiguous USD-M funding overlap",
+        };
+        let entries = rows(evidence, "rows")?;
+        if entries.len() > 1000 {
+            return Err(invalid());
+        }
+        let mut keys = BTreeSet::new();
+        for row in entries {
+            let id = row.str_field("id")?;
+            let number = id.parse::<u64>().map_err(|_| invalid())?;
+            if number == 0
+                || id != number.to_string()
+                || row
+                    .get("strategy")
+                    .is_some_and(|value| value.as_str().is_none())
+                || !keys.insert(Self::settlement_key(row)?)
+            {
+                return Err(invalid());
+            }
+        }
+        // Equal wallet totals can hide opposite payments on distinct books.
+        // A wallet witness can post a payment before its first native poll.
+        // Require all covered funding IDs regardless of which path booked
+        // them first. The staging pass then compares their full terms.
+        for (key, known) in &self.account_observations.settlements {
+            if known.str_field("kind")? == "FUNDING"
+                && (from..=through).contains(&(known.uint_field::<u64>("at_ns")? / 1_000_000))
+                && !keys.contains(key)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
     }
 
     fn apply_usdm_funding_window(&mut self, evidence: &Json, sequence: u64) -> Result<()> {
@@ -1200,6 +1502,15 @@ impl EconomicCore {
         { return Err(invalid()); }
         if !self.capital.grant().is_some_and(|grant| grant.account_liability == crate::capital::CapitalAccountLiability::FullUsdMWallet) {
             return Err(invalid());
+        }
+        // Old Journal rows predate continuity checks. New observations always
+        // declare the rule and replay it before any staged cash can be published.
+        match evidence.get("funding_coverage") {
+            None => {}
+            Some(version) if version.as_str() == Some("native-overlap/1") => {
+                self.verify_funding_overlap(evidence, from, through)?;
+            }
+            _ => return Err(invalid()),
         }
         let mut owners = self.perp_owners.clone();
         if owners.is_empty() {
@@ -1300,12 +1611,31 @@ impl EconomicCore {
         let Some(original) = self.account_observations.unclaimed.get(&key) else {
             return Ok(());
         };
-        // An inconsistent late fee must not turn an unresolved fill into a
-        // posted trade before the owner can be proved.
+        // Enrichment changes suspense and may install the trade. Check the
+        // native binding and settlement currency before either can happen.
+        let Some(order) = field(original, "client_order_id")
+            .and_then(|id| self.order_by_client_id(id)) else { return Ok(()) };
+        let Some(native) = field(original, "venue_order_id") else { return Ok(()) };
+        let asset = AssetId::new(row.str_field("asset")?)?;
+        let supported = if order.product == Product::Spot {
+            let base = self.instrument_base(&instrument);
+            let policy = &self.config.descriptor.spot_fees;
+            if self.ordinary_simulated_spot(order) && field(original, "gross_quote").is_some() {
+                match policy {
+                    SpotFeePolicy::Base => base == Some(&asset),
+                    SpotFeePolicy::Quote => asset == self.config.quote,
+                    SpotFeePolicy::Third { .. } => false,
+                }
+            } else {
+                asset == self.config.quote || base == Some(&asset)
+                    || matches!(policy, SpotFeePolicy::Third { asset: third, .. } if third == &asset)
+            }
+        } else {
+            asset == self.config.quote
+        };
         if field(original, "fee_asset").is_some()
-            || field(original, "client_order_id").and_then(|id| self.order_by_client_id(id))
-                .is_none_or(|order| !Self::fee_owner_matches(row, order,
-                    field(original, "venue_order_id").unwrap_or_default()))
+            || order.instrument != instrument || order.venue_order_id.as_deref() != Some(native)
+            || !Self::fee_owner_matches(row, order, native) || !supported
             || Cash::parse(row.str_field("amount")?)?.checked_neg()?
                 != Cash::parse(original.str_field("fee")?)?
         {
@@ -1348,15 +1678,78 @@ impl EconomicCore {
             && a.int_field("at_ns")? == b.int_field("at_ns")?)
     }
 
+    fn confirms_settlement(old: &Json, row: &Json) -> Result<bool> {
+        // The native reader derived a unique owner. An independent wallet
+        // page may omit this internal label, never the payment itself.
+        if old.str_field("kind") == Ok("FUNDING") && old.str_field("source") == Ok("binance-usdm-income")
+            && field(old, "strategy").is_some() && row.get("strategy").is_none()
+        {
+            Self::same_settlement(old, &row.clone().set("strategy", Json::str(old.str_field("strategy")?)))
+        } else {
+            Self::same_settlement(old, row)
+        }
+    }
+
+    fn funding_owner(&self, row: &Json, asset: &AssetId) -> Result<StrategyId> {
+        let instrument = InstrumentId::new(row.str_field("instrument")?)?;
+        if !self.is_perp() || asset != &self.config.quote || self.instrument_base(&instrument).is_none() {
+            return Err(EconError::InvalidInput("funding outside configured margin account".into()));
+        }
+        let owner = if self.perp_owners.is_empty() {
+            let mut books = self.ledger.strategies();
+            books.next().filter(|_| books.next().is_none()).map(|(id, _)| id)
+        } else {
+            self.perp_owners.get(&instrument)
+        };
+        owner.filter(|id| field(row, "strategy").is_none_or(|s| s == id.as_str()))
+            .cloned().ok_or(EconError::Conflict { what: "funding lacks a unique margin owner" })
+    }
+
+    // Validate a new wallet batch against copies of just the affected books.
+    // No row is posted until every owner, amount and required total is known.
+    // Journal replay still applies the original per-settlement accounting.
+    fn validate_wallet_funding(&self, rows: &[&Json], published: &BTreeMap<AssetId, Cash>) -> Result<()> {
+        let native = self.account_observations.usdm_origin_ms.is_some();
+        let mut books = BTreeMap::new();
+        let quote = &self.config.quote;
+        for row in rows {
+            let id = row.str_field("id")?;
+            if native && (!id.parse::<u64>().is_ok_and(|n| n > 0 && id == n.to_string())
+                || row.int_field("at_ns")? % 1_000_000 != 0)
+            {
+                return Err(EconError::Conflict { what: "noncanonical USD-M funding identity" });
+            }
+            let owner = self.funding_owner(row, &AssetId::new(row.str_field("asset")?)?)?;
+            let book = self.ledger.strategy(&owner).ok_or(EconError::Conflict {
+                what: "missing funding ledger",
+            })?;
+            let (assets, total) = books.entry(owner.clone()).or_insert_with(|| {
+                let prior = self.account_observations.funding_totals.get(&Some(owner)).copied().unwrap_or_default();
+                (book.assets.clone(), prior)
+            });
+            let amount = Cash::parse(row.str_field("amount")?)?;
+            *total = total.checked_add(amount)?;
+            assets.apply_external_cash(quote, amount)?;
+        }
+        if native {
+            let mut expected = self.ledger.total(quote)?.checked_add(self.perp.total_margin()?)?;
+            for (owner, (assets, _)) in books {
+                let before = self.ledger.strategy(&owner).ok_or(EconError::Conflict {
+                    what: "missing funding ledger",
+                })?.assets.total(quote)?;
+                expected = expected.checked_add(assets.total(quote)?.checked_sub(before)?)?;
+            }
+            if published.get(quote) != Some(&expected) {
+                return Err(EconError::Conflict { what: "funding does not reconcile to the USD-M wallet" });
+            }
+        }
+        Ok(())
+    }
+
     fn post_account_settlement(&mut self, row: &Json) -> Result<bool> {
         let key = Self::settlement_key(row)?;
         if let Some(old) = self.account_observations.settlements.get(&key) {
-            let repeated = if old.str_field("source") == Ok("binance-usdm-income") && field(row, "strategy").is_none() {
-                Self::same_settlement(old, &row.clone().set("strategy", Json::str(old.str_field("strategy")?)))?
-            } else {
-                Self::same_settlement(old, row)?
-            };
-            if repeated {
+            if Self::confirms_settlement(old, row)? {
                 return Ok(false);
             }
             return Err(EconError::DuplicateConflict { key });
@@ -1366,36 +1759,16 @@ impl EconomicCore {
         let _at = row.int_field("at_ns")?;
         match row.str_field("kind")? {
             "FUNDING" => {
-                let instrument = InstrumentId::new(row.str_field("instrument")?)?;
-                if !self.is_perp()
-                    || self.config.quote != asset
-                    || self.instrument_base(&instrument).is_none()
-                {
-                    return Err(EconError::InvalidInput(
-                        "funding outside configured margin account".into(),
-                    ));
-                }
-                let owners: Vec<_> = if self.perp_owners.is_empty() {
-                    self.ledger.strategies().map(|(s,_)| s.clone()).collect()
-                } else {
-                    self.perp_owners.get(&instrument).cloned().into_iter().collect()
-                };
-                if owners.len() != 1
-                    || field(row, "strategy").is_some_and(|s| s != owners[0].as_str())
-                {
-                    return Err(EconError::Conflict {
-                        what: "funding lacks a unique margin owner",
-                    });
-                }
-                let owner = Some(owners[0].clone());
+                let strategy = self.funding_owner(row, &asset)?;
+                let owner = Some(strategy.clone());
                 let total = self.account_observations.funding_totals.get(&owner).copied().unwrap_or_default().checked_add(amount)?;
                 self.ledger
-                    .strategy_mut(&owners[0])?
+                    .strategy_mut(&strategy)?
                     .assets
                     .apply_external_cash(&asset, amount)?;
                 self.account_observations.funding_totals.insert(owner, total);
                 if field(row, "strategy").is_none() {
-                    self.account_observations.funding_owners.insert(key.clone(), owners[0].clone());
+                    self.account_observations.funding_owners.insert(key.clone(), strategy);
                 }
             }
             "TRADE_FEE" => {
@@ -1411,6 +1784,9 @@ impl EconomicCore {
                     native_trade_id: native.into(),
                 }
                 .digest();
+                if self.paper_fees.tracks(&composite) {
+                    return Err(EconError::Conflict { what: "first PAPER fee requires its own report" });
+                }
                 let fee = amount.checked_neg()?;
                 let expected = self
                     .fill_index
@@ -1484,10 +1860,34 @@ impl EconomicCore {
         Ok(true)
     }
 
+    fn observe_wallet_row(&mut self, row: &Json, cutoff: i64, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
+        if self.post_account_settlement(row)? {
+            let payload = Json::object()
+                .set("disposition", Json::str("ACCOUNT_SETTLEMENT"))
+                .set("settlement", row.clone())
+                .set("cutoff_ns", Json::int(cutoff))
+                .set("account", Json::str(self.config.descriptor.account.as_str()));
+            self.issue_account_observation(payload, None, None, logical, mono);
+        }
+        Ok(())
+    }
+
     /// Compare the exchange wallet total (free plus locked) to accounted cash, including
     /// posted Perp collateral exactly once. A settled funding row is a cash posting; a
     /// market funding rate cannot enter through this interface.
     pub fn reconcile_account_witness(
+        &mut self,
+        witness: &Json,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<Vec<String>> {
+        if witness.get("paper_first_fees").is_some() {
+            return Err(EconError::Conflict { what: "first fee page needs a controlled owner" });
+        }
+        self.reconcile_wallet(witness, logical, mono)
+    }
+
+    pub(super) fn reconcile_wallet(
         &mut self,
         witness: &Json,
         logical: &LogicalTime,
@@ -1553,6 +1953,36 @@ impl EconomicCore {
         for row in settlements {
             let key = Self::settlement_key(row)?;
             let at = row.int_field("at_ns")?;
+            if row.str_field("kind")? == "FUNDING"
+                && row
+                    .get("strategy")
+                    .is_some_and(|value| value.as_str().is_none())
+            {
+                rejected.insert(key.clone());
+                problems.push(format!("invalid funding owner for settlement {key}"));
+            }
+            if row.str_field("kind")? == "TRADE_FEE" {
+                // Reject the entire key before deduplication. A malformed owner
+                // must never compare equal to an omitted optional owner.
+                if ["strategy", "client_order_id", "venue_order_id"].iter()
+                    .any(|name| row.get(name).is_some_and(|value| value.as_str().is_none()))
+                {
+                    rejected.insert(key.clone());
+                    problems.push(format!("invalid fee owner for settlement {key}"));
+                }
+                let instrument = InstrumentId::new(row.str_field("instrument")?)?;
+                let native = row.str_field("native_trade_id")?;
+                let fill = self.observation_key(&self.scoped_fill_id(&instrument, native))?;
+                let pending = self.account_observations.unclaimed.get(&fill);
+                let trade_time = pending.map(|fact| fact.int_field("at_ns")).transpose()?
+                    .or_else(|| self.fill_index.get(&fill)
+                        .and_then(|owner| self.orders.get(owner))
+                        .and_then(|order| order.has_fill(native)).map(|f| f.at_ns));
+                if trade_time.is_some_and(|time| time < from || time > through || time > cutoff) {
+                    rejected.insert(key.clone());
+                    problems.push(format!("trade outside covered cutoff for settlement {key}"));
+                }
+            }
             if at < from || at > through || at > cutoff {
                 rejected.insert(key.clone());
                 problems.push(format!("settlement {key} outside covered cutoff"));
@@ -1567,37 +1997,58 @@ impl EconomicCore {
                 problems.push(format!("conflicting settlement {key}"));
             }
         }
+        // A complete account statement covers all previously booked funding,
+        // including rows learned from native income. Replacing an offsetting
+        // pair with new IDs must not credit and debit the books a second time.
+        let mut funding_complete = from == 0 && through == cutoff && coverage.bool_field("complete")?;
+        for (key, old) in &self.account_observations.settlements {
+            let observed = seen.get(key).filter(|_| !rejected.contains(key));
+            let missing = old.int_field("at_ns")? > cutoff || observed.is_none();
+            if missing {
+                problems.push(format!("previously confirmed settlement {key} outside witness history"));
+            }
+            if old.str_field("kind")? == "FUNDING" {
+                funding_complete &= match observed {
+                    Some(row) if !missing => Self::confirms_settlement(old, row)?,
+                    _ => false,
+                };
+            }
+        }
+        if funding_complete && seen.iter().any(|(key, row)| {
+            rejected.contains(key) && row.str_field("kind") == Ok("FUNDING")
+        }) {
+            funding_complete = false;
+        }
         // Validate the whole page's identities first so a conflicting duplicate cannot
         // post whichever variant happened to occur first on the page.
         let mut confirmations = BTreeSet::new();
+        let mut new_funding = Vec::new();
         for row in settlements {
             let key = Self::settlement_key(row)?;
             if rejected.contains(&key) || !confirmations.insert(key.clone()) {
                 continue;
             }
-            self.enrich_pending_fee(row, logical, mono)?;
-            match self.post_account_settlement(row) {
-                Ok(true) => {
-                    let payload = Json::object()
-                        .set("disposition", Json::str("ACCOUNT_SETTLEMENT"))
-                        .set("settlement", row.clone())
-                        .set("cutoff_ns", Json::int(cutoff))
-                        .set(
-                            "account",
-                            Json::str(self.config.descriptor.account.as_str()),
-                        );
-                    self.issue_account_observation(payload, None, None, logical, mono);
+            // An existing settlement ID can only be replayed or disputed.
+            // Never let its replacement supply evidence for a different fill.
+            if !self.account_observations.settlements.contains_key(&key) {
+                if row.str_field("kind")? == "FUNDING" {
+                    new_funding.push(row);
+                    continue;
                 }
-                Ok(false) => {}
-                Err(e) => problems.push(format!("settlement {key}: {e}")),
+                self.enrich_pending_fee(row, logical, mono)?;
+            }
+            if let Err(e) = self.observe_wallet_row(row, cutoff, logical, mono) {
+                problems.push(format!("settlement {key}: {e}"));
             }
         }
-        for (key, old) in &self.account_observations.settlements {
-            let recorded_natively = old.str_field("source") == Ok("binance-usdm-income");
-            if old.int_field("at_ns")? > cutoff || !recorded_natively && !confirmations.contains(key) {
-                problems.push(format!(
-                    "previously confirmed settlement {key} outside witness history"
-                ));
+        if funding_complete && !new_funding.is_empty() {
+            match self.validate_wallet_funding(&new_funding, &published) {
+                Ok(()) => {
+                    for row in new_funding {
+                        self.observe_wallet_row(row, cutoff, logical, mono)?;
+                    }
+                }
+                Err(e) => problems.push(format!("funding batch: {e}")),
             }
         }
         let mut required = self.ledger.accounted_assets();
@@ -1747,9 +2198,12 @@ impl EconomicCore {
         Ok(())
     }
 
-    pub(super) fn replay_personal_cash(&mut self,event:&DomainEvent)->Result<()> {
+    pub(super) fn replay_reconciliation(&mut self,event:&DomainEvent)->Result<()> {
         if event.order_ref.is_some() || event.fill_ref.is_some() || event.strategy_instance.is_some() {
             return Err(EconError::Conflict{what:"personal wallet event ownership"});
+        }
+        if event.payload.str_field("source") == Ok(prediction_redemption::REVERTED_FEE) {
+            return self.replay_reverted_fee(&event.payload);
         }
         self.apply_personal_cash_cut(&event.payload)
     }

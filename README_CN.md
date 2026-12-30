@@ -20,11 +20,15 @@
   <p><strong>Windows x86-64</strong> · PolyForm Noncommercial License 1.0.0 · 本地优先</p>
 </div>
 
+**Myrmeon Quant 2.5.0 · Windows x64** · [发行说明](RELEASE-NOTES_CN.md) · [安装说明](INSTALL.md)
+
+市场总览分别显示功能支持情况和当前状态。打开「行情源」选择标的并开始录制。在「数据资料库」中统一搜索录制和导入记录。是否可用于回测还要看数据覆盖范围、完整性和引擎支持。
+
 **Windows x64** · [声明式、Rust 和 Python 策略的回测与 Paper 对照](docs/custom-strategies.md) · [退场成本与操作](docs/wind-down-design.md) · [关联订单持久化与恢复](docs/local-order-groups.md) · [分批减仓与多腿模拟](docs/exit-schedule.md)
 
-2.3.0 还支持[自定义数据源](docs/custom-observations.md)、[独立 Rust 策略项目](examples/custom-strategy/process/src/main.rs)及[工作台普通下单和合同导入](docs/manual-live.md)。更改独立 Rust 策略只需重新编译策略项目并更新合同中的程序摘要，继续使用原生风控和账本。
+平台支持[自定义数据源](docs/custom-observations.md)、[独立 Rust 策略项目](examples/custom-strategy/process/src/main.rs)及[工作台普通下单和合同导入](docs/manual-live.md)。更改独立 Rust 策略只需重新编译策略项目并更新合同中的程序摘要，继续使用原生风控和账本。
 
-**2.3.0** 在一个工作台中提供研究、模拟和个人实盘。完成账户与 PostgreSQL 配置后，双击打开工作台，在「实盘交易」中选择普通下单、导入合同或 Agent 提案。你可以直接下单和管理合同，无需切换 Windows 账户或启动 Agent。Agent 只能推送实盘提案。你确认后，引擎独立运行。过期提案不能覆盖你的操作。[操作和隔离范围](docs/manual-live.md)
+**2.5.0** 在一个工作台中提供研究、模拟和个人实盘。完成账户与 PostgreSQL 配置后，双击打开工作台，在「实盘交易」中选择普通下单、导入合同或 Agent 提案。你可以直接下单和管理合同，无需切换 Windows 账户或启动 Agent。Agent 只能推送实盘提案。你确认后，引擎独立运行。过期提案不能覆盖你的操作。[操作和隔离范围](docs/manual-live.md)
 
 新个人账户首次启用只确认账户政策，不发单。普通订单单独确认，由原生服务直接处理。同步期间可撤回，挂单后可按原单撤单。连接中断时先查原请求。
 

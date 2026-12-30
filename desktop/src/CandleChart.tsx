@@ -15,6 +15,15 @@ const WIDTH = 980;
 const HEIGHT = 380;
 const PAD = { left: 8, right: 74, top: 14, bottom: 34 };
 
+function stamp(ms: number) {
+  const date = new Date(ms);
+  return Number.isFinite(date.valueOf()) ? date.toISOString().replace("T", " ").replace(/(\.000)?Z$/, " UTC") : "—";
+}
+
+function duration(ms: number) {
+  return ms % 60_000 === 0 ? `${ms / 60_000} min` : `${ms / 1000} s`;
+}
+
 function CandleChartImpl({ language, series, intervalMs, quality, emptyReason, orderMs }: Props) {
   const [hover, setHover] = useState<number | null>(null);
   const geometry = useMemo(() => {
@@ -31,10 +40,17 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason, o
     const pad = (high - low || Math.abs(low) / 100 || 1) * 0.08;
     const innerWidth = WIDTH - PAD.left - PAD.right;
     const plotBottom = HEIGHT - PAD.bottom - (volumeMax > 0 ? 46 : 0);
-    const step = innerWidth / bars.length;
-    const x = (index: number) => PAD.left + step * (index + 0.5);
+    // Empty buckets occupy time without implying a source interruption.
+    const start = Math.min(bars[0].opened_ms, series.gaps[0]?.[0] ?? Infinity);
+    const end = Math.max(bars[bars.length - 1].close_ms + 1, series.gaps.at(-1)?.[1] ?? 0);
+    const timeX = (ms: number) => PAD.left + innerWidth * ((ms - start) / (end - start));
+    const step = (innerWidth * series.interval_ms) / (end - start);
+    const x = (index: number) => timeX(bars[index].opened_ms) + step / 2;
+    const blankMs = end - start - bars.length * series.interval_ms;
+    const sourceGapMs = series.gaps.reduce((total, [a, b]) => total + b - a, 0);
     const y = (price: number) => plotBottom - ((price - (low - pad)) / (high + pad - (low - pad))) * (plotBottom - PAD.top);
-    return { bars, low: low - pad, high: high + pad, step, x, y, plotBottom, volumeMax };
+    return { bars, low: low - pad, high: high + pad, step, x, y, plotBottom, volumeMax,
+      start, end, timeX, blankMs, sourceGapMs };
   }, [series]);
 
   if (!series || !geometry) {
@@ -46,7 +62,8 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason, o
     );
   }
 
-  const { bars, x, y, step, plotBottom, volumeMax } = geometry;
+  const { bars, x, y, step, plotBottom, volumeMax, timeX, start, end, blankMs, sourceGapMs } = geometry;
+  const gapLabel = t(language, "chartSourceGaps");
   const bodyWidth = Math.max(1, Math.min(14, step * 0.62));
   const marker = orderMs==null ? -1 : bars.findIndex(bar=>bar.opened_ms<=orderMs && orderMs<=bar.close_ms);
   const active = hover === null ? null : bars[hover];
@@ -55,6 +72,14 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason, o
   return (
     <div className="chart">
       <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={`${t(language, "candles")} · ${bars.length} × ${intervalMs / 1000}s`}>
+        <text className="axis" x={PAD.left} y={HEIGHT - 10}>{stamp(start)}</text>
+        <text className="axis" textAnchor="end" x={WIDTH - PAD.right} y={HEIGHT - 10}>{stamp(end)}</text>
+        {series.gaps.map(([a, b]) => (
+          <rect key={a} className="source-gap" x={timeX(a)} width={timeX(b) - timeX(a)}
+            y={PAD.top} height={HEIGHT - PAD.bottom - PAD.top} fill="var(--accent)" fillOpacity={0.16}>
+            <title>{`${gapLabel} · ${stamp(a)} – ${stamp(b)} · ${duration(b - a)}`}</title>
+          </rect>
+        ))}
         {[0, 1, 2, 3, 4].map((tick) => {
           const price = geometry.low + ((geometry.high - geometry.low) * tick) / 4;
           const yy = y(price);
@@ -129,8 +154,11 @@ function CandleChartImpl({ language, series, intervalMs, quality, emptyReason, o
           {t(language, "quality")}: {status}
         </span>
         <span>{`${bars.length} × ${intervalMs / 1000}s`}</span>
+        {blankMs > 0 && <span>{t(language, "timeWithoutBars")} · {duration(blankMs)}</span>}
+        {sourceGapMs > 0 && <span className="warn-text">{gapLabel} · {duration(sourceGapMs)}</span>}
         {active ? (
           <span className="readout">
+            {stamp(active.opened_ms)} ·{" "}
             {`${t(language, "openPrice")} ${active.open} · ${t(language, "highPrice")} ${active.high} · ${t(language, "lowPrice")} ${active.low} · ${t(language, "closePrice")} ${active.close}`}
             {active.volume !== null ? ` · ${t(language, "volume")} ${active.volume}` : ""}
             {active.partial ? ` · ${t(language, "partial")}` : ""}

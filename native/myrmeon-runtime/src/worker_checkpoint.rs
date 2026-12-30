@@ -32,6 +32,35 @@ fn digest_hex(value: &Json, key: &str) -> Result<Digest> {
     Digest::parse_hex(value.str_field(key)?)
 }
 
+/// Recompute what a managed Worker will actually restore. A seal covers
+/// the map and the claimed digest together, but does not prove they agree.
+pub(crate) fn verified_pending(
+    header: &Json,
+) -> Result<std::collections::BTreeMap<String, Digest>> {
+    let resume = header.get("resume").ok_or_else(|| invalid("missing managed resume metadata"))?;
+    let accepted = header.uint_field::<u64>("accepted_cursor")?;
+    if resume.uint_field::<u64>("accepted_cursor")? != accepted {
+        return Err(invalid("managed checkpoint accepted cursor mismatch"));
+    }
+    let rows = resume.get("pending_decisions").and_then(Json::as_object)
+        .ok_or_else(|| invalid("missing managed pending decisions"))?;
+    let mut pending = std::collections::BTreeMap::new();
+    for (key, raw) in rows {
+        let value = raw.as_str().ok_or_else(|| invalid("invalid pending decision payload"))?;
+        let digest = Digest::parse_hex(value)?;
+        if key.trim().is_empty() || digest == Digest::ZERO || value != digest.hex() {
+            return Err(invalid("invalid pending decision identity"));
+        }
+        pending.insert(key.clone(), digest);
+    }
+    if digest_hex(resume, "pending_digest")? != crate::worker::receipts::pending_digest(&pending)
+        || digest_hex(resume, "receipt_digest")? == Digest::ZERO
+    {
+        return Err(invalid("managed decision evidence mismatch"));
+    }
+    Ok(pending)
+}
+
 enum CheckpointSource {
     Raw(Vec<u8>),
     Frozen(FrozenJson),
@@ -122,6 +151,11 @@ pub(crate) struct CommittedCheckpoint {
 }
 
 impl EncodedCheckpoint {
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    pub(crate) fn paused_digest(&self) -> Digest {
+        Digest::of(&self.bytes)
+    }
+
     /// Commit the candidate to `path`, then build the versioned acknowledgement from the real
     /// committed file (never from the in-memory candidate alone).
     pub(crate) fn commit(self, path: &Path) -> Result<CommittedCheckpoint> {
@@ -213,7 +247,7 @@ fn decode_framed(bytes: &[u8]) -> Result<(Json, usize)> {
 }
 
 // Move raw bytes out of the disk buffer rather than decode a second hex string.
-fn decode(mut bytes: Vec<u8>, strategy: &str) -> Result<(Option<Json>, StrategyPrivateState)> {
+pub(crate) fn decode(mut bytes: Vec<u8>, strategy: &str) -> Result<(Option<Json>, StrategyPrivateState)> {
     if bytes.starts_with(MAGIC) {
         let (value, end) = decode_framed(&bytes)?;
         let raw_len: usize = value.uint_field("raw_state_bytes")?;
@@ -239,6 +273,31 @@ fn decode(mut bytes: Vec<u8>, strategy: &str) -> Result<(Option<Json>, StrategyP
     Ok((None, StrategyPrivateState::from_worker_snapshot(&bytes, strategy)?))
 }
 
+/// Recheck the bytes last verified by the background reader. Only used for
+/// the stopped PAPER handoff, before its successful checkpoint reply.
+pub(crate) fn matches_verified_file(path: &Path, reply: &Json) -> Result<()> {
+    let size = reply.uint_field::<usize>("file_size")?;
+    if size == 0 || size > MAX_FILE_BYTES {
+        return Err(invalid("invalid verified file size"));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| invalid("verified file unavailable"))?
+        .take(size as u64 + 1);
+    let mut hash = myrmeon_core::sha256::Sha256::new();
+    let mut chunk = [0u8; 16384];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut chunk).map_err(|_| invalid("verified file unreadable"))?;
+        if n == 0 { break; }
+        hash.update(&chunk[..n]);
+        total += n;
+    }
+    if total != size || Digest::from_bytes(hash.finalize()) != digest_hex(reply, "file_digest")? {
+        return Err(invalid("verified file changed"));
+    }
+    Ok(())
+}
+
 pub(crate) fn read(path: &Path, strategy: &str) -> (Option<Json>, PersistedStrategyState) {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -253,6 +312,54 @@ pub(crate) fn read(path: &Path, strategy: &str) -> (Option<Json>, PersistedStrat
         Ok((envelope, state)) => (envelope, PersistedStrategyState::Present(state)),
         Err(error) => (None, PersistedStrategyState::Unreadable { reason: error.to_string() }),
     }
+}
+
+/// A paused account refresh cannot consume market inputs or change their health.
+/// Derive this pin only from the sealed envelope. Older checkpoints without the
+/// complete projection remain readable, but cannot prove this transition.
+pub(crate) fn paused_continuity_digest(header: &Json) -> Option<Digest> {
+    let dedup = header.get("dedup")?;
+    let window = dedup.uint_field::<usize>("window").ok()?;
+    dedup.uint_field::<u64>("duplicate_events").ok()?;
+    dedup.uint_field::<u64>("stale_generation_events").ok()?;
+    for source in dedup.get("last_by_source")?.as_object()?.values() {
+        source.uint_field::<u64>("generation").ok()?;
+        source.uint_field::<u64>("sequence").ok()?;
+        source.str_field("occurrence").ok()?;
+    }
+    let recent = dedup.get("recent")?.as_array()?;
+    if window == 0 || recent.len() > window { return None; }
+    for pair in recent {
+        let [Json::Str(_), Json::Str(_)] = pair.as_array()?.as_slice() else { return None; };
+    }
+    let cuts = header.get("source_cuts")?;
+    for row in cuts.as_array()? {
+        row.str_field("product").ok()?;
+        myrmeon_core::event::MarketCut::from_json(row.get("cut")?).ok()?;
+    }
+    let quality = header.get("quality")?;
+    if quality.str_field("schema").ok()? != "myrmeon-worker-gap-checkpoint/1"
+        || quality.str_field("manifest").ok()? != header.str_field("manifest_digest").ok()? {
+        return None;
+    }
+    let gaps = quality.get("gaps")?.as_array()?;
+    let repairs = quality.get("repairs")?.as_object()?;
+    for event in gaps.iter().chain(repairs.values()) {
+        myrmeon_core::market::NormalizedMarketEvent::from_json(event).ok()?;
+    }
+    let samples = header.int_field("warmup_samples").ok()?;
+    let schema = header.str_field("state_schema").ok()?;
+    if samples < 0 || schema.is_empty() { return None; }
+    // Hash large sections separately to avoid cloning the occurrence window,
+    // books or quality history. Neither the engine bytes nor the account enter
+    // this projection. Both have their own independent Service pins.
+    Some(Digest::of_json(&Json::object()
+        .set("schema", Json::str("myrmeon-worker-paused-continuity/1"))
+        .set("dedup", Json::str(Digest::of_json(dedup).hex()))
+        .set("source_cuts", Json::str(Digest::of_json(cuts).hex()))
+        .set("quality", Json::str(Digest::of_json(quality).hex()))
+        .set("warmup_samples", Json::int(samples))
+        .set("state_schema", Json::str(schema))))
 }
 
 /// The Service's independent verification of a *real committed file* against the versioned
@@ -283,30 +390,48 @@ pub(crate) fn verify_committed_file(path: &Path, expected: &Json) -> Result<Json
         return Err(invalid("worker checkpoint file content digest mismatch"));
     }
     let expected_seal = digest_hex(expected, "payload_seal")?;
-    let header = if bytes.starts_with(MAGIC) {
-        let (value, end) = decode_framed(&bytes)?;
-        let raw_len: usize = value.uint_field("raw_state_bytes")?;
-        if raw_len > MAX_PERSISTED_WORKER_STATE_BYTES || bytes.len() - end != raw_len {
-            return Err(invalid("worker checkpoint raw length mismatch"));
-        }
-        // The framed envelope declares the digest of the exact stored engine bytes.
-        let declared_state = digest_hex(&value, "state_digest")?;
-        if declared_state != Digest::of(&bytes[end..]) {
-            return Err(invalid("worker checkpoint raw state digest mismatch"));
-        }
-        value
-    } else {
-        let value = Json::parse(std::str::from_utf8(&bytes).map_err(|_| invalid("state file is not UTF-8"))?)?;
-        if value.str_field("schema")? != "myrmeon-worker-private-state/1" || value.get("checkpoint_digest").is_none() {
-            return Err(invalid("durable watermark requires a sealed managed checkpoint"));
-        }
-        verify_seal(&value)?;
-        value
-    };
+    // Read the same sealed state the Worker can restore. Neither a matching
+    // file digest nor a seal proves the inner state and metadata are consistent.
+    let (header, _) = decode(bytes, expected.str_field("strategy")?)?;
+    let header = header.ok_or_else(|| invalid("durable watermark requires a sealed managed checkpoint"))?;
     if digest_hex(&header, "checkpoint_digest")? != expected_seal {
         return Err(invalid("worker checkpoint payload seal mismatch"));
     }
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    if let Some(observer) = expected.get("paused_observer") {
+        if header.get("paused_observer") != Some(observer) {
+            return Err(invalid("paused PAPER observation mismatch"));
+        }
+    }
     let resume = header.get("resume").ok_or_else(|| invalid("worker checkpoint resume facts missing"))?;
+    verified_pending(&header)?;
+    if let Some(account) = expected.get("paused_account") {
+        if expected.get("catch_up_state_digest").is_none() || header.get("account") != Some(account) {
+            return Err(invalid("paused PAPER checkpoint account mismatch"));
+        }
+        crate::worker::parse_paused_account(account)?;
+    }
+    // Only the Service adds this pin, after validating the replay report. The
+    // same decoded file must contain the drained deterministic Worker state.
+    if let Some(digest) = expected.get("catch_up_state_digest") {
+        let anchor = expected.get("catch_up_anchor").ok_or_else(|| invalid("missing catch-up anchor"))?;
+        let accepted = header.int_field("accepted_cursor")?;
+        let pending = Json::object().set("schema", Json::str("myrmeon-worker-pending-identity/1"))
+            .set("pending_decisions", Json::object());
+        let receipts = Json::object().set("schema", Json::str("myrmeon-worker-receipt-identity/1"))
+            .set("last_decision_key", anchor.clone()).set("accepted_cursor", Json::int(accepted))
+            .set("receipts", Json::array(Vec::new()));
+        if header.get("state_digest") != Some(digest)
+            || resume.get("last_decision_key") != Some(anchor)
+            || digest_hex(resume, "pending_digest")? != Digest::of_json(&pending)
+            || digest_hex(resume, "receipt_digest")? != Digest::of_json(&receipts)
+            || resume.str_field("paper_recovery_policy")? != "DETERMINISTIC_COMPONENTS"
+            || resume.get("pending_decisions") != Some(&Json::object())
+            || resume.get("accepted_cursor") != header.get("accepted_cursor")
+            || resume.bool_field("clean_close")? {
+            return Err(invalid("managed catch-up checkpoint does not match the drained state"));
+        }
+    }
     if resume.str_field("paper_recovery_policy")? == "UNMANAGED" {
         return Err(invalid("unmanaged worker checkpoint cannot advance a durable watermark"));
     }
@@ -372,6 +497,14 @@ pub(crate) fn verify_committed_file(path: &Path, expected: &Json) -> Result<Json
             return Err(invalid("worker checkpoint clean_close mismatch"));
         }
     }
+    let clean = resume.get("clean_close") == Some(&Json::Bool(true));
+    let required = expected.get("paused_continuity_digest");
+    let continuity = if clean || required.is_some() {
+        paused_continuity_digest(&header).map(|digest| Json::str(digest.hex()))
+    } else { None };
+    if required.is_some() && required != continuity.as_ref() {
+        return Err(invalid("paused PAPER checkpoint continuity mismatch"));
+    }
     let verified = Json::object()
         .set("schema", Json::str(VERIFIED_SCHEMA))
         .set("state_digest", header.get("state_digest").cloned().unwrap_or(Json::Null))
@@ -384,10 +517,20 @@ pub(crate) fn verify_committed_file(path: &Path, expected: &Json) -> Result<Json
         .set("file_name", Json::str(expected.str_field("file_name")?))
         .set("file_size", Json::int(file_size))
         .set("file_digest", Json::str(expected.str_field("file_digest")?));
+    let verified = match (clean, continuity) {
+        (true, Some(pin)) => verified.set("paused_continuity_digest", pin),
+        _ => verified,
+    };
     let verified = if let Some(facts) = resume.get("model_adoptions") {
         verified.set("model_adoptions", facts.clone())
             .set("adoption_confirmations", resume.get("adoption_confirmations").cloned().unwrap_or(Json::Null))
     } else { verified };
+    // The ordinary Service must refuse a controlled enrollment before it
+    // consumes either approval, even if the Worker was replaced.
+    let verified = match (clean, header.get("paused_observer")) {
+        (true, Some(contract)) => verified.set("paused_observer_digest", Json::str(Digest::of_json(contract).hex())),
+        _ => verified,
+    };
     Ok(match (resume.get("model_candidates"), candidates_digest) {
         (Some(candidates), Some(digest)) => verified
             .set("model_candidates_digest", digest)
@@ -482,7 +625,11 @@ mod tests {
             .set("owner_session", Json::int(9))
             .set("auth_generation", Json::int(5))
             .set("program_digest", Json::str(Digest::of(b"program").hex()))
-            .set("pending_digest", Json::str(Digest::of_json(&pending).hex()))
+            .set("accepted_cursor", Json::int(accepted as i64))
+            .set("pending_decisions", pending.clone())
+            .set("pending_digest", Json::str(Digest::of_json(&Json::object()
+                .set("schema", Json::str("myrmeon-worker-pending-identity/1"))
+                .set("pending_decisions", pending)).hex()))
             .set("receipt_digest", Json::str(receipts.hex()));
         recovery::StrategyPrivateState { strategy_instance: "strategy-a".into(), manifest_digest: Some(Digest::of(b"manifest")),
             state_schema: "myrmeon-state/1".into(), state_digest: Digest::ZERO, warmup_samples: 4, accepted_cursor: accepted,
@@ -517,6 +664,11 @@ mod tests {
             .set("receipt_digest", ack.get("receipt_digest").cloned().unwrap_or(Json::Null))
     }
 
+    mod paused {
+        use super::*;
+        include!("worker_checkpoint/paused_tests.rs");
+    }
+
     #[test]
     fn task02_committed_ack_binds_real_file_and_generation() {
         let dir = std::env::temp_dir().join(format!("myrmeon-task02-ack-{}-{}", std::process::id(), jsonutil::now_ns()));
@@ -537,6 +689,100 @@ mod tests {
         assert_eq!(verified.int_field("checkpoint_generation").unwrap(), 4);
         assert_eq!(verified.int_field("input_cursor").unwrap(), 12);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sealed_v1_verification_checks_decoded_state_against_its_digest() {
+        let dir = std::env::temp_dir().join(format!("myrmeon-sealed-v1-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MANAGED_PRIVATE_STATE_FILE);
+        let raw = br#"{"samples":12}"#;
+        let good = PreparedCheckpoint::new(managed_metadata(12, 4), raw.to_vec())
+            .encode_generation(4).unwrap();
+        assert!(!good.bytes.starts_with(MAGIC));
+        let ack = good.commit(&path).unwrap().ack.unwrap();
+        let verified = verify_committed_file(&path, &expectation(&ack)).unwrap();
+        assert_eq!(verified.str_field("state_digest").unwrap(), Digest::of(raw).hex());
+
+        // Seal contradictory contents, then use the real commit path to derive
+        // a fresh file digest and ACK for precisely those bytes.
+        let metadata = managed_metadata(12, 5).set("state_digest", Json::str(Digest::of(raw).hex()));
+        let body = metadata.clone().set("state_bytes", Json::str(recovery::encode_hex(br#"{"samples":13}"#)));
+        let seal = Digest::of_json(&body);
+        let bytes = body.set("checkpoint_digest", Json::str(seal.hex())).canonical_bytes();
+        let ack = EncodedCheckpoint { bytes, seal, metadata }.commit(&path).unwrap().ack.unwrap();
+        let error = verify_committed_file(&path, &expectation(&ack)).unwrap_err();
+        assert!(matches!(error, EconError::InvalidInput(reason)
+            if reason.starts_with("strategy private state digest mismatch")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn managed_seal_and_ack_cannot_mask_conflicting_pending_decisions() {
+        let dir = std::env::temp_dir().join(format!("myrmeon-pending-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MANAGED_PRIVATE_STATE_FILE);
+        let metadata = managed_metadata(12, 4);
+        let resume = metadata.get("resume").unwrap();
+        let altered = Json::object().set("decision-a", Json::str(Digest::of(b"other").hex()));
+        for (case, row) in [
+            ("unchanged", resume.clone()),
+            ("removed", resume.clone().set("pending_decisions", Json::object())),
+            ("changed", resume.clone().set("pending_decisions", altered)),
+            ("invalid", resume.clone().set("pending_decisions", Json::Null)),
+            ("digest", resume.clone().set("pending_digest", Json::str(Digest::ZERO.hex()))),
+            ("accepted", resume.clone().set("accepted_cursor", Json::int(18))),
+            ("receipt", resume.clone().set("receipt_digest", Json::str(Digest::ZERO.hex()))),
+        ] {
+            let candidate = metadata.clone().set("resume", row);
+            let ack = PreparedCheckpoint::new(candidate.clone(), b"{}".to_vec())
+                .encode_generation(4).unwrap().commit(&path).unwrap().ack.unwrap();
+            // Each variant has an internally matching file digest, seal and ACK.
+            assert_eq!(verify_committed_file(&path, &expectation(&ack)).is_ok(), case == "unchanged", "{case}");
+            assert_eq!(verified_pending(&candidate).is_ok(), case == "unchanged", "{case}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_checkpoint_requires_restorable_metadata_in_both_formats() {
+        let dir = std::env::temp_dir().join(format!("myrmeon-metadata-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(MANAGED_PRIVATE_STATE_FILE);
+        for framed in [false, true] {
+            for (key, value, valid) in [
+                ("warmup_samples", Json::int(0), true),
+                ("warmup_samples", Json::int(-1), false),
+                ("accepted_cursor", Json::int(-1), false),
+                ("state_schema", Json::Null, false),
+            ] {
+                let metadata = managed_metadata(12, 4).set(key, value);
+                // A small framed image exercises the same decoder without a large test allocation.
+                let raw = br#"{"samples":0}"#;
+                let encoded = if framed {
+                    let body = metadata.clone()
+                        .set("schema", Json::str("myrmeon-worker-private-state/2"))
+                        .set("raw_state_bytes", Json::int(raw.len() as i64))
+                        .set("state_digest", Json::str(Digest::of(raw).hex()));
+                    let seal = Digest::of_json(&body);
+                    let header = body.set("checkpoint_digest", Json::str(seal.hex())).canonical_bytes();
+                    let mut bytes = MAGIC.to_vec();
+                    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(&header);
+                    bytes.extend_from_slice(raw);
+                    EncodedCheckpoint { bytes, seal, metadata }
+                } else {
+                    PreparedCheckpoint::new(metadata, raw.to_vec()).encode_generation(4).unwrap()
+                };
+                let ack = encoded.commit(&path).unwrap().ack.unwrap();
+                let verified = verify_committed_file(&path, &expectation(&ack));
+                let (_, restored) = read(&path, "strategy-a");
+                assert_eq!(verified.is_ok(), valid, "Service framed={framed} field={key}");
+                assert_eq!(matches!(restored, PersistedStrategyState::Present(_)), valid,
+                    "Worker framed={framed} field={key}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

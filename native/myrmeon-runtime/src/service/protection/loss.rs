@@ -85,6 +85,10 @@ struct Basis {
 struct State {
     // Immutable between non-cash postings, including across ordinary repricing.
     movements: Arc<BTreeMap<AssetId, (Cash, u64, i64, Cash)>>,
+    // Quote value of internal position movements at the committed cut.
+    // Cash principal and external account cuts are independent.
+    position_sequence: u64,
+    position_flow: Cash,
     policy: Policy,
     seed: Option<Policy>,
     explicitly_set: bool,
@@ -174,6 +178,10 @@ impl State {
             .policy
             .json()
             .set("explicit", Json::Bool(self.explicitly_set));
+        if self.position_sequence != 0 {
+            r = r.set("position_sequence", Json::int(self.position_sequence as i64))
+                .set("position_flow", amount(self.position_flow));
+        }
         if let Some(flow) = self.closed_flow {
             r = r.set("dormant", Json::Bool(true));
             if self.basis.as_ref().is_some_and(|b| b.flow == flow) {
@@ -253,7 +261,15 @@ impl State {
         } else if total_loss {
             return Err(invalid());
         }
+        let (position_sequence, position_flow) = match (r.get("position_sequence"), r.get("position_flow")) {
+            (None, None) => (0, Cash::ZERO),
+            (Some(_), Some(_)) if r.uint_field::<u64>("position_sequence")? > 0 =>
+                (r.uint_field("position_sequence")?, cash(r, "position_flow")?),
+            _ => return Err(invalid()),
+        };
         Ok(Self {
+            position_sequence,
+            position_flow,
             closed_flow,
             movements: Arc::new(
                 r.config_object("noncash")?
@@ -403,6 +419,8 @@ struct Inventory {
     owners: BTreeMap<StrategyId, BTreeMap<AssetId, Cash>>,
     account: BTreeMap<AssetId, Cash>,
     symbols: BTreeMap<AssetId, InstrumentId>,
+    // Latest committed internal movement on each side, including Manual.
+    position_sequences: BTreeMap<StrategyId, u64>,
 }
 impl Inventory {
     // Rebuilt at management boundaries only. A fill refreshes just its owner's
@@ -412,6 +430,7 @@ impl Inventory {
         self.account.clear();
         self.owners.clear();
         self.symbols.clear();
+        self.position_sequences.clear();
         self.flows.clear();
         self.manual_flow = Cash::ZERO;
         for allocation in core.capital().allocations().filter(|a| a.revolving.is_some()) {
@@ -428,19 +447,37 @@ impl Inventory {
         let cfg = core.config();
         self.symbols
             .insert(cfg.base.clone(), cfg.descriptor.instrument.clone());
-        for name in rt.config.spot_instruments.keys() {
-            let id = InstrumentId::new(name)?;
-            let a = core.instrument_base(&id).ok_or_else(invalid)?;
-            if self
-                .symbols
-                .insert(a.clone(), id.clone())
-                .is_some_and(|prev| prev != id)
-            {
-                return Err(invalid());
+        for record in core.capital().position_transfers() {
+            let sequence = core.capital().receipt(&record.command_id).ok_or_else(invalid)?.sequence;
+            self.bind(&record.asset, &record.instrument)?;
+            self.position_sequences.insert(record.destination_strategy.clone(), sequence);
+            for source in &record.sources {
+                self.position_sequences.insert(source.source_strategy.clone(), sequence);
             }
+        }
+        if !core.is_perp() {
+            for (id, asset) in core.additional_instrument_bases() {
+                self.bind(asset, id)?;
+            }
+        }
+        for (name, (base, _)) in &rt.config.spot_instruments {
+            let id = InstrumentId::new(name)?;
+            let asset = core.instrument_base(&id).ok_or_else(invalid)?;
+            if asset.as_str() != base {
+                return Err(EconError::Conflict { what: "loss valuation route base" });
+            }
+            self.bind(asset, &id)?;
         }
         Ok(())
     }
+    fn bind(&mut self, asset: &AssetId, id: &InstrumentId) -> Result<()> {
+        if self.symbols.get(asset).is_some_and(|prior| prior != id) {
+            return Err(EconError::Conflict { what: "ambiguous loss valuation instrument" });
+        }
+        self.symbols.insert(asset.clone(), id.clone());
+        Ok(())
+    }
+
     fn flow(&mut self, strategy: &StrategyId, net: Cash) -> Result<()> {
         let previous = self.flows.insert(strategy.clone(), net).unwrap_or_default();
         self.manual_flow = self.manual_flow.checked_sub(net.checked_sub(previous)?)?;
@@ -460,14 +497,57 @@ impl Inventory {
         if effect.get("desk_free_after_ack").is_some() {
             changed.insert(StrategyId::new("desk-tickets")?);
         }
-        // Only quote cash can move. The account total already includes both
-        // sides and reserved credits, so do not apply the delta there again.
+        // Account cash already includes both sides and reserved credits.
         for owner in changed.iter() {
             let book = core.ledger().strategy(owner).ok_or_else(invalid)?;
             self.owners.entry(owner.clone()).or_default().insert(quote.clone(), book.assets.total(quote)?);
         }
         Ok(())
     }
+    fn position(
+        &mut self, core: &EconomicCore, transfer: &Json, sequence: u64, bid: Option<Price>,
+        changed: &mut BTreeSet<StrategyId>, books: &mut BTreeMap<String, Book>,
+    ) -> Result<()> {
+        let asset = AssetId::new(transfer.str_field("asset")?)?;
+        let id = InstrumentId::new(transfer.str_field("instrument")?)?;
+        if core.instrument_base(&id) != Some(&asset) {
+            return Err(invalid());
+        }
+        self.bind(&asset, &id)?;
+        let mut values = BTreeMap::new();
+        let mut received = Cash::ZERO;
+        for source in transfer.get("sources").and_then(Json::as_array).ok_or_else(invalid)? {
+            let owner = StrategyId::new(source.str_field("source_strategy")?)?;
+            let qty = cash(source, "quantity")?.to_qty()?;
+            // Value each leg once. The recipient gets precisely the sum
+            // retired by the sources, down to the final settlement atom.
+            let value = bid.map(|price| price.mul_qty_floor(qty)).transpose()?.unwrap_or_default();
+            received = received.checked_add(value)?;
+            values.insert(owner, value.checked_neg()?);
+        }
+        values.insert(StrategyId::new(transfer.str_field("destination_strategy")?)?, received);
+        for (owner, value) in values {
+            changed.insert(owner.clone());
+            let book = core.ledger().strategy(&owner).ok_or_else(invalid)?;
+            self.owners.entry(owner.clone()).or_default().insert(asset.clone(), book.assets.total(&asset)?);
+            let previous = self.position_sequences.entry(owner.clone()).or_default();
+            if *previous >= sequence {
+                continue;
+            }
+            if let Some(b) = books.get_mut(&format!("strategy:{}", owner.as_str())) {
+                // A later quote or a repeated ACK cannot stand in for a
+                // missing mark at this cut. Keep the mismatch unpriced.
+                if *previous == b.state.position_sequence && bid.is_some() {
+                    b.state.position_sequence = sequence;
+                    b.state.position_flow = b.state.position_flow.checked_add(value)?;
+                    b.persist_on_observe = true;
+                }
+            }
+            *previous = sequence;
+        }
+        Ok(())
+    }
+
     fn fill(&mut self, rt: &Runtime, owner: &StrategyId, instrument: &InstrumentId) -> Result<()> {
         use myrmeon_core::event::SpotFeePolicy;
         let c = rt.core();
@@ -609,10 +689,22 @@ impl Exposure {
                     .cash
                     .checked_add(pos.margin)?
                     .checked_add(pos.unrealized_pnl(mark)?)?;
-                self.perp_deadline = Some(until);
+                self.perp_deadline = Some(self.perp_deadline.map_or(until, |old| old.min(until)));
             }
         }
         Ok(())
+    }
+    fn fresh_bid(id: &InstrumentId, now: Cut, ttl: i64, rt: &Runtime) -> Option<(Price, i64)> {
+        let cut = rt.execution_books.get(id)?;
+        let bid = cut.bids.first().filter(|v| v.price.is_positive())?;
+        let t = &cut.cut_ref;
+        let expiry_clock = rt.risk_time(t, now.start)?;
+        let until = now.start.saturating_add(
+            t.original_deadline_ns
+                .min(t.available_at_ns.saturating_add(ttl))
+                .saturating_sub(expiry_clock),
+        );
+        (until > now.start).then_some((bid.price, until))
     }
     fn reprice(&mut self, id: &InstrumentId, now: Cut, ttl: i64, rt: &Runtime) -> Result<()> {
         let Some(q) = self.amounts.get(id) else {
@@ -622,38 +714,24 @@ impl Exposure {
             self.priced = self.priced.checked_sub(value)?;
             self.expirations.remove(&(expiry, id.clone()));
         }
-        let Some(cut) = rt.execution_books.get(id) else {
+        let Some((bid, until)) = Self::fresh_bid(id, now, ttl, rt) else {
             return Ok(());
         };
-        let Some(bid) = cut.bids.first().filter(|v| v.price.is_positive()) else {
-            return Ok(());
-        };
-        let t = &cut.cut_ref;
-        let Some(expiry_clock) = rt.risk_time(t, now.start) else {
-            return Ok(());
-        };
-        let until = now.start.saturating_add(
-            t.original_deadline_ns
-                .min(t.available_at_ns.saturating_add(ttl))
-                .saturating_sub(expiry_clock),
-        );
-        if until <= now.start {
-            return Ok(());
-        }
-        let value = bid.price.mul_qty_floor(q.to_qty()?)?;
+        let value = bid.mul_qty_floor(q.to_qty()?)?;
         self.priced = self.priced.checked_add(value)?;
         self.marks.insert(id.clone(), (value, until));
         self.expirations.insert((until, id.clone()));
         Ok(())
     }
-    fn value(&self, now: i64) -> Result<(Cash, i64)> {
+    fn value(&self, now: i64) -> Result<(Cash, Option<i64>)> {
         let expiry = self
             .expirations
             .first()
             .map(|r| r.0)
-            .or(self.perp_deadline)
-            .unwrap_or(i64::MAX);
-        if self.marks.len() != self.amounts.len() || expiry <= now {
+            .into_iter()
+            .chain(self.perp_deadline)
+            .min();
+        if self.marks.len() != self.amounts.len() || expiry.is_some_and(|until| until <= now) {
             return Err(invalid());
         }
         Ok((self.cash.checked_add(self.priced)?, expiry))
@@ -675,6 +753,33 @@ struct Book {
     last_seen: i64,
 }
 impl Book {
+    fn include_position(&mut self, cache: &Inventory, core: &EconomicCore) -> Result<()> {
+        let Some(owner) = self.owner.as_ref() else { return Ok(()) };
+        let sequence = cache.position_sequences.get(owner).copied().unwrap_or_default();
+        if self.state.position_sequence != sequence {
+            // A newly enabled scope starts at current equity. For an existing
+            // basis, an absent historical movement price cannot be inferred.
+            if self.state.basis.is_some() || self.state.position_sequence > sequence {
+                return Err(invalid());
+            }
+            self.state.position_sequence = sequence;
+            self.persist_on_observe = true;
+        }
+        self.exposure.flow = self.exposure.flow.checked_add(self.state.position_flow)?;
+        // A dormant book may receive inventory instead of a cash draw.
+        // Wait for the matching ACK and still require the exact flow/equity
+        // identity in observe_book before any surviving units are resumed.
+        if self.state.closed_flow.is_some() && sequence > self.sequence
+            && !self.exposure.amounts.is_empty() && core.pending_capital_receipt().is_none()
+            && !core.capital_domain_uncertain() && !core.has_unresolved_settlement()
+            && !core.settlement_blocked(owner)
+            && core.ledger().strategy(owner).is_some_and(|book|
+                book.assets.assets().all(|(_, v)| v.reserved.is_zero() && v.settlement_due.is_zero()))
+        {
+            self.exposure.verified_exit_cash = true;
+        }
+        Ok(())
+    }
     fn require_mark_review(&mut self, exposed: bool) -> bool {
         if exposed && self.state.policy.enabled() && self.state.latched.is_none() {
             // Neither fresh prices nor the recovered fill prefix can prove that
@@ -704,10 +809,7 @@ impl Book {
             return (self.blocked(durable), None);
         }
         match self.exposure.value(now) {
-            Ok((_, expiry)) if self.valid => (
-                self.blocked(durable),
-                (expiry != i64::MAX).then_some(expiry),
-            ),
+            Ok((_, expiry)) if self.valid => (self.blocked(durable), expiry),
             _ => (true, None),
         }
     }
@@ -888,6 +990,7 @@ impl Limits {
                 .exposure
                 .book(rt, &self.cache, b.owner.as_ref(), b.state.closed_flow.is_some(), watch, at, self.ttl)
                 .is_ok();
+            b.valid &= b.include_position(&self.cache, rt.core()).is_ok();
             if b.owner.is_none() {
                 let previous = b.state.movements.clone();
                 if let Ok(flow) = b.state.movements(rt) {
@@ -1185,9 +1288,13 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
         Refresh::Events(rows) => {
             use myrmeon_core::event::DomainEventType::*;
             let mut full = false;
+            let mut position = false;
+            let mut fill = false;
             for e in rows.iter().filter(|e| e.changes_valuation()) {
                 match e.event_type {
                     FillApplied => {
+                        fill = true;
+                        if full || position { continue; }
                         let o = e
                             .order_ref
                             .as_ref()
@@ -1199,11 +1306,16 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
                     CapitalManagementInstalled => {
                         if let Some(effect) = e.payload.get("effect") {
                             if effect.get("net_inflow_by_strategy").is_some() {
+                                if let Some(transfer) = effect.get("position_transfer") {
+                                    position = true;
+                                    let id = InstrumentId::new(transfer.str_field("instrument")?)?;
+                                    let bid = Exposure::fresh_bid(&id, at, l.ttl, rt).map(|(price, _)| price);
+                                    l.cache.position(rt.core(), transfer, e.sequence, bid, &mut touched, &mut l.books)?;
+                                }
                                 l.cache.transfer(rt, effect, &mut touched)?;
                             } else {
                                 // Static and margin allocations use different economics.
                                 full = true;
-                                break;
                             }
                         }
                     }
@@ -1211,12 +1323,13 @@ fn update(rt: &mut Runtime, p: &mut Protection, change: Refresh) -> Result<()> {
                     | ReconciliationInstalled
                     | ConflictObserved => {
                         full = true;
-                        break;
                     }
                     _ => {}
                 }
             }
-            changed = (!full).then_some(&touched);
+            // In a mixed batch the ledger already reflects the last event.
+            // Rebuild account totals once, retaining the position cuts above.
+            changed = (!full && !(position && fill)).then_some(&touched);
             l.rebuild(rt, p.watch.as_ref(), changed, at)?;
         }
         Refresh::Book(id) => {
@@ -1283,6 +1396,23 @@ fn run(rt: &mut Runtime, change: Refresh, flush: bool) {
         flush_core_events(rt);
     }
 }
+/// Publish the reverse lookup only after route installation. A route never supplies a price.
+pub(in crate::service) fn published(rt: &mut Runtime, id: &InstrumentId) -> Result<()> {
+    let result = (|| {
+        let asset = rt.core().instrument_base(id).ok_or_else(invalid)?.clone();
+        if rt.config.spot_instruments.get(id.as_str()).is_some_and(|(base, _)| base != asset.as_str()) {
+            return Err(EconError::Conflict { what: "loss valuation route base" });
+        }
+        rt.protection.limits.cache.bind(&asset, id)
+    })();
+    if result.is_err() {
+        rt.protection.blocked = true;
+        rt.protection.fence.conflict = true;
+        rt.gateway.set_risk_fence(rt.protection.fence.clone());
+    }
+    result
+}
+
 // Exercise the production valuation cut over isolated economic fixtures without
 // granting the fixture any route to write production policy or submit orders.
 #[cfg(test)]
@@ -1298,6 +1428,18 @@ pub(in crate::service) fn cash_reading(rt: &Runtime, owner: Option<StrategyId>, 
     book.exposure.book(rt, &inventory, book.owner.as_ref(), book.state.closed_flow.is_some(), None, at, 1)?;
     book.observe(at)?;
     Ok((book.state.json(), book.latest.ok_or_else(invalid)?.json()))
+}
+
+/// Every existing strategy basis needs the same current bid on both sides.
+pub(in crate::service) fn position_priced(
+    rt: &Runtime, id: &InstrumentId, recipient: &StrategyId,
+    sources: &[myrmeon_core::capital::PositionTransferSource],
+) -> bool {
+    let limits = &rt.protection.limits;
+    let needs_price = std::iter::once(recipient).chain(sources.iter().map(|s| &s.source_strategy))
+        .any(|owner| limits.books.get(&format!("strategy:{}", owner.as_str()))
+            .is_some_and(|b| b.state.basis.is_some() || b.state.policy.enabled()));
+    !needs_price || Exposure::fresh_bid(id, Cut::here(rt), limits.ttl, rt).is_some()
 }
 
 pub(in crate::service) fn funding_allowed(rt: &Runtime, source: &StrategyId) -> bool {
@@ -1450,6 +1592,7 @@ fn evaluated_book(
         now,
         p.limits.ttl,
     )?;
+    b.include_position(&cache, rt.core())?;
     for id in b.exposure.amounts.keys().cloned().collect::<Vec<_>>() {
         b.exposure.reprice(&id, now, p.limits.ttl, rt)?;
     }
@@ -1513,8 +1656,7 @@ fn control(
         let grant = rt.core().capital().confirmed_grant().ok_or_else(denied)?;
         if !cap.risk_select
             || !cap.covers(grant)
-            || grant.revoked
-            || at_ms >= grant.expires_at_ms
+            || !grant.contains_time(at_ms)
             || req.str_field("grant_id")? != cap.grant.grant_id
             || req.uint_field::<u64>("grant_generation")? != cap.grant.generation
             || !capital::scoped_allocation(rt, cap, &book.allocation_id)
@@ -1645,7 +1787,7 @@ fn control(
                 let expires = req.uint_field::<u64>("expires_at_ms")?;
                 if grant.desk_source.is_some()
                     || expires <= at_ms
-                    || expires > grant.expires_at_ms
+                    || grant.expires_at_ms.is_none_or(|end| expires > end)
                     || req.str_field("task_id")? != allocation.task_id
                     || req.str_field("principal")? != grant.principal
                     || req.str_field("grant_id")? != grant.grant.grant_id
@@ -2165,6 +2307,51 @@ mod tests {
         s.policy.set("daily_loss", "320", false).unwrap();
         assert!(s.latched.is_some());
     }
+    #[test]
+    fn l11_expiry_keeps_the_full_clock_domain_across_policy_restore() {
+        let mut policy = State::default();
+        policy.policy.set("daily_loss", "5", false).unwrap();
+        for restored in [false, true] {
+            let mut book = Book {
+                state: State::from(&policy.json()).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(book.gate(0, 1), (true, None));
+            book.valid = true;
+            book.exposure.cash = n(100);
+            assert_eq!(book.gate(0, 1), (true, None));
+            let at = Cut { registered: 0, epoch: 1, generation: 1, sequence: 1, start: 1, wall: 1 };
+            book.observe(at).unwrap();
+            assert_eq!(book.gate(0, i64::MAX), (false, None));
+            book.armed_at = 1;
+            assert_eq!(book.gate(0, 1), (true, None));
+            if !restored {
+                policy = book.state.clone();
+            }
+            for until in [i64::MAX, i64::MAX - 1] {
+                book.exposure.perp_deadline = Some(until);
+                assert_eq!(book.gate(1, until - 1), (false, Some(until)));
+                assert_eq!(book.gate(1, until), (true, None));
+            }
+            for (name, expiry) in [("A", i64::MAX), ("B", 17)] {
+                let id = InstrumentId::new(name).unwrap();
+                book.exposure.amounts.insert(id.clone(), n(1));
+                assert_eq!(book.gate(1, 1), (true, None));
+                book.exposure.marks.insert(id.clone(), (n(10), expiry));
+                book.exposure.expirations.insert((expiry, id));
+                book.exposure.priced = book.exposure.priced.checked_add(n(10)).unwrap();
+                book.exposure.perp_deadline = None;
+                assert_eq!(book.gate(1, expiry - 1), (false, Some(expiry)));
+                assert_eq!(book.gate(1, expiry), (true, None));
+            }
+            book.exposure.perp_deadline = Some(11);
+            assert_eq!(book.gate(1, 10), (false, Some(11)));
+            assert_eq!(book.gate(1, 11), (true, None));
+            book.exposure.perp_deadline = Some(i64::MAX);
+            assert_eq!(book.gate(1, 16), (false, Some(17)));
+        }
+    }
+
     #[test]
     fn missing_mark_is_unknown_and_scoped() {
         let mut b = Book::default();

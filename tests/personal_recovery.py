@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
     port = listener.getsockname()[1]
     target = dict(host="127.0.0.1", port=port, user="fixture", password="not-a-real-secret", database="fixture")
     save(lane / "journal.json", {"pg": target})
-    save(lane / "service.json", {"account_schema":"myrmeon-account/2","domain":{"venue":"binance","product":"SPOT"}, "account_policy":{"schema":"personal-policy/1"}, "recovery": {"pg": target}, "execution_risk": {"manual_operator": "private-operator"}})
+    save(lane / "service.json", {"mode":"LIVE","account_schema":"myrmeon-account/2","domain":{"venue":"binance","product":"SPOT"}, "account_policy":{"schema":"personal-policy/1"}, "recovery": {"pg": target}, "execution_risk": {"manual_operator": "private-operator"}})
     save(home / "config/pg.json", target)
     assert cli._recovery_database(lane)["target"] == {k: v for k, v in target.items() if k != "password"}
 
@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory() as tmp:
     listener.listen(1)
     target["port"] = listener.getsockname()[1]
     save(lane / "journal.json", {"pg": target})
-    save(lane / "service.json", {"account_schema":"myrmeon-account/2","domain":{"venue":"binance","product":"SPOT"}, "account_policy":{"schema":"personal-policy/1"}, "recovery": {"pg": target}, "execution_risk": {"manual_operator": "private-operator"}})
+    save(lane / "service.json", {"mode":"LIVE","account_schema":"myrmeon-account/2","domain":{"venue":"binance","product":"SPOT"}, "account_policy":{"schema":"personal-policy/1"}, "recovery": {"pg": target}, "execution_risk": {"manual_operator": "private-operator"}})
     save(home / "config/pg.json", target)
     save(lane / "launch.json", {"review": "fixture"})
     save(lane / "supervisor.json", {"product_lane": True, "work_dir": str(lane), "report_path": str(report),
@@ -158,6 +158,40 @@ with tempfile.TemporaryDirectory() as tmp:
     assert error.code == "RECOVERY_VENUE_EVIDENCE_REQUIRED"
     assert error.context["missing_evidence"] == ["VENUE_TAPE", "ACCOUNT_WITNESS"]
     assert "账户余额/持仓快照" in error.detail and "场所成交/终态导出" in error.detail
+
+    narrow = dict(stopped, restore_reason="PERSONAL_LIABILITY_RECOVERED_CURRENT_RESOURCES_REQUIRED",
+                  auth_generation=3, gateway_auth_generation=3,
+                  recovery_proof=dict(local_order_coverage=True, account_history=False,
+                                      reverse_inventory=1, another="private-fixture-id"))
+    expected = dict(recovery_basis="PERSONAL_LIABILITY_ONLY", current_resources_required=True,
+                    recovery_proof=dict(local_order_coverage=True, account_history=False))
+    assert cli.personal_recovery_scope(narrow) == expected
+    assert cli.personal_recovery_scope(dict(narrow, restore_reason=None, recovery_basis="PERSONAL_LIABILITY_ONLY",
+                                            current_resources_required=False)) == expected
+    with patch.object(cli, "native", return_value=narrow), patch.object(cli, "personal_control", refuse):
+        error = fault(lambda: cli.resume_personal_account(lane))
+    assert all(error.context[k] == v for k, v in expected.items())
+    assert "private-fixture-id" not in str(error.context)
+    with patch.object(cli, "native", return_value=narrow):
+        error = fault(lambda: cli._confirm_personal_status(lane, narrow, None))
+        assert error.code == "RECOVERY_STOP_REMAINS_ACTIVE" and error.context["current_resources_required"]
+        error = fault(lambda: cli._confirm_personal_status(lane, dict(narrow, writer_instance_id="previous"), None))
+        assert error.code == "RECOVERY_SCOPE_BLOCKED" and not (error.context.keys() & expected.keys())
+    print("PASS narrow recovery scope on review and STOP without carrying proof across writers")
+
+    issue = "LIABILITY_COLLECTION: EXTERNAL_WALLET_FILL_UNRESOLVED"
+    save(lane / "service-status.recovery.json", {"current_epoch": 2, "writer_instance_id": "current-writer",
+         "witness_differences": [issue, issue, "LIABILITY_COLLECTION: WALLET_FILL_INDEX_DISAGREEMENT",
+                                 "LIABILITY_COLLECTION: private-fixture-id", "ACCOUNT_WITNESS: missing"]})
+    with patch.object(cli, "native", lambda *_args, **_kwargs: stopped), patch.object(cli, "personal_control", refuse):
+        error = fault(lambda: cli.resume_personal_account(lane))
+    assert error.context["missing_evidence"] == ["ACCOUNT_WITNESS"]
+    assert error.context["recovery_conflicts"] == ["EXTERNAL_WALLET_FILL_UNRESOLVED", "WALLET_FILL_INDEX_DISAGREEMENT"]
+    assert "Unattributed wallet fill" in error.detail and "钱包成交记录不一致" in error.detail
+    assert "private-fixture-id" not in str(error.context) + error.detail
+    assert cli._recovery_evidence(lane, 2, "other") == ([], [])
+    assert cli._recovery_evidence(lane, 1, "current-writer") == ([], [])
+    print("PASS current writer recovery conflicts, separate missing evidence and redacted detail")
 
     save(lane / "service-status.recovery.json", {"current_epoch": 1, "witness_differences": [
         "VENUE_TAPE: stale"], "writer_instance_id": "current-writer"})

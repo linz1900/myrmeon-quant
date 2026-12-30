@@ -2,6 +2,8 @@
 // own validated payload; it can never name a method, program, path, environment,
 // SQL statement or credential (tauri-architecture / tauri-security).
 mod funding;
+#[cfg(windows)]
+mod installed_selection;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -221,6 +223,13 @@ fn desktop_bridge() -> Result<(Command, PathBuf), String> {
             return Ok((cmd,script));
         }
     }
+    #[cfg(windows)]
+    if let Some(program) = installed_selection::program() {
+        // Even a partial launcher environment must use this executable's bridge.
+        let mut cmd = Command::new(python_path());
+        cmd.env("MYRMEON_DESKTOP_ROOT", program);
+        return Ok((cmd, program.join("desktop/bridge/workbench_bridge.py")));
+    }
     Ok((Command::new(python_path()), bridge_script()))
 }
 
@@ -339,20 +348,45 @@ fn captures_history(
     channel: Option<String>,
     step_ms: Option<u32>,
 ) -> Result<Value, BridgeError> {
+    let params = capture_history_params(key, channel.as_deref(), step_ms)?;
+    with_bridge(&state, "captures.history", params, Ok)
+}
+
+fn capture_history_params(
+    key: String,
+    channel: Option<&str>,
+    step_ms: Option<u32>,
+) -> Result<Value, BridgeError> {
     if !valid_capture_key(&key) {
         return Err(BridgeError::new("CAPTURE_KEY_INVALID", ""));
     }
-    let channel = match channel.as_deref() {
-        None => "INDIVIDUAL_TRADE",
-        Some("INDIVIDUAL_TRADE") | Some("TRADE") => channel.as_deref().unwrap(),
-        Some(_) => return Err(BridgeError::new("TRADE_CHANNEL_REQUIRED", "")),
-    };
-    let step = valid_step(step_ms)?;
-    let mut params = json!({ "key": key, "channel": channel });
-    if let Some(step) = step {
+    let mut params = json!({ "key": key });
+    if let Some(channel) = channel {
+        if !matches!(channel, "INDIVIDUAL_TRADE" | "TRADE") {
+            return Err(BridgeError::new("TRADE_CHANNEL_REQUIRED", ""));
+        }
+        params["channel"] = json!(channel);
+    }
+    if let Some(step) = valid_step(step_ms)? {
         params["step_ms"] = json!(step);
     }
-    with_bridge(&state, "captures.history", params, Ok)
+    Ok(params)
+}
+
+#[test]
+fn capture_history_preserves_auto_and_explicit_trade_channels() {
+    let params = |channel| capture_history_params("fixture".into(), channel, Some(60_000));
+    assert_eq!(
+        params(None).ok(),
+        Some(json!({"key": "fixture", "step_ms": 60_000}))
+    );
+    for channel in ["INDIVIDUAL_TRADE", "TRADE"] {
+        assert_eq!(
+            params(Some(channel)).ok(),
+            Some(json!({"key": "fixture", "channel": channel, "step_ms": 60_000}))
+        );
+    }
+    assert!(params(Some("BOOK_DELTA")).is_err());
 }
 
 fn valid_command_id(value: &str) -> bool {
@@ -366,8 +400,7 @@ fn research_prepare_example(state: tauri::State<'_, BridgeState>) -> Result<Valu
     with_bridge(&state, "research.prepare_example", json!({}), Ok)
 }
 
-#[tauri::command]
-fn research_submit(state: tauri::State<'_, BridgeState>, submit: Value) -> Result<Value, BridgeError> {
+fn validate_submission(submit: &Value) -> Result<(), BridgeError> {
     if !submit.is_object() {
         return Err(BridgeError::new("SUBMIT_INVALID", "object required"));
     }
@@ -376,7 +409,26 @@ fn research_submit(state: tauri::State<'_, BridgeState>, submit: Value) -> Resul
     if encoded.len() > 65_536 {
         return Err(BridgeError::new("SUBMIT_TOO_LARGE", ""));
     }
-    with_bridge(&state, "research.submit", json!({ "submit": submit }), Ok)
+    Ok(())
+}
+
+#[tauri::command]
+async fn research_reserve(state: tauri::State<'_, BridgeState>, submit: Value) -> Result<Value, BridgeError> {
+    validate_submission(&submit)?;
+    with_bridge(&state, "research.reserve", json!({ "submit": submit }), Ok)
+}
+
+#[tauri::command]
+async fn research_submit(
+    state: tauri::State<'_, BridgeState>,
+    command_id: String,
+    submit: Value,
+) -> Result<Value, BridgeError> {
+    if !valid_command_id(&command_id) {
+        return Err(BridgeError::new("COMMAND_ID_INVALID", "desk-<32 hex>"));
+    }
+    validate_submission(&submit)?;
+    with_bridge(&state, "research.submit", json!({ "command_id": command_id, "submit": submit }), Ok)
 }
 
 #[tauri::command]
@@ -391,7 +443,7 @@ async fn research_cancel(
 }
 
 #[tauri::command]
-fn research_activity(
+async fn research_activity(
     state: tauri::State<'_, BridgeState>,
     command_id: String,
 ) -> Result<Value, BridgeError> {
@@ -402,13 +454,88 @@ fn research_activity(
 }
 
 #[tauri::command]
-fn research_pending(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
-    with_bridge(&state, "research.pending", json!({}), Ok)
+async fn research_pending(
+    state: tauri::State<'_, BridgeState>,
+    after: Option<String>,
+) -> Result<Value, BridgeError> {
+    if after.as_deref().is_some_and(|value| !valid_command_id(value)) {
+        return Err(BridgeError::new("CURSOR_INVALID", "desk-<32 hex>"));
+    }
+    with_bridge(&state, "research.pending", json!({ "after": after }), Ok)
 }
 
 #[tauri::command]
 fn research_experiments(state: tauri::State<'_, BridgeState>, action: String, input: Value) -> Result<Value, BridgeError> {
     with_bridge(&state, "research.experiments", json!({"action": action, "input": input}), Ok)
+}
+
+#[tauri::command]
+async fn research_local_markets(
+    state: tauri::State<'_, BridgeState>,
+    input: Value,
+) -> Result<Value, BridgeError> {
+    // An explicit null must never downgrade a recheck into a first read.
+    let valid = input.as_object().is_some_and(|params| {
+        params.is_empty()
+            || (params.len() == 1
+                && params.get("expected_sha256").and_then(Value::as_str).is_some_and(report_digest_valid))
+    });
+    if !valid {
+        return Err(BridgeError::new("PARAMS_INVALID", "expected_sha256"));
+    }
+    with_bridge(&state, "research.local_markets", input, Ok)
+}
+
+#[tauri::command]
+async fn research_local_study(
+    state: tauri::State<'_, BridgeState>,
+    input: Value,
+) -> Result<Value, BridgeError> {
+    let valid = input.as_object().is_some_and(|params| {
+        params.len() == 3
+            && params.get("market_id").and_then(Value::as_str).is_some_and(|id| {
+                (1..=128).contains(&id.len())
+                    && id.as_bytes()[0].is_ascii_alphanumeric()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+                    && !id.contains(":/")
+                    && !id.split('/').any(|part| matches!(part, "" | "." | ".."))
+            })
+            && matches!(params.get("operation").and_then(Value::as_str), Some("OBSERVE" | "BACKTEST"))
+            && params.get("expected_sha256").and_then(Value::as_str).is_some_and(report_digest_valid)
+    });
+    if !valid {
+        return Err(BridgeError::new("PARAMS_INVALID", ""));
+    }
+    with_bridge(&state, "research.local_study", input, Ok)
+}
+
+#[tauri::command]
+async fn market_imports(
+    state: tauri::State<'_, BridgeState>,
+    input: Value,
+) -> Result<Value, BridgeError> {
+    let valid = input.as_object().is_some_and(|params| {
+        let page = params.get("offset").and_then(Value::as_u64).is_some_and(|v| v <= 100_000)
+            && matches!(params.get("limit").and_then(Value::as_u64), Some(1..=50));
+        let receipt = params.get("receipt_sha256").and_then(Value::as_str).is_some_and(report_digest_valid);
+        match params.get("action").and_then(Value::as_str) {
+            Some("list") => {
+                params.len() == 5 && page
+                    && params.get("trashed").is_some_and(Value::is_boolean)
+                    && params.get("query").and_then(Value::as_str).is_some_and(|q| q.chars().count() <= 128)
+            }
+            Some("fields") => params.len() == 4 && page && receipt,
+            Some("trash" | "restore") => {
+                params.len() == 3 && receipt
+                    && matches!(params.get("expected_revision").and_then(Value::as_u64), Some(1..=9_007_199_254_740_991))
+            }
+            _ => false,
+        }
+    });
+    if !valid {
+        return Err(BridgeError::new("PARAMS_INVALID", ""));
+    }
+    with_bridge(&state, "market.imports", input, Ok)
 }
 
 #[tauri::command]
@@ -638,31 +765,107 @@ fn accounts_setup_start(
 }
 
 #[tauri::command]
-fn research_reports(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
-    with_bridge(&state, "research.reports", json!({}), Ok)
+fn research_reports(
+    state: tauri::State<'_, BridgeState>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+    strategy_id: Option<String>,
+    task_ids: Option<Vec<String>>,
+) -> Result<Value, BridgeError> {
+    with_bridge(&state, "research.reports", json!({
+        "offset": offset.unwrap_or(0), "limit": limit.unwrap_or(400),
+        "strategy_id": strategy_id, "task_ids": task_ids.unwrap_or_default(),
+    }), Ok)
+}
+
+fn report_component_valid(part: &str) -> bool {
+    let device = part.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || device.strip_prefix("COM").or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
+    !reserved && !part.is_empty() && !part.ends_with(['.', ' '])
+        && part.encode_utf16().count() <= 255
+        && !part.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+}
+
+fn report_id_valid(id: &str) -> bool {
+    id.chars().count() <= 300
+        && id.split('/').all(report_component_valid)
+        && id.rsplit('/').next().is_some_and(|name| {
+            name.len() > 3 && name.to_ascii_lowercase().ends_with(".md")
+        })
+}
+
+fn report_digest_valid(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn check_report_reply(value: Value, id: &str, expected: Option<&str>) -> Result<Value, BridgeError> {
+    let digest = value.get("sha256").and_then(Value::as_str);
+    if value.get("id").and_then(Value::as_str) != Some(id)
+        || !digest.is_some_and(report_digest_valid)
+        || (expected.is_some() && digest != expected)
+        || !value.get("markdown").and_then(Value::as_str).is_some_and(|s| !s.contains('\0'))
+    {
+        return Err(BridgeError::new("REPORT_REPLY_INVALID", "report identity or content"));
+    }
+    Ok(value)
+}
+
+fn read_report(
+    state: &tauri::State<'_, BridgeState>, id: &str, sha256: Option<&str>, full_source: bool,
+) -> Result<Value, BridgeError> {
+    if !report_id_valid(id) {
+        return Err(BridgeError::new("REPORT_ID_INVALID", ""));
+    }
+    if sha256.is_some_and(|pin| !report_digest_valid(pin)) {
+        return Err(BridgeError::new("REPORT_HASH_INVALID", ""));
+    }
+    let method = if full_source { "research.report_document" } else { "research.report_md" };
+    with_bridge(state, method, json!({ "id": id, "sha256": sha256 }),
+        |value| check_report_reply(value, id, sha256))
 }
 
 #[tauri::command]
 fn research_report_md(state: tauri::State<'_, BridgeState>, id: String, sha256: Option<String>) -> Result<Value, BridgeError> {
-    let valid = id.len() <= 300
-        && id.ends_with(".md")
-        && !id.starts_with('/')
-        && !id.contains('\\')
-        && id.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
-        && id.chars().all(|c| c.is_alphanumeric() || "._- /".contains(c));
-    if !valid {
-        return Err(BridgeError::new("REPORT_ID_INVALID", ""));
-    }
-    with_bridge(&state, "research.report_md", json!({ "id": id, "sha256": sha256 }), Ok)
+    read_report(&state, &id, sha256.as_deref(), false)
 }
 
-fn report_id_valid(id: &str) -> bool {
-    id.len() <= 300
-        && id.ends_with(".md")
-        && !id.starts_with('/')
-        && !id.contains('\\')
-        && id.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || "._- /".contains(c))
+fn save_report(mut destination: PathBuf, document: &str) -> Result<PathBuf, BridgeError> {
+    use std::path::Component;
+    if !destination.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| report_component_valid(name) && !name.eq_ignore_ascii_case(".md")) {
+        return Err(BridgeError::new("EXPORT_PATH_INVALID", "choose a new .md destination"));
+    }
+    if destination.extension().is_none() {
+        destination.set_extension("md");
+    }
+    if !destination.is_absolute()
+        || !destination.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("md"))
+        || !destination.components().all(|part| match part {
+            Component::RootDir => true,
+            #[cfg(windows)]
+            Component::Prefix(prefix) => matches!(prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                | std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)),
+            Component::Normal(name) => name.to_str().is_some_and(report_component_valid),
+            _ => false,
+        })
+    {
+        return Err(BridgeError::new("EXPORT_PATH_INVALID", "choose a new .md destination"));
+    }
+    // Exclusive creation protects the report and any existing file, including aliases.
+    let mut file = std::fs::File::create_new(&destination).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::AlreadyExists {
+            "EXPORT_CONFLICT"
+        } else {
+            "EXPORT_WRITE_FAILED"
+        };
+        BridgeError::new(code, error.to_string())
+    })?;
+    file.write_all(document.as_bytes())
+        .map_err(|error| BridgeError::new("EXPORT_WRITE_FAILED", error.to_string()))?;
+    Ok(destination)
 }
 
 #[tauri::command]
@@ -671,20 +874,38 @@ async fn research_report_export(
     state: tauri::State<'_, BridgeState>,
     exports: tauri::State<'_, ExportState>,
     id: String,
+    sha256: String,
 ) -> Result<Value, BridgeError> {
-    if !report_id_valid(&id) {
-        return Err(BridgeError::new("REPORT_ID_INVALID", ""));
-    }
-    // The original document is read-only; only the backend writes a copy, and only
-    // to the exact path the operator chose in the trusted native save dialog.
-    let document = with_bridge(&state, "research.report_document", json!({ "id": id }), |value| {
-        value
-            .get("markdown")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| BridgeError::new("REPORT_REPLY_INVALID", "no document"))
-    })?;
+    let report = read_report(&state, &id, Some(&sha256), true)?;
     let default_name = id.rsplit('/').next().unwrap_or("report.md").to_string();
+    export_markdown(app, exports, report, default_name).await
+}
+
+#[tauri::command]
+async fn research_result_export(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, BridgeState>,
+    exports: tauri::State<'_, ExportState>,
+    task_id: String,
+    sha256: String,
+    verdict: String,
+) -> Result<Value, BridgeError> {
+    if !valid_task_id(&task_id) || !report_digest_valid(&sha256) || verdict.is_empty() || verdict.len() > 128 {
+        return Err(BridgeError::new("RESULT_IDENTITY_INVALID", "task, report or verdict"));
+    }
+    let params = json!({ "task_id": task_id, "sha256": sha256, "verdict": verdict });
+    let report = with_bridge(&state, "research.result_summary", params,
+        |value| check_report_reply(value, &task_id, Some(&sha256)))?;
+    export_markdown(app, exports, report, format!("{task_id}-summary.md")).await
+}
+
+async fn export_markdown(
+    app: tauri::AppHandle,
+    exports: tauri::State<'_, ExportState>,
+    report: Value,
+    default_name: String,
+) -> Result<Value, BridgeError> {
+    let document = report["markdown"].as_str().ok_or_else(|| BridgeError::new("REPORT_REPLY_INVALID", ""))?;
     let (sender, receiver) = mpsc::channel();
     app.dialog()
         .file()
@@ -700,21 +921,10 @@ async fn research_report_export(
     let Some(picked) = picked else {
         return Ok(json!({ "saved": false }));
     };
-    let mut destination = picked
+    let destination = picked
         .into_path()
         .map_err(|error| BridgeError::new("EXPORT_PATH_INVALID", &error.to_string()))?;
-    if destination.extension().is_none() {
-        destination.set_extension("md");
-    }
-    let markdown = destination
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("md"));
-    if !markdown {
-        return Err(BridgeError::new("EXPORT_PATH_INVALID", "choose a .md destination"));
-    }
-    std::fs::write(&destination, document.as_bytes())
-        .map_err(|error| BridgeError::new("EXPORT_WRITE_FAILED", &error.to_string()))?;
+    let destination = save_report(destination, document)?;
     if let Ok(mut guard) = exports.0.lock() {
         *guard = Some(destination.clone());
     }
@@ -730,21 +940,62 @@ fn research_report_copy(
     app: tauri::AppHandle,
     state: tauri::State<'_, BridgeState>,
     id: String,
+    sha256: String,
 ) -> Result<Value, BridgeError> {
-    if !report_id_valid(&id) {
-        return Err(BridgeError::new("REPORT_ID_INVALID", ""));
-    }
-    let document = with_bridge(&state, "research.report_md", json!({ "id": id }), |value| {
-        value
-            .get("markdown")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| BridgeError::new("REPORT_REPLY_INVALID", "no document"))
-    })?;
+    let report = read_report(&state, &id, Some(&sha256), false)?;
+    let document = report["markdown"].as_str().ok_or_else(|| BridgeError::new("REPORT_REPLY_INVALID", ""))?;
     app.clipboard()
         .write_text(document)
         .map_err(|error| BridgeError::new("CLIPBOARD_WRITE_FAILED", &error.to_string()))?;
     Ok(json!({ "copied": true }))
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn report_paths_use_scalar_and_component_limits() {
+        let boundary = format!("{}/{}.md", "研".repeat(196), "🧪".repeat(100));
+        assert!(report_id_valid(&boundary));
+        assert!(!report_id_valid(&format!("a{boundary}")));
+        assert!(report_id_valid("研究/复盘.md"));
+        assert!(report_id_valid("研究/run (1).md"));
+        assert!(!report_id_valid(&format!("{}.md", "🧪".repeat(127))));
+        for id in ["/a.md", "a/./b.md", "../a.md", "x//a.md", "a\\b.md", "a:b.md",
+                   "NUL.md", "COM².md", "a. /x.md", "a\n.md", "a?.md", "a.md "] {
+            assert!(!report_id_valid(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn report_reply_must_match_both_identity_fields() {
+        let pin = "a".repeat(64);
+        let value = json!({"id":"复盘.md", "sha256":pin, "markdown":"# preview"});
+        assert!(check_report_reply(value.clone(), "复盘.md", Some(&pin)).is_ok());
+        assert!(check_report_reply(value.clone(), "b.md", Some(&pin)).is_err());
+        assert!(check_report_reply(value.clone(), "复盘.md", Some(&"b".repeat(64))).is_err());
+        assert!(check_report_reply(value, "复盘.md", Some("")).is_err());
+        assert!(check_report_reply(json!({"id":"a.md","markdown":"x"}), "a.md", None).is_err());
+    }
+
+    #[test]
+    fn report_export_is_exclusive_and_preserves_utf8() {
+        let dir = std::env::temp_dir().join(format!("myrmeon-复盘-{}-{:?}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = "---\r\ntitle: 研究\r\n---\r\n# 🧪\r\n";
+        let path = dir.join("复盘 (1).md");
+        assert!(save_report(dir.join(".md"), source).is_err());
+        assert!(save_report(dir.join("trailing "), source).is_err());
+        assert!(save_report(dir.join("x.txt"), source).is_err());
+        assert!(save_report(dir.join("../escaped.md"), source).is_err());
+        assert!(save_report(dir.join("复盘 (1)"), source).is_ok());
+        assert!(matches!(save_report(path.clone(), "replacement"), Err(error) if error.code == "EXPORT_CONFLICT"));
+        assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }
 
 #[tauri::command]
@@ -790,6 +1041,14 @@ fn valid_strategy_id(id: &str) -> bool {
 const LANE_SECTIONS: [&str; 9] = [
     "assets", "positions", "orders", "fills", "fees", "risk", "performance", "exceptions", "decisions",
 ];
+
+#[tauri::command]
+fn lane_faults(state: tauri::State<'_, BridgeState>, lane_id: String) -> Result<Value, BridgeError> {
+    if !valid_lane_id(&lane_id) {
+        return Err(BridgeError::new("LANE_REQUEST_INVALID", ""));
+    }
+    with_bridge(&state, "lanes.faults", json!({ "lane_id": lane_id }), Ok)
+}
 
 #[tauri::command]
 fn lanes_strategy(
@@ -894,6 +1153,38 @@ fn paper_strategy_stop(
 }
 
 #[tauri::command]
+async fn paper_transition(
+    lane_id: String,
+    strategy_id: String,
+    operation: String,
+    run_digest: String,
+    command_id: String,
+    approval_ref: Option<String>,
+    gateway_approval_ref: Option<String>,
+    confirmed_digest: Option<String>,
+) -> Result<Value, BridgeError> {
+    if !valid_lane_id(&lane_id) || !valid_strategy_id(&strategy_id)
+        || !matches!(operation.as_str(), "pause-strategy" | "resume-paused-strategy")
+        || !report_digest_valid(&run_digest) || !valid_approval_ref(&command_id)
+        || confirmed_digest.as_deref().is_some_and(|v| !report_digest_valid(v))
+        || [approval_ref.as_deref(), gateway_approval_ref.as_deref()].into_iter().flatten()
+            .any(|v| operation != "resume-paused-strategy" || !valid_approval_ref(v))
+    {
+        return Err(BridgeError::new("LANE_REQUEST_INVALID", ""));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call("paper.transition", json!({
+            "lane_id": lane_id, "strategy_id": strategy_id, "operation": operation, "run_digest": run_digest,
+            "command_id": command_id, "approval_ref": approval_ref, "gateway_approval_ref": gateway_approval_ref,
+            "confirmed_digest": confirmed_digest,
+        }))
+    })
+    .await
+    .map_err(|error| BridgeError::new("PAPER_TRANSITION_FAILED", error.to_string()))?
+}
+
+#[tauri::command]
 async fn paper_install(
     lane_id: String,
     approval_ref: String,
@@ -952,12 +1243,23 @@ async fn lanes_versions(lane_id: String, strategy_id: String) -> Result<Value, B
 
 #[tauri::command]
 async fn lanes_live_history(lane_id: String, section: String, offset: u64) -> Result<Value, BridgeError> {
+    read_live_lane("lanes.live_history", lane_id, section, offset).await
+}
+
+#[tauri::command]
+async fn lanes_live_records(lane_id: String, section: String, offset: u64) -> Result<Value, BridgeError> {
+    read_live_lane("lanes.live_records", lane_id, section, offset).await
+}
+
+async fn read_live_lane(
+    method: &'static str, lane_id: String, section: String, offset: u64,
+) -> Result<Value, BridgeError> {
     if !valid_lane_id(&lane_id) || !LANE_SECTIONS.contains(&section.as_str()) {
         return Err(BridgeError::new("LANE_REQUEST_INVALID", ""));
     }
     tauri::async_runtime::spawn_blocking(move || {
         let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
-        bridge.call("lanes.live_history", json!({
+        bridge.call(method, json!({
             "lane_id": lane_id, "section": section, "offset": offset,
         }))
     })
@@ -1057,11 +1359,49 @@ async fn funding_status(request: Value, pool: tauri::State<'_, funding::FundingB
     funding::Command::Status.run(request, pool).await
 }
 
+// Account lookups and public subscriptions must not hold the workbench bridge
+// or emergency control channel. The pinned SDK validates the adapter contract.
+async fn market_request(method: &'static str, input: Value) -> Result<Value, BridgeError> {
+    if !input.is_object() || input.to_string().len() > 2048 {
+        return Err(BridgeError::new("PARAMS_INVALID", ""));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call(method, input)
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn market_overview(input: Option<Value>) -> Result<Value, BridgeError> {
+    market_request("market.overview", input.unwrap_or_else(|| json!({}))).await
+}
+
+#[tauri::command]
+async fn market_subscription(input: Value) -> Result<Value, BridgeError> {
+    market_request("market.subscription", input).await
+}
+
 #[tauri::command]
 async fn personal_accounts() -> Result<Value, BridgeError> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
         bridge.call("personal.accounts", json!({}))
+    }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
+}
+
+#[tauri::command]
+async fn personal_account_stop(account: String, target: String, command_id: String) -> Result<Value, BridgeError> {
+    if account.is_empty() || account.len() > 64
+        || !account.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        || command_id.len() != 32 || !command_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || target.is_empty() || target.len() > 2048
+    {
+        return Err(BridgeError::new("ACCOUNT_STOP_INVALID", "Invalid account STOP identity"));
+    }
+    // This channel must remain usable during an unrelated bridge call or recovery.
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
+        bridge.call("personal.account_stop", json!({"account":account, "target":target, "command_id":command_id}))
     }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
 }
 
@@ -1240,6 +1580,22 @@ fn ack_workbench_open(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Hold the selected pointer across every window and bridge, including idle
+    // time. A later pending marker must not disable an existing account STOP.
+    #[cfg(windows)]
+    let _selection = installed_selection::pin().unwrap_or_else(|error| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        let message = format!(
+            "Cannot verify the selected Myrmeon installation. {error}\n\n\
+             Check install_release.ps1 -Status for this prefix and reconnect from the selected version."
+        );
+        eprintln!("{message}");
+        let wide: Vec<_> = message.encode_utf16().chain([0]).collect();
+        let title: Vec<_> = "Myrmeon".encode_utf16().chain([0]).collect();
+        // SAFETY: Both strings are NUL-terminated and live until the dialog returns.
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+        std::process::exit(1);
+    });
     tauri::Builder::default()
         // Official OS-level single-instance guard. It must be the first plugin: a
         // second launch is handed to this process before another window, WebView or
@@ -1314,28 +1670,38 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             captures_list,
             captures_history,
+            market_overview,
+            market_subscription,
+            research_local_markets,
+            research_local_study,
+            market_imports,
             research_runs,
             research_experiments,
             research_report,
             research_reports,
             research_report_md,
             research_report_export,
+            research_result_export,
             research_report_copy,
             research_export_reveal,
             lanes_list,
+            lane_faults,
             lanes_strategy,
             lanes_installations,
             lanes_history,
             lanes_versions,
             lanes_live_history,
+            lanes_live_records,
             paper_approvals,
             paper_start,
             paper_stop,
             paper_shutdown,
             paper_strategy_stop,
+            paper_transition,
             paper_install,
             paper_activate,
             research_prepare_example,
+            research_reserve,
             research_submit,
             research_cancel,
             research_activity,
@@ -1368,6 +1734,7 @@ pub fn run() {
             funding_confirm,
             funding_status,
             personal_accounts,
+            personal_account_stop,
             personal_activity,
             manual_strategy_import,
             manual_live_review,

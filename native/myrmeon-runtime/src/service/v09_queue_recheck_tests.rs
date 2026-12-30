@@ -23,6 +23,12 @@
 
 #![cfg(feature = "capital-controlled-fixtures")]
 
+#[path = "rc4_controls.rs"]
+mod rc4_controls;
+
+#[path = "rc4_books.rs"]
+mod rc4_books;
+
 use super::*;
 use crate::gateway::{
     GatewayEvent, NotSentReason, SubmitAttemptOutcome, WriterBarrier, WriterBarrierPoint,
@@ -367,7 +373,7 @@ fn priced_fixture(with_no: bool, band: bool) -> Sim {
 fn install_probe_gateway(
     sim: &mut Sim,
     barrier: Arc<BoundaryBarrier>,
-    probe: Arc<ProbeVenue>,
+    probe: Arc<dyn VenueTransport>,
     workers: usize,
 ) -> mpsc::Receiver<GatewayEvent> {
     sim.rt.gateway.shutdown();
@@ -484,7 +490,7 @@ fn tick_until(sim: &mut Sim, label: &str, mut ready: impl FnMut(&Sim) -> bool) {
 fn settle_journal(sim: &mut Sim) {
     let mut rounds = 0;
     while sim.rt.journal.has_outstanding()
-        && sim.rt.journal_awaiting_ack
+        && sim.rt.journal_awaiting_ack.is_some()
         && rounds < 32
     {
         sim.ack();
@@ -559,6 +565,7 @@ fn collect_facts(
         );
         match rx.recv_timeout(remaining) {
             Ok(GatewayEvent::Fact(fact)) => facts.push(fact),
+            Ok(GatewayEvent::RefusedCancelOpen(_)) => panic!("unexpected cancellation proof"),
             Ok(GatewayEvent::TransportError(error)) => {
                 panic!("unexpected gateway transport error: {error}")
             }
@@ -966,6 +973,7 @@ fn accepted_venue_report(sim: &mut Sim, order: &ApprovedOrderRef) -> VenueReport
     let mono = sim.rt.authority.now();
     let logical = sim.rt.visible_time(&mono, None);
     VenueReport {
+        claim_position: None,
         kind: VenueReportKind::Accepted,
         venue: order.venue.clone(),
         account: myrmeon_core::ids::AccountId::new(&sim.rt.config.account).unwrap(),

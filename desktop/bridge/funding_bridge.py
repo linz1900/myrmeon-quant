@@ -16,14 +16,15 @@ from operator_live import Operator, account_workspace, read_account_status
 
 _ID = re.compile(r"desk-[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_CAPITAL = {"authorize", "renew", "revoke", "allocate", "add", "split", "return", "exit", "transfer_position"}
+_CAPITAL = {"authorize", "renew", "revoke", "allocate", "add", "split", "return", "exit", "exit_position", "transfer_position"}
 _OWNER_RISK = {"risk_set", "risk_disable", "risk_resume"}
 _RISK = _OWNER_RISK | {"risk_select"}
 _PAPER = {"contract_check", "paper_recovery", "paper_activate", "paper_once"}
 _TEXT = {"action", "allocation_id", "strategy_id", "task_id", "amount",
          "scope", "metric", "value", "reason", "contract_id",
          "execution_id", "approval_id", "grant_id", "max_principal", "task_limit",
-         "expires_at_ms", "contract_kind"}
+         "expires_at_ms", "contract_kind", "max_cumulative_notional",
+         "instrument", "asset", "quantity", "financial_revision"}
 _FLAGS = {"allow_additional_principal", "allow_rotation"}
 _TTL_MS = 120_000
 
@@ -98,7 +99,15 @@ def make_context(bridge, lane, cli, svc, environment, account_id, principal, *, 
         return result
 
     try:
-        status = call({"action": "STATUS"}) if read_summary else {"status": "BLOCKED"}
+        summary = {"action": "STATUS"}
+        if operator and domain.get("product") == "SPOT" and domain.get("instrument"):
+            # Use one owner snapshot for the grant, free inventory and financial revision.
+            summary["inventory_instrument"] = domain["instrument"]
+        status = call(summary) if read_summary else {"status": "BLOCKED"}
+        if "inventory_instrument" in summary and "inventory" in status:
+            grant = (status.get("capital") or {}).get("grant") or {}
+            if status.get("status") != "OK" or grant.get("revoked") is not True:
+                status = {key: value for key, value in status.items() if key != "inventory"}
     except (ValueError, OSError):
         # A Paper lane may not have a capital owner. It still has independent
         # approval and recovery checks. Never interpret an error as UNBOUND.
@@ -310,9 +319,17 @@ def _validate(data):
 
     if (not isinstance(data, dict) or not string(data.get("action"))
             or set(data) - _TEXT - _FLAGS - {"allocations", "strategy_ids", "task_limits"}
-            or any(not string(data[k], k) for k in _TEXT.intersection(data))
+            or any(not string(data[k], k) and not (
+                data["action"] == "authorize" and k in {"max_principal", "expires_at_ms"}
+                and type(data[k]) is dict and data[k] == {"mode": "OFF"})
+                for k in _TEXT.intersection(data))
             or any(type(data[k]) is not bool for k in _FLAGS.intersection(data))):
         raise ValueError("FUNDING_INPUT_INVALID")
+    if "max_cumulative_notional" in data:
+        value = data["max_cumulative_notional"]
+        if (data["action"] != "authorize" or value == "999999999999999999.99999999"
+                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:[.][0-9]{1,8})?", value)):
+            raise ValueError("FUNDING_INPUT_INVALID")
     if "task_limits" in data:
         limits = data["task_limits"]
         if (data["action"] != "renew" or not isinstance(limits, dict) or not limits
@@ -342,7 +359,12 @@ def _authorize(ctx, data):
           or action in _PAPER - {"contract_check"}
           or action == "contract_check" and "allocation_id" in data):
         raise ValueError("FUNDING_ACTION_DENIED")
+    if action == "exit_position" and ctx["svc"]["mode"] != "LIVE_CONTROLLED":
+        raise ValueError("FUNDING_ACTION_DENIED")
     view = funding_view.project(ctx)
+    if (action == "authorize" and any(type(data.get(k)) is dict for k in ("max_principal", "expires_at_ms"))
+            and view.get("grant_switches_available") is not True):
+        raise ValueError("FUNDING_ACTION_DENIED")
     if action == "transfer_position":
         cap = ctx["status"]["capital"]
         grant = cap["grant"]
@@ -429,20 +451,40 @@ def _expired_rejection(ctx, plan):
     return found
 
 
+def _review_context(ctx, data, identity):
+    # The owner exposes the prior replacement digest only for an available
+    # command ID. Authorize and build from that same private STATUS snapshot.
+    if data["action"] != "renew" or "task_limit" not in data:
+        return ctx
+    if ctx["svc"]["mode"] != "LIVE_CONTROLLED" or not ctx["operator"] or ctx["principal"] != "private-operator":
+        raise ValueError("FUNDING_ACTION_DENIED")
+    cap = ctx["status"].get("capital") or {}
+    grant = cap.get("grant") or {}
+    if cap.get("grant_expired") is not True or grant.get("revoked") is not False:
+        raise ValueError("FUNDING_ACTION_DENIED")
+    status = ctx["call"](dict(action="STATUS", grant_id=grant["grant_id"],
+                              grant_generation=grant["grant_generation"], review_command_id=identity))
+    if status.get("available_command_id") != identity or status.get("capital", {}).get("grant") != grant:
+        raise ValueError("FUNDING_PLAN_CHANGED")
+    return dict(ctx, status=status)
+
+
 def _preview(ctx, data):
     action = data["action"]
-    _authorize(ctx, data)
     identity = "desk-" + uuid4().hex
-    expires = ctx["now_ms"] + (60_000 if action == "exit" else _TTL_MS)
+    ctx = _review_context(ctx, data, identity)
+    _authorize(ctx, data)
+    expires = ctx["now_ms"] + (60_000 if action in {"exit", "exit_position"} else _TTL_MS)
     plan, changes = _module(action).build(ctx, data, identity, expires)
     if plan.get("command_id", plan.get("request", {}).get("command_id")) != identity:
         raise ValueError("FUNDING_COMMAND_MISMATCH")
     expires = min(expires, plan.get("preflight_expires_at_ms", expires))
-    if action not in {"revoke", "renew", "exit"}:
+    if action not in {"revoke", "renew", "exit", "exit_position"}:
         grant = (ctx["status"].get("capital") or {}).get("grant") or {}
         if action in {"allocate", "add", "split", "return", "transfer_position"}:
-            expires = min(expires, grant["expires_at_ms"])
-        if "expires_at_ms" in changes:
+            if grant["expires_at_ms"] != {"mode": "OFF"}:
+                expires = min(expires, grant["expires_at_ms"])
+        if "expires_at_ms" in changes and changes["expires_at_ms"] != "OFF":
             expires = min(expires, int(changes["expires_at_ms"]))
     if expires <= _now():
         raise ValueError("FUNDING_PLAN_EXPIRED")
@@ -450,7 +492,7 @@ def _preview(ctx, data):
                   plan=plan, changes=changes)
     if ctx["svc"]["mode"] == "LIVE":
         review["owner"] = ctx["owner"]
-    if action == "renew" and ctx["svc"]["mode"] == "LIVE":
+    if action == "renew" and plan["operation"] == "RENEW" and ctx["svc"]["mode"] == "LIVE":
         previous = _expired_rejection(ctx, plan)
         if previous:
             review["replace_expired"] = previous
@@ -471,6 +513,8 @@ def _review(ctx, identity):
 
 def _operation(review, stage, message=None):
     identity = review["review_id"]
+    if review.get("plan", {}).get("operation") == "UNCHANGED":
+        return dict(operation_id=identity, action=review["input"]["action"], stage=stage, command_ids=[], steps=[])
     result = dict(operation_id=identity, action=review["input"]["action"], stage=stage,
                   command_ids=[identity], steps=[dict(command_id=identity, stage=stage)])
     if isinstance(message, str) and re.fullmatch(r"[A-Z0-9_ =·.-]{1,160}", message):
@@ -516,8 +560,11 @@ def _lookup(ctx, review):
     if (ctx["svc"]["mode"] == "LIVE"
             and ctx["cli"]._desk_binding(ctx["svc"], reply) != review["owner"]["binding"]):
         return {"status": "UNKNOWN"}
-    if reply["status"] == "OK" and len(reply["receipts"]) == 1:
-        return reply["receipts"][0]
+    if reply["status"] == "OK" and isinstance(reply.get("receipts"), list) and len(reply["receipts"]) == 1:
+        receipt = reply["receipts"][0]
+        if plan.get("operation") == "EXTEND_GRANT":
+            return _module(action).extension_reply(ctx["cli"], request, receipt)
+        return receipt
     return {"status": "UNKNOWN"}
 
 
@@ -536,13 +583,16 @@ def _status(ctx, identity, *, local_only=False):
     review = _review(ctx, identity)
     saved = _operation(review, "UNKNOWN")
     try:
-        if _document(attempt)["digest"] != _digest(review):
+        gate = _document(attempt)
+        if gate["digest"] != _digest(review):
             return saved
+        if gate.get("not_sent") is True and review["input"]["action"] == "transfer_position":
+            return _operation(review, "REJECTED", "TRANSFER_NOT_SENT")
         path = folder / (identity + ".result.json")
         if path.exists():
             row = _document(path)
             if (row["digest"] == _digest(review)
-                    and row["stage"] in {"PENDING", "PARTIAL", "REJECTED", "DURABLE", "STALE"}):
+                    and row["stage"] in {"UNKNOWN", "PENDING", "PARTIAL", "REJECTED", "DURABLE", "STALE"}):
                 saved = _operation(review, row["stage"], row.get("message"))
                 track_worker = (review["input"]["action"] in {"paper_activate", "paper_once"}
                                 and review["plan"].get("command"))
@@ -574,6 +624,7 @@ def _confirm(ctx, identity, digest):
         return _operation(review, "STALE")
     module = _module(action)
     try:
+        ctx = _review_context(ctx, data, identity)
         _authorize(ctx, data)
         if action in _PAPER:
             module.revalidate(ctx, review["plan"])
@@ -586,6 +637,8 @@ def _confirm(ctx, identity, digest):
     if (_now() >= expires or digest != _digest(review)
             or ctx["svc"]["mode"] == "LIVE" and time.monotonic_ns() >= ctx["watch_deadline"]):
         return _operation(review, "STALE")
+    if review["plan"].get("operation") == "UNCHANGED":
+        return _operation(review, "UNCHANGED")
     try:
         _record(attempt, {"digest": digest})
     except FileExistsError:
@@ -603,6 +656,9 @@ def _confirm(ctx, identity, digest):
                 result = _operation(review, "UNKNOWN", "TRANSFER_UNVERIFIED")
         elif action != "renew":
             return _operation(review, "UNKNOWN")
+        elif isinstance(exc, ValueError) and re.fullmatch(
+                r"(?:[^\n]*: )?CAPITAL_(?:REPLACEMENT|EXTENSION)_REVIEW_STALE", str(exc)):
+            result = _operation(review, "STALE")
         elif isinstance(exc, ValueError) and re.fullmatch(r"(?:[^\n]*: )?CAPITAL_OPERATOR_REVIEW_ID_CONFLICT", str(exc)):
             result = _operation(review, "REJECTED", "RENEWAL_CONFLICT")
         else:

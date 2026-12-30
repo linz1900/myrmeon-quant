@@ -8,7 +8,7 @@ pub(super) use lag::Factory as LagFactory;
 use super::builtins::{field_unit, field_value, KNOWN_FIELDS};
 use crate::component::{
     CalculationComponent, ComponentDescriptor, ComponentFactory, ComponentInput, ComponentInstance,
-    ComponentUnit, ComponentValue, FrozenJson, InputPortSpec, InputSource, ManagedAdoptionProtocol, SourceVersion, ValueState,
+    ComponentUnit, ComponentValue, FrozenJson, InputPortSpec, InputSource, ManagedAdoptionProtocol, ManagedLearning, SourceVersion, ValueState,
 };
 use crate::error::{EconError, Result};
 use crate::fixed::SCALE;
@@ -477,6 +477,17 @@ struct AsyncJob {
     attempts: u64,
 }
 
+impl AsyncJob {
+    // Reuse the same binding when a gap changes the checkpoint, at relaunch
+    // and on restore. An empty base digest alone does not identify an epoch.
+    fn matches_origin(&self, state: &Stored) -> bool {
+        self.epoch == state.epoch
+            && self.base_version == state.version
+            && self.base_model_digest == state.training_base_digest()
+            && self.rng == state.rng
+    }
+}
+
 /// Bounded identity retained after the last permitted fit attempt fails.
 #[derive(Clone, Serialize, Deserialize)]
 struct ExhaustedBatch {
@@ -759,10 +770,13 @@ impl Learner {
         self.state.needs_new_model = true;
         self.output = None;
         if self.async_impl {
-            // A gap/reset/blocked boundary invalidates any late candidate immediately;
-            // it never waits for a background join, and an in-flight result will be
-            // discarded by the epoch check. An already recorded adoption is
-            // irreversible and stays untouched (only its economic gate remains).
+            // Revoke resumability before the next snapshot. Keep the in-process
+            // thread handle until its result can be discarded, so a second fit
+            // cannot start alongside it. A restored job may have no thread yet.
+            if self.async_state.job.as_ref().is_some_and(|job| !job.matches_origin(&self.state)) {
+                self.async_state.job = None;
+            }
+            self.candidate_checkpoint_requested = false;
             if self.async_state.candidate.take().is_some() {
                 self.async_state.candidate_discards += 1;
             }
@@ -1205,7 +1219,10 @@ impl Learner {
             base_model_digest: job.base_model_digest.clone(),
             model_digest: prepared.digest.clone(),
             rng: job.rng,
-            prepared_rng: (!self.deterministic).then_some(prepared.rng),
+            // A window refit consumes initialization RNG even in deterministic
+            // replay. Publish that progress only when the model is adopted.
+            prepared_rng: (!self.deterministic || self.config.training == Training::Window)
+                .then_some(prepared.rng),
             epoch: job.epoch,
             consumed_through: job.batch.last().map_or(0, |row| row.index),
             samples: job.samples,
@@ -1250,14 +1267,14 @@ impl Learner {
             .job
             .clone()
             .ok_or_else(|| model_error("background training has no frozen sample batch"))?;
-        let base = if self.state.needs_new_model {
-            None
-        } else {
+        // The previous model binds adoption for both modes. Only incremental
+        // training also inherits its parameters, scaling and optimizer state.
+        let base = if self.config.training == Training::Online && !self.state.needs_new_model {
             self.state.model.clone()
+        } else {
+            None
         };
-        if self.state.training_base_digest() != job.base_model_digest
-            || self.state.version != job.base_version
-        {
+        if !job.matches_origin(&self.state) {
             return Err(model_error(
                 "ASYNC_ADOPTION_BASE_CHANGED: frozen background batch is bound to a different visible model version",
             ));
@@ -1286,20 +1303,17 @@ impl Learner {
 
     fn observe_background_fit(&mut self) -> Result<()> {
         let thread = self.thread.take().expect("started background fit");
-        let Some(job) = self.async_state.job.take() else {
-            return Ok(());
-        };
+        let job = self.async_state.job.take();
         let result = thread
             .join()
             .map_err(|_| model_error("background trainer panicked"));
         self.metrics.fit_count = self.metrics.fit_count.saturating_add(1);
-        if job.epoch != self.state.epoch {
-            // A gap/reset/blocked/STOP boundary advanced continuity: the late
-            // trainer result is invalid and the adopted model is untouched.
+        let Some(job) = job.filter(|job| job.matches_origin(&self.state)) else {
+            // A revoked fit is never a candidate, even if its thread failed.
             self.async_state.late_results += 1;
             self.async_state.candidate_discards += 1;
             return Ok(());
-        }
+        };
         let (prepared_result, fit_ns) = match result {
             Ok(value) => value,
             Err(error) => return self.record_fit_failure(&job, error),
@@ -1362,7 +1376,8 @@ impl Learner {
         // An ordered managed Worker adopts only a committed candidate at A. Offline
         // deterministic execution and legacy installations keep their fixed boundary.
         if self.thread.is_some()
-            && (self.deterministic || (self.config.training == Training::Window && self.managed_protocol == ManagedAdoptionProtocol::Legacy)
+            && (self.deterministic || (self.async_state.job.is_some()
+                && self.config.training == Training::Window && self.managed_protocol == ManagedAdoptionProtocol::Legacy)
                 || self.thread.as_ref().is_some_and(JoinHandle::is_finished))
         {
             self.observe_background_fit()?;
@@ -1791,8 +1806,7 @@ impl Learner {
         }
         if let Some(job) = &async_state.job {
             if !batch_valid(&job.batch, &job.batch_digest, job.samples, job.batch.last().map_or(0, |row| row.index))
-                || !base_valid(job.base_version, &job.base_model_digest)
-                || job.epoch > state.epoch
+                || !job.matches_origin(state)
                 || job.attempts >= MAX_FIT_ATTEMPTS
             {
                 return false;
@@ -2080,36 +2094,7 @@ impl Learner {
     }
 }
 
-impl CalculationComponent for Learner {
-    fn instance_id(&self) -> &str {
-        &self.id
-    }
-
-    fn descriptor(&self) -> &ComponentDescriptor {
-        &self.descriptor
-    }
-
-    fn bind_sources(&mut self, sources: &BTreeMap<String, SourceBinding>) {
-        let delta = |alias: &str| sources.get(alias).is_some_and(|s| s.channel == ChannelKind::BookDelta);
-        self.legacy_delta_inputs = delta(&self.sample.alias) || delta(&self.label.alias)
-            || self.features.iter().any(|input| match input {
-                InputSource::SourceField { alias, .. } => delta(alias),
-                InputSource::Upstream { .. } => sources.values().any(|s| s.channel == ChannelKind::BookDelta),
-            });
-        self.source_ages = sources
-            .iter()
-            .map(|(alias, binding)| (alias.clone(), binding.freshness_ns))
-            .collect();
-    }
-
-    fn bind_clocked_inputs(&mut self, inputs: BTreeSet<String>) {
-        self.clocked_inputs = inputs;
-    }
-
-    fn set_deterministic_replay(&mut self, enabled: bool) {
-        self.deterministic = enabled;
-    }
-
+impl ManagedLearning for Learner {
     fn enable_managed_adoption_training(&mut self, ordered_window: bool) {
         use ManagedAdoptionProtocol::{Legacy, OrderedV2};
         self.set_managed_adoption_protocol(if ordered_window { OrderedV2 } else { Legacy });
@@ -2118,20 +2103,6 @@ impl CalculationComponent for Learner {
     fn set_managed_adoption_protocol(&mut self, protocol: ManagedAdoptionProtocol) {
         self.managed_protocol = if self.async_impl { protocol } else { ManagedAdoptionProtocol::Legacy };
         self.deterministic = self.legacy_deterministic_window;
-    }
-
-    fn set_dependency_blocked(&mut self, blocked: bool) {
-        if blocked != self.state.blocked {
-            self.state.blocked = blocked;
-            if blocked {
-                self.break_continuity();
-            }
-            self.commit(Digest::of(&[u8::from(blocked)]));
-        }
-    }
-
-    fn asynchronous_checkpoint(&self) -> bool {
-        true
     }
 
     fn candidate_identities(&self) -> Json {
@@ -2328,6 +2299,55 @@ impl CalculationComponent for Learner {
         adoption.confirmed_input_cursor = Some(confirmed_input_cursor);
         adoption.confirmed_generation = Some(checkpoint_generation);
         Ok(())
+    }
+}
+
+impl CalculationComponent for Learner {
+    fn instance_id(&self) -> &str {
+        &self.id
+    }
+
+    fn descriptor(&self) -> &ComponentDescriptor {
+        &self.descriptor
+    }
+
+    fn bind_sources(&mut self, sources: &BTreeMap<String, SourceBinding>) {
+        let delta = |alias: &str| sources.get(alias).is_some_and(|s| s.channel == ChannelKind::BookDelta);
+        self.legacy_delta_inputs = delta(&self.sample.alias) || delta(&self.label.alias)
+            || self.features.iter().any(|input| match input {
+                InputSource::SourceField { alias, .. } => delta(alias),
+                InputSource::Upstream { .. } => sources.values().any(|s| s.channel == ChannelKind::BookDelta),
+            });
+        self.source_ages = sources
+            .iter()
+            .map(|(alias, binding)| (alias.clone(), binding.freshness_ns))
+            .collect();
+    }
+
+    fn bind_clocked_inputs(&mut self, inputs: BTreeSet<String>) {
+        self.clocked_inputs = inputs;
+    }
+
+    fn set_deterministic_replay(&mut self, enabled: bool) {
+        self.deterministic = enabled;
+    }
+
+    fn managed_learning(&self) -> Option<&dyn ManagedLearning> { Some(self) }
+
+    fn managed_learning_mut(&mut self) -> Option<&mut dyn ManagedLearning> { Some(self) }
+
+    fn set_dependency_blocked(&mut self, blocked: bool) {
+        if blocked != self.state.blocked {
+            self.state.blocked = blocked;
+            if blocked {
+                self.break_continuity();
+            }
+            self.commit(Digest::of(&[u8::from(blocked)]));
+        }
+    }
+
+    fn asynchronous_checkpoint(&self) -> bool {
+        true
     }
 
     fn update(&mut self, input: &ComponentInput<'_>) -> Result<ComponentValue> {

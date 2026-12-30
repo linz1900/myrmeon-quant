@@ -397,6 +397,7 @@ fn ambiguous_delivery_holds_obligation_and_late_fill_installs_once() {
 
     // A late verifiable partial fill installs on the UNKNOWN-held obligation exactly once.
     let report = VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-r1-i04").unwrap(),
@@ -435,6 +436,7 @@ fn ambiguous_delivery_holds_obligation_and_late_fill_installs_once() {
 
     // Terminal cancel releases the remaining reservation exactly once.
     let cancel = VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-r1-i04").unwrap(),
@@ -548,6 +550,7 @@ fn ambiguous_obligation_can_later_be_resolved_by_trusted_not_sent_proof() {
     // A fill claim after proven-not-sent is a contradiction and is refused (never silently
     // repurposed as an unsent or delivered state).
     let report = VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-r1-i04").unwrap(),
@@ -616,6 +619,7 @@ fn disposition_state_survives_snapshot_restore() {
     // The restored core can still resolve the ambiguous obligation with a late fill.
     let mut restored = restored;
     let report = VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-r1-i04").unwrap(),

@@ -45,24 +45,68 @@ pub struct Record {
 pub struct DurableLog {
     path: PathBuf,
     file: File,
+    // Shared readers seek the same file cursor, even with File::try_clone.
+    read_lock: std::sync::Mutex<()>,
     last_sequence: u64,
     last_digest: Digest,
     records: u64,
 }
 
+// Windows append access excludes FILE_WRITE_DATA, which set_len needs.
+// Reopen the existing file object for this operation only. Resolving its
+// path again could truncate an unrelated replacement after a rename.
+#[cfg(windows)]
+fn truncate_append_file(file: &File, offset: u64) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(file: RawHandle, access: u32, share: u32, flags: u32) -> RawHandle;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const SHARE_READ_WRITE_DELETE: u32 = 1 | 2 | 4;
+    // SAFETY: file is borrowed for the call. Success yields a new owned
+    // handle. Only File owns and closes it after the sentinel check.
+    let raw = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_WRITE, SHARE_READ_WRITE_DELETE, 0) };
+    if raw as isize == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let writable = unsafe { File::from_raw_handle(raw) };
+    writable.set_len(offset)?;
+    writable.sync_data()
+}
+
 impl DurableLog {
     pub fn open(path: &Path) -> Result<DurableLog> {
+        Self::open_log(path, false)
+    }
+
+    /// One appender for a simulator tape. Recovery readers retain access.
+    /// Windows sharing rules apply to the file object, including hard links.
+    pub fn open_single_writer(path: &Path) -> Result<DurableLog> {
+        Self::open_log(path, true)
+    }
+
+    fn open_log(path: &Path, single_writer: bool) -> Result<DurableLog> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        #[cfg(windows)]
+        if single_writer {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let file = options.open(path)?;
+        #[cfg(not(windows))]
+        if single_writer {
+            file.try_lock().map_err(std::io::Error::from)?;
+        }
         let mut log = DurableLog {
             path: path.to_path_buf(),
             file,
+            read_lock: std::sync::Mutex::new(()),
             last_sequence: 0,
             last_digest: Digest::ZERO,
             records: 0,
@@ -72,15 +116,16 @@ impl DurableLog {
     }
 
     fn recover(&mut self) -> Result<()> {
-        let (sequence, digest) = Self::scan(&self.path, |_| {})?;
+        let (sequence, digest) = Self::scan(&self.file, |_| {})?;
         self.last_sequence = sequence;
         self.last_digest = digest;
         self.records = sequence;
         Ok(())
     }
 
-    fn scan(path: &Path, mut visit: impl FnMut(Record)) -> Result<(u64, Digest)> {
-        let mut reader = BufReader::new(File::open(path)?);
+    fn scan(mut file: &File, mut visit: impl FnMut(Record)) -> Result<(u64, Digest)> {
+        file.rewind()?;
+        let mut reader = BufReader::new(file);
         let mut last_sequence = 0;
         let mut last_digest = Digest::ZERO;
         let mut line = String::new();
@@ -170,20 +215,32 @@ impl DurableLog {
     }
 
     pub fn read_all(&self) -> Result<Vec<Record>> {
-        Self::read_verified(&self.path)
+        let _guard = self.read_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Self::read_records(&self.file)
     }
 
     /// Inspect the digest chain without opening a writer or creating a missing file.
     pub fn read_verified(path: &Path) -> Result<Vec<Record>> {
+        Self::read_records(&File::open(path)?)
+    }
+
+    fn read_records(file: &File) -> Result<Vec<Record>> {
         let mut out = Vec::new();
-        Self::scan(path, |record| out.push(record))?;
+        Self::scan(file, |record| out.push(record))?;
         Ok(out)
     }
 
     /// Truncate trailing bytes (used when a torn tail is detected).
     pub fn truncate_to(&mut self, offset: u64) -> Result<()> {
+        if offset > self.file.metadata()?.len() {
+            return Err(DurableError::Corrupt("truncate would extend log".into()));
+        }
+        #[cfg(windows)]
+        truncate_append_file(&self.file, offset)?;
+        #[cfg(not(windows))]
         self.file.set_len(offset)?;
         self.file.seek(SeekFrom::End(0))?;
+        #[cfg(not(windows))]
         self.file.sync_data()?;
         self.last_sequence = 0;
         self.last_digest = Digest::ZERO;
@@ -192,7 +249,7 @@ impl DurableLog {
     }
 
     pub fn byte_len(&self) -> Result<u64> {
-        Ok(std::fs::metadata(&self.path)?.len())
+        Ok(self.file.metadata()?.len())
     }
 }
 
@@ -229,6 +286,28 @@ mod tests {
     }
 
     #[test]
+    fn single_writer_allows_readers_and_releases_the_file_on_exit() {
+        let path = temp_path("single-writer");
+        let alias = path.with_extension("alias");
+        drop(DurableLog::open(&path).unwrap());
+        std::fs::hard_link(&path, &alias).unwrap();
+        let mut first = DurableLog::open_single_writer(&path).unwrap();
+        first.append(&Json::int(1), true).unwrap();
+        assert!(DurableLog::open_single_writer(&path).is_err());
+        assert!(DurableLog::open_single_writer(&alias).is_err());
+        assert_eq!(DurableLog::read_verified(&alias).unwrap()[0].payload, Json::int(1));
+        first.append(&Json::int(2), true).unwrap();
+        drop(first);
+        let mut next = DurableLog::open_single_writer(&alias).unwrap();
+        assert_eq!(next.last_sequence(), 2);
+        next.append(&Json::int(3), true).unwrap();
+        assert_eq!(DurableLog::read_verified(&path).unwrap()[2].payload, Json::int(3));
+        drop(next);
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn append_sync_and_reopen_verify_chain() {
         let path = temp_path("chain");
         {
@@ -242,6 +321,61 @@ mod tests {
         assert_eq!(log.records(), 2);
         assert_eq!(log.read_all().unwrap().len(), 2);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn truncate_verified_prefix_and_append_again() {
+        let path = temp_path("truncate");
+        let mut log = DurableLog::open(&path).unwrap();
+        let first = log.append(&Json::int(1), true).unwrap();
+        let len = log.byte_len().unwrap();
+        assert!(log.truncate_to(len + 1).is_err());
+        assert_eq!(log.byte_len().unwrap(), len);
+        log.append(&Json::int(2), true).unwrap();
+        log.truncate_to(len).unwrap();
+        assert_eq!(log.last_sequence(), 1);
+        assert_eq!(log.last_digest(), first);
+        let replacement = log.append(&Json::int(3), true).unwrap();
+        drop(log);
+        let rows = DurableLog::read_verified(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].prev, first);
+        assert_eq!(rows[1].digest, replacement);
+        assert_eq!(rows[1].payload, Json::int(3));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn truncate_and_append_follow_open_file_after_path_replacement() {
+        let path = temp_path("replacement");
+        let moved = path.with_file_name("original.jsonl");
+        let mut log = DurableLog::open(&path).unwrap();
+        let first = log.append(&Json::int(1), true).unwrap();
+        let cut = log.byte_len().unwrap();
+        log.append(&Json::int(2), true).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        let mut other = DurableLog::open(&path).unwrap();
+        other.append(&Json::int(999), true).unwrap();
+        drop(other);
+        let untouched = std::fs::read(&path).unwrap();
+        assert_ne!(untouched.len() as u64, cut);
+
+        log.truncate_to(cut).unwrap();
+        assert_eq!(log.byte_len().unwrap(), cut);
+        assert_eq!(log.last_sequence(), 1);
+        assert_eq!(log.last_digest(), first);
+        assert_eq!(log.read_all().unwrap()[0].payload, Json::int(1));
+        let next = log.append(&Json::int(3), true).unwrap();
+        let rows = log.read_all().unwrap();
+        drop(log);
+        assert_eq!(rows, DurableLog::read_verified(&moved).unwrap());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].prev, first);
+        assert_eq!(rows[1].digest, next);
+        assert_eq!(rows[1].payload, Json::int(3));
+        assert_eq!(std::fs::read(&path).unwrap(), untouched);
+        assert_eq!(DurableLog::read_verified(&path).unwrap()[0].payload, Json::int(999));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -42,7 +42,12 @@ export function CoveragePreview({data, language}: {data: Selection; language: La
   </div>;
 }
 
-export function PredictionSegments({language, onSelect}: {language: Language; onSelect: (data: Selection) => void}) {
+export function PredictionSegments({language, disabled, invalidate, onSelect}: {
+  language: Language;
+  disabled: boolean;
+  invalidate: () => () => boolean;
+  onSelect: (data: Selection) => void;
+}) {
   const [form, setForm] = useState({capture_id: "", market: "", outcome: "", seconds: "900", depth: "1", start_ns: "", end_ns: ""});
   const [coverage, setCoverage] = useState<Coverage>();
   const [probe, setProbe] = useState({warmup_start_ns: "", signal_ns: "", send_delay_ns: "0", freshness_ns: "0"});
@@ -50,6 +55,7 @@ export function PredictionSegments({language, onSelect}: {language: Language; on
   const [busy, setBusy] = useState(false);
 
   async function request(action: "record" | "segments" | "select", key?: string, offset = 0) {
+    const current = action === "select" ? invalidate() : () => true;
     setBusy(true);
     setError("");
     const {capture_id, market, outcome, seconds, depth, start_ns, end_ns} = form;
@@ -57,6 +63,15 @@ export function PredictionSegments({language, onSelect}: {language: Language; on
       if (action === "select") {
         const timing = Object.fromEntries(Object.entries({...probe, start_ns, end_ns}).filter(([, v]) => v !== ""));
         const selected = await experimentRequest<Selection>("select", {capture_id, segment_key: key, ...timing});
+        if (!current()) return;
+        if (selected.segment.status === "SNAPSHOT_ONLY" && (
+          selected.datasets.length !== 1 || selected.source_bindings.length !== 1 ||
+          selected.source_bindings[0].channel !== "BOOK_SNAPSHOT" ||
+          !/^[0-9a-f]{64}$/.test(selected.datasets[0].sha256)
+        )) {
+          throw new Error(language === "zh" ? "独立快照回放要求单个具有校验和的 Polymarket 盘口快照投影。"
+            : "independent snapshot Replay requires one checksum-pinned Polymarket book snapshot projection");
+        }
         onSelect({...selected, send_delay_ns: probe.send_delay_ns || "0"});
       } else {
         const input = action === "record"
@@ -66,24 +81,24 @@ export function PredictionSegments({language, onSelect}: {language: Language; on
         setCoverage(await experimentRequest<Coverage>(action, input));
       }
     } catch (reason) {
-      setError(String(reason));
+      if (current()) setError(String(reason));
     } finally {
       setBusy(false);
     }
   }
 
-  return <details>
+  return <details onChangeCapture={invalidate}>
     <summary>{t(language, "segmentTitle")}</summary>
     <p>{t(language, "segmentHelp")}</p>
     <div className="grid-3">{Object.entries(form).map(([key, value]) =>
       <label className="field" key={key}>{key}
-        <input disabled={busy} value={value} onChange={event => {setCoverage(undefined); setForm({...form, [key]: event.target.value});}} />
+        <input disabled={busy || disabled} value={value} onChange={event => {setCoverage(undefined); setForm({...form, [key]: event.target.value});}} />
       </label>)}</div>
     <div className="toolbar">
-      <button disabled={busy || !form.capture_id || !form.market} onClick={() => request("record")}>{t(language, "segmentRecord")}</button>
-      <button disabled={busy} onClick={() => request("segments")}>{t(language, "segmentLoad")}</button>
+      <button disabled={busy || disabled || !form.capture_id || !form.market} onClick={() => request("record")}>{t(language, "segmentRecord")}</button>
+      <button disabled={busy || disabled} onClick={() => request("segments")}>{t(language, "segmentLoad")}</button>
       {coverage?.state}
-      {coverage?.captures?.map(id => <button key={id} onClick={() => {setForm({...form, capture_id: id}); setCoverage(undefined);}}>{id}</button>)}
+      {coverage?.captures?.map(id => <button key={id} disabled={busy || disabled} onClick={() => {invalidate(); setForm({...form, capture_id: id}); setCoverage(undefined);}}>{id}</button>)}
     </div>
     {error && <p className="error">{error}</p>}
     {coverage?.windows?.map((item, i) => <div key={i}>
@@ -96,14 +111,17 @@ export function PredictionSegments({language, onSelect}: {language: Language; on
       <p>{language === "zh" ? "选择片段前可填写窗口与信号探测时刻，留空使用片段范围和窗口起点。单位为纳秒。连续盘口 freshness_ns 为 0 时，非零延迟可能导致 NO_FRESH_EXECUTION_BOOK。独立快照只能在可见时刻匹配。" :
         "Set the window and signal probe before selecting. Defaults to segment bounds and window start. All times in ns. Continuous books with freshness_ns 0 and delay may cause NO_FRESH_EXECUTION_BOOK. Independent snapshots match only at visibility."}</p>
       <div className="grid-3">{Object.entries(probe).map(([key, value]) =>
-        <label key={key} className="field">{key}<input disabled={busy} value={value} onChange={e => setProbe({...probe, [key]: e.target.value})}/></label>)}</div>
+        <label key={key} className="field">{key}<input disabled={busy || disabled} value={value} onChange={e => setProbe({...probe, [key]: e.target.value})}/></label>)}</div>
     </>}
     {coverage?.segments?.map((row, index) => <p key={row.segment_key ?? index}>
       {row.market_id} · {row.outcome} · {row.clock} {row.retrieved_at_ns && ("(" + t(language, "downloadTime") + " " + utc(row.retrieved_at_ns) + " UTC)")} · {utc(row.start_ns)} – {utc(row.end_ns)} UTC · {row.status} {row.reason} {JSON.stringify(row.channels)}
       {row.duration_ns != null && " · " + row.duration_ns + " ns"} {!!row.trade_identity?.unverified && "TRADE PARTIAL"}
+      {row.status === "SNAPSHOT_ONLY" && <span>{language === "zh"
+        ? " 独立快照只在可见时刻有效。仅支持单个具有校验和的 Polymarket 盘口快照投影，不能据此推断收益。"
+        : " Independent snapshots match only at visibility. Replay requires one checksum-pinned Polymarket book snapshot projection. A single point cannot establish a return."}</span>}
       {row.segment_key && ["REPLAYABLE", "SNAPSHOT_ONLY"].includes(row.status) &&
-        <button disabled={busy} onClick={() => request("select", row.segment_key)}>{t(language, "segmentChoose")}</button>}
+        <button disabled={busy || disabled} onClick={() => request("select", row.segment_key)}>{t(language, "segmentChoose")}</button>}
     </p>)}
-    {coverage?.next_offset && <button disabled={busy} onClick={() => request("segments", undefined, coverage.next_offset)}>{t(language, "experimentNext")}</button>}
+    {coverage?.next_offset && <button disabled={busy || disabled} onClick={() => request("segments", undefined, coverage.next_offset)}>{t(language, "experimentNext")}</button>}
   </details>;
 }

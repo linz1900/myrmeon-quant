@@ -14,7 +14,8 @@ from check_supervised_execution import EXE, cli, database, read, save, stop_test
 from check_supervised_retirement import Retirement, wait_for
 
 
-def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None, after_stop=None, candidate_switch=False):
+def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=None, after_recovery=None, after_stop=None, candidate_switch=False, refused_shutdown=False,
+                  before_resume=None):
     service = read(out / "service.json")
     assert service["mode"] == "LIVE_CONTROLLED" and service["venue"]["addr"].startswith("127.0.0.1:")
     report = out / "supervisor-report.json"
@@ -65,7 +66,32 @@ def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=No
             expected = {"journal", "service"} if delayed else {"journal", "service", "reader"}
             assert set(start["components"]) == expected
             assert start["components"]["service"]["stopped"]
+            if before_resume:
+                before_resume(start)
             seen.append(start)
+            if refused_shutdown:
+                # The stopped owner is from an earlier writer. Its file must not
+                # authorize shutdown of this process or consume the deferred plan.
+                assert delayed and not posts()
+                rejected_id = uuid.uuid4().hex
+                request = out / (".shutdown-" + rejected_id)
+                save(request, dict(launch_id=start["launch_id"], command_id=rejected_id))
+                os.replace(request, out / "supervisor-shutdown.json")
+                refused = wait_for(lambda: read(report),
+                    lambda row: row.get("shutdown_command_id") == rejected_id, seconds=10)
+                assert refused["launch_id"] == start["launch_id"]
+                assert refused["state"] == "BLOCKED" and refused["shutdown_active"] is False
+                assert refused["shutdown_reason"] and set(refused["components"]) == expected
+                assert refused["components"]["service"]["pid"] == start["components"]["service"]["pid"]
+                print("REFUSED", refused["shutdown_reason"], "deferred reader retained for retry", flush=True)
+            if fault == "reader-launch":
+                # Only the private fixture log is affected. A directory in its
+                # place causes the OS to refuse the original spawn redirection.
+                log = out / "reader.log"
+                assert read(out / "supervisor.json")["components"]["reader"]["log"] == str(log)
+                if log.is_file():
+                    log.rename(out / "reader-first.log")
+                log.mkdir()
             if fault == "changed-reader":
                 config = out / "reader.json"
                 save(config, dict(read(config), interval_ms=499))
@@ -98,7 +124,20 @@ def cold_recovery(out, bins, proc, control, refresh, posts, *, delayed, fault=No
             except cli["RecoveryFault"] as error:
                 expected = {"late-stop": "RECOVERY_STOP_REMAINS_ACTIVE",
                             "changed-reader": "RECOVERY_READER_CONFIGURATION_CHANGED"}
-                if not fault or error.code != expected[fault] or error.context["retryable"]:
+                if fault == "reader-launch":
+                    assert error.code == "RECOVERY_READERS_NOT_READY", error.code
+                    failed = wait_for(lambda: read(report),
+                        lambda r: r.get("reader_error") == "READER_NOT_READY", seconds=5)
+                    assert failed["components"]["reader"]["status"] == "FAILED"
+                    assert not posts()
+                    (out / "reader.log").rmdir()
+                    recovered = wait_for(lambda: read(report), lambda r: r.get("state") == "READY", seconds=12)
+                    assert recovered.get("reader_error") is None
+                    reader_pid = recovered["components"]["reader"]["pid"]
+                    time.sleep(2.2)
+                    assert read(report)["components"]["reader"]["pid"] == reader_pid
+                    print("READER_RETRY", reader_pid, "same PID after two retry intervals", flush=True)
+                elif not fault or error.code != expected[fault] or error.context["retryable"]:
                     raise
             else:
                 assert not fault, "false recovery success"
@@ -129,7 +168,9 @@ if __name__ == "__main__":
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("pg_bin", type=Path)
     parser.add_argument("--candidate-switch", action="store_true")
-    parser.add_argument("--fault", choices=("late-stop", "changed-reader"))
+    parser.add_argument("--refused-shutdown", action="store_true",
+                        help="Submit an ineligible shutdown while the original Reader is deferred")
+    parser.add_argument("--fault", choices=("late-stop", "changed-reader", "reader-launch"))
     parser.set_defaults(personal=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True)
     args = parser.parse_args()
@@ -153,5 +194,6 @@ if __name__ == "__main__":
                     peer.interrupt = True
                 with patch.dict(os.environ, env):
                     cold_recovery(out, args.bin_dir, proc, control, refresh, lambda: peer.submitted,
-                                  delayed=True, fault=args.fault, candidate_switch=args.candidate_switch)
+                                  delayed=True, fault=args.fault, candidate_switch=args.candidate_switch,
+                                  refused_shutdown=args.refused_shutdown)
                 assert not peer.interrupt

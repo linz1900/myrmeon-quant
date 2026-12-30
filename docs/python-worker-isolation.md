@@ -50,3 +50,7 @@ denies write and delete sharing through launch. Research Replay and Paper
 use trusted staged programs without this operator restriction. The executable
 digest does not attest system libraries or block network access. Only run
 trusted artifacts. The contract file picker never compiles or executes code.
+
+## Reviewed shared PAPER recovery
+
+The bounded [fill history profile](custom-strategies.md#recovering-reviewed-paper-fill-history) pins the Python source, host and SDK or the installed Rust Worker and staged executable. The ordinary PAPER trust assumptions for the interpreter and workspace still apply. Recovery checks the projected state and the original Journal cursor. It cannot roll back third-party side effects. Changes to the callback or a failed handoff keep the subscriber stopped. This policy confers no personal trading permission.

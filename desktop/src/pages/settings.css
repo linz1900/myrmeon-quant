@@ -1,0 +1,191 @@
+/* Scoped to Settings. The account STOP block also appears in Manual Live. */
+.settings .settings-shell {
+  display: grid;
+  grid-template-columns: clamp(184px, 19vw, 232px) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 0;
+  margin-top: 18px;
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--card-radius);
+}
+.settings .settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-self: start;
+  position: sticky;
+  top: 72px;
+  padding: 16px 12px;
+}
+.settings .settings-tab {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  color: var(--secondary);
+  text-align: start;
+}
+.settings .settings-tab svg, .settings .secure-note svg { flex: none; color: var(--muted); }
+.settings .settings-tab:is(:hover, .on) { background: var(--raised); color: var(--text); }
+.settings .settings-tab.on { background: var(--accent-soft); font-weight: 600; }
+.settings .settings-tab.on svg { color: var(--accent-strong); }
+.settings .settings-body {
+  container: preferences / inline-size;
+  min-width: 0;
+  border-inline-start: 1px solid var(--border-soft);
+  padding: 24px clamp(20px, 3vw, 40px) 28px;
+  overflow-wrap: anywhere;
+}
+.settings .settings-body article { max-width: 920px; }
+.settings .settings-body h2 { margin: 0 0 12px; font-size: 20px; }
+.settings .settings-body h3 { margin: 20px 0 6px; font-size: 15px; }
+.settings .settings-body .page-head :is(h2,h3) { margin: 0; }
+.settings .rows { margin: 6px 0; gap: 0; }
+.settings .rows > div {
+  display: grid;
+  grid-template-columns: minmax(128px, 27%) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 14px;
+  padding: 12px 0;
+}
+.settings .rows > div + div { border-top: 1px solid var(--border-soft); }
+.settings .rows dt { font-size: 13px; color: var(--secondary); }
+.settings .rows dd { margin: 0; font-variant-numeric: tabular-nums; }
+.settings .rows dd small { display: block; margin-top: 2px; }
+.settings .settings-general .rows > div { align-items: center; padding: 16px 0; }
+.settings .rows dd .segmented { flex-wrap: wrap; max-width: 100%; }
+.settings .segmented button { padding: 6px 10px; }
+.settings .segmented button.on { background: var(--panel); color: var(--text); border-color: var(--border); }
+.settings .theme-preview {
+  display: inline-block;
+  vertical-align: -1px;
+  width: 13px;
+  height: 13px;
+  margin-right: 6px;
+  border-radius: 50%;
+  border: 1px solid var(--muted);
+  background: linear-gradient(90deg, var(--ink-900) 50%, var(--paper-50) 50%);
+}
+.settings [data-theme-preview="dark"] { background: var(--ink-900); }
+.settings [data-theme-preview="light"] { background: var(--paper-50); }
+
+.local-instruments { border-top: 1px solid var(--border-soft); }
+.local-instruments > button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.local-instruments > button svg { width: 18px; height: 18px; color: var(--secondary); }
+.local-instruments > button[aria-expanded="true"] svg { transform: rotate(90deg); }
+.settings .market-heading h2 { margin: 0; font-size: 24px; }
+
+/* Keep each switch level with the permission it changes. */
+.settings .ai-switch-list { gap: 0; margin: 18px 0 4px; border-top: 1px solid var(--border-soft); }
+.settings .ai-switch-row {
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 0;
+  padding: 18px 0;
+}
+.settings .ai-switch-row small { max-width: 72ch; font-size: 13px; }
+.settings .ai-switch-row input {
+  appearance: none;
+  flex: none;
+  width: 36px;
+  height: 21px;
+  margin: 0 3px;
+  border-radius: 12px;
+  border: 1px solid var(--muted);
+  background: var(--raised);
+  cursor: pointer;
+}
+.settings .ai-switch-row input::before {
+  content: "";
+  display: block;
+  width: 13px;
+  height: 13px;
+  margin: 3px;
+  border-radius: 50%;
+  background: var(--secondary);
+}
+.settings .ai-switch-row input:checked { background: var(--accent); border-color: var(--accent); }
+.settings .ai-switch-row input:checked::before { transform: translateX(15px); background: var(--on-accent); }
+.settings .ai-switch-row input:disabled { cursor: default; opacity: .6; }
+.settings :is(input, summary):focus-visible, .settings :is(.option-card,.option-row):focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.settings .ai-access-summary, .settings .settings-probe, .settings .settings-authorization,
+.account-stop .account-stop-action { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.settings .ai-access-summary { justify-content: space-between; margin-top: 18px; }
+.settings .settings-probe span, .settings .settings-authorization span,
+.account-stop .account-stop-action > span { flex: 1 1 260px; }
+.settings .settings-probe { border-top: 1px solid var(--border-soft); margin-top: 24px; padding-top: 18px; }
+.settings .settings-network label { display: block; margin-top: 16px; font-weight: 600; }
+.settings .settings-network .wide-input { min-width: 0; flex: 1 1 180px; }
+.settings .settings-capacity meter { width: min(100%, 320px); height: 10px; }
+.settings .settings-capacity meter::-webkit-meter-bar { border: 0; background: var(--border-soft); }
+.settings .settings-capacity meter::-webkit-meter-optimum-value { background: var(--secondary); }
+.settings .settings-storage .table-wrap { margin: 18px 0; }
+.settings .settings-storage :is(td,th):not(:first-child) { text-align: end; }
+.settings .account-details summary { color: var(--secondary); cursor: pointer; }
+.settings .account-details summary:hover { color: var(--text); }
+.settings .account-settings .account-detail { padding: 16px 0 0; border: 0; border-radius: 0; }
+.settings .account-settings .account-detail > .page-head { margin-bottom: 12px; }
+.settings .account-settings .field-label { padding: 0; border: 0; font-weight: 600; }
+.settings .account-settings .option-card { padding: 12px 14px; border-radius: var(--btn-radius); }
+.settings .account-settings .option-name { font-size: 14px; }
+.settings .account-settings .option-card.on { box-shadow: none; }
+.settings .account-settings .secure-note { display: flex; gap: 12px; }
+.settings .account-settings .secure-note svg { color: var(--accent); margin-top: 2px; }
+.settings .settings-service { padding-block: 16px; border-block: 1px solid var(--border-soft); }
+.settings .service-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.settings .service-actions:not(:empty) { margin-top: 12px; }
+.settings .service-actions button { font-size: 14px; line-height: 20px; padding: 7px 13px; max-width: 100%; }
+.settings .service-actions .service-resume:enabled { color: var(--accent); border-color: currentColor; }
+.settings .service-actions button:disabled { background: transparent; color: var(--muted); }
+.settings .settings-authorization { margin: 10px 0; }
+.settings .settings-authorization button { font-size: 13px; }
+.settings .about-card img.about-wordmark { max-width: 100%; height: auto; width: 250px; }
+.settings .about-brand > div { min-width: 0; }
+.settings .about-brand .about-logo { width: 52px; height: 52px; }
+
+.account-stop {
+  margin: 16px 0;
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--bad-surface) 45%, var(--panel));
+  border-inline-start: 3px solid var(--bad);
+  border-radius: var(--btn-radius);
+}
+.account-stop .danger { font-size: 14px; font-weight: 600; max-width: 100%; white-space: normal; }
+.account-stop .account-stop-status { display: grid; gap: 4px; margin: 12px 0 4px; }
+.account-stop .account-stop-status strong { font-size: 14px; }
+.account-stop .ghost { margin-top: 8px; }
+
+@media (max-width: 820px) {
+  .settings .settings-shell { grid-template-columns: minmax(0, 1fr); }
+  .settings .settings-nav { position: static; flex-direction: row; padding: 8px; overflow-x: auto; }
+  .settings .settings-tab { flex: none; gap: 6px; padding: 8px; }
+  .settings .settings-body { border-inline-start: 0; border-top: 1px solid var(--border-soft); padding: 16px; }
+}
+@container preferences (max-width: 510px) {
+  .settings .rows > div { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .settings .rows dd .segmented button { padding-inline: 7px; }
+  .settings .theme-preview { display: none; }
+  .settings .wallet-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings .wallet-row { flex-wrap: wrap; }
+}
+@media (forced-colors: active) {
+  .settings .ai-switch-row input { appearance: auto; }
+  .settings .ai-switch-row input::before { display: none; }
+}

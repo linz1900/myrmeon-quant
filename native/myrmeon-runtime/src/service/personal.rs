@@ -8,6 +8,8 @@ pub(super) struct Queue {
     pending: VecDeque<String>,
     reasons: BTreeMap<String, String>,
     restored: bool,
+    #[cfg(test)]
+    pub(super) fixed_clock: Option<myrmeon_core::time::FixedAuthorityClock>,
     maintenance: Option<Json>,
     registration_seq: BTreeMap<InstrumentId, u64>,
 }
@@ -16,7 +18,7 @@ fn denied() -> EconError {
     EconError::Unsupported("PERSONAL_REQUEST_INVALID")
 }
 
-fn maintenance_fields(
+pub(super) fn maintenance_fields(
     record: &Json,
     risk_domain: &str,
     auth_generation: u64,
@@ -191,28 +193,67 @@ fn status(rt: &Runtime, id: &str) -> Result<Json> {
     let seq = rt.core().personal_sequence(id).ok_or_else(denied)?;
     // The status must identify the winning submission even before its Journal ACK.
     let digest = rt.core().personal_terms_digest(id).ok_or_else(denied)?;
-    if seq > rt.journal.durable_prefix() {
+    let durable = rt.journal.durable_prefix();
+    let order_seq = rt.core().personal_order_sequence(id);
+    let required = order_seq.unwrap_or(seq);
+    if seq > durable {
+        // ADMITTED and OrderInstalled are consecutive events. Never offer
+        // withdrawal after admission, even if neither is durable yet.
+        let waiting = rt.core().personal_request(id)
+            .is_some_and(|row| row.str_field("request") == Ok("WAITING"));
+        let barrier = if order_seq.is_some() {
+            "INSTALLED_ORDER"
+        } else if waiting {
+            "REQUEST"
+        } else {
+            "REQUEST_TRANSITION"
+        };
         return Ok(Json::object()
             .set("status", Json::str("OK"))
             .set("request_id", Json::str(id))
             .set("review_sha256", Json::str(digest.hex()))
+            .set("journal_sequence", Json::int(durable as i64))
+            .set("required_journal_sequence", Json::int(required as i64))
+            .set("journal_barrier", Json::str(barrier))
+            // Expose conditional withdrawal without publishing desktop actions
+            // ahead of the existing durable activity-page cut.
+            .set("withdrawable", Json::Bool(waiting))
             .set("phase", Json::str("REQUEST"))
             .set("state", Json::str("AWAITING_JOURNAL")));
     }
     let mut row = personal_gateway::status(rt, id)?;
-    if row.str_field("request") == Ok("WAITING") {
+    let waiting = row.str_field("request") == Ok("WAITING");
+    if waiting {
         if let Some(reason) = rt.personal.reasons.get(id) {
             row = row.set("reason", Json::str(reason));
         }
     }
-    Ok(row.set("review_sha256", Json::str(digest.hex())))
+    Ok(row.set("review_sha256", Json::str(digest.hex()))
+        .set("withdrawable", Json::Bool(waiting))
+        .set("required_journal_sequence", Json::int(required as i64))
+        .set("journal_barrier", if required > durable { Json::str("INSTALLED_ORDER") } else { Json::Null }))
 }
 
-fn restore(rt: &mut Runtime) -> Result<()> {
-    if !rt.personal.restored {
-        let mono = rt.authority.now();
+fn request_now(rt: &Runtime) -> MonoTime {
+    #[cfg(test)]
+    if let Some(clock) = &rt.personal.fixed_clock {
+        return clock.now();
+    }
+    rt.authority.now()
+}
+
+/// Only the owner may retire inherited waits. The pending queue is local to
+/// this writer and retains its original terms and deadlines across reconnects.
+pub(super) fn bootstrap(rt: &mut Runtime) -> Result<()> {
+    if rt.personal.restored || !(rt.economic_restore_complete || rt.restore.personal_review_ready) || !rt.config.manual_orders_authorized() {
+        return Ok(());
+    }
+    let mut inherited = rt.core().personal_waiting();
+    inherited.retain(|id| !rt.personal.pending.contains(id));
+    if !inherited.is_empty() {
+        let mono = request_now(rt);
         let logical = rt.visible_time(&mono, None);
-        for id in rt.core().personal_waiting() {
+        for id in inherited {
             rt.core_mut().reject_personal_request(
                 &id,
                 "RESTART_REVIEW_REQUIRED",
@@ -221,33 +262,53 @@ fn restore(rt: &mut Runtime) -> Result<()> {
             )?;
             flush_core_events(rt);
         }
-        rt.personal.restored = true;
     }
+    rt.personal.restored = true;
     Ok(())
+}
+
+const UNSENT_MATCHED: &str = "VERIFIED_UNSENT_ACCOUNT_MATCHED";
+
+// Both the cold observation and the current input selection must agree.
+// This is also rechecked on the second request after a maintenance end.
+fn missing_exports_only(cfg: &Json, diagnostics: &Json) -> bool {
+    diagnostics.bool_field("unsent_review_eligible") == Ok(true)
+        && cfg.get("account_witness_sha256").is_none()
+        && cfg.str_field("venue_tape").is_ok_and(|p| crate::venue::venue_history_absent(Path::new(p)))
+        && cfg.str_field("account_witness").is_ok_and(|p|
+            matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
 }
 
 // Only an explicit operator request can reopen a personal-only owner. No old intent is dispatched.
 fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
     let reply = |state: &str| Ok(Json::object().set("status",Json::str("OK"))
         .set("request_id",Json::str(id)).set("state",Json::str(state)));
-    if rt.restore.epoch < 2 || req.int_field("epoch")? != rt.restore.epoch as i64
+    if rt.shutdown.active() || rt.restore.epoch < 2 || req.int_field("epoch")? != rt.restore.epoch as i64
         || req.str_field("risk_domain")? != rt.config.risk_domain.as_str()
         || !rt.stopped || !matches!(rt.send_control,"PARENT_STOP"|"AWAITING_SEND_GRANT")
         || rt.restore.durable_digest.is_none() || rt.restore.diagnostics.is_none()
     { return reply("RECOVERY_SCOPE_BLOCKED"); }
     if rt.gateway_disconnected || rt.backpressure || rt.historical_read_pending
+        || rt.shutdown.reports_pending() || rt.shutdown.rejected_input()
         || journal_admission_blocked(rt) || rt.journal.durable_prefix()!=rt.core().seq()
         || !rt.protection.restart_matched(rt)
     { return reply("WAITING_FOR_ACCOUNT_AND_JOURNAL"); }
-    if !rt.economic_restore_complete {
-        // Absent offline exports cannot hide any executions if every admitted order
-        // is proven unwritten, the account matched, and no responsibility remains.
+    if rt.restore.personal_liability_only && !rt.config.managed_personal_resource_scope() {
+        return reply("VENUE_RECONCILIATION_REQUIRED");
+    }
+    if rt.restore.personal_review_ready {
+        if !order_isolation::current(rt) || protection::prepare_personal_review(rt).is_err() {
+            return reply("WAITING_FOR_ACCOUNT_AND_JOURNAL");
+        }
+    } else if order_isolation::candidate(&rt.config, &rt.restore) {
+        return reply("WAITING_FOR_ACCOUNT_AND_JOURNAL");
+    } else if !rt.economic_restore_complete || rt.restore.reason == UNSENT_MATCHED {
         let cfg=rt.config.recovery.as_ref().ok_or_else(denied)?;
-        if !matches!(rt.restore.reason.as_str(),"VENUE_TAPE_NOT_CONFIGURED"|"VENUE_RECONCILIATION_INCOMPLETE")
-            || rt.restore.durable_prefix!=rt.core().seq()
-            || cfg.get("account_witness_sha256").is_some()
-            || !["venue_tape","account_witness"].iter().all(|k|cfg.str_field(k)
-                .is_ok_and(|p|matches!(Path::new(p).try_exists(),Ok(false))))
+        if !matches!(rt.restore.reason.as_str(),"VENUE_TAPE_NOT_CONFIGURED"|"VENUE_RECONCILIATION_INCOMPLETE"|UNSENT_MATCHED)
+            || (!rt.economic_restore_complete && rt.restore.durable_prefix!=rt.core().seq())
+            || !missing_exports_only(cfg, rt.restore.diagnostics.as_ref().ok_or_else(denied)?)
+            || rt.core().external_order_obligations().len()!=0 || rt.core().client_range_head().is_some()
+            || rt.core().has_pending_prediction_redemptions() || rt.core().held_historical_input().is_some()
             || rt.core().orders().any(|(_,o)|o.state!=myrmeon_core::oms::OrderState::ProvenNotSent)
             || rt.core().pending_installations()!=0 || rt.core().pending_fill_count()!=0
             || rt.core().has_unresolved_settlement()
@@ -259,7 +320,7 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
         rt.core_mut().set_stream_epoch(req.uint_field("epoch")?);
         rt.restore.reconciled_in_memory=true;
         rt.restore.restore_complete=true;
-        rt.restore.reason="VERIFIED_UNSENT_ACCOUNT_MATCHED".into();
+        rt.restore.reason=UNSENT_MATCHED.into();
         rt.economic_restore_complete=true;
     }
     if rt.send_control=="PARENT_STOP" {
@@ -332,6 +393,11 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
                     || record_sequence != Some(stop_sequence)
                     || rt.core().stop_sequence() != Some(stop_sequence)
                     || rt.core().stop_reason() != record.str_field("reason").ok()
+                    || rt.core().active_stop_command_id().is_some_and(|id|
+                        record.str_field("command_id") != Ok(id)
+                            || rt.core().stop_command(id).map(|c| c.0) != Some(rt.config.scope.as_str()))
+                    || rt.shutdown.stop_record.as_ref().is_some_and(|saved| saved != &record)
+                    || rt.stop_durability == Some(false)
                     || !maintenance_fields(
                         &record, &rt.config.risk_domain, auth_generation, stop_sequence, binding,
                     )
@@ -361,6 +427,8 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
     rt.gateway.resume();
     rt.stopped=false;
     rt.send_control="AUTHORIZED";
+    rt.stop_durability=None;
+    rt.shutdown.stop_record=None;
     capital::refresh_risk_fence(rt);
     // A blocked initial restore stops startup before the market readers.
     // Publish only this writer's own readiness after explicit recovery.
@@ -370,9 +438,9 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
             && ready.int_field("restore_epoch") == Ok(rt.restore.epoch as i64)
         {
             rt.diagnostics.snapshot(rt.config.ready_file.clone(),
-                &ready.set("status", Json::str("READY")).set("stopped", Json::Bool(false))
-                    .set("economic_restore_complete", Json::Bool(true))
-                    .set("reconciled_in_memory", Json::Bool(true))
+                &rt.restore.with_proof(recovery_review::project(rt, ready)).set("status", Json::str("READY")).set("stopped", Json::Bool(false))
+                    .set("economic_restore_complete", Json::Bool(rt.economic_restore_complete))
+                    .set("reconciled_in_memory", Json::Bool(rt.restore.reconciled_in_memory))
                     .set("restore_reason", Json::str(&rt.restore.reason)));
         }
     }
@@ -381,8 +449,8 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
 }
 
 /// Read-only account activity from the Core's personal request index and linked order
-/// views. It never reads desktop receipts, never dispatches work, and never calls restore
-/// (which can reject waiting requests). A page is bound to one economic revision.
+/// views. It never reads desktop receipts or dispatches work. A page is bound
+/// to one economic revision.
 fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
     if req.str_field("account_id")? != rt.config.account { return Err(denied()); }
     let limit = match req.get("limit") {
@@ -436,8 +504,14 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
     for (rank, (at, request_id, strategy_order)) in page.into_iter().enumerate() {
         if let Some(id) = strategy_order {
             let entry = rt.core().order(&id).ok_or_else(denied)?;
+            // This is the owner at admission, even after a contract replacement.
+            // Never substitute the current contract of the same strategy.
+            let owner = rt.core().capital().order_owner(&id)
+                .filter(|bound| bound.strategy == entry.strategy)
+                .map_or(Json::Null, |bound| bound.to_json());
             orders.push(personal_gateway::activity_order(rt, entry, false)
                 .set("_strategy_id", Json::str(entry.strategy.as_str()))
+                .set("_capital_owner", owner)
                 .set("_activity_rank", Json::int(rank as i64)));
             continue;
         }
@@ -502,7 +576,8 @@ fn transient(reason: &str) -> bool {
         | "ACCOUNT_RESOURCE_UNOBSERVED" | "EXECUTION_BOOK_SOURCE_PENDING"
         | "EXECUTION_BOOK_SESSION_PENDING" | "EXECUTION_BOOK_CUT_PENDING"
         | "EXECUTION_BOOK_BASIS_PENDING" | "EXECUTION_BOOK_STALE"
-        | "EXECUTION_BOOK_INCOMPLETE")
+        | "EXECUTION_BOOK_INCOMPLETE" | "PREDICTION_RESERVATION_UNVERIFIED"
+        | "SPOT_RESERVATION_UNVERIFIED" | "MARGIN_RESERVATION_UNVERIFIED")
 }
 
 fn quote_reason(reason: &str) -> &'static str {
@@ -583,7 +658,7 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     } else if !matches!(rt.send_control, "AUTHORIZED" | "SCOPED_RESTART_AUTHORIZED")
         || rt.gateway.auth_generation() != rt.core().auth_generation() {
         Some("AUTHORITY_INVALIDATED")
-    } else if rt.journal_blocked {
+    } else if journal_admission_blocked(rt) {
         Some(if EconomicCore::personal_wait_allowed(terms)
             && rt.core().personal_terms(terms.str_field("request_id")?) == Some(terms)
         {
@@ -599,13 +674,18 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
     } else {
         None
     };
+    let dependency = rt.core().personal_placement_dependency(
+        &owner, terms, &order_isolation::missing_clients(rt))?.or_else(|| {
+            (order.str_field("side") == Ok("SELL"))
+                .then(|| order_isolation::disposition_dependency(rt, &symbol)).flatten()
+        });
     let protection = personal_risk_reason(rt, &owner, terms);
     let resources = super::protection::personal_terms_resource_deny(rt, &owner, terms, reference);
     let mut preview = Json::object();
     let mut budget_reason = None;
     if let Some((principal, fee, total)) = rt.core().personal_spot_buy_reserve(terms)? {
         let free = rt.core().ledger().strategy(&owner)
-            .map(|book| book.assets.balance(&rt.core().config().quote).free);
+            .and_then(|_| rt.core().spendable_cash(&owner).ok());
         let limits = &rt.core().config().limits;
         preview = preview
             .set("budget", Json::str(principal.to_canonical()))
@@ -647,13 +727,13 @@ fn preflight(rt: &Runtime, terms: &Json, at: i64, deadline: i64)
         }
     }
     // A missing observation cannot turn a definite rejection into permission to queue.
-    let causes = [control, budget_reason, protection, resources, market_reason];
+    let causes = [control, dependency, budget_reason, protection, resources, market_reason];
     let reason = causes.into_iter().flatten().find(|code| !transient(code))
         .or_else(|| causes.into_iter().flatten().next());
     // A new outcome cannot have an inventory observation until registration.
     // This permits a distinct market review only. The actual order keeps its
     // inventory denial, including on direct submission and at the gateway.
-    let can_prepare_market = control.is_none() && budget_reason.is_none() && protection.is_none()
+    let can_prepare_market = control.is_none() && dependency.is_none() && budget_reason.is_none() && protection.is_none()
         && market_reason == Some("EXECUTION_BOOK_SOURCE_PENDING")
         && (resources.is_none() || (resources == Some("ACCOUNT_INVENTORY_DEPENDENCIES_UNKNOWN")
             && rt.config.product == Product::PredictionClaim && rt.core().instrument_base(&symbol).is_none()));
@@ -668,14 +748,21 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
     }
     let req = msg.get("request").ok_or_else(denied)?;
     let id = req.str_field("request_id")?;
-    if req.str_field("operation")?=="RESUME_ACCOUNT" {return resume(rt,req,id);}
-    if req.str_field("operation")?=="ACCOUNT_ACTIVITY" {return account_activity(rt,req,id);}
-    if !rt.economic_restore_complete {return Err(denied());}
-    restore(rt)?;
-    let mono = rt.authority.now();
-    let logical = rt.visible_time(&mono, None);
-    match req.str_field("operation")? {
-        "STATUS" => {}
+    let operation = req.str_field("operation")?;
+    if operation == "RESUME_ACCOUNT" {return resume(rt,req,id);}
+    if operation == "ACCOUNT_ACTIVITY" {return account_activity(rt,req,id);}
+    if operation == "STATUS" && (rt.economic_restore_complete || rt.restore.personal_review_ready
+        || order_isolation::candidate(&rt.config, &rt.restore)) {return status(rt,id);}
+    if !rt.economic_restore_complete && !(rt.restore.personal_review_ready
+        && matches!(operation, "CANCEL" | "WITHDRAW" | "PREVIEW" | "SUBMIT" | "PREPARE_MARKET"))
+    {return Err(denied());}
+    let mono = request_now(rt);
+    let logical = if operation == "PREVIEW" {
+        LogicalTime::new(rt.timeline.clone(), rt.projected_ticks(&mono))
+    } else {
+        rt.visible_time(&mono, None)
+    };
+    match operation {
         "CANCEL" => return personal_gateway::cancel(rt, msg),
         "RESOLVE_INVENTORY_GAP" | "DISPOSE_INVENTORY_GAP" => {
             return super::protection::inventory_gap_disposition(rt, msg);
@@ -782,7 +869,16 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             if new && rt.personal.pending.len() >= 1024 {
                 return Err(EconError::Unsupported("REQUEST_QUEUE_FULL"));
             }
-            // Existing IDs must still reach the core's digest/idempotency check.
+            // A duplicate is an observation. Even taking core_mut() here
+            // would invalidate the original request waiting at first write.
+            if let Some(previous) = rt.core().personal_terms_digest(id) {
+                let digest = Digest::of_json(terms);
+                if req.str_field("review_sha256")? != digest.hex() { return Err(denied()); }
+                if previous != digest {
+                    return Err(EconError::DuplicateConflict { key: id.into() });
+                }
+                return status(rt, id);
+            }
             if new {
                 let Preflight { reason, .. } = preflight(rt, terms, logical.ticks_ns, deadline)?;
                 if let Some(code) = reason {
@@ -872,14 +968,22 @@ fn step(
     if check.reason.is_some() {
         return Ok(check.reason);
     }
+    // A fresh admission emits both the ADMITTED transition and the installed order.
+    if journal_admission_denial(rt, 1).is_some() {
+        return Ok(Some("AWAITING_JOURNAL"));
+    }
     let (price, books, ticket) = check.quote.unwrap_or_else(|| (Price::ZERO, BTreeMap::new(), None));
     if price.is_positive() && rt.config.spot_instruments.contains_key(symbol.as_str()) {
         rt.core_mut().set_spot_position_mark(&symbol, price);
     }
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    let opening = super::spot_receipts::candidate(rt);
     if let Some(order) = rt
         .core_mut()
         .admit_personal_request(id, &book, 1, price, &books, logical, mono)?
     {
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        super::spot_receipts::seal(rt, opening, std::slice::from_ref(&order));
         if let Some(cut) = books.get(&symbol) {
             rt.diagnostics.append(rt.config.status_file.with_extension("personal-timing.jsonl"),
                 &Json::object().set("stage",Json::str("admission"))
@@ -900,14 +1004,14 @@ fn step(
 }
 
 pub(super) fn advance(rt: &mut Runtime) {
-    if !rt.config.manual_orders_authorized() || !rt.economic_restore_complete || restore(rt).is_err() {
+    if !rt.config.manual_orders_authorized() || !(rt.economic_restore_complete || rt.restore.personal_review_ready) || bootstrap(rt).is_err() {
         return;
     }
     for _ in 0..rt.personal.pending.len().min(8) {
         let Some(id) = rt.personal.pending.pop_front() else {
             break;
         };
-        let mono = rt.authority.now();
+        let mono = request_now(rt);
         let logical = rt.visible_time(&mono, None);
         let result = step(rt, &id, &logical, &mono).and_then(|waiting| {
             if let Some(code) = waiting {
@@ -960,6 +1064,26 @@ mod tests {
     use super::*;
     use myrmeon_core::ids::{LogicalRunId, RiskDomainId};
     use myrmeon_core::time::{LogicalTime, MonoTime, TimelineId};
+
+    #[test]
+    fn unsent_review_checks_both_absences_on_each_explicit_request() {
+        let dir = std::env::temp_dir().join(format!("resume-unsent-{}-{}", std::process::id(), jsonutil::now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = Json::object()
+            .set("venue_tape", Json::str(dir.join("tape").to_str().unwrap()))
+            .set("account_witness", Json::str(dir.join("account").to_str().unwrap()));
+        let ok = Json::object().set("unsent_review_eligible", Json::Bool(true));
+        assert!(missing_exports_only(&cfg, &ok));
+        assert!(!missing_exports_only(&cfg, &Json::object()));
+        assert!(!missing_exports_only(&cfg, &ok.clone().set("unsent_review_eligible", Json::Bool(false))));
+        assert!(!missing_exports_only(&cfg.clone().set("account_witness_sha256", Json::str("a".repeat(64))), &ok));
+        for name in ["tape", "tape.market-journal", "account"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"new evidence").unwrap();
+            assert!(!missing_exports_only(&cfg, &ok));
+            std::fs::rename(&path, dir.join(format!("{name}.retained"))).unwrap();
+        }
+    }
 
     fn stop_record() -> Json {
         Json::object()

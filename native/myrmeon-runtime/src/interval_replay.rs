@@ -779,6 +779,12 @@ pub fn run(doc: &Json) -> Result<Json> {
         .set("input", Json::str(stream.digest().hex()))
         .set("ticks", Json::int(session.trace.len() as i64))
         .set("quality", Json::str(stream.quality().status()))
+        .set("visibility", Json::Object(stream.quality().sources.iter().map(|source| {
+            let evidence = source.visibility_json()
+                .set("source", Json::str(&names[&source.alias]))
+                .set("format", Json::str(&source.format));
+            (source.alias.clone(), evidence)
+        }).collect()))
         .set("trace", Json::array(session.trace))
         .set("receipts", Json::array(session.receipts));
     if let Some(account) = session.account {

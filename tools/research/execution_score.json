@@ -1,0 +1,11 @@
+{
+  "schema": "myrmeon-paper-reducer/1",
+  "registers": [
+    {
+      "FILL_APPLIED": {"op": "sum", "value": "2"},
+      "ORDER_TERMINAL": {"op": "sum", "value": "3"}
+    },
+    {"FILL_APPLIED": {"op": "sum", "value": "qty"}},
+    {"FILL_APPLIED": {"op": "set", "value": "price"}}
+  ]
+}

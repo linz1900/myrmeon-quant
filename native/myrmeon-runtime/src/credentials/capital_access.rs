@@ -60,7 +60,8 @@ impl Capability {
         let now = (crate::jsonutil::now_ns().max(0) / 1_000_000) as u64;
         // A v1 bearer has no authority over a revolving desk, even if all
         // identifiers on a replacement grant match the old pool.
-        grant.desk_source.is_none() && now < self.expires_at_ms && grant.contains_time(now)
+        grant.desk_source.is_none() && !grant.has_disabled_limit()
+            && now < self.expires_at_ms && grant.contains_time(now)
             && self.grant == grant.grant && self.principal == grant.principal
             && self.credential_binding == grant.credential_binding && grant.task_limits.contains_key(&self.task_id)
             // An empty bearer list adds no restriction. A legacy grant with

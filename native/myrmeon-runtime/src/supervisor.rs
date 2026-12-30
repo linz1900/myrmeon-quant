@@ -92,6 +92,14 @@ struct Managed {
     exit_observed: bool,
 }
 
+fn replacement_denial(action: &str, unconfirmed: bool, running: bool) -> Option<&'static str> {
+    match action {
+        "start" | "restart" | "recover" if unconfirmed => Some("TREE_STOP_UNCONFIRMED"),
+        "start" if running => Some("COMPONENT_ALREADY_RUNNING"),
+        _ => None,
+    }
+}
+
 fn observe_exits(managed: &mut BTreeMap<String, Managed>, faults: &crate::faults::Context) {
     for (name, child) in managed {
         if child.exit_observed {
@@ -160,6 +168,10 @@ fn control(
     boot: &str,
     command: ControlCommand,
 ) -> Result<Json> {
+    control_frame(config, boot, protocol::control_message(&command))
+}
+
+fn control_frame(config: &SupervisorConfig, boot: &str, mut message: Json) -> Result<Json> {
     let mut stream = TcpStream::connect(&config.control_addr)
         .map_err(|e| EconError::InvalidInput(format!("control connect: {e}")))?;
     set_timeouts(&stream, 10_000, 10_000)
@@ -172,7 +184,6 @@ fn control(
         "supervisor",
     )
     .map_err(|e| EconError::InvalidInput(format!("control handshake: {e}")))?;
-    let mut message = protocol::control_message(&command);
     if let Json::Object(ref mut map) = message {
         map.insert(
             "control_token".into(),
@@ -197,6 +208,8 @@ fn wait_ready(path: &Path, timeout: Duration) -> bool {
 
 pub fn run(config_path: &Path) -> Result<()> {
     let config = SupervisorConfig::load(config_path)?;
+    #[cfg(windows)]
+    let config = crate::installed_selection::bind_components(config_path, config)?;
     let placement = cpu_affinity::plan(config.cpu_affinity.as_ref())?
         .map(|plan| plan.set("deployment_id", Json::str(myrmeon_platform::ipc::new_session_token())));
     if placement.is_some() && config.components.values().any(|spec| Role::executable(&spec.program).is_none()) {
@@ -294,34 +307,141 @@ fn maintenance_handoff_ready(stop: &Json, status: &Json, durable: i64, stop_seq:
             == Some(0)
 }
 
-fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path) -> Result<Option<&'static str>> {
-    let stop = jsonutil::load(stop_path)?;
+fn live_status(config: &SupervisorConfig, boot: &str) -> Result<Json> {
     let command = ControlCommand::new("supervisor", format!("status-{}", jsonutil::now_ns()),
         config.mode, ScopeId::new(&config.scope)?, 0, None, ControlAction::Status)?;
-    let status = control(config, boot, command)?;
-    let journal = jsonutil::object(&status, "journal")?;
-    let reconciliation = jsonutil::object(&status, "financial_reconciliation")?;
-    let stop_seq = stop.int_field("economic_stop_sequence")?;
-    let durable = journal.int_field("durable_prefix")?;
-    let base = stop.str_field("scope") == Ok(&*config.scope)
-        && stop.str_field("mode") == Ok(config.mode.as_str())
-        && stop.str_field("writer_state") == Ok("LANE_GATE_CLOSED")
-        && stop_seq > 0 && durable >= stop_seq
-        && status.bool_field("stopped") == Ok(true)
-        && status.bool_field("gateway_stopped") == Ok(true)
-        && journal.int_field("produced_prefix") == Ok(durable)
-        && journal.int_field("retained_events") == Ok(0);
-    if !base { return Ok(None); }
-    if status.bool_field("economic_restore_complete") == Ok(true)
-        && status.bool_field("unresolved_settlement") == Ok(false)
-        && status.int_field("open_orders") == Ok(0)
-        && reconciliation.int_field("unclaimed_count") == Ok(0)
-        && reconciliation.int_field("terminal_missing_detail_count") == Ok(0)
-    { return Ok(Some("RECONCILED_SHUTDOWN")); }
-    if maintenance_handoff_ready(&stop, &status, durable, stop_seq) {
-        return Ok(Some("MAINTENANCE_HANDOFF_DURABLE_AND_WRITERS_STOPPED"));
+    control(config, boot, command)
+}
+
+/// Both reconciled shutdown and maintenance transfer require the identical
+/// live writer, STOP and sealed producer proof. A stale file or P=D alone
+/// cannot authorize terminating any child.
+fn verified_shutdown(stop: &Json, status: &Json, id: &str, boot: &str, pid: u32) -> Option<&'static str> {
+    let journal = status.get("journal")?;
+    let proof = status.get("shutdown")?;
+    let obligations = status.get("responsibilities")?;
+    let reconciliation = status.get("financial_reconciliation")?;
+    let durable = journal.int_field("durable_prefix").ok()?;
+    let count = proof.int_field("obligation_count").ok()?;
+    let sequence = stop.int_field("economic_stop_sequence").ok()?;
+    let generation = stop.int_field("auth_generation").ok()?;
+    let epoch = stop.int_field("writer_epoch").ok()?;
+    let digest = journal.str_field("durable_digest").ok()?;
+    let command = stop.str_field("command_id").ok()?;
+    let reason = stop.str_field("reason").ok()?;
+    if id.trim().is_empty() || boot.is_empty() || command.is_empty() || reason.is_empty()
+        || status.str_field("type") != Ok(protocol::STATUS_REPORT)
+        || status.int_field("pid") != Ok(i64::from(pid))
+        || stop.str_field("schema") != Ok("myrmeon-stop-revoke/1")
+        || stop.str_field("type") != Ok("STOP")
+        || stop.str_field("writer_state") != Ok("LANE_GATE_CLOSED")
+        || stop.str_field("boot_namespace") != Ok(boot)
+        || ["scope", "mode", "account_id", "risk_domain", "boot_namespace", "writer_instance_id"].iter()
+            .any(|k| !stop.str_field(k).is_ok_and(|s| !s.is_empty() && status.str_field(k) == Ok(s)))
+        || epoch <= 0 || status.int_field("writer_epoch") != Ok(epoch) || journal.int_field("epoch") != Ok(epoch)
+        || generation <= 0 || status.int_field("auth_generation") != Ok(generation)
+        || status.int_field("gateway_auth_generation") != Ok(generation)
+        || status.str_field("effective_stop_command_id") != Ok(command)
+        || status.str_field("stop_reason") != Ok(reason)
+        || status.int_field("economic_stop_sequence") != Ok(sequence)
+        || sequence <= 0 || durable < sequence || status.int_field("seq") != Ok(durable)
+        || !["stopped", "gateway_stopped", "stop_durability", "journal_stop_durable",
+             "economic_restore_complete"].iter().all(|k| status.bool_field(k) == Ok(true))
+        || status.str_field("send_control") != Ok("PARENT_STOP")
+        || status.bool_field("historical_order_read_pending") != Ok(false)
+        || status.bool_field("unresolved_settlement") != Ok(false)
+        || !["pending_events", "gateway_in_flight", "core_pending_events", "journal_deferred_batches"]
+            .iter().all(|k| status.int_field(k) == Ok(0))
+        || journal.int_field("produced_prefix") != Ok(durable)
+        || journal.int_field("received_prefix") != Ok(durable)
+        || journal.int_field("retained_events") != Ok(0) || journal.int_field("pending_bytes") != Ok(0)
+        || !journal.str_field("session").is_ok_and(|s| !s.is_empty())
+        || myrmeon_core::Digest::parse_hex(digest).is_err()
+        || !match proof.get("failure") {
+            Some(Json::Null) => true,
+            None => proof.str_field("proof") == Ok("LEGACY_DRAIN_NO_CLOSE_RECORD"),
+            Some(_) => false,
+        }
+        || proof.str_field("phase") != Ok("SEALED") || proof.str_field("command_id") != Ok(id)
+        || proof.str_field("stop_digest") != Ok(myrmeon_core::Digest::of_json(stop).hex().as_str())
+        || proof.bool_field("writers_drained") != Ok(true) || proof.bool_field("reports_drained") != Ok(true)
+        || proof.int_field("gateway_facts").ok()? < 0 || proof.int_field("venue_reports").ok()? < 0
+        || proof.int_field("accepted_reports").ok()? != proof.int_field("venue_reports").ok()?
+        || proof.int_field("sequence") != Ok(durable) || proof.str_field("digest") != Ok(digest)
+        || obligations.bool_field("sending_stopped") != Ok(true)
+        || obligations.bool_field("settlement_pending") != Ok(false)
+        || obligations.int_field("pending_installations") != Ok(0)
+        || obligations.int_field("pending_fills") != Ok(0)
+        || obligations.int_field("order_count") != Ok(count)
+        || reconciliation.int_field("unclaimed_count") != Ok(0)
+        || reconciliation.int_field("terminal_missing_detail_count") != Ok(0)
+    { return None; }
+    // A local close is a separate durable event following STOP. A legacy
+    // drain remains valid only in modes without a Journal close writer.
+    let local = matches!(Mode::parse(stop.str_field("mode").ok()?).ok()?, Mode::Paper | Mode::LiveControlled);
+    match (local, count, proof.str_field("proof").ok()?) {
+        (false, 0, "LEGACY_DRAIN_NO_CLOSE_RECORD")
+            if status.int_field("open_orders") == Ok(0) => Some("RECONCILED_SHUTDOWN"),
+        (true, 0, "JOURNAL_BOUNDARY")
+            if durable > sequence && status.int_field("open_orders") == Ok(0) => Some("RECONCILED_SHUTDOWN"),
+        (true, n, "JOURNAL_BOUNDARY") if n > 0 && durable > sequence && status.int_field("open_orders") == Ok(n)
+            && maintenance_handoff_ready(stop, status, durable, sequence)
+            => Some("MAINTENANCE_HANDOFF_DURABLE_AND_WRITERS_STOPPED"),
+        _ => None,
     }
-    Ok(None)
+}
+
+enum ShutdownOutcome {
+    Refused(String),
+    Unconfirmed(String),
+    Committed(&'static str, Json),
+}
+
+fn shutdown_ready(config: &SupervisorConfig, boot: &str, stop_path: &Path,
+                  id: &str, pid: u32) -> ShutdownOutcome {
+    use ShutdownOutcome::*;
+    let Ok(stop) = jsonutil::load(stop_path) else {
+        return Refused("DURABLE_LANE_STOP_AND_SETTLEMENT_REQUIRED".into());
+    };
+    if stop.str_field("scope") != Ok(config.scope.as_str())
+        || stop.str_field("mode") != Ok(config.mode.as_str())
+        || stop.str_field("boot_namespace") != Ok(boot)
+    { return Refused("CURRENT_DURABLE_STOP_REQUIRED".into()); }
+    let frame = |kind| protocol::message(kind)
+        .set("scope", Json::str(&config.scope)).set("mode", Json::str(config.mode.as_str()))
+        .set("command_id", Json::str(id)).set("stop", stop.clone());
+    let Ok(reply) = control_frame(config, boot, frame("SHUTDOWN_DRAIN")) else {
+        return Unconfirmed("DRAIN_REQUEST_UNCONFIRMED".into());
+    };
+    if reply.str_field("command_id") != Ok(id) || reply.str_field("type") != Ok(protocol::CONTROL_RESULT) {
+        return Unconfirmed("DRAIN_REQUEST_UNCONFIRMED".into());
+    }
+    if reply.str_field("status") != Ok("DRAINING") {
+        return Refused(reply.str_field("reason").unwrap_or("DRAIN_REFUSED").into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(16);
+    loop {
+        let Ok(status) = live_status(config, boot) else { return Unconfirmed("DRAIN_STATUS_UNCONFIRMED".into()); };
+        let Some(proof) = status.get("shutdown") else { return Unconfirmed("DRAIN_PROOF_REQUIRED".into()); };
+        if proof.str_field("command_id") != Ok(id) || jsonutil::load(stop_path).as_ref() != Ok(&stop) {
+            return Unconfirmed("DRAIN_IDENTITY_CHANGED".into());
+        }
+        match proof.str_field("phase") {
+            Ok("DRAINING" | "AWAITING_DURABILITY") if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Ok("SEALED") => {}
+            _ => return Unconfirmed(proof.str_field("failure").unwrap_or("DRAIN_UNCONFIRMED").into()),
+        }
+        let Some(kind) = verified_shutdown(&stop, &status, id, boot, pid) else {
+            return Unconfirmed("DRAIN_PROOF_INVALID".into());
+        };
+        let result = control_frame(config, boot, frame("SHUTDOWN_COMMIT").set("proof", proof.clone()));
+        return if result.is_ok_and(|r| r.str_field("type") == Ok(protocol::CONTROL_RESULT)
+            && r.str_field("command_id") == Ok(id) && r.str_field("status") == Ok("COMMITTED"))
+        { Committed(kind, proof.clone()) } else { Unconfirmed("DRAIN_COMMIT_UNCONFIRMED".into()) };
+    }
 }
 
 // Validate the complete plan before starting even the first child. A
@@ -415,6 +535,14 @@ fn check_live_plan(path: &Path, config: &SupervisorConfig) -> Result<()> {
     Ok(())
 }
 
+fn failed_component(detail: String, pid: Option<u32>) -> Json {
+    let row = Json::object().set("status", Json::str("FAILED")).set("detail", Json::str(detail));
+    match pid {
+        Some(pid) => row.set("pid", Json::int(i64::from(pid))),
+        None => row,
+    }
+}
+
 fn start_managed(name: &str, spec: &ComponentSpec, placement: Option<&Json>,
     managed: &mut BTreeMap<String, Managed>) -> Result<Json> {
     let mut handle = start_component(name, spec, placement)?;
@@ -425,6 +553,24 @@ fn start_managed(name: &str, spec: &ComponentSpec, placement: Option<&Json>,
 
 // A late READY must be the blocked Service promoting its own recovery.
 // Never start a Worker or retry a component that has already run.
+fn accepts_personal_reader(status: &Json) -> bool {
+    status.bool_field("economic_restore_complete") == Ok(false)
+        && status.bool_field("personal_review_ready") == Ok(true)
+        && status.str_field("recovery_basis") == Ok("ORDER_RESERVES_RETAINED")
+        && status.int_field("restore_epoch").is_ok_and(|v| v > 1)
+        && matches!(status.str_field("mode"), Ok("LIVE" | "LIVE_CONTROLLED"))
+}
+
+// A scoped Worker needs fresh Reader input. Neither the account nor a static
+// Worker receives send permission from this readiness indication.
+fn accepts_scoped_reader(status: &Json) -> bool {
+    status.bool_field("scoped_worker_ready") == Ok(true)
+        && status.bool_field("stopped") == Ok(true)
+        && status.int_field("restore_epoch").is_ok_and(|epoch| epoch > 1)
+        && matches!(status.str_field("mode"), Ok("LIVE" | "LIVE_CONTROLLED"))
+        && (status.bool_field("economic_restore_complete") == Ok(true) || accepts_personal_reader(status))
+}
+
 fn resumed_service(original: &Json, next: &Json) -> bool {
     original.str_field("status") == Ok("BLOCKED")
         && original.bool_field("economic_restore_complete") == Ok(false)
@@ -433,8 +579,55 @@ fn resumed_service(original: &Json, next: &Json) -> bool {
         && ["pid", "writer_instance_id", "scope", "mode", "restore_epoch", "boot_namespace"]
             .iter().all(|key| original.get(key).is_some() && original.get(key) == next.get(key))
         && next.str_field("status") == Ok("READY")
-        && next.bool_field("stopped") == Ok(false)
-        && next.bool_field("economic_restore_complete") == Ok(true)
+        && (next.bool_field("stopped") == Ok(false) || accepts_scoped_reader(next))
+        && (next.bool_field("economic_restore_complete") == Ok(true) || accepts_personal_reader(next))
+}
+
+fn eligible_service_ready(original: &Json, ready: &Json, pid: u32, boot: &str, scope: &str, mode: Mode) -> bool {
+    ready.int_field("pid") == Ok(i64::from(pid))
+        && ready.str_field("scope") == Ok(scope) && ready.str_field("mode") == Ok(mode.as_str())
+        && ready.str_field("boot_namespace") == Ok(boot)
+        && ready.str_field("writer_instance_id").is_ok_and(|id| !id.is_empty())
+        && ready.int_field("restore_epoch").is_ok_and(|epoch| epoch > 0)
+        && ready.str_field("status") == Ok("READY")
+        && (ready.bool_field("stopped") == Ok(false) || accepts_scoped_reader(ready))
+        && (ready.bool_field("economic_restore_complete") == Ok(true) || accepts_personal_reader(ready))
+        && match original.str_field("status") {
+            Ok("BLOCKED") => resumed_service(original, ready),
+            Ok("FAILED") => true, // unresolved startup, authenticated IPC and live child required
+            Ok("READY") => ["writer_instance_id", "restore_epoch", "pid"].iter()
+                .all(|key| original.get(key) == ready.get(key)),
+            _ => false,
+        }
+}
+
+fn same_running_service(ready: &Json, live: &Json) -> bool {
+    live.str_field("type") == Ok(protocol::STATUS_REPORT)
+        && ["pid", "writer_instance_id", "scope", "mode", "restore_epoch", "boot_namespace"]
+            .iter().all(|key| ready.get(key).is_some() && ready.get(key) == live.get(key))
+        && (accepts_scoped_reader(ready) && accepts_scoped_reader(live)
+            && live.bool_field("gateway_stopped") == Ok(true)
+            && live.str_field("send_control") == Ok("AWAITING_SEND_GRANT")
+            || !accepts_scoped_reader(ready)
+            && (live.bool_field("economic_restore_complete") == Ok(true)
+            && !accepts_personal_reader(ready)
+            || accepts_personal_reader(ready) && accepts_personal_reader(live)
+                && live.str_field("send_control") == Ok("AUTHORIZED"))
+        && live.bool_field("stopped") == Ok(false)
+        && live.bool_field("gateway_stopped") == Ok(false))
+        && live.get("shutdown").is_some_and(|s| s.str_field("phase") == Ok("IDLE"))
+}
+
+// Static Worker restarts need the current owner's control state too. A
+// non-zero process exit is not evidence that its strategy can be restarted.
+fn worker_restart_allowed(worker: &Json, ready: &Json, live: &Json) -> Option<bool> {
+    let strategy = worker.str_field("strategy_id").ok()?;
+    if strategy.is_empty() || ready.str_field("status") != Ok("READY") { return None; }
+    if accepts_personal_reader(ready) || accepts_scoped_reader(ready) || !same_running_service(ready, live) { return Some(false); }
+    let stopped = live.get("stopped_strategies")?.as_array()?;
+    let consumed = live.get("consumed_single_strategy")?;
+    Some(!stopped.iter().any(|row| row.as_str().is_none_or(|s| s == strategy))
+        && (consumed == &Json::Null || consumed.as_str().is_some_and(|s| s != strategy)))
 }
 
 fn deferred_reader_error(stop: &Path, config: &Path, reviewed: myrmeon_core::Digest) -> Option<&'static str> {
@@ -509,8 +702,7 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
     let service_doc = jsonutil::load(&service.config)?;
     let stop_path = PathBuf::from(jsonutil::string(&service_doc, "stop_file")?);
     let mut deferred = Vec::new();
-    let personal_mode = config.mode == Mode::Live
-        || (cfg!(feature = "capital-controlled-fixtures") && config.mode == Mode::LiveControlled);
+    let personal_mode = matches!(config.mode, Mode::Live | Mode::LiveControlled);
     if personal_mode && !config.components.contains_key("worker")
         && service_doc.str_field("mode") == Ok(config.mode.as_str())
         && crate::service::ServiceConfig::load(&service.config)?.has_manual_book()
@@ -553,8 +745,8 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
                 }
             }
             Err(err) => {
-                components = components.set(name, Json::object().set("status", Json::str("FAILED"))
-                    .set("detail", Json::str(err.to_string())));
+                components = components.set(name, failed_component(err.to_string(),
+                    managed.get(name).map(|child| child.handle.pid)));
                 if !managed.contains_key("service") || (name == "service" && managed.get_mut(name).is_some_and(|child| child.handle.confirm_exit())) {
                     write_report(&report, "FAILED", &components)?;
                     return Err(err);
@@ -569,13 +761,16 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
         jsonutil::save_durable(&cpu_affinity::plan_path(config_path), placement)?;
     }
     write_report(&report, phase, &components)?;
-    // Do not turn a failed initial validation into a retry.
+    // Retain the reviewed Reader plan while the original Service is alive.
+    // A readiness timeout can precede a valid READY from the same process.
     let mut started = phase == "READY";
-    if started || managed.len() != 2 || !managed.contains_key("journal")
-        || components.get("service").is_none_or(|s| s.str_field("status") != Ok("BLOCKED"))
-    {
-        deferred.clear();
-    }
+    let mut shutdown_active = false;
+    let service_pin = myrmeon_core::Digest::of_json(&service_doc);
+    let original_service = components.get("service").cloned().unwrap_or(Json::Null);
+    let mut next_reader_retry = Instant::now();
+    if started || !managed.contains_key("journal") || !managed.contains_key("service")
+        || !matches!(original_service.str_field("status"), Ok("BLOCKED" | "FAILED" | "READY"))
+    { deferred.clear(); }
     loop {
         for (name, child) in &mut managed {
             if child.exit_observed { continue; }
@@ -600,65 +795,130 @@ fn run_product_lane(config_path: &Path, config: &SupervisorConfig, placement: Op
             (request.str_field("launch_id") == Ok(&*launch)).then(|| request.str_field("command_id").ok().map(str::to_owned)).flatten()
         });
         if let Some(request_id) = requested.filter(|id| report.str_field("shutdown_command_id") != Ok(id)) {
-            report = report.set("shutdown_command_id", Json::str(request_id));
-            if let Some(kind) = shutdown_ready(config, &boot, &stop_path).unwrap_or(None) {
-                report = report.set("shutdown_reason", Json::str(kind));
-                let mut confirmed = true;
-                for &name in names.iter().rev() {
-                    if let Some(child) = managed.get_mut(name) {
-                        if !child.handle.confirm_exit() && child.handle.terminate_tree().is_err() {
-                            confirmed = false;
+            let pid = managed["service"].handle.pid;
+            let outcome = shutdown_ready(config, &boot, &stop_path, &request_id, pid);
+            // Keep the command id for older clients as the request outcome.
+            // Only an accepted drain or unconfirmed handoff inhibits restarts.
+            report = report.set("shutdown_command_id", Json::str(&request_id));
+            match outcome {
+                ShutdownOutcome::Committed(kind, proof) => {
+                    let mut confirmed = managed.get_mut("service").is_some_and(|service|
+                        service.handle.wait_timeout(Duration::from_secs(5)).is_some_and(|s| s.success()));
+                    report = report.set("shutdown_reason", Json::str(kind))
+                        .set("shutdown_active", Json::Bool(true));
+                    if confirmed {
+                        // Service EOF lets the Worker finish its private checkpoint and the
+                        // Readers close their inputs. Racing taskkill with that exit can
+                        // obscure whether the tree was stopped. Share one grace period
+                        // across all feeds, only after the durable drain and Service exit.
+                        let grace = Instant::now() + Duration::from_secs(2);
+                        for &name in names.iter().rev() {
+                            if name != "worker" && name != "reader" && !name.starts_with("reader_") { continue; }
+                            if let Some(child) = managed.get_mut(name).filter(|c| !c.handle.tree_stop_failed()) {
+                                let _ = child.handle.wait_timeout(grace.saturating_duration_since(Instant::now()));
+                            }
+                        }
+                        for &name in names.iter().rev() {
+                            if let Some(child) = managed.get_mut(name) {
+                                let error = if child.handle.tree_stop_failed() {
+                                    Some("previous tree stop failed".to_owned())
+                                } else if child.handle.confirm_exit() {
+                                    None
+                                } else {
+                                    child.handle.terminate_tree().err().map(|error| error.to_string())
+                                };
+                                if let Some(error) = error {
+                                    confirmed = false;
+                                    faults.persist(&faults.observe("SUPERVISOR", "COMPONENT_PROCESS", "BLOCKED",
+                                        "TREE_STOP_UNCONFIRMED").set("evidence", Json::object()
+                                        .set("component", Json::str(name))
+                                        .set("termination", Json::str(&error))
+                                        .set("component_pid", Json::int(i64::from(child.handle.pid)))));
+                                }
+                            }
                         }
                     }
+                    // Preserve the exact ingress proof accepted by the Service,
+                    // not a later STATUS snapshot or the entire control exchange.
+                    if confirmed && proof.str_field("proof") == Ok("JOURNAL_BOUNDARY") {
+                        report = report.set("shutdown_boundary", proof);
+                    }
+                    return write_report(&report, if confirmed { "EXITED" } else { "SHUTDOWN_UNCONFIRMED" }, &components);
                 }
-                return write_report(&report, if confirmed { "EXITED" } else { "SHUTDOWN_UNCONFIRMED" }, &components);
+                ShutdownOutcome::Refused(reason) => {
+                    report = report.set("shutdown_reason", Json::str(reason));
+                }
+                ShutdownOutcome::Unconfirmed(reason) => {
+                    shutdown_active = true;
+                    phase = "BLOCKED";
+                    report = report.set("shutdown_reason", Json::str(reason));
+                }
             }
-            report = report.set("shutdown_reason", Json::str("DURABLE_LANE_STOP_AND_SETTLEMENT_REQUIRED"));
+            report = report.set("shutdown_active", Json::Bool(shutdown_active));
             write_report(&report, phase, &components)?;
         }
-        if !deferred.is_empty() && report.get("shutdown_command_id").is_none()
-            && managed.values().all(|child| !child.exit_observed)
+        if !deferred.is_empty() && !shutdown_active && Instant::now() >= next_reader_retry
+            && ["journal", "service"].iter().all(|name| managed.get_mut(*name)
+                .is_some_and(|c| !c.exit_observed && !c.handle.confirm_exit()))
         {
-            if let Ok(next) = jsonutil::load(&config.work_dir.join("service-ready.json")) {
-                if components.get("service").is_some_and(|old| resumed_service(old, &next)) {
-                    let plan = std::mem::take(&mut deferred);
-                    let issue = |(name, digest): &(&str, myrmeon_core::Digest)|
-                        deferred_reader_error(&stop_path, &config.components[*name].config, *digest);
-                    if let Some(error) = plan.iter().find_map(issue) {
-                        report = report.set("reader_error", Json::str(error));
-                        write_report(&report, "BLOCKED", &components)?;
-                        continue;
-                    }
+            next_reader_retry = Instant::now() + Duration::from_secs(1);
+            let service_pid = managed["service"].handle.pid;
+            let same_owner = || -> Option<Json> {
+                if myrmeon_core::Digest::of_json(&jsonutil::load(&service.config).ok()?) != service_pin
+                    || stop_path.try_exists().unwrap_or(true) { return None; }
+                let ready = jsonutil::load(Path::new(service_doc.str_field("ready_file").ok()?)).ok()?;
+                if !eligible_service_ready(&original_service, &ready, service_pid, &boot,
+                    &config.scope, config.mode) { return None; }
+                let live = live_status(config, &boot).ok()?;
+                if !same_running_service(&ready, &live) { return None; }
+                Some(ready)
+            };
+            if let Some(next) = same_owner() {
+                let issue = |(name, digest): &(&str, myrmeon_core::Digest)|
+                    deferred_reader_error(&stop_path, &config.components[*name].config, *digest);
+                let mut error = deferred.iter().find_map(issue);
+                if error.is_none() {
                     components = components.set("service", next);
-                    for &(name, digest) in &plan {
-                        if let Some(error) = issue(&(name, digest)) {
-                            report = report.set("reader_error", Json::str(error));
-                            break;
-                        }
-                        write_report(&report, "STARTING", &components)?;
-                        let row = start_managed(name, &config.components[name], placement, &mut managed)
-                            .unwrap_or_else(|e| Json::object().set("status", Json::str("FAILED"))
-                                .set("detail", Json::str(e.to_string())));
+                    for &(name, digest) in &deferred {
+                        let spec = &config.components[name];
+                        if let Some(reason) = issue(&(name, digest)) { error = Some(reason); break; }
+                        let existing = managed.get_mut(name)
+                            .and_then(|child| if child.handle.confirm_exit() { None } else { Some(child) });
+                        let row = if let Some(child) = existing {
+                            // A delayed Reader is still owned. Never launch its replacement
+                            // until exit is positively established.
+                            let path = PathBuf::from(jsonutil::load(&spec.config)?.str_field("ready_file")?);
+                            jsonutil::load(&path).ok()
+                                .filter(|ready| ready.int_field("pid") == Ok(i64::from(child.handle.pid)))
+                                .unwrap_or_else(|| Json::object().set("status", Json::str("STARTING")))
+                        } else {
+                            if same_owner().is_none() { error = Some("SERVICE_CHANGED"); break; }
+                            write_report(&report, "STARTING", &components)?;
+                            managed.remove(name); // Only a confirmed exit can reach this branch with an old handle.
+                            start_managed(name, spec, placement, &mut managed)
+                                .unwrap_or_else(|e| failed_component(e.to_string(),
+                                    managed.get(name).map(|child| child.handle.pid)))
+                        };
                         let ready = row.str_field("status") == Ok("READY");
                         components = components.set(name, row);
-                        if !ready { break; }
+                        if !ready { error = Some("READER_NOT_READY"); break; }
                     }
-                    // A Reader may spend seconds starting. STOP and configuration
-                    // changes during that wait must not turn into a READY report.
-                    if let Some(error) = plan.iter().find_map(issue) {
-                        report = report.set("reader_error", Json::str(error));
-                    }
-                    started = report.get("reader_error").is_none()
-                        && config.components.keys().all(|name| components.get(name)
-                        .is_some_and(|row| row.str_field("status") == Ok("READY")))
-                        && managed.values_mut().all(|child| child.handle.wait_timeout(Duration::ZERO).is_none());
-                    phase = if started { "READY" } else { "BLOCKED" };
-                    write_report(&report, phase, &components)?;
                 }
+                error = error.or_else(|| deferred.iter().find_map(issue));
+                started = error.is_none() && same_owner().is_some()
+                    && config.components.keys().all(|name| components.get(name)
+                        .is_some_and(|row| row.str_field("status") == Ok("READY")))
+                    && managed.values_mut().all(|child| !child.exit_observed && !child.handle.confirm_exit());
+                if started { deferred.clear(); }
+                report = report.set("reader_error", error.map_or(Json::Null, Json::str));
+                phase = if started { "READY" } else { "BLOCKED" };
+                write_report(&report, phase, &components)?;
             }
         }
         if started && retries.poll(&mut managed, &mut components, placement, &faults,
-            &stop_path, report.get("shutdown_command_id").is_some()) {
+            &stop_path, shutdown_active, |worker, ready| {
+                worker_restart_allowed(worker, ready, &live_status(config, &boot).ok()?)
+            }) {
             phase = if managed.iter().all(|(name,c)| {
                 let row = components.get(name);
                 row.and_then(|v|v.str_field("process_state").ok()) == Some("COMPLETED")
@@ -725,6 +985,9 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
         }
     }
     let scenario = config.scenario.clone();
+    // A failed tree stop can leave a descendant after its root exits.
+    // Keep read and shutdown actions available, but never replace that lane.
+    let mut unconfirmed = false;
     for step in &scenario {
         observe_exits(&mut managed, &faults);
         let action = step.str_field("action").unwrap_or("");
@@ -732,6 +995,14 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
         let mut result = Json::object()
             .set("action", Json::str(action))
             .set("at_ns", Json::int(supervisor_start.elapsed().as_nanos() as i64));
+        let component = step.str_field("component").unwrap_or("");
+        let running = action == "start"
+            && managed.get_mut(component).is_some_and(|entry| !entry.handle.confirm_exit());
+        if let Some(reason) = replacement_denial(action, unconfirmed, running) {
+            report_steps.push(result.set("ok", Json::Bool(false))
+                .set("component", Json::str(component)).set("error", Json::str(reason)));
+            continue;
+        }
         match action {
             "sleep" => {
                 let ms = step.int_field("ms").unwrap_or(0) as u64;
@@ -822,13 +1093,15 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
                     Some(entry) => {
                         let kill_started = Instant::now();
                         let terminated = entry.handle.terminate_tree();
-                        result = result
-                            .set("component", Json::str(component))
-                            .set("ok", Json::Bool(terminated.is_ok()))
-                            .set(
-                                "kill_to_confirmed_exit_ns",
-                                Json::int(kill_started.elapsed().as_nanos() as i64),
-                            );
+                        result = result.set("component", Json::str(component))
+                            .set("ok", Json::Bool(terminated.is_ok()));
+                        if terminated.is_ok() {
+                            result = result.set("kill_to_confirmed_exit_ns",
+                                Json::int(kill_started.elapsed().as_nanos() as i64));
+                        } else {
+                            unconfirmed = true;
+                            result = result.set("error", Json::str("TREE_STOP_UNCONFIRMED"));
+                        }
                     }
                     None => {
                         result = result.set("ok", Json::Bool(false)).set(
@@ -892,8 +1165,11 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
             }
             "restart" => {
                 let component = step.str_field("component").unwrap_or("");
-                if let Some(entry) = managed.get_mut(component) {
-                    let _ = entry.handle.terminate_tree();
+                if managed.get_mut(component).is_some_and(|entry| entry.handle.terminate_tree().is_err()) {
+                    unconfirmed = true;
+                    report_steps.push(result.set("ok", Json::Bool(false))
+                        .set("component", Json::str(component)).set("error", Json::str("TREE_STOP_UNCONFIRMED")));
+                    continue;
                 }
                 match config.components.get(component) {
                     Some(spec) => match start_component(component, spec, placement) {
@@ -940,6 +1216,7 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
     if config.shutdown {
         for (name, entry) in managed.iter_mut() {
             let terminated = entry.handle.terminate_tree();
+            unconfirmed |= terminated.is_err();
             shutdown_results.push(
                 Json::object()
                     .set("component", Json::str(name.clone()))
@@ -957,6 +1234,11 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
         )
         .set("steps", Json::array(report_steps))
         .set("shutdown", Json::array(shutdown_results));
+    let report = if unconfirmed {
+        report.set("shutdown_reason", Json::str("TREE_STOP_UNCONFIRMED"))
+    } else {
+        report
+    };
     let report = match placement {
         Some(placement) => report.set("cpu_affinity", placement.clone()),
         None => report,
@@ -967,8 +1249,20 @@ fn run_with_placement(config_path: &Path, config: SupervisorConfig, placement: O
 
 #[cfg(test)]
 mod tests {
-    use super::maintenance_handoff_ready;
+    use super::{failed_component, maintenance_handoff_ready};
     use myrmeon_core::json::Json;
+
+    #[test]
+    fn tree_failure_blocks_replacement_but_keeps_shutdown_and_inspection() {
+        for action in ["start", "restart", "recover"] {
+            assert_eq!(super::replacement_denial(action, true, false), Some("TREE_STOP_UNCONFIRMED"));
+            assert_eq!(super::replacement_denial(action, false, false), None);
+        }
+        assert_eq!(super::replacement_denial("start", false, true), Some("COMPONENT_ALREADY_RUNNING"));
+        for action in ["stop", "status", "kill"] {
+            assert_eq!(super::replacement_denial(action, true, true), None);
+        }
+    }
 
     #[test]
     fn deferred_readers_require_same_recovered_service() {
@@ -987,6 +1281,14 @@ mod tests {
         ] {
             assert!(!super::resumed_service(&old, &done.clone().set(key, value)), "{key}");
         }
+    }
+
+    #[test]
+    fn failed_launch_keeps_only_a_known_child_pid() {
+        let failed = failed_component("startup".into(), Some(91));
+        assert_eq!(failed.int_field("pid"), Ok(91));
+        assert_eq!(failed.str_field("status"), Ok("FAILED"));
+        assert!(failed_component("spawn".into(), None).get("pid").is_none());
     }
 
     #[test]
@@ -1085,5 +1387,148 @@ mod tests {
         assert!(!maintenance_handoff_ready(&stop, &wrong_domain, 12, 11));
         let wrong_scope = status.clone().set("scope", Json::str("other-scope"));
         assert!(!maintenance_handoff_ready(&stop, &wrong_scope, 12, 11));
+    }
+
+    fn sealed_pair(count: i64) -> (Json, Json) {
+        let (stop, status) = ready_pair();
+        let common = |row: Json| row.set("mode", Json::str("LIVE_CONTROLLED"))
+            .set("account_id", Json::str("synthetic")).set("boot_namespace", Json::str("boot"))
+            .set("writer_instance_id", Json::str("writer")).set("writer_epoch", Json::int(3));
+        let stop = common(stop).set("command_id", Json::str("stop"))
+            .set("writer_state", Json::str("LANE_GATE_CLOSED"))
+            .set("economic_stop_sequence", Json::int(11));
+        let digest = myrmeon_core::Digest::of(b"close").hex();
+        let status = common(status).set("type", Json::str(super::protocol::STATUS_REPORT))
+            .set("pid", Json::int(123)).set("gateway_auth_generation", Json::int(7))
+            .set("effective_stop_command_id", Json::str("stop")).set("seq", Json::int(12))
+            .set("stop_durability", Json::Bool(true)).set("journal_stop_durable", Json::Bool(true))
+            .set("economic_restore_complete", Json::Bool(true)).set("gateway_in_flight", Json::int(0))
+            .set("core_pending_events", Json::int(0)).set("journal_deferred_batches", Json::int(0))
+            .set("historical_order_read_pending", Json::Bool(false))
+            .set("unresolved_settlement", Json::Bool(false)).set("open_orders", Json::int(count))
+            .set("responsibilities", Json::object().set("sending_stopped", Json::Bool(true))
+                .set("order_count", Json::int(count)).set("pending_installations", Json::int(0))
+                .set("pending_fills", Json::int(0)).set("settlement_pending", Json::Bool(false)))
+            .set("financial_reconciliation", Json::object().set("unclaimed_count", Json::int(0))
+                .set("terminal_missing_detail_count", Json::int(0)))
+            .set("journal", Json::object().set("session", Json::str("journal"))
+                .set("epoch", Json::int(3)).set("durable_digest", Json::str(&digest))
+                .set("received_prefix", Json::int(12)).set("produced_prefix", Json::int(12))
+                .set("durable_prefix", Json::int(12)).set("retained_events", Json::int(0))
+                .set("pending_bytes", Json::int(0)))
+            .set("shutdown", Json::object().set("phase", Json::str("SEALED"))
+                .set("failure", Json::Null)
+                .set("command_id", Json::str("request"))
+                .set("stop_digest", Json::str(myrmeon_core::Digest::of_json(&stop).hex()))
+                .set("writers_drained", Json::Bool(true)).set("reports_drained", Json::Bool(true))
+                .set("gateway_facts", Json::int(2)).set("venue_reports", Json::int(1))
+                .set("accepted_reports", Json::int(1)).set("sequence", Json::int(12))
+                .set("digest", Json::str(digest)).set("obligation_count", Json::int(count))
+                .set("proof", Json::str("JOURNAL_BOUNDARY")));
+        (stop, status)
+    }
+
+    #[test]
+    fn shutdown_both_exits_require_live_identity_and_sealed_ingress() {
+        for count in [0, 1] {
+            let (stop, status) = sealed_pair(count);
+            let check = |s: &Json| super::verified_shutdown(&stop, s, "request", "boot", 123);
+            let mut incomplete = status.get("shutdown").unwrap().as_object().unwrap().clone();
+            incomplete.remove("failure");
+            assert!(check(&status.clone().set("shutdown", Json::Object(incomplete))).is_none());
+            assert!(check(&status).is_some());
+            for field in ["writer_instance_id", "boot_namespace", "risk_domain", "scope", "account_id",
+                "auth_generation", "writer_epoch", "effective_stop_command_id", "economic_stop_sequence",
+                "gateway_stopped", "gateway_auth_generation", "journal_stop_durable", "stop_durability",
+                "core_pending_events", "journal_deferred_batches", "historical_order_read_pending", "seq"] {
+                assert!(check(&status.clone().set(field, Json::Null)).is_none(), "{field}");
+            }
+            let proof = status.get("shutdown").unwrap().clone();
+            for (field, value) in [("phase", Json::str("DRAINING")), ("command_id", Json::str("other")),
+                ("failure", Json::str("LATE_REPORT")),
+                ("writers_drained", Json::Bool(false)), ("reports_drained", Json::Bool(false)),
+                ("accepted_reports", Json::int(2)), ("sequence", Json::int(11)), ("digest", Json::str("stale"))] {
+                assert!(check(&status.clone().set("shutdown", proof.clone().set(field, value))).is_none());
+            }
+            for (field, value) in [("received_prefix", Json::int(11)), ("session", Json::Null),
+                ("pending_bytes", Json::int(2)), ("retained_events", Json::int(1))] {
+                let journal = status.get("journal").unwrap().clone().set(field, value);
+                assert!(check(&status.clone().set("journal", journal)).is_none());
+            }
+            let legacy = status.clone().set("shutdown", proof.set("proof", Json::str("LEGACY_DRAIN_NO_CLOSE_RECORD")));
+            assert!(check(&legacy).is_none());
+            for mode in ["PAPER", "LIVE"] {
+                let with_mode = |s: Json| s.set("mode", Json::str(mode));
+                let target = with_mode(stop.clone());
+                let verify = |s: &Json| {
+                    let proof = s.get("shutdown").unwrap().clone().set("stop_digest",
+                        Json::str(myrmeon_core::Digest::of_json(&target).hex()));
+                    let current = with_mode(s.clone()).set("shutdown", proof);
+                    super::verified_shutdown(&target, &current, "request", "boot", 123).is_some()
+                };
+                assert_eq!(verify(&status), mode == "PAPER");
+                assert_eq!(verify(&legacy), mode == "LIVE" && count == 0);
+            }
+            assert!(super::verified_shutdown(&stop, &status, "request", "other", 123).is_none());
+            assert!(super::verified_shutdown(&stop, &status, "request", "boot", 999).is_none());
+        }
+    }
+
+    #[test]
+    fn order_isolation_reader_requires_resumed_writer_and_never_promotes_a_worker() {
+        let original = Json::parse(r#"{"pid":7,"mode":"LIVE","scope":"test","boot_namespace":"test",
+            "writer_instance_id":"current","status":"BLOCKED","restore_epoch":2,
+            "economic_restore_complete":false,"stopped":true}"#).unwrap();
+        let ready = original.clone().set("status", Json::str("READY"))
+            .set("recovery_basis", Json::str("ORDER_RESERVES_RETAINED"))
+            .set("personal_review_ready", Json::Bool(true)).set("stopped", Json::Bool(false));
+        let live = ready.clone().set("type", Json::str("STATUS_REPORT"))
+            .set("gateway_stopped", Json::Bool(false)).set("send_control", Json::str("AUTHORIZED"))
+            .set("shutdown", Json::object().set("phase", Json::str("IDLE")));
+        assert!(super::eligible_service_ready(&original, &ready, 7, "test", "test", super::Mode::Live));
+        assert!(super::same_running_service(&ready, &live));
+        let worker = Json::object().set("strategy_id", Json::str("s"));
+        assert_eq!(super::worker_restart_allowed(&worker, &ready, &live), Some(false));
+        let scoped = |doc: Json| doc.set("stopped", Json::Bool(true)).set("scoped_worker_ready", Json::Bool(true));
+        let scoped_ready = scoped(ready.clone());
+        let scoped_live = scoped(live.clone()).set("gateway_stopped", Json::Bool(true))
+            .set("send_control", Json::str("AWAITING_SEND_GRANT"));
+        assert!(super::eligible_service_ready(&original, &scoped_ready, 7, "test", "test", super::Mode::Live));
+        assert!(super::same_running_service(&scoped_ready, &scoped_live));
+        assert_eq!(super::worker_restart_allowed(&worker, &scoped_ready, &scoped_live), Some(false));
+        for (key, value) in [("writer_instance_id", Json::str("other")), ("scoped_worker_ready", Json::Bool(false)),
+            ("gateway_stopped", Json::Bool(false)), ("send_control", Json::str("PARENT_STOP"))] {
+            assert!(!super::same_running_service(&scoped_ready, &scoped_live.clone().set(key, value)), "{key}");
+        }
+        for (key, value) in [("writer_instance_id", Json::str("other")),
+            ("restore_epoch", Json::int(3)), ("recovery_basis", Json::str("incomplete")),
+            ("stopped", Json::Bool(true)), ("gateway_stopped", Json::Bool(true)),
+            ("send_control", Json::str("PARENT_STOP")), ("personal_review_ready", Json::Bool(false))] {
+            assert!(!super::same_running_service(&ready, &live.clone().set(key, value)), "{key}");
+        }
+    }
+
+    #[test]
+    fn shutdown_refusal_does_not_replace_live_reader_or_restart_a_stopped_worker() {
+        let old = Json::object().set("status", Json::str("FAILED"));
+        let ready = Json::parse(r#"{"pid":7,"mode":"LIVE","scope":"test","boot_namespace":"test",
+            "writer_instance_id":"current","status":"READY","restore_epoch":2,
+            "economic_restore_complete":true,"stopped":false}"#).unwrap();
+        let live = ready.clone().set("type", Json::str("STATUS_REPORT"))
+            .set("gateway_stopped", Json::Bool(false))
+            .set("consumed_single_strategy", Json::Null)
+            .set("stopped_strategies", Json::array(vec![]))
+            .set("shutdown", Json::object().set("phase", Json::str("IDLE")));
+        assert!(super::eligible_service_ready(&old, &ready, 7, "test", "test", super::Mode::Live));
+        assert!(!super::eligible_service_ready(&old, &ready, 8, "test", "test", super::Mode::Live));
+        let worker = Json::object().set("strategy_id", Json::str("s"));
+        let allowed = |status: &Json| super::worker_restart_allowed(&worker, &ready, status);
+        assert_eq!(allowed(&live), Some(true));
+        for (field, val) in [("stopped_strategies", Json::array(vec![Json::str("s")])),
+            ("consumed_single_strategy", Json::str("s")), ("gateway_stopped", Json::Bool(true)),
+            ("shutdown", Json::object().set("phase", Json::str("DRAINING"))),
+            ("writer_instance_id", Json::str("stale"))] {
+            assert_eq!(allowed(&live.clone().set(field, val)), Some(false));
+        }
     }
 }

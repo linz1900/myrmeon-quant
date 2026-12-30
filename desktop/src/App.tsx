@@ -103,7 +103,7 @@ export default function App() {
     window.location.hash = `#/${next}`;
     setRoute(routeForPage(next === "capture" ? "home" : next));
   };
-  const viewKey = route.navigation ?? `${route.page}:${route.tab ?? ""}:${route.livePage ?? ""}`;
+  const viewKey = route.navigation ?? `${route.page}:${route.panel ?? ""}:${route.tab ?? ""}:${route.livePage ?? ""}`;
 
   return (
     <div className="shell">
@@ -135,13 +135,12 @@ export default function App() {
         </div>
       </header>
       <main>
-        {route.page === "capture" ? <CapturePage language={language} /> : null}
+        {route.page === "capture" ? <CapturePage key={viewKey} language={language} initialLocal={route.panel === "local"} /> : null}
         {route.page === "strategies" ? (
           <StrategyCenterPage key={viewKey} language={language} initialTab={route.tab} initialLivePage={route.livePage} />
         ) : null}
-        {route.page === "settings" ? <SettingsPage language={language} onTheme={(value) => { setTheme(value); try { localStorage.setItem(THEME_KEY, value); } catch { /* display-only preference */ } }} /> : null}
+        {route.page === "settings" ? <SettingsPage key={viewKey} initialAccounts={route.panel === "accounts"} language={language} onTheme={(value) => { setTheme(value); try { localStorage.setItem(THEME_KEY, value); } catch { /* display-only preference */ } }} /> : null}
       </main>
-      <footer className="muted small">{t(language, "generatedBy")}</footer>
     </div>
   );
 }

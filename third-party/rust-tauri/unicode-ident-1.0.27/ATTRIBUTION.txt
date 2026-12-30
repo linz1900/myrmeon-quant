@@ -6,4 +6,4 @@ Source: https://github.com/dtolnay/unicode-ident
 Package: https://crates.io/crates/unicode-ident/1.0.27
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

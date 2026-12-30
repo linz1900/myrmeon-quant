@@ -1,5 +1,18 @@
 # Execution protection for a single account lane
 
+## One decision per request
+
+Core compares the proposed instrument, owner, side, native terms and limit with outstanding obligations. Service adds missing orders from the accepted observation, checks current cash, inventory and risk, and rechecks installed orders after Journal acknowledgement. At the first write Gateway evaluates the latest predecessor list using the same crossing and FIFO rules. A change in this list alone does not invalidate every queued order.
+
+| Evidence | Scope |
+| --- | --- |
+| Missing status, matching identity and full hold | Preserve that order. Other requests can spend the remaining independently verified balance. |
+| Higher cumulative quantity without complete receipts | Retain the higher observation as a dependency. Give no balance credit. Recheck sales in the affected book. |
+| Conflicting terms, another order's identity, or a verified debit beyond its hold | Preserve the receipt evidence. Restrict shared funds if no adequate liability can be identified. |
+| Invalid Journal, expired authority, explicit account STOP | The affected writer, grant or account cannot issue ordinary placements. |
+
+A completed economic restore, a responsive process and a current order authorization answer separate questions. [Manual confirmations](manual-live.md) and strategy proposals share the final write checks.
+
 These are native Service settings for an isolated candidate. Preserve the approved credential, venue, account and recovery owner. A risk change grants no send permission. Never point an older executable at a Journal containing new risk events.
 
 ## Position limits

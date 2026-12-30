@@ -7,6 +7,9 @@ use std::{
 };
 
 mod desk;
+mod extension;
+pub use extension::GrantExtension;
+pub(crate) use extension::{ExtensionIntent, CONFIRMATION_SCHEMA};
 pub use desk::{DeskPrincipal, RevolvingBook};
 pub(crate) use desk::DESK;
 
@@ -16,6 +19,21 @@ pub(crate) fn cash(value: &Json, key: &str) -> Result<Cash> {
 
 pub(crate) fn cash_json(value: Cash) -> Json {
     Json::str(value.to_canonical())
+}
+
+fn disabled_limit() -> Json {
+    Json::object().set("mode", Json::str("OFF"))
+}
+
+fn grant_limit<T>(row: &Json, key: &str, finite: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    match field(row, key)? {
+        value @ Json::Object(_) if value == &disabled_limit() => Ok(None),
+        _ => finite().map(Some),
+    }
+}
+
+pub(crate) fn principal_json(limit: Option<Cash>) -> Json {
+    limit.map_or_else(disabled_limit, cash_json)
 }
 
 pub(crate) fn field<'a>(row: &'a Json, key: &str) -> Result<&'a Json> {
@@ -87,13 +105,25 @@ pub struct CapitalTaskLimit {
 }
 
 impl CapitalTaskLimit {
+    fn parse_turnover(text: &str) -> Result<Cash> {
+        // Cash alone accepts signs, whitespace and missing decimal components.
+        let (whole, fraction) = text.split_once('.').map_or((text, None), |(w, f)| (w, Some(f)));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || (whole.len() > 1 && whole.starts_with('0'))
+            || fraction.is_some_and(|s| !digits(s) || s.len() > 8)
+        {
+            return Err(EconError::InvalidInput("invalid task turnover amount".into()));
+        }
+        Cash::parse(text)
+    }
+
     fn from_json(row: &Json) -> Result<Self> {
         let value = Self {
             max_principal: cash(row, "max_principal")?,
             allow_additional_principal: row.bool_field("allow_additional_principal")?,
             max_cumulative_notional: row
                 .config_str("max_cumulative_notional")?
-                .map(Cash::parse)
+                .map(Self::parse_turnover)
                 .transpose()?,
         };
         if !value.max_principal.is_positive()
@@ -126,8 +156,10 @@ pub struct CapitalGrant {
     pub grant: CapitalGrantRef,
     pub principal: String,
     pub credential_binding: Digest,
-    pub principal_limit: Cash,
-    pub expires_at_ms: u64,
+    /// None represents explicit OFF only. Account and Task limits still apply.
+    pub principal_limit: Option<Cash>,
+    /// None disables the Grant deadline only. Contracts retain their own deadlines.
+    pub expires_at_ms: Option<u64>,
     pub task_limits: BTreeMap<String, CapitalTaskLimit>,
     pub instruments: BTreeSet<InstrumentId>,
     pub account_liability: CapitalAccountLiability,
@@ -159,8 +191,32 @@ impl Deref for CapitalGrant {
 }
 
 impl CapitalGrant {
+    pub fn has_disabled_limit(&self) -> bool {
+        self.principal_limit.is_none() || self.expires_at_ms.is_none()
+    }
+
+    pub(crate) fn validate_limit_modes(&self) -> Result<()> {
+        if self.has_disabled_limit()
+            && (self.principal != "private-operator"
+                || self.account_liability != CapitalAccountLiability::AllocatedCapital
+                || !self.desk_source.as_ref().is_some_and(DeskPrincipal::allows_disabled_limits))
+        {
+            return Err(EconError::Unsupported("disabled limits require a controlled Spot desk"));
+        }
+        if self.principal_limit.is_some_and(|limit| !limit.is_positive())
+            || self.expires_at_ms.is_some_and(|deadline| deadline == 0 || deadline > i64::MAX as u64)
+        {
+            return Err(EconError::InvalidInput("invalid finite Grant limit".into()));
+        }
+        Ok(())
+    }
+
     pub fn contains_time(&self, now_ms: u64) -> bool {
-        !self.revoked && now_ms < self.expires_at_ms
+        !self.revoked && self.expires_at_ms.is_none_or(|deadline| now_ms < deadline)
+    }
+
+    pub(crate) fn later_deadline(&self, next: &Self) -> bool {
+        matches!((self.expires_at_ms, next.expires_at_ms), (Some(old), Some(new)) if new > old)
     }
 
     /// The owner reviews the new term and ceilings together. No implicit
@@ -168,7 +224,7 @@ impl CapitalGrant {
     pub fn validate_expired_renewal(&self, next: &Self) -> Result<()> {
         let mut original = self.clone();
         if let (Some(prior), Some(scope)) = (&self.desk_source, &next.desk_source) {
-            if !self.revoked && next.expires_at_ms > self.expires_at_ms && scope.includes_previous(prior) {
+            if !self.revoked && self.later_deadline(next) && scope.includes_previous(prior) {
                 original.desk_source.clone_from(&next.desk_source);
             }
         }
@@ -177,6 +233,14 @@ impl CapitalGrant {
 
     pub fn validate_renewal(&self, next: &Self) -> Result<()> {
         let denied = || EconError::Conflict { what: "grant renewal changed identity or delegation" };
+        self.validate_limit_modes()?;
+        next.validate_limit_modes()?;
+        if self.principal_limit.is_some() != next.principal_limit.is_some()
+            || self.expires_at_ms.is_some() != next.expires_at_ms.is_some()
+            || self.has_disabled_limit() && self.revoked
+        {
+            return Err(denied());
+        }
         let mut expected = self.clone();
         expected.revoked = false; // Live revocations are terminal at admission.
         expected.grant.generation = self.generation.checked_add(1).ok_or_else(denied)?;
@@ -193,7 +257,52 @@ impl CapitalGrant {
         Ok(())
     }
 
+    /// Terms only. The owner must separately verify durable expiry, book
+    /// ownership, the review digest and the current authorization clock.
+    pub fn validate_task_addition<'a>(&self, next: &'a Self) -> Result<&'a StrategyId> {
+        let denied = || EconError::Conflict { what: "invalid desk Task addition" };
+        let (id, task) = next.task_limits.iter()
+            .find(|(id, _)| !self.task_limits.contains_key(*id)).ok_or_else(denied)?;
+        if self.revoked || !self.later_deadline(next)
+            || self.account_liability != CapitalAccountLiability::AllocatedCapital
+            || task.allow_additional_principal || self.principal_limit.is_some_and(|limit| task.max_principal > limit)
+            || Self::read(&next.to_json())? != *next
+        {
+            return Err(denied());
+        }
+        let prior = self.desk_source.as_ref().ok_or_else(denied)?;
+        let owner = next.desk_source.as_ref().and_then(|s| s.added_task_owner(prior, id))
+            .ok_or_else(denied)?;
+        let mut expected = self.clone();
+        expected.grant.generation = self.generation.checked_add(1).ok_or_else(denied)?;
+        expected.expires_at_ms = next.expires_at_ms;
+        expected.desk_source.clone_from(&next.desk_source);
+        expected.task_limits.insert(id.clone(), task.clone());
+        if &expected != next {
+            return Err(denied());
+        }
+        Ok(owner)
+    }
+
+    /// Bind this proposed Grant to a specific prior replacement projection.
+    /// Computing a digest alone confers no authority.
+    pub fn task_addition_digest(&self, prior_review: Digest) -> Digest {
+        Digest::of_json(
+            &Json::object()
+                .set("schema", Json::str("myrmeon-desk-task-addition/1"))
+                .set("prior_review_sha256", Json::str(prior_review.hex()))
+                .set("next_grant_sha256", Json::str(Digest::of_json(&self.to_json()).hex())),
+        )
+    }
+
     pub fn read(row: &Json) -> Result<Self> {
+        let grant = Self::read_terms(row)?;
+        grant.validate_new_turnover_limits()?;
+        Ok(grant)
+    }
+
+    // Committed grants retain their original limits across snapshots and Journal replay.
+    fn read_terms(row: &Json) -> Result<Self> {
         if row.get("max_reinvest_bps").is_some() {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: obsolete grant terms"));
         }
@@ -223,8 +332,8 @@ impl CapitalGrant {
             grant: CapitalGrantRef::read(row)?,
             principal: identifier(row.str_field("principal")?)?,
             credential_binding: Digest::parse_hex(row.str_field("credential_binding")?)?,
-            principal_limit: cash(row, "principal_limit")?,
-            expires_at_ms: row.uint_field("expires_at_ms")?,
+            principal_limit: grant_limit(row, "principal_limit", || cash(row, "principal_limit"))?,
+            expires_at_ms: grant_limit(row, "expires_at_ms", || row.uint_field("expires_at_ms"))?,
             desk_source: row.get("principal_source")
                 .map(|scope| DeskPrincipal::read(scope, &task_limits)).transpose()?,
             task_limits,
@@ -236,8 +345,8 @@ impl CapitalGrant {
             },
             revoked: false,
         };
-        if !grant.principal_limit.is_positive()
-            || grant.task_limits.is_empty()
+        grant.validate_limit_modes()?;
+        if grant.task_limits.is_empty()
             || grant.credential_binding == Digest::default()
         {
             return Err(EconError::InvalidInput(
@@ -256,8 +365,8 @@ impl CapitalGrant {
                 "credential_binding",
                 Json::str(self.credential_binding.hex()),
             )
-            .set("principal_limit", cash_json(self.principal_limit))
-            .set("expires_at_ms", Json::int(self.expires_at_ms as i64))
+            .set("principal_limit", principal_json(self.principal_limit))
+            .set("expires_at_ms", self.expires_at_ms.map_or_else(disabled_limit, |ms| Json::int(ms as i64)))
             .set(
                 "task_limits",
                 Json::Object(
@@ -291,7 +400,7 @@ impl CapitalGrant {
     }
 
     pub(crate) fn from_state_json(row: &Json) -> Result<Self> {
-        let mut grant = Self::read(row)?;
+        let mut grant = Self::read_terms(row)?;
         grant.revoked = row.bool_field("revoked")?;
         Ok(grant)
     }
@@ -328,6 +437,18 @@ pub struct CapitalContract {
 }
 
 impl CapitalContract {
+    /// Optional permissions are part of the original, digest-bound definition.
+    /// Neither a historical continuous contract nor a renamed version opts in.
+    pub fn resume_if_running(&self) -> bool {
+        self.kind == CapitalContractKind::Continuous
+            && self.definition.str_field("restart_policy_v1") == Ok("RESUME_IF_RUNNING")
+    }
+
+    pub fn shared_quote(&self) -> bool {
+        self.kind == CapitalContractKind::Continuous
+            && self.definition.str_field("shared_quote_v1") == Ok("ACCOUNT_FREE")
+    }
+
     /// A live order is admitted as a native request, never a strategy decision.
     pub fn check_execution_scope(&self, mode: crate::ids::Mode) -> Result<()> {
         if self.strategy.as_str() == DESK
@@ -353,7 +474,8 @@ impl CapitalContract {
             || self.definition.as_object().is_none_or(|fields| {
                 !fields.contains_key("manifest") || !fields.contains_key("program")
                     || fields.keys().any(|key| !matches!(key.as_str(),
-                        "instrument" | "manifest" | "program" | "manual_exit" | "position_transfer" | "desk_limits_v2"))
+                        "instrument" | "manifest" | "program" | "manual_exit" | "position_transfer" | "desk_limits_v2"
+                        | "restart_policy_v1" | "shared_quote_v1"))
             })
         {
             return Err(invalid());
@@ -403,6 +525,11 @@ impl CapitalContract {
             return Err(EconError::InvalidInput(
                 "capital contract digest, generation or execution binding mismatch".into(),
             ));
+        }
+        if contract.definition.get("restart_policy_v1").is_some() && !contract.resume_if_running()
+            || contract.definition.get("shared_quote_v1").is_some() && !contract.shared_quote()
+        {
+            return Err(EconError::Unsupported("INVALID_CONTINUOUS_CONTRACT_PERMISSION"));
         }
         if contract.definition.get("desk_limits_v1").is_some() {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: obsolete cash contract"));
@@ -589,6 +716,24 @@ pub struct PositionTransferRecord {
 }
 
 impl PositionTransferRecord {
+    /// The immutable receipt names the ordered sources and their quantities.
+    /// Use one projection both when recording it and when restoring the legs.
+    pub(crate) fn receipt_effect(&self) -> Result<Json> {
+        let quantity = self.sources.iter().try_fold(Cash::ZERO, |sum, s| sum.checked_add(s.quantity))?;
+        let sources = self.sources.iter().map(|source| {
+            Json::object()
+                .set("source_strategy", Json::str(source.source_strategy.as_str()))
+                .set("quantity", cash_json(source.quantity))
+        }).collect();
+        Ok(Json::object()
+            .set("instrument", Json::str(self.instrument.as_str()))
+            .set("asset", Json::str(self.asset.as_str()))
+            .set("quantity", cash_json(quantity))
+            .set("destination_strategy", Json::str(self.destination_strategy.as_str()))
+            .set("destination_allocation_id", Json::str(&self.destination_allocation_id))
+            .set("sources", Json::array(sources)))
+    }
+
     pub fn to_json(&self) -> Json {
         Json::object()
             .set("command_id", Json::str(&self.command_id))
@@ -665,6 +810,17 @@ pub enum CapitalAction {
         financial_revision: u64,
         expires_at_ms: u64,
     },
+    /// One operator-reviewed return of settled Spot inventory to the
+    /// original desk. The destination is fixed and no grant is renewed.
+    ExitPosition {
+        grant: CapitalGrantRef,
+        allocation_id: String,
+        instrument: InstrumentId,
+        asset: AssetId,
+        quantity: Cash,
+        financial_revision: u64,
+        expires_at_ms: u64,
+    },
     Split {
         grant: CapitalGrantRef,
         source_allocation_id: String,
@@ -692,6 +848,9 @@ pub enum CapitalAction {
 pub struct CapitalCommand {
     pub command_id: String,
     pub action: CapitalAction,
+    /// Desk replacement impact, or the distinct impact and terms digest
+    /// required to add a Task. Stored with the command, outside the Grant.
+    pub reviewed_replacement_digest: Option<Digest>,
 }
 
 impl CapitalCommand {
@@ -707,7 +866,7 @@ impl CapitalCommand {
             CapitalAction::Allocate { allocation, .. } => allocation.pending_symbol.is_none(),
             CapitalAction::Split { allocations, .. } => (1..=2).contains(&allocations.len())
                 && allocations.iter().all(|a| a.pending_symbol.is_none() && a.strategy.as_str() != DESK),
-            CapitalAction::TransferPosition { .. } => true,
+            CapitalAction::TransferPosition { .. } | CapitalAction::ExitPosition { .. } => true,
             _ => false,
         }
     }
@@ -720,6 +879,7 @@ impl CapitalCommand {
             | CapitalAction::AddPrincipal { grant, .. }
             | CapitalAction::ReturnPrincipal { grant, .. }
             | CapitalAction::ExitPrincipal { grant, .. }
+            | CapitalAction::ExitPosition { grant, .. }
             | CapitalAction::Split { grant, .. }
             | CapitalAction::TransferPosition { grant, .. }
             | CapitalAction::ActivateContract { grant, .. } => grant,
@@ -730,13 +890,31 @@ impl CapitalCommand {
         matches!(
             self.action,
             CapitalAction::Authorize(_) | CapitalAction::Revoke(_) | CapitalAction::ExitPrincipal { .. }
+                | CapitalAction::ExitPosition { .. }
         )
     }
 
     pub fn from_json(row: &Json) -> Result<Self> {
+        Self::decode(row, CapitalGrant::read)
+    }
+
+    pub(crate) fn from_journal_json(row: &Json) -> Result<Self> {
+        if row.get("reviewed_replacement_digest").is_some() {
+            return Err(EconError::InvalidInput(
+                "legacy capital event cannot carry a replacement review".into(),
+            ));
+        }
+        let command = Self::decode(row, CapitalGrant::read_terms)?;
+        if matches!(&command.action, CapitalAction::Authorize(g) if g.has_disabled_limit()) {
+            return Err(EconError::Unsupported("legacy authorization requires finite limits"));
+        }
+        Ok(command)
+    }
+
+    fn decode(row: &Json, read_grant: fn(&Json) -> Result<CapitalGrant>) -> Result<Self> {
         let grant = CapitalGrantRef::read(row)?;
         let action = match row.str_field("action")? {
-            "AUTHORIZE" => CapitalAction::Authorize(CapitalGrant::read(row)?),
+            "AUTHORIZE" => CapitalAction::Authorize(read_grant(row)?),
             "REVOKE" => CapitalAction::Revoke(grant),
             "ALLOCATE" => CapitalAction::Allocate {
                 grant,
@@ -759,6 +937,15 @@ impl CapitalCommand {
                 allocation_id: identifier(row.str_field("allocation_id")?)?,
                 amount: cash(row, "amount")?,
                 other_cash: row.config_str("other_cash")?.map(Cash::parse).transpose()?.unwrap_or(Cash::ZERO),
+                financial_revision: row.uint_field("financial_revision")?,
+                expires_at_ms: row.uint_field("expires_at_ms")?,
+            },
+            "EXIT_POSITION" => CapitalAction::ExitPosition {
+                grant,
+                allocation_id: identifier(row.str_field("allocation_id")?)?,
+                instrument: InstrumentId::new(identifier(row.str_field("instrument")?)?)?,
+                asset: AssetId::new(identifier(row.str_field("asset")?)?)?,
+                quantity: cash(row, "quantity")?,
                 financial_revision: row.uint_field("financial_revision")?,
                 expires_at_ms: row.uint_field("expires_at_ms")?,
             },
@@ -793,9 +980,20 @@ impl CapitalCommand {
             },
             _ => return Err(EconError::InvalidInput("unknown capital action".into())),
         };
+        let reviewed_replacement_digest = match row.get("reviewed_replacement_digest") {
+            None => None,
+            Some(Json::Str(hex)) if matches!(&action, CapitalAction::Authorize(g)
+                if g.generation > 1 && g.desk_source.is_some())
+                && hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+            {
+                Some(Digest::parse_hex(hex)?)
+            }
+            Some(_) => return Err(EconError::InvalidInput("invalid desk replacement review".into())),
+        };
         let command = Self {
             command_id: identifier(row.str_field("command_id")?)?,
             action,
+            reviewed_replacement_digest,
         };
         reject_extra_fields(row, &command.to_json())?;
         Ok(command)
@@ -806,6 +1004,10 @@ impl CapitalCommand {
             .grant_ref()
             .write(Json::object())
             .set("command_id", Json::str(&self.command_id));
+        let row = match self.reviewed_replacement_digest {
+            Some(digest) => row.set("reviewed_replacement_digest", Json::str(digest.hex())),
+            None => row,
+        };
         match &self.action {
             CapitalAction::Authorize(grant) => {
                 grant.write(row).set("action", Json::str("AUTHORIZE"))
@@ -839,6 +1041,16 @@ impl CapitalCommand {
                 .set("allocation_id", Json::str(allocation_id))
                 .set("amount", cash_json(*amount))
                 .set("other_cash", cash_json(*other_cash))
+                .set("financial_revision", Json::int(*financial_revision as i64))
+                .set("expires_at_ms", Json::int(*expires_at_ms as i64)),
+            CapitalAction::ExitPosition {
+                allocation_id, instrument, asset, quantity, financial_revision, expires_at_ms, ..
+            } => row
+                .set("action", Json::str("EXIT_POSITION"))
+                .set("allocation_id", Json::str(allocation_id))
+                .set("instrument", Json::str(instrument.as_str()))
+                .set("asset", Json::str(asset.as_str()))
+                .set("quantity", cash_json(*quantity))
                 .set("financial_revision", Json::int(*financial_revision as i64))
                 .set("expires_at_ms", Json::int(*expires_at_ms as i64)),
             CapitalAction::Split {
@@ -1033,6 +1245,15 @@ pub struct CapitalOrderOwnership {
 }
 
 impl CapitalOrderOwnership {
+    #[cfg(feature = "client-range-fixtures")]
+    pub fn from_canonical_owner(row: &Json) -> Result<Self> {
+        let owner = Self::from_json(row)?;
+        if owner.generation == 0 || owner.to_json() != *row {
+            return Err(EconError::InvalidJson("invalid observation owner".into()));
+        }
+        Ok(owner)
+    }
+
     pub fn to_json(&self) -> Json {
         self.grant
             .write(Json::object())
@@ -1086,7 +1307,12 @@ pub struct PositionTransferFlows {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapitalState {
     pub(crate) grant: Option<CapitalGrant>,
+    // Bind the current switched terms to their exact original command and receipt.
+    pub(crate) switched_authorization: Option<Box<CapitalCommand>>,
     pub(crate) expired_grant_generation: u64,
+    // Fixed books have no revolving generation counter. Entries apply
+    // only to the current contract and are removed on replacement.
+    pub(crate) expired_fixed: BTreeSet<StrategyId>,
     pub(crate) committed_principal: Cash,
     pub(crate) task_committed: BTreeMap<String, Cash>,
     pub(crate) allocations: BTreeMap<String, CapitalAllocation>,
@@ -1096,6 +1322,7 @@ pub struct CapitalState {
     pub(crate) executions: BTreeMap<String, Option<String>>,
     pub(crate) order_owners: BTreeMap<LogicalOrderId, CapitalOrderOwnership>,
     pub(crate) receipts: BTreeMap<String, CapitalReceipt>,
+    pub(crate) extension_intent: Option<Box<ExtensionIntent>>,
     pub(crate) pending: Option<PendingCapital>,
     pub(crate) position_transfers: Vec<PositionTransferRecord>,
     pub(crate) transfer_flows: BTreeMap<StrategyId, PositionTransferFlows>,
@@ -1140,17 +1367,25 @@ impl CapitalState {
         self.grant().filter(|grant| !grant.revoked && !self.grant_expired())
     }
 
-    pub fn remaining_principal(&self) -> Cash {
-        self.grant.as_ref().map_or(Cash::ZERO, |grant| {
-            Cash::from_raw(
-                grant
-                    .principal_limit
-                    .raw()
-                    .saturating_sub(self.committed_principal.raw())
-                    .saturating_sub(self.pending_return(None).raw())
-                    .max(0),
-            )
-        })
+    pub fn allocated_principal(&self) -> Cash {
+        self.committed_principal
+    }
+
+    /// Grant headroom only. None is explicit OFF, never an available cash amount.
+    pub fn remaining_principal(&self) -> Option<Cash> {
+        let Some(grant) = self.grant() else { return Some(Cash::ZERO) };
+        grant.principal_limit.map(|limit| self.remaining_after_commitments(limit))
+    }
+
+    pub fn remaining_principal_json(&self) -> Json {
+        principal_json(self.remaining_principal())
+    }
+
+    pub(crate) fn remaining_after_commitments(&self, cap: Cash) -> Cash {
+        Cash::from_raw(cap.raw()
+            .saturating_sub(self.committed_principal.raw())
+            .saturating_sub(self.pending_return(None).raw())
+            .max(0))
     }
 
     fn pending_return(&self, task: Option<&str>) -> Cash {
@@ -1197,6 +1432,17 @@ impl CapitalState {
         (self.task_commitment_covered(&allocation.task_id)
             && self.grant.as_ref()?.contains_time(now_ms) && now_ms < contract.expires_at_ms)
             .then_some(contract)
+    }
+
+    /// Only an explicitly transferred, never funded book on a never funded
+    /// Task can receive its initial draw via ADD_PRINCIPAL. Its permanent
+    /// additional-principal permission remains unchanged.
+    pub(crate) fn first_inventory_funding(&self, a: &CapitalAllocation) -> bool {
+        !self.task_committed.contains_key(&a.task_id)
+            && self.transferred_fills.contains_key(&a.strategy)
+            && a.principal.is_zero()
+            && a.principal_sources == CapitalPrincipalSources::default()
+            && a.revolving.as_ref().is_some_and(|r| r.returned.is_zero())
     }
 
     pub(crate) fn task_commitment_covered(&self, task: &str) -> bool {
@@ -1253,6 +1499,19 @@ impl CapitalState {
         self.position_transfers.push(record);
     }
 
+    // One pending command at a time. A revoked Spot exit is the only
+    // transfer to the desk and has exactly one source. Its original record
+    // also identifies the inventory held until the matching Journal ACK.
+    pub(crate) fn pending_position_credit(&self) -> Option<(&StrategyId, &AssetId, Cash)> {
+        let pending = self.pending.as_ref()?;
+        let record = self.position_transfers.last()?;
+        if record.command_id != pending.command_id || record.destination_strategy.as_str() != DESK {
+            return None;
+        }
+        let [source] = record.sources.as_slice() else { return None };
+        Some((&record.destination_strategy, &record.asset, source.quantity))
+    }
+
     pub fn pending_receipt(&self) -> Option<&CapitalReceipt> {
         self.receipt(&self.pending.as_ref()?.command_id)
     }
@@ -1269,12 +1528,102 @@ impl CapitalState {
             .then_some(bound)
     }
 
+    /// Match the original managed placement against today's independently
+    /// confirmed cancellation authority. This grants no placement lease.
+    pub fn cancellation_owner(
+        &self, id: &LogicalOrderId, instrument: &InstrumentId, approval: u64, durable: u64,
+    ) -> Option<&CapitalOrderOwnership> {
+        let bound = self.order_owner(id)?;
+        let owner = &bound.strategy;
+        let current = self.contract(owner)?;
+        let current_grant = self.cancellation_grant(owner)?;
+        let allocation = self.allocation_for_strategy(owner)?;
+        let grant = self.grant()?;
+        if approval == 0 || approval > durable || bound.generation == 0
+            || self.contract_books.get(&bound.contract_id) != Some(owner)
+            || current.strategy != *owner || allocation.strategy != *owner
+            || allocation.allocation_id != bound.allocation_id || current.allocation_id != bound.allocation_id
+            || allocation.bound_instrument.as_ref() != Some(instrument)
+            || current.definition.str_field("instrument").ok()? != instrument.as_str()
+            || bound.grant.grant_id != current_grant.grant_id || bound.grant.generation == 0
+            || bound.grant.generation > current_grant.generation
+            || grant.desk_source.as_ref().is_some_and(|source| {
+                allocation.revolving.is_none() || !source.allows(&allocation.task_id, owner)
+                    || !grant.instruments.contains(instrument)
+            })
+        {
+            return None;
+        }
+        if bound.contract_id == current.contract_id {
+            return (bound.generation == current.generation && bound.execution_id == current.execution_id
+                && bound.grant == *current_grant).then_some(bound);
+        }
+        if bound.generation >= current.generation
+            || bound.execution_id.is_some() != current.execution_id.is_some()
+            || bound.execution_id.as_ref().is_some_and(|id| current.execution_id.as_ref() == Some(id))
+            || bound.execution_id.is_none() && grant.desk_source.is_none()
+        {
+            return None;
+        }
+
+        // Only one explicitly selected superseded order reaches this cold
+        // lookup. A contract ID alone can be reused on the same book.
+        // Prove that its activation was the one in force at approval.
+        let mut original = None;
+        let mut successor = None;
+        let mut latest = None;
+        for receipt in self.receipts.values().filter(|r| r.effect.get("contract_id").is_some()) {
+            let effect = &receipt.effect;
+            let name = effect.str_field("contract_id").ok()?;
+            if self.contract_books.get(name) != Some(owner) { continue; }
+            let generation = effect.uint_field::<u64>("contract_generation").ok()?;
+            let [book] = rows(effect, "affected_allocations").ok()? else { return None; };
+            if receipt.sequence == 0 || receipt.sequence > durable
+                || book.str_field("allocation_id").ok()? != bound.allocation_id
+                || book.str_field("strategy_id").ok()? != owner.as_str()
+                || book.str_field("task_id").ok()? != allocation.task_id
+                || book.str_field("instrument").ok()? != instrument.as_str()
+                || generation > current.generation
+            {
+                return None;
+            }
+            let execution = match effect.get("execution_id")? {
+                Json::Null => None,
+                value => Some(value.as_str()?),
+            };
+            if generation == bound.generation {
+                if original.replace(receipt.sequence).is_some() || name != bound.contract_id
+                    || execution != bound.execution_id.as_deref()
+                { return None; }
+            } else if name == bound.contract_id || (execution.is_some() && execution == bound.execution_id.as_deref()) {
+                return None;
+            }
+            if generation > bound.generation {
+                if receipt.sequence <= approval || execution.is_some() != bound.execution_id.is_some() {
+                    return None;
+                }
+                if generation == bound.generation + 1 && successor.replace(receipt.sequence).is_some() {
+                    return None;
+                }
+            } else if receipt.sequence >= approval {
+                return None;
+            }
+            if generation == current.generation && (latest.replace(receipt.sequence).is_some()
+                || name != current.contract_id || execution != current.execution_id.as_deref())
+            {
+                return None;
+            }
+        }
+        (original? < approval && approval < successor? && successor? <= latest?).then_some(bound)
+    }
+
     pub fn confirmed_contract(&self, strategy: &StrategyId) -> Option<&CapitalContract> {
         let contract = self.contract(strategy)?;
         let grant = self.grant.as_ref()?;
         let allocation = self.allocation(&contract.allocation_id)?;
         if self.cancellation_grant(strategy)? != &grant.grant
             || grant.revoked || self.grant_expired()
+            || self.expired_fixed.contains(strategy)
             || allocation.revolving.as_ref().is_some_and(|r| r.closed_contract_generation >= contract.generation)
         {
             return None;
@@ -1326,7 +1675,7 @@ impl CapitalState {
             )
             .set("grant_expired", Json::Bool(self.grant_expired()))
             .set("allocated_principal", cash_json(self.committed_principal))
-            .set("remaining_principal", cash_json(self.remaining_principal()))
+            .set("remaining_principal", self.remaining_principal_json())
             .set(
                 "task_committed",
                 Json::Object(
@@ -1428,6 +1777,22 @@ impl CapitalState {
                         .collect(),
                 ),
             );
+        let row = match &self.extension_intent {
+            Some(intent) => row
+                .set("schema", Json::str("myrmeon-capital-state/5"))
+                .set("extension_intent", intent.to_json()),
+            None => row,
+        };
+        let row = match &self.switched_authorization {
+            Some(command) => row
+                .set("schema", Json::str("myrmeon-capital-state/6"))
+                .set("switched_authorization", command.to_json()),
+            None => row,
+        };
+        let row = if self.expired_fixed.is_empty() { row } else {
+            row.set("expired_fixed_contracts", Json::array(self.expired_fixed.iter()
+                .map(|id| Json::str(&self.contract(id).expect("expired fixed contract").contract_id)).collect()))
+        };
         if self.position_transfers.is_empty() {
             row
         } else {
@@ -1443,8 +1808,49 @@ impl CapitalState {
         }
     }
 
+    fn check_switched_authorization(&self) -> Result<()> {
+        let invalid = || EconError::Conflict { what: "unverified switched Grant authorization" };
+        let Some(current) = self.grant().filter(|grant| grant.has_disabled_limit()) else {
+            return if self.switched_authorization.is_none() { Ok(()) } else { Err(invalid()) };
+        };
+        let command = self.switched_authorization.as_ref().ok_or_else(invalid)?;
+        let CapitalAction::Authorize(authorized) = &command.action else { return Err(invalid()) };
+        let receipt = self.receipt(&command.command_id).ok_or_else(invalid)?;
+        let mut expected = authorized.clone();
+        // This generation starts at its own authorization, so only subsequent
+        // receipts can prove revocation or a later extension. Never let a lost
+        // intent fall back to the immediate ACK used by pre-switch formats.
+        let mut last_extension = None;
+        for later in self.receipts.values().filter(|r| r.sequence > receipt.sequence) {
+            if later.effect.get("grant_extension").is_some() {
+                last_extension = Some(later.sequence.max(last_extension.unwrap_or_default()));
+            } else if later.effect.get("affected_allocations").and_then(Json::as_array).is_some_and(Vec::is_empty) {
+                let revoke = CapitalCommand {
+                    command_id: later.command_id.clone(),
+                    action: CapitalAction::Revoke(authorized.grant.clone()),
+                    reviewed_replacement_digest: None,
+                };
+                expected.revoked |= later.command_digest == Digest::of_json(&revoke.to_json());
+            }
+        }
+        // Revocation clears the latest intent. Otherwise the owner verifies its
+        // exact previous term, confirmation and installed deadline separately.
+        if authorized.later_deadline(current) && last_extension.is_some() {
+            expected.expires_at_ms = current.expires_at_ms;
+        }
+        if &expected != current || receipt.command_digest != Digest::of_json(&command.to_json())
+            || self.pending.as_ref().is_some_and(|p| p.command_id == command.command_id && !p.all_managed)
+            || self.extension_intent.as_ref().map(|i| i.event.sequence) != last_extension.filter(|_| !expected.revoked)
+            || current.expires_at_ms.is_none()
+                && (self.expired_grant_generation != 0 || last_extension.is_some())
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_state_json(value: &Json) -> Result<Self> {
-        if value.str_field("schema")? != "myrmeon-capital-state/4" {
+        if !matches!(value.str_field("schema")?, "myrmeon-capital-state/4" | "myrmeon-capital-state/5" | "myrmeon-capital-state/6") {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible capital state schema; verify exchange state and reset the profile"));
         }
         let mut state = Self {
@@ -1452,7 +1858,10 @@ impl CapitalState {
                 Json::Null => None,
                 row => Some(CapitalGrant::from_state_json(row)?),
             },
+            switched_authorization: value.get("switched_authorization")
+                .map(CapitalCommand::from_json).transpose()?.map(Box::new),
             expired_grant_generation: value.uint_field("expired_grant_generation")?,
+            extension_intent: value.get("extension_intent").map(ExtensionIntent::read).transpose()?,
             committed_principal: cash(value, "allocated_principal")?,
             ..Self::default()
         };
@@ -1518,6 +1927,7 @@ impl CapitalState {
         }
         for row in rows(value, "receipts")? {
             let receipt = CapitalReceipt::from_json(row)?;
+            receipt.grant_extension()?;
             if state
                 .receipts
                 .insert(receipt.command_id.clone(), receipt)
@@ -1606,6 +2016,19 @@ impl CapitalState {
                 all_managed: row.bool_field("all_managed")?,
             });
         }
+        if value.get("expired_fixed_contracts").is_some() {
+            for row in rows(value, "expired_fixed_contracts")? {
+                let id = row.as_str().ok_or(EconError::InvalidJson("fixed contract id".into()))?;
+                let owner = state.contract_books.get(id).ok_or(EconError::NotFound {what:"closed fixed book"})?;
+                if state.contract(owner).is_none_or(|c| c.contract_id != id)
+                    || state.allocation_for_strategy(owner).is_none_or(|a| a.revolving.is_some())
+                    || !state.expired_fixed.insert(owner.clone())
+                {
+                    return Err(EconError::Conflict {what:"invalid fixed contract expiry"});
+                }
+            }
+        }
+        state.check_switched_authorization()?;
         if state.to_state_json() != *value {
             return Err(EconError::InvalidJson("noncanonical capital snapshot".into()));
         }

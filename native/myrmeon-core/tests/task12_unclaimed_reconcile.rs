@@ -30,6 +30,7 @@ fn task12_unclaimed_reconcile_scale() {
         let venue_tape = ObservedVenueState {
             trades: (0..population)
                 .map(|i| VenueTrade {
+                    claim_position: None,
                     gross_quote: None,
                     instrument: Some(fixture.core.config().descriptor.instrument.clone()),
                     fee_asset: Some(asset("USDT")),

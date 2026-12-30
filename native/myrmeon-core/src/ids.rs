@@ -36,7 +36,7 @@ impl Digest {
     }
 
     pub fn parse_hex(text: &str) -> Result<Digest> {
-        if text.len() != 64 {
+        if text.len() != 64 || !text.is_ascii() {
             return Err(EconError::InvalidInput(format!(
                 "digest must be 64 hex chars, got {}",
                 text.len()
@@ -342,6 +342,10 @@ pub struct ClientOrderId(String);
 
 pub const CLIENT_ORDER_ID_MAX_LEN: usize = 36;
 
+#[path = "client_id.rs"]
+mod client_id;
+pub use client_id::ClientTag;
+
 impl ClientOrderId {
     pub fn new(namespace: &str, ordinal: u64) -> Result<ClientOrderId> {
         let value = format!("{namespace}-{ordinal}");
@@ -453,6 +457,15 @@ mod tests {
             channel: ChannelId::new("trade").unwrap(),
             canonical_occurrence_key: "trade:12345".into(),
         }
+    }
+
+    #[test]
+    fn digest_text_requires_ascii_at_byte_boundaries() {
+        let invalid = format!("€{}", "1".repeat(61));
+        assert_eq!(invalid.len(), 64);
+        assert!(Digest::parse_hex(&invalid).is_err());
+        let expected = Digest::of(b"original");
+        assert_eq!(Digest::parse_hex(&expected.hex()).unwrap(), expected);
     }
 
     #[test]

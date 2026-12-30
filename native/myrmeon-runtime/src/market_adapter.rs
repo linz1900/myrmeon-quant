@@ -33,7 +33,7 @@ use myrmeon_core::market::{
 use myrmeon_core::sha256::{hex, sha256};
 use myrmeon_core::time::{LogicalTime, TimelineId};
 use myrmeon_market_state::safe::{BookLevel, BookRow, MarketState, MarketVersion};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
@@ -1126,6 +1126,7 @@ pub enum WireSource {
     Loopback {
         addr: String,
         stream: Option<BufReader<TcpStream>>,
+        last_error: Option<String>,
         reconnects: u32,
         max_reconnects: u32,
         connect_timeout_ms: u64,
@@ -1309,6 +1310,7 @@ impl WireSource {
         WireSource::Loopback {
             addr: addr.to_string(),
             stream: None,
+            last_error: None,
             reconnects: 0,
             max_reconnects,
             connect_timeout_ms,
@@ -1330,6 +1332,7 @@ impl WireSource {
         WireSource::Loopback {
             addr: addr.to_string(),
             stream: None,
+            last_error: None,
             reconnects: 0,
             max_reconnects,
             connect_timeout_ms,
@@ -1481,7 +1484,11 @@ impl WireSource {
                         None => Json::Null,
                     },
                 ),
-            WireSource::Fixture { .. } | WireSource::Loopback { .. } => Json::object()
+            WireSource::Loopback { last_error, .. } => Json::object()
+                .set("transport", Json::str(self.transport()))
+                .set("last_error", last_error.as_ref().map_or(Json::Null, Json::str))
+                .set("live_public_qualified", Json::Bool(false)),
+            WireSource::Fixture { .. } => Json::object()
                 .set("transport", Json::str(self.transport()))
                 .set("live_public_qualified", Json::Bool(false)),
         }
@@ -1674,7 +1681,7 @@ impl WireSource {
                 } = self
                 {
                     *slot = Some(session);
-                    *reconnects += 1;
+                    *reconnects = reconnects.saturating_add(1);
                     pending.push_back(snapshot);
                     if let WireSource::PublicWs {last_received,..}=self {*last_received=wall_ns();}
                 }
@@ -1802,7 +1809,7 @@ impl WireSource {
                 let snapshot = self.public_ws_fetch_snapshot()?;
                 if let WireSource::PublicWs { session: slot, reconnects, pending, .. } = self {
                     *slot = Some(session);
-                    *reconnects += 1;
+                    *reconnects = reconnects.saturating_add(1);
                     pending.push_back(snapshot);
                     if let WireSource::PublicWs { last_received, .. } = self { *last_received = wall_ns(); }
                 }
@@ -1897,34 +1904,32 @@ impl WireSource {
                 if reconnects > max_reconnects && max_reconnects != u32::MAX {
                     return Ok(None);
                 }
-                let mut socket = TcpStream::connect(addr.as_str()).map_err(|error| {
-                    EconError::InvalidInput(format!("loopback feed connect {addr}: {error}"))
-                })?;
-                let _ = socket.set_read_timeout(Some(Duration::from_millis(
-                    connect_timeout_ms.max(1),
-                )));
-                // Real public-market path: subscribe the declared channels on every
-                // (re)connect. The controlled loopback fixture path has no subscription
-                // document and simply reads its scripted frames.
-                if let Some(document) = subscribe.as_deref() {
-                    use std::io::Write;
-                    let mut bytes = document.as_bytes().to_vec();
-                    if !bytes.ends_with(b"\n") {
-                        bytes.push(b'\n');
-                    }
-                    socket.write_all(&bytes).map_err(|error| {
-                        EconError::InvalidInput(format!(
-                            "public feed subscribe {addr}: {error}"
-                        ))
-                    })?;
-                    socket.flush().ok();
+                if reconnects > 0 {
+                    thread::sleep(ws_reconnect_delay(reconnects, 50));
                 }
-                if let WireSource::Loopback {
-                    stream, reconnects, ..
-                } = self
-                {
-                    *stream = Some(BufReader::new(socket));
-                    *reconnects += 1;
+                // A refused connection and a failed subscription consume the
+                // same budget as a connection that later disconnects.
+                let result = (|| -> std::io::Result<TcpStream> {
+                    let mut socket = TcpStream::connect(addr.as_str())?;
+                    let timeout = Some(Duration::from_millis(connect_timeout_ms.max(1)));
+                    socket.set_read_timeout(timeout)?;
+                    socket.set_write_timeout(timeout)?;
+                    if let Some(document) = subscribe.as_deref() {
+                        use std::io::Write;
+                        socket.write_all(document.as_bytes())?;
+                        if !document.ends_with('\n') {
+                            socket.write_all(b"\n")?;
+                        }
+                        socket.flush()?;
+                    }
+                    Ok(socket)
+                })();
+                if let WireSource::Loopback { stream, reconnects, last_error, .. } = self {
+                    *reconnects = reconnects.saturating_add(1);
+                    match result {
+                        Ok(socket) => *stream = Some(BufReader::new(socket)),
+                        Err(error) => *last_error = Some(error.to_string()),
+                    }
                 }
                 continue;
             }
@@ -1940,15 +1945,11 @@ impl WireSource {
                 unreachable!("handler state checked above")
             };
             match read.0 {
-                Ok(0) => {
-                    let (_, reconnects, max_reconnects, _, _) = self.loopback_config();
-                    if reconnects > max_reconnects && max_reconnects != u32::MAX {
-                        return Ok(None);
-                    }
-                    if let WireSource::Loopback { stream, .. } = self {
+                closed @ (Ok(0) | Err(_)) => {
+                    if let WireSource::Loopback { stream, last_error, .. } = self {
                         *stream = None;
+                        *last_error = Some(closed.err().map_or_else(|| "TCP feed closed".into(), |e| e.to_string()));
                     }
-                    continue;
                 }
                 Ok(_) => {
                     let trimmed = read.1.trim_end_matches(['\r','\n']);
@@ -1957,19 +1958,16 @@ impl WireSource {
                     }
                     return Ok(Some(trimmed.to_string()));
                 }
-                Err(error) => {
-                    let (_, reconnects, max_reconnects, _, _) = self.loopback_config();
-                    if reconnects > max_reconnects && max_reconnects != u32::MAX {
-                        return Err(EconError::InvalidInput(format!(
-                            "loopback feed read failed: {error}"
-                        )));
-                    }
-                    if let WireSource::Loopback { stream, .. } = self {
-                        *stream = None;
-                    }
-                    continue;
-                }
             }
+        }
+    }
+
+    fn retry_exhausted(&self) -> bool {
+        match self {
+            Self::PublicWs { max_reconnects, reconnects, session: None, .. }
+            | Self::Loopback { max_reconnects, reconnects, stream: None, .. } =>
+                *max_reconnects != u32::MAX && reconnects > max_reconnects,
+            _ => false,
         }
     }
 
@@ -2412,11 +2410,6 @@ impl BinanceWireAdapter {
         max_reconnects: u32,
         receive_delay_ns: i64,
     ) -> Result<BinanceWireAdapter> {
-        if max_reconnects == 0 {
-            return Err(EconError::InvalidInput(
-                "loopback reconnect budget must be positive".into(),
-            ));
-        }
         BinanceWireAdapter::new(
             protocol,
             instrument,
@@ -2443,11 +2436,6 @@ impl BinanceWireAdapter {
         receive_delay_ns: i64,
         subscribe: Option<String>,
     ) -> Result<BinanceWireAdapter> {
-        if max_reconnects == 0 {
-            return Err(EconError::InvalidInput(
-                "public feed reconnect budget must be positive".into(),
-            ));
-        }
         BinanceWireAdapter::new(
             protocol,
             instrument,
@@ -2476,11 +2464,6 @@ impl BinanceWireAdapter {
         extra_streams: Option<String>,
     ) -> Result<BinanceWireAdapter> {
         let snapshot_depth = validate_snapshot_depth(protocol, snapshot_depth)?;
-        if max_reconnects == 0 {
-            return Err(EconError::InvalidInput(
-                "public WS reconnect budget must be positive".into(),
-            ));
-        }
         let endpoints = BinancePublicEndpoints::from_config(
             protocol,
             instrument,
@@ -2532,6 +2515,8 @@ impl BinanceWireAdapter {
         report = report
             .set("transport", Json::str(self.transport()))
             .set("transport_report", self.source.transport_report())
+            .set("connection_attempts", Json::int(self.source.reconnects() as i64))
+            .set("retry_exhausted", Json::Bool(self.source.retry_exhausted()))
             .set("docs_revision", Json::str(BINANCE_DOCS_REVISION))
             .set("protocol", Json::str(self.protocol.as_str()))
             .set("rules_version", Json::str(RULES_VERSION));
@@ -3566,6 +3551,10 @@ fn repair_raw_tail(file: &mut File) -> std::io::Result<u64> {
 /// completeness claim is based on; counters alone are never treated as proof.
 #[derive(Debug, Clone, Default)]
 pub struct RawReadback {
+    /// Count only normalized market rows seen in this session on disk. Wire,
+    /// reconnect and ladder maintenance records are separate evidence.
+    pub market_channels: BTreeMap<String, u64>,
+    pub qualifying_events: u64,
     pub content_sha256: String,
     pub out_of_order: u64,
     pub read_error: Option<String>,
@@ -3582,9 +3571,26 @@ pub struct RawReadback {
 }
 
 impl RawReadback {
+    fn observe_market(&mut self, row: &Json) {
+        let (channel, usable) = match row.get("schema").and_then(Json::as_str) {
+            Some("myrmeon-raw-market-row/1") => ("CUT", true),
+            Some("myrmeon-raw-market-event/1") => {
+                let Some(event) = row.get("event") else { return };
+                let Ok(channel) = event.str_field("channel") else { return };
+                (channel, event.str_field("continuity") == Ok("COMPLETE"))
+            }
+            _ => return,
+        };
+        *self.market_channels.entry(channel.to_owned()).or_default() += 1;
+        self.qualifying_events += u64::from(usable);
+    }
+
     pub fn to_json(&self) -> Json {
         Json::object()
             .set("schema", Json::str("myrmeon-raw-readback/1"))
+            .set("market_channels", Json::Object(self.market_channels.iter()
+                .map(|(k, v)| (k.clone(), Json::int(*v as i64))).collect()))
+            .set("qualifying_events", Json::int(self.qualifying_events as i64))
             .set("content_sha256",Json::str(&self.content_sha256))
             .set("out_of_order",Json::int(self.out_of_order as i64))
             .set("read_error", self.read_error.as_ref().map(Json::str).unwrap_or(Json::Null))
@@ -4219,7 +4225,12 @@ impl RawArchive {
             integrity: "UNVERIFIED".into(),
         };
         if let Some(path) = self.path.as_ref() {
-            report.readback = Some(read_raw_file(path, &self.session));
+            let mut readback = read_raw_file(path, &self.session);
+            if path.extension().is_some_and(|ext| ext == "zst")
+                && !path.metadata().is_ok_and(|meta| meta.len() == report.bytes_written) {
+                readback.read_error.get_or_insert_with(|| "compressed size differs from writer receipt".into());
+            }
+            report.readback = Some(readback);
         }
         report.integrity = raw_integrity(&report);
         report
@@ -4264,6 +4275,7 @@ pub fn read_raw_file(path: &Path, session: &str) -> RawReadback {
             hash.update(line.as_bytes());
             let Ok(seq)=value.int_field("raw_seq").and_then(|n| u64::try_from(n).map_err(|_|EconError::InvalidInput("negative raw sequence".into()))) else {readback.malformed+=1;continue;};
             if seq==0 {readback.malformed+=1;continue;}
+            readback.observe_market(&value);
             readback.records+=1;
             if seq<=prior {readback.out_of_order+=1;}
             prior=seq;
@@ -5008,6 +5020,41 @@ mod network_policy_tests {
             *base = backoff_ms;
         }
         source
+    }
+
+    #[test]
+    fn phase6_connection_budgets() {
+        for retries in [0, 1, 3] {
+            for poll in [false, true] {
+                let mut ws = closed_local_public_ws_source(retries, 1);
+                if poll {
+                    loop {
+                        match ws.next_frame_poll(Duration::from_millis(10)).unwrap() {
+                            FrameStep::Idle => continue,
+                            FrameStep::Closed => break,
+                            _ => panic!("unexpected frame"),
+                        }
+                    }
+                } else {
+                    assert!(ws.next_frame().unwrap().is_none());
+                }
+                assert!(ws.retry_exhausted());
+                assert_eq!(ws.reconnects(), retries + 1);
+            }
+            for public in [false, true] {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let server = thread::spawn(move || {
+                    for _ in 0..=retries { drop(listener.accept().unwrap()); }
+                });
+                let mut tcp = if public { WireSource::public_tcp(&addr, retries, 100, None) }
+                    else { WireSource::loopback(&addr, retries, 100) };
+                assert!(tcp.next_frame().unwrap().is_none());
+                assert!(tcp.retry_exhausted());
+                assert_eq!(tcp.reconnects(), retries + 1);
+                server.join().unwrap();
+            }
+        }
     }
 
     #[test]

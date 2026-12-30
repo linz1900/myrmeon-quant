@@ -1,5 +1,9 @@
 # Cash book rules
 
+## Outstanding orders and the shared balance
+
+A new instruction may use unused verified capacity under its own grant. The engine keeps existing holds, fees and booked inventory attached to their owners. It does not transfer another strategy's outstanding liability. An Agent can propose allocation through approved contracts. A fresh observation cannot expand a contract or release an unresolved debit. See [the funding display](desktop-funding.md) and [execution protection](execution-protection.md).
+
 For Manual funding on Binance Spot and Polymarket pUSD. [简体中文](cash-books_CN.md) · [Desktop](desktop-funding.md) · [Reset](live-account-upgrades.md)
 
 The owner sets the rules. Execution follows the latest confirmed, durable terms. A connection, draft or profit alert grants no authority to transfer, delegate or trade.
@@ -8,6 +12,7 @@ The owner sets the rules. Execution follows the latest confirmed, durable terms.
 | --- | --- | --- |
 | First approval | Budget, expiry, strategies, top-ups and rotation. Desktop starts with one group | Keep the current Grant and Task. Bind the account, credentials, asset, market, strategy scope and delegate |
 | Budget and expiry | Edit total, group ceilings and date in one review. A valid term can end earlier at a future time | Each limit covers outstanding commitments. Task ≤ Grant ≤ account ceiling. A single matching group follows the total by default. Independent groups retain their reviewed values. After confirmed expiry the new deadline must exceed the previous one |
+| Deadline only | Review a later deadline on an active grant | The private [extension](adr/0038-private-grant-extension.md) preserves generation, budgets, contract deadlines and STOP. Unchanged terms send no command. Check the [confirmed deadline](adr/0039-grant-confirmation-replay.md) after an interruption. A later transfer requires its own review |
 | New generation | Confirm the complete terms | Retire previous trading authority. Preserve strategy scope, rotation, delegation and turnover. Old orders retain ownership. Live revocation is terminal. A new ID cannot erase history |
 | Allocate or add | Select a book and amount | Confirm each transfer. No automatic replenishment. After a first draw, funding another strategy from Manual requires both top-up and rotation permission |
 | Return or transfer | Enter a total for Manual or one or two approved recipients in the same group | Move non-principal cash first in reviewed order. An existing recipient and its group must permit additions. A source top-up restriction does not forbid outgoing transfers. Internal moves never double-charge the budget |

@@ -2,7 +2,7 @@
 //! Only unresolved evidence is examined. Installed ledger history is never reordered.
 use super::*;
 
-const FULL: &str = "binance:spot-full:order-transact-time";
+pub(super) const FULL: &str = "binance:spot-full:order-transact-time";
 const TAPE: &str = "recovery-observed";
 const TRADES: &str = "binance:myTrades:trade-time";
 const ALLOCATIONS: &str = "binance:myAllocations:allocation-time";
@@ -52,6 +52,21 @@ impl PendingStamp {
         Ok(stamp)
     }
 
+    fn check_time(&self, stored: &VenueReport, incoming: &VenueReport) -> Result<()> {
+        let known = match incoming.provenance.as_str() {
+            TRADES | ALLOCATIONS | TAPE => trade_time(stored),
+            FULL if stored.provenance == FULL => Some(stored.time.ticks_ns),
+            FULL => self.order_transaction_ns,
+            _ => None,
+        };
+        if known.is_some_and(|ns| ns != incoming.time.ticks_ns) {
+            return Err(EconError::Conflict {
+                what: "inconsistent native execution time evidence",
+            });
+        }
+        Ok(())
+    }
+
     // A myTrades payment supplies a precise execution time. The FULL time
     // belongs to the original order and must survive a checkpoint between
     // the quote observation and the eventual FillApplied.
@@ -67,17 +82,7 @@ impl PendingStamp {
             && (incoming.provenance == TRADES
                 || (incoming.provenance == TAPE && stored.provenance == FULL));
         if live_spot {
-            let known = match incoming.provenance.as_str() {
-                TRADES | ALLOCATIONS | TAPE => trade_time(stored),
-                FULL if stored.provenance == FULL => Some(stored.time.ticks_ns),
-                FULL => self.order_transaction_ns,
-                _ => None,
-            };
-            if known.is_some_and(|ns| ns != incoming.time.ticks_ns) {
-                return Err(EconError::Conflict {
-                    what: "inconsistent native execution time evidence",
-                });
-            }
+            self.check_time(stored, incoming)?;
             // Either native message can arrive while the paid fill waits
             // behind a different order. Preserve both, independently of
             // their order of arrival and without replacing the payment.
@@ -147,6 +152,9 @@ impl PendingStamp {
             *self = stamp;
             return Ok(());
         }
+        if live_spot {
+            self.check_time(stored, incoming)?;
+        }
         if payload.get("order_transaction_ns").is_some() {
             if !live_spot
                 || stored.provenance != FULL
@@ -200,15 +208,15 @@ fn precedes(first: &VenueReport, later_id: &str, later_ns: Option<i64>) -> bool 
         return false;
     };
     let timed = trade_time(first).zip(later_ns);
-    if let Some((a, b)) = timed {
-        if a != b {
-            return a < b;
+    let ids = sequence(id).zip(sequence(later_id));
+    // Within one stream the native sequence and execution times must agree.
+    // Otherwise neither pending payment can safely post ahead of the other.
+    if let Some((a, b)) = ids {
+        if a.0 == b.0 {
+            return a.1 < b.1 && timed.is_none_or(|(x, y)| x <= y);
         }
     }
-    match (sequence(id), sequence(later_id)) {
-        (Some(a), Some(b)) if a.0 == b.0 || timed.is_some() => a < b,
-        _ => false,
-    }
+    timed.is_some_and(|(x, y)| x < y || x == y && ids.is_some_and(|(a, b)| a < b))
 }
 
 // Derived solely from posted OMS fills. One position per book and symbol,
@@ -267,8 +275,7 @@ impl PostedSpot {
 
 impl EconomicCore {
     pub(super) fn live_spot_payments(&self) -> bool {
-        let d = &self.config.descriptor;
-        d.mode == Mode::Live && d.product == Product::Spot && d.venue.as_str() == "binance"
+        self.profile.spot_payments(self.config.descriptor.mode)
     }
 
     // A new purchase can precede posted purchases without revising past

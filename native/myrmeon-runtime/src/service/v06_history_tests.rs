@@ -58,7 +58,7 @@ fn v06_fixture() -> Sim {
 
 fn v06_ack_all(sim: &mut Sim) {
     let mut rounds = 0;
-    while sim.rt.journal.has_outstanding() && sim.rt.journal_awaiting_ack && rounds < 32 {
+    while sim.rt.journal.has_outstanding() && sim.rt.journal_awaiting_ack.is_some() && rounds < 32 {
         sim.ack();
         rounds += 1;
     }
@@ -629,7 +629,7 @@ fn personal_cash_delta_replays_once_without_touching_holds() {
     assert_eq!(restored.external_transfers(&asset), Cash::parse("-1000").unwrap());
 }
 #[test]
-fn personal_cash_follows_verified_cuts_only_when_unbounded(){
+fn personal_cash_follows_verified_cuts_only_with_wallet_authority(){
     for follow in [true,false] {
         let mut sim=v06_fixture();
         sim.rt.config.personal_wallet_cash=follow;
@@ -738,7 +738,14 @@ fn account_activity_pages_include_strategy_orders_and_requests() {
     assert_eq!(rest[0].str_field("_strategy_id"), Ok(owner.as_str()));
     assert_eq!(rest[0].str_field("venue_order_id"), Ok(venue.as_str()));
     assert_eq!(rest[0].int_field("_activity_rank"), Ok(0));
+    assert_eq!(rest[0].bool_field("cancelable"), Ok(false));
+    assert!(rest[0].get("_request_id").is_none());
+    let key = sim.rt.core().active_orders().next().unwrap().id;
+    let bound = sim.rt.core().capital().order_owner(&key).unwrap();
+    assert_eq!(bound.contract_id, "reviewed");
+    assert_eq!(rest[0].get("_capital_owner"), Some(&bound.to_json()));
     let recovered = myrmeon_core::core::EconomicCore::from_state_json(&sim.rt.core().to_state_json()).unwrap();
+    assert_eq!(recovered.capital().order_owner(&key).unwrap().to_json(), bound.to_json());
     assert_eq!(sim.rt.core().account_activity_page(None, 30).unwrap(),
         recovered.account_activity_page(None, 30).unwrap());
 }
@@ -843,6 +850,9 @@ fn binance_personal_fixture(product: Product) -> Sim {
     observe(rt, "10000", Cash::ZERO);
     sim
 }
+
+#[path = "unsent_account_tests.rs"]
+mod unsent_account_tests;
 
 fn spot_personal_fixture() -> Sim {
     let mut sim = binance_personal_fixture(Product::Spot);

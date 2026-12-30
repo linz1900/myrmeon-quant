@@ -688,6 +688,7 @@ pub fn worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    crate::installed_selection::require_writer();
     crate::cpu_affinity::child_startup(crate::cpu_affinity::Role::Backend, &config)?;
     let mut engine = Engine::compile(pin.plan.clone())?;
     let path = Path::new(c.str_field("attempt_file")?);

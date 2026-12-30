@@ -3,7 +3,7 @@ pub(crate) mod authority;
 mod book_sources;
 mod paper;
 mod polymarket_books;
-mod reference;
+pub(crate) mod reference;
 mod series;
 mod shadow;
 use crate::backtest::interval::{binding_key, book_key, project_bound};

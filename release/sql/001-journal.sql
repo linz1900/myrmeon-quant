@@ -23,4 +23,12 @@ CREATE TABLE IF NOT EXISTS myrmeon_journal.journal_streams (
     durable_digest text NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- One existing Journal stream owns each PAPER account / venue / client-ID
+-- namespace. Only opaque ownership digests and the existing stream ID persist.
+CREATE TABLE IF NOT EXISTS myrmeon_journal.paper_namespace_owners (
+    namespace_digest text PRIMARY KEY,
+    stream_id text NOT NULL UNIQUE,
+    owner_digest text NOT NULL,
+    requires_range boolean NOT NULL
+);
 COMMIT;

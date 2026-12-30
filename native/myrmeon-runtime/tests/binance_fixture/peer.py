@@ -88,15 +88,19 @@ class NativePeer:
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json")
         # Exercise the mature client's chunk decoder as well as its length framing.
-        if handler.command == "GET":
+        chunked = handler.command == "GET" and getattr(self, "chunk_get", True)
+        if chunked:
             handler.send_header("Transfer-Encoding", "chunked")
         else:
             handler.send_header("Content-Length", str(len(encoded)))
         handler.send_header("Connection", "close")
         handler.end_headers()
-        if handler.command == "GET":
+        if chunked:
             encoded = b"%x\r\n" % len(encoded) + encoded + b"\r\n0\r\n\r\n"
         handler.wfile.write(encoded)
+
+    def reject_order(self, ordinal, params):
+        return ordinal in (4, 5)
 
     def executed_quantity(self, ordinal, qty):
         if self.hold_for_cancel or (ordinal == 3 and not self.full_third):
@@ -163,7 +167,7 @@ class NativePeer:
             assert params["newOrderRespType"] == "RESULT" and params["positionSide"] == "BOTH"
             assert params["reduceOnly"] in ("true", "false") and "closePosition" not in params
         ordinal = len(self.submitted)
-        if ordinal in (4, 5):
+        if self.reject_order(ordinal, params):
             # Input rejected before engine acceptance: no native orderId exists.
             return 400, {"code": -1013, "msg": "Filter failure: LOT_SIZE"}
         order_id = 9000 + ordinal
@@ -183,6 +187,11 @@ class NativePeer:
             row["transactTime"] = ns
         else:
             row.update(updateTime=ns, positionSide="BOTH", reduceOnly=params["reduceOnly"] == "true")
+        # The optional parent observer sees execution before either publication
+        # to query history or the simulated loss of the second response.
+        observer = getattr(self, "execution_observer", None)
+        if observer is not None:
+            observer(row, trade)
         self.orders[client] = (row, [trade])
         if self.hold_for_cancel:
             row["status"] = "CANCELED"

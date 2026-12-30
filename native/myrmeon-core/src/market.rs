@@ -94,6 +94,20 @@ pub struct SourceBinding {
 }
 
 impl SourceBinding {
+    /// Match a Reader event to a declared source. Field, depth and freshness
+    /// requirements belong to the consumer and are checked separately.
+    pub fn matches_event_identity(&self, event: &NormalizedMarketEvent) -> bool {
+        self.alias == event.binding.alias
+            && self.venue == event.binding.venue
+            && self.product == event.binding.product
+            && self.instrument == event.binding.instrument
+            && self.authorized_scope == event.binding.authorized_scope
+            && self.channel == event.kind
+            && self.channel == event.binding.channel
+            && self.schema_version == event.schema_version
+            && self.schema_version == event.binding.schema_version
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.channel == ChannelKind::Custom {
             custom::check_binding(self)?;

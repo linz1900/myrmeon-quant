@@ -122,14 +122,36 @@ def submit(arguments):
     return request("submit_backtest", arguments, timeout=120)
 
 
+def _check_page(page, task, name, offset):
+    if (page.get("task_id") != task["task_id"] or page.get("field") != name
+            or page.get("report_sha256") != task["report_sha256"]
+            or page.get("report_size_bytes") != task["report_size_bytes"]
+            or page.get("offset") != offset):
+        raise BacktestError("REPORT_PAGE_IDENTITY_CHANGED")
+
+
+async def _report_info(session, task_id, task):
+    if task.get("task_id") != task_id or task.get("task_type") != "BACKTEST":
+        raise BacktestError("BACKTEST_TASK_IDENTITY_MISMATCH")
+    if (task.get("report_identity") != "PINNED"
+            or not re.fullmatch(r"[0-9a-f]{64}", str(task.get("report_sha256")))
+            or type(task.get("report_size_bytes")) is not int or task["report_size_bytes"] <= 0):
+        raise BacktestError("NATIVE_REPORT_UNVERIFIED", task_id)
+    info = await session.call("read_backtest_result", {"task_id": task_id, "limit": 1})
+    _check_page(info, task, None, 0)
+    if info.get("sha256") != task["report_sha256"] or info.get("size_bytes") != task["report_size_bytes"]:
+        raise BacktestError("REPORT_PAGE_IDENTITY_CHANGED")
+    return info
+
+
 def comparison(task_id):
     async def call(session):
         task = (await session.call("get_task", {"task_id": task_id}))["task"]
-        if task.get("task_type") != "BACKTEST" or not task.get("result_may_be_presented_as_complete"):
+        if task.get("task_type") != "BACKTEST" or task.get("result_may_be_presented_as_complete") is not True:
             raise BacktestError("BACKTEST_RESULT_UNAVAILABLE")
-        info = await session.call("read_backtest_result", {"task_id": task_id, "limit": 1})
+        info = await _report_info(session, task_id, task)
         wanted = ("equity_summary", "equity_curve", "research_window", "data_quality", "input", "fills", "ledger", "effective_configuration", "simulation_assumptions", "liquidity_model")
-        data = {key: await field(session, task_id, key) for key in wanted if key in info.get("fields", [])}
+        data = {key: await field(session, task, key) for key in wanted if key in info.get("fields", [])}
         return task, data
     return run(call, timeout=100)
 
@@ -141,24 +163,31 @@ def get_task(task_id):
     return run(call, timeout=15)
 
 
-async def field(session, task_id, name):
-    params = {"task_id": task_id, "field": name, "limit": 98_304}
+async def field(session, task, name):
+    params = {"task_id": task["task_id"], "field": name, "limit": 98_304}
     first = await session.call("read_backtest_result", params)
+    _check_page(first, task, name, 0)
     if "result" in first:
+        if first.get("next_offset") is not None:
+            raise BacktestError("REPORT_PAGE_CURSOR_INVALID")
         return first["result"]
     total, digest = first["size_bytes"], first["sha256"]
     parts = bytearray()
     page = first
     while True:
-        if page["size_bytes"] != total or page["sha256"] != digest or page["offset"] != len(parts):
+        if page["size_bytes"] != total or page["sha256"] != digest:
             raise BacktestError("REPORT_PAGE_IDENTITY_CHANGED")
-        parts.extend(base64.b64decode(page["base64"], validate=True))
+        block = base64.b64decode(page["base64"], validate=True)
+        if not block:
+            raise BacktestError("REPORT_PAGE_CURSOR_INVALID")
+        parts.extend(block)
         offset = page["next_offset"]
         if offset is None:
             break
         if offset != len(parts) or offset >= total:
             raise BacktestError("REPORT_PAGE_CURSOR_INVALID")
         page = await session.call("read_backtest_result", {**params, "offset": offset})
+        _check_page(page, task, name, offset)
     if len(parts) != total or hashlib.sha256(parts).hexdigest() != digest:
         raise BacktestError("REPORT_HASH_MISMATCH")
     return json.loads(parts)
@@ -166,14 +195,15 @@ async def field(session, task_id, name):
 
 def result(task_id):
     async def call(session):
-        info = await session.call("read_backtest_result", {"task_id": task_id, "limit": 1})
+        task = (await session.call("get_task", {"task_id": task_id}))["task"]
+        info = await _report_info(session, task_id, task)
         available = set(info.get("fields", ()))
         names = ("execution_scope", "equity_summary", "equity_curve", "orders_log", "fills_log",
                  "execution_summary", "decisions", "no_order", "rejected",
                  "ledger", "outcome", "input", "logical_time", "research_window", "data_quality",
                  "strategy_id", "strategy_version", "manifest_digest", "orders", "fills", "fees", "prediction_settlement",
                  "effective_configuration", "simulation_assumptions", "execution_model", "liquidity_model", "source_digests")
-        projected = {name: await field(session, task_id, name) for name in names if name in available}
+        projected = {name: await field(session, task, name) for name in names if name in available}
         return {**projected, "report_sha256": info.get("sha256"), "full_outcome": info.get("outcome")}
     return run(call, timeout=180)
 

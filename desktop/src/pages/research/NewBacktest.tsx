@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   prepareExample,
   researchActivity,
   researchPending,
-  submitExample,
+  submitBacktest,
   type OutboxRecord,
 } from "../../api";
+import { LocalData } from "./LocalData";
 import { CustomSetup } from "./CustomSetup";
 import { t, type Language } from "../../i18n";
 
@@ -31,93 +32,97 @@ export function NewBacktest({
   notify: (message: string | null) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<"example" | "custom">("example");
+  const [tab, setTab] = useState<"example" | "local" | "custom">("example");
   const [busy, setBusy] = useState<null | "prepare" | "submit">(null);
   const [command, setCommand] = useState<string | null>(readStoredCommand);
   const [fault, setFault] = useState<string | null>(null);
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const after = cursors[cursors.length - 1];
   const queryClient = useQueryClient();
   const acceptedRef = useRef(onAccepted);
   acceptedRef.current = onAccepted;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const selected = useRef(command);
+
+  const track = useCallback((id: string | null) => {
+    selected.current = id;
+    setCommand(id);
+    setFault(null);
+    try {
+      if (id) localStorage.setItem(PENDING_KEY, id);
+      else localStorage.removeItem(PENDING_KEY);
+    } catch {
+      // Optional hint. The bridge outbox survives unavailable browser storage.
+    }
+  }, []);
 
   const activity = useQuery({
     queryKey: ["activity", command],
     queryFn: () => researchActivity(command as string),
-    enabled: Boolean(command),
-    refetchInterval: command ? 4000 : false,
+    enabled: !!command && !busy,
+    refetchInterval: command && !busy ? 4000 : false,
     retry: false,
   });
   const recovered = useQuery({
-    queryKey: ["pending"],
-    queryFn: researchPending,
+    queryKey: ["pending", after],
+    queryFn: () => researchPending(after),
     retry: false,
   });
 
-  useEffect(() => {
-    if (!command && recovered.data?.pending.length) {
-      const first = recovered.data.pending[0];
-      setCommand(first.command_id);
-      setFault(first.state === "REJECTED" ? `${first.error ?? "REJECTED"}: ${first.detail ?? ""}` : null);
-    }
-  }, [command, recovered.data]);
-
-  useEffect(() => {
-    try {
-      if (command) localStorage.setItem(PENDING_KEY, command);
-      else localStorage.removeItem(PENDING_KEY);
-    } catch {
-      // Persistence is best-effort; the bridge outbox remains authoritative.
-    }
-  }, [command]);
-
-  useEffect(() => {
-    const record = activity.data;
-    if (!record || record.command_id !== command) return;
-    if (record.state === "ACCEPTED" || record.state === "REJECTED") {
-      queryClient.setQueryData<{pending: OutboxRecord[]}>(["pending"], page =>
-        page && {pending: page.pending.filter(item => item.command_id !== record.command_id)});
-    }
+  const resolve = useCallback((record: OutboxRecord) => {
+    if (!mounted.current || record.command_id !== selected.current) return;
     if (record.state === "ACCEPTED" && record.task_id) {
-      setCommand(null);
-      setBusy(null);
-      setFault(null);
+      track(null);
       queryClient.invalidateQueries({ queryKey: ["runs"] });
       acceptedRef.current(record.task_id);
-    } else if (record.state === "REJECTED") {
-      setBusy(null);
-      setFault(`${record.error ?? "REJECTED"}${record.detail ? `: ${record.detail}` : ""}`);
-      setCommand(null);
+    } else if (record.state === "REJECTED" || record.state === "UNSENT") {
+      track(null);
+      const note = t(language, record.state === "REJECTED" ? "rejectedNote" : "unsentNote");
+      setFault([note, record.command_id, record.error, record.detail].filter(Boolean).join(" · "));
+    } else {
+      return;
     }
-  }, [activity.data, command, queryClient]);
+    queryClient.invalidateQueries({ queryKey: ["pending"] });
+  }, [language, queryClient, track]);
 
-  const run = async () => {
+  useEffect(() => {
+    if (!busy && activity.data) resolve(activity.data);
+  }, [activity.data, busy, command, resolve]);
+
+  const run = async (custom?: Record<string, unknown>, current = () => true) => {
     setFault(null);
     notify(null);
+    let record: OutboxRecord;
     try {
-      setBusy("prepare");
-      const prepared = await prepareExample();
+      setBusy(custom ? "submit" : "prepare");
+      const submit = custom ?? (await prepareExample()).submit;
+      if (!mounted.current || !current()) return;
       setBusy("submit");
-      const record: OutboxRecord = await submitExample(prepared.submit);
-      setBusy(null);
-      if (record.state === "ACCEPTED" && record.task_id) {
-        queryClient.invalidateQueries({ queryKey: ["runs"] });
-        acceptedRef.current(record.task_id);
-        return;
-      }
-      setCommand(record.command_id);
-      if (record.state === "REJECTED") {
-        setFault(`${record.error ?? "REJECTED"}${record.detail ? `: ${record.detail}` : ""}`);
-      }
+      record = await submitBacktest(submit, track, () => mounted.current && current());
     } catch (error) {
+      // Only preparation and reservation failures reach this path.
+      setFault(t(language, "unsentNote") + " " + String(error));
+      return;
+    } finally {
       setBusy(null);
-      setFault(String(error));
+    }
+    resolve(record);
+    if (record.state === "PENDING" || record.state === "UNKNOWN") {
+      queryClient.invalidateQueries({ queryKey: ["pending"] });
     }
   };
 
-  const state = activity.data?.state ?? (command ? "UNKNOWN" : null);
-
+  const page = recovered.data;
   return (
     <div className="new-backtest">
-      <button onClick={() => setOpen((value) => !value)}>{t(language, "newBacktest")}</button>
+      <button className={open ? "ghost" : "primary"} aria-expanded={open} onClick={() => setOpen((value) => !value)}>{t(language, "newBacktest")}</button>
+      {!open && (command || page?.pending.length || recovered.error || page?.invalid) ? (
+        <button className="ghost" onClick={() => setOpen(true)}>{t(language, "pendingRuns")}</button>
+      ) : null}
       {open ? (
         <article className="panel" aria-labelledby="new-backtest-title">
           <div className="page-head">
@@ -127,21 +132,22 @@ export function NewBacktest({
             </button>
           </div>
           <div className="segmented" role="radiogroup" aria-label={t(language, "newBacktest")}>
-            {(["example", "custom"] as const).map((name) => (
+            {(["example", "local", "custom"] as const).map((name) => (
               <button key={name} role="radio" aria-checked={tab === name} className={tab === name ? "on" : ""}
-                      onClick={() => setTab(name)}>
-                {t(language, name === "example" ? "exampleTab" : "customTab")}
+                      disabled={!!busy} onClick={() => setTab(name)}>
+                {t(language, name + "Tab")}
               </button>
             ))}
           </div>
-          {tab === "custom" ? (
-            <CustomSetup language={language} pending={command} onPending={setCommand}
-              onAccepted={(taskId) => { setOpen(false); acceptedRef.current(taskId); }} />
+          {tab === "local" ? (
+            <LocalData language={language} />
+          ) : tab === "custom" ? (
+            <CustomSetup language={language} blocked={!!command || !!busy} onSubmit={run} />
           ) : (
           <>
           <p className="muted small">{t(language, "exampleNote")}</p>
           <div className="toolbar">
-            <button type="button" onClick={run} disabled={busy !== null || Boolean(command)}>
+            <button type="button" onClick={() => run()} disabled={busy !== null || Boolean(command)}>
               {t(language, "runExample")}
             </button>
             {busy ? (
@@ -150,35 +156,30 @@ export function NewBacktest({
               </span>
             ) : null}
           </div>
-          {fault ? (
-            <div className="fault" role="alert">
-              <p>{t(language, "rejectedNote")}</p>
-              <code>{fault}</code>
-              <div className="row">
-                <span className="muted small">{t(language, "retry")}</span>
-                <button type="button" onClick={run} disabled={busy !== null || Boolean(command)}>
-                  {t(language, "retry")}
-                </button>
-              </div>
-            </div>
-          ) : null}
-          {command ? (
-            <div className="pending" role="status">
-              <p>{t(language, "pendingNote")}</p>
-              <dl className="facts">
-                <div>
-                  <dt>{t(language, "commandId")}</dt>
-                  <dd className="mono">{command}</dd>
-                </div>
-                <div>
-                  <dt>{t(language, "quality")}</dt>
-                  <dd>{state === "UNKNOWN" ? t(language, "unknownState") : state}</dd>
-                </div>
-              </dl>
-            </div>
-          ) : null}
           </>
           )}
+          {fault && <div className="fault" role="alert">{fault}</div>}
+          {command && <div className="pending" role="status">
+            {!busy && <p>{t(language, "pendingNote")}</p>}
+            <strong>{t(language, "commandId")}</strong> <code>{command}</code>
+            {activity.error && <p className="error">{String(activity.error)}</p>}
+          </div>}
+          {(!!page?.pending.length || !!after || recovered.error || !!page?.invalid) && <section>
+            <div className="toolbar">
+              <h3>{t(language, "pendingRuns")}</h3>
+              <button className="ghost" onClick={() => recovered.refetch()}>{t(language, "refresh")}</button>
+            </div>
+            {(recovered.error || !!page?.invalid) && <p role="alert">{t(language, "unreadableReceipts")}</p>}
+            {page?.pending.map(item => <div className="toolbar" key={item.command_id}>
+              <code>{item.command_id}</code> {item.state}
+              <button type="button" disabled={!!busy || item.command_id === command}
+                onClick={() => track(item.command_id)}>{t(language, "checkRun")}</button>
+            </div>)}
+            <div className="toolbar">
+              {after && <button onClick={() => setCursors(cursors.slice(0, -1))}>{t(language, "experimentPrevious")}</button>}
+              {page?.after && <button onClick={() => setCursors([...cursors, page.after])}>{t(language, "experimentNext")}</button>}
+            </div>
+          </section>}
         </article>
       ) : null}
     </div>

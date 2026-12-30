@@ -16,6 +16,8 @@ import re
 import time
 from typing import Any
 
+import raw_archive
+from capture_roots import configured_roots, _linked
 from candles import RecordedBars, TRADE_CHANNELS, MAX_BARS, MAX_IDENTITIES
 
 SCHEMA = "myrmeon-market-capture/1"
@@ -47,35 +49,6 @@ def _load(path: Path) -> dict:
     if not isinstance(value, dict):
         raise CaptureError("采集清单格式无效。")
     return value
-
-
-def configured_roots(environ=None) -> list[Path]:
-    env = os.environ if environ is None else environ
-    explicit = env.get("MYRMEON_UI_CAPTURE_ROOTS", "")
-    if explicit:
-        return list(dict.fromkeys(Path(p).expanduser().resolve() for p in explicit.split(os.pathsep) if p.strip()))[:16]
-    # Prefer the precise Raw root already configured in storage.json.  A DataRoot
-    # normally also contains research-memory, reports, skills and other large trees;
-    # scanning all of it can hit the bounded discovery limit without ever reaching
-    # the Raw captures.  Keep an explicit environment override authoritative.
-    storage = env.get("MYRMEON_STORAGE_CONFIG")
-    if storage:
-        try:
-            document = json.loads(Path(storage).read_text(encoding="utf-8-sig"))
-            raw = (document.get("roots") or {}).get("raw")
-            if isinstance(raw, str) and raw.strip():
-                return [Path(raw).expanduser().resolve()]
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
-    data = env.get("MYRMEON_DATA_ROOT")
-    if not data:
-        if os.name == "nt":
-            data = str(Path(env.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Myrmeon/data")
-        else:
-            data = str(Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "myrmeon")
-    data_root = Path(data).expanduser().resolve()
-    default_raw = data_root / "raw"
-    return [default_raw] if default_raw.is_dir() else [data_root]
 
 
 def read_recent(capture: Capture, *, start_ns: int, end_ns: int, channel: str | None,
@@ -285,7 +258,7 @@ def discover(roots=None, *, max_directories=256, max_files=5000, max_depth=5) ->
             warnings.append("采集目录扫描达到上限；请缩小 MYRMEON_UI_CAPTURE_ROOTS 或 storage.json 中 raw 目录的范围。")
             break
         resolved = root.resolve()
-        if resolved in seen or root.is_symlink():
+        if resolved in seen or _linked(root):
             continue
         seen.add(resolved)
         directories += 1
@@ -303,6 +276,8 @@ def discover(roots=None, *, max_directories=256, max_files=5000, max_depth=5) ->
                         path = Path(entry.path)
                         try:
                             data = _load(path)
+                            if entry.name == "capture-result.json" and isinstance(data.get("captures"), list):
+                                continue  # Research index, not a Reader session.
                             identity = data.get("capture_id")
                             if data.get("schema") != SCHEMA or not isinstance(identity, str) or not ID.fullmatch(identity) or path.name != f"capture-{identity}.json":
                                 raise CaptureError("不支持的采集清单身份或版本。")
@@ -324,7 +299,8 @@ def history_cache_key(capture: Capture, *, channel=None, chart_channel=None, win
     stat = path.stat()
     archive = capture.data.get("archive", {})
     return (str(capture.path.resolve()), str(path), capture.id, archive.get("session"),
-            archive.get("content_sha256"), stat.st_size, stat.st_mtime_ns,
+            archive.get("content_sha256"), archive.get("bytes_written"), stat.st_size, stat.st_mtime_ns,
+            sha256(json.dumps(archive, sort_keys=True).encode()).hexdigest(),
             json.dumps(binding or {}, sort_keys=True), channel, chart_channel,
             json.dumps(window or {}, sort_keys=True), step, as_of_ns, limit,
             # A manifest quality correction must invalidate the observation, too.
@@ -385,81 +361,76 @@ def read_history(capture: Capture, *, limit=200, channel=None, max_bytes=512 * 1
     product = capture.data.get("product")
     path = capture.archive_path()
     try:
-        before = path.stat()
-        with path.open("rb") as source, zstandard.ZstdDecompressor().stream_reader(source) as decompressed:
-            with io.BufferedReader(decompressed) as stream:
-                while True:
-                    line = stream.readline(4 * 1024 * 1024 + 1)
-                    if not line:
-                        break
-                    total += len(line)
-                    if total > max_bytes or len(line) > 4 * 1024 * 1024:
-                        raise CaptureError("归档超过安全读取上限（512 MiB / 每行 4 MiB）；未宣称本次页面校验成功。")
-                    if not line.endswith(b"\n"):
-                        raise CaptureError("归档最后一条缺少换行，拒绝展示为完整历史。")
-                    digest.update(line)
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        raise CaptureError("归档记录不是合法对象。")
-                    records += 1
-                    if row.get("raw_session") != archive["session"] or type(row.get("raw_seq")) is not int or row["raw_seq"] != records:
-                        raise CaptureError("归档会话或原始序号与本次采集不匹配。")
-                    schema = row.get("schema")
-                    event = _object(row.get("event"))
-                    preview = None
-                    if schema == "myrmeon-raw-market-event/1":
-                        source_binding = _object(event.get("binding"))
-                        if any(source_binding.get(key) != capture.data.get(key) for key in ("venue", "instrument")):
-                            raise CaptureError("归档行情来源与采集身份不匹配。")
-                        row_product = source_binding.get("product")
-                        if product is None:
-                            product = row_product
-                        elif row_product != product:
-                            raise CaptureError("归档行情产品与采集身份不匹配。")
-                        kind = event.get("channel", "UNKNOWN")
-                        if not isinstance(kind, str):
-                            raise CaptureError("归档频道身份无效。")
-                        if "channel" in source_binding and source_binding["channel"] != kind:
-                            raise CaptureError("归档频道与源绑定不匹配。")
-                        channels[kind] = channels.get(kind, 0) + 1
-                        bindings[json.dumps(source_binding, sort_keys=True)] = source_binding
-                        continuity = event.get("continuity", "UNKNOWN")
-                        status = continuity if isinstance(continuity, str) else "UNKNOWN"
-                        quality["continuity"][status] = quality["continuity"].get(status, 0) + 1
-                        if bars:
-                            # All feed channels retain quality evidence; never look only
-                            # at the trade rows when a book/gap event reports interruption.
-                            bars.observe_quality(continuity)
-                            if "source_quality" in event:
-                                bars.observe_quality(event["source_quality"])
-                            if not chart_error:
-                                try:
-                                    bars.add(event)
-                                except (ValueError, TypeError, KeyError) as error:
-                                    chart_error = str(error)
-                        preview = {"raw_seq": row["raw_seq"], **event}
-                    elif schema == "myrmeon-raw-market-row/1":
-                        preview = {"raw_seq": row["raw_seq"], "channel": "CUT", "cut": row.get("cut")}
-                    elif schema in ("myrmeon-raw-feed-error/1", "myrmeon-raw-feed-reconnect/1"):
-                        error_record = schema == "myrmeon-raw-feed-error/1"
-                        quality["feed_errors" if error_record else "feed_reconnect_records"] += 1
-                        if bars:
-                            bars.issue("RAW_FEED_ERROR" if error_record else "RAW_FEED_RECONNECT", "GAP" if error_record else "UNKNOWN")
-                        preview = {**row, "channel": "FEED_ERROR" if error_record else "RECONNECT"}
-                    elif schema != "myrmeon-raw-wire/1":
-                        quality["unknown_raw_records"] += 1
-                        if bars:
-                            bars.issue("UNKNOWN_RAW_RECORD")
-                    if preview is not None and len(rows) < limit and (channel is None or channel == preview["channel"]):
-                        occurred = preview.get("occurred_at_ns")
-                        if not preview_window or (type(occurred) is int
-                            and occurred >= preview_window.get("start_ns", occurred)
-                            and occurred <= preview_window.get("end_ns", occurred)):
-                            rows.append(preview)
-        after = path.stat()
-        if ((before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
-                or digest.hexdigest() != archive["content_sha256"] or records != archive["written"]):
-            raise CaptureError("归档内容散列或记录数已改变；拒绝展示为已验证历史。")
+        quality["missing_archive_evidence"] = raw_archive.missing_evidence(archive)
+        for line in raw_archive.lines(path, archive):
+            total += len(line)
+            if total > max_bytes or len(line) > 4 * 1024 * 1024:
+                raise CaptureError("归档超过安全读取上限（512 MiB / 每行 4 MiB）；未宣称本次页面校验成功。")
+            if not line.endswith(b"\n"):
+                raise CaptureError("归档最后一条缺少换行，拒绝展示为完整历史。")
+            digest.update(line)
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise CaptureError("归档记录不是合法对象。")
+            records += 1
+            if row.get("raw_session") != archive["session"] or type(row.get("raw_seq")) is not int or row["raw_seq"] != records:
+                raise CaptureError("归档会话或原始序号与本次采集不匹配。")
+            schema = row.get("schema")
+            event = _object(row.get("event"))
+            preview = None
+            if schema == "myrmeon-raw-market-event/1":
+                source_binding = _object(event.get("binding"))
+                if any(source_binding.get(key) != capture.data.get(key) for key in ("venue", "instrument")):
+                    raise CaptureError("归档行情来源与采集身份不匹配。")
+                row_product = source_binding.get("product")
+                if product is None:
+                    product = row_product
+                elif row_product != product:
+                    raise CaptureError("归档行情产品与采集身份不匹配。")
+                kind = event.get("channel", "UNKNOWN")
+                if not isinstance(kind, str):
+                    raise CaptureError("归档频道身份无效。")
+                if "channel" in source_binding and source_binding["channel"] != kind:
+                    raise CaptureError("归档频道与源绑定不匹配。")
+                channels[kind] = channels.get(kind, 0) + 1
+                bindings[json.dumps(source_binding, sort_keys=True)] = source_binding
+                continuity = event.get("continuity", "UNKNOWN")
+                status = continuity if isinstance(continuity, str) else "UNKNOWN"
+                quality["continuity"][status] = quality["continuity"].get(status, 0) + 1
+                if bars:
+                    # All feed channels retain quality evidence; never look only
+                    # at the trade rows when a book/gap event reports interruption.
+                    bars.observe_quality(continuity)
+                    if "source_quality" in event:
+                        bars.observe_quality(event["source_quality"])
+                    if not chart_error:
+                        try:
+                            bars.add(event)
+                        except (ValueError, TypeError, KeyError) as error:
+                            chart_error = str(error)
+                preview = {"raw_seq": row["raw_seq"], **event}
+            elif schema == "myrmeon-raw-market-row/1":
+                preview = {"raw_seq": row["raw_seq"], "channel": "CUT", "cut": row.get("cut")}
+            elif schema in ("myrmeon-raw-feed-error/1", "myrmeon-raw-feed-reconnect/1"):
+                error_record = schema == "myrmeon-raw-feed-error/1"
+                quality["feed_errors" if error_record else "feed_reconnect_records"] += 1
+                if bars:
+                    bars.issue("RAW_FEED_ERROR" if error_record else "RAW_FEED_RECONNECT", "GAP" if error_record else "UNKNOWN")
+                preview = {**row, "channel": "FEED_ERROR" if error_record else "RECONNECT"}
+            elif schema != "myrmeon-raw-wire/1":
+                quality["unknown_raw_records"] += 1
+                if bars:
+                    bars.issue("UNKNOWN_RAW_RECORD")
+            if preview is not None and len(rows) < limit and (channel is None or channel == preview["channel"]):
+                occurred = preview.get("occurred_at_ns")
+                if not preview_window or (type(occurred) is int
+                    and occurred >= preview_window.get("start_ns", occurred)
+                    and occurred <= preview_window.get("end_ns", occurred)):
+                    rows.append(preview)
+        try:
+            raw_archive.verify_receipt(archive, records, digest.hexdigest())
+        except ValueError as error:
+            raise CaptureError("归档内容散列或记录数已改变。") from error
         if channels != {key: value for key, value in capture.channels.items() if value and key != "CUT"} and capture.data.get("mode") != "legacy":
             raise CaptureError("归档频道计数与本次采集清单不匹配。")
     except CaptureError:

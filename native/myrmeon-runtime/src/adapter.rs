@@ -729,6 +729,24 @@ impl VenueAdapter {
         self.write(&message)
     }
 
+    /// The simulator replies on the same FIFO after every earlier order,
+    /// market publication and report frame. Use a read-only query as the
+    /// shutdown barrier, then join the only reader before publishing its cut.
+    pub(crate) fn drain_reports(mut self) -> io::Result<()> {
+        let key = format!("drain-{}", myrmeon_platform::ipc::new_session_token());
+        let reply = self.query_order_with_timeout(&key, Duration::from_secs(5))
+            .map_err(io::Error::other)?;
+        if reply.client_order_id != key || reply.known {
+            return Err(io::Error::other("simulator shutdown identity mismatch"));
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(socket) = self.stream.current.lock().map_err(|_| io::Error::other("venue channel"))?.as_ref() {
+            let _ = socket.interrupt.shutdown(Shutdown::Both);
+        }
+        self.reader.take().ok_or_else(|| io::Error::other("venue reader missing"))?.join()
+            .map_err(|_| io::Error::other("venue reader panicked"))
+    }
+
     /// Controlled order-status query stub.
     pub fn query_order(&self, client_order_id: &str) -> Result<VenueQueryResult> {
         self.query_order_with_timeout(client_order_id, DEFAULT_RPC_TIMEOUT)
@@ -914,9 +932,50 @@ fn deliver_reports(frame: &Json, cursor: Option<&std::sync::atomic::AtomicI64>, 
         Some((cursor, expected))
     } else { None };
     let reports = protocol::venue_reports_from(frame).map_err(io::Error::other)?;
+    // This channel is simulated. Only the native receipt verifier supplies Polygon coordinates.
+    if reports.iter().any(|report| report.claim_position.is_some()) {
+        return Err(io::Error::other("Polygon position on simulated report channel"));
+    }
     if !sink(VenueAdapterEvent::Reports(reports)) { return Err(io::Error::other("service stopped")); }
     if let Some((cursor, seq)) = next { cursor.store(seq, Ordering::Release); }
     Ok(())
+}
+
+#[test]
+fn c8_simulated_frames_cannot_supply_native_positions_or_advance_the_cursor() {
+    use myrmeon_core::event::{ClaimPosition, VenueReportKind};
+    use myrmeon_core::fixed::{Cash, Price, Qty};
+    use myrmeon_core::ids::{AccountId, AssetId, Digest, InstrumentId, VenueId};
+    use myrmeon_core::time::{LogicalTime, TimelineId};
+    use std::sync::atomic::AtomicI64;
+    let row = VenueReport {
+        claim_position: None,
+        gross_quote: Some(Cash::parse("3").unwrap()),
+        venue: VenueId::new("polymarket").unwrap(),
+        account: AccountId::new("fixture").unwrap(),
+        instrument: InstrumentId::new("PM.YES").unwrap(),
+        venue_order_id: "venue-order".into(),
+        client_order_id: "fixture-order".into(),
+        native_trade_id: Some(format!("137:0x{:064x}:5", 51)),
+        kind: VenueReportKind::Filled,
+        qty: Qty::parse("10").unwrap(),
+        price: Price::parse("0.3").unwrap(),
+        fee: Cash::ZERO,
+        fee_asset: AssetId::new("pUSD").unwrap(),
+        time: LogicalTime::new(TimelineId::new("fixture").unwrap(), 100),
+        provenance: "fixture".into(),
+    };
+    let mut forged = row.clone();
+    forged.claim_position = Some(ClaimPosition { height: 42, log_index: 5, block_hash: Digest::of(b"block") });
+    let frame = protocol::venue_reports(&[row.clone(), forged]).set("report_sequence", Json::int(1));
+    let cursor = AtomicI64::new(0);
+    for channel in [None, Some(&cursor)] {
+        assert!(deliver_reports(&frame, channel, &|_| panic!("simulator delivered a native position")).is_err());
+        assert_eq!(cursor.load(Ordering::Acquire), 0);
+    }
+    let valid = protocol::venue_reports(&[row]).set("report_sequence", Json::int(1));
+    deliver_reports(&valid, Some(&cursor), &|_| true).unwrap();
+    assert_eq!(cursor.load(Ordering::Acquire), 1);
 }
 
 fn reader_loop(

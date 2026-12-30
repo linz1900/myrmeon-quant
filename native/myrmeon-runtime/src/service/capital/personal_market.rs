@@ -309,6 +309,7 @@ pub(in crate::service) fn prepare(
         add_binance_route(&mut rt.config, &id, &row)?;
         rt.authorized_sources.push(source);
     }
+    super::super::protection::loss::published(rt, &id)?;
     subscribe(rt, &id, &row, key)?;
     Ok(false)
 }

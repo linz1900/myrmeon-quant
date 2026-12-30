@@ -77,21 +77,21 @@ window.__TAURI_INTERNALS__={invoke:async (name,args)=>{
     window.activityReads=(window.activityReads??0)+1;
     if(args.limit!==25)throw Error("Wrong activity page size");
     if(args.cursor==="next-page")return {
-      account:"ETH", revision:"9007199254740993",scope:{account:"ETH",writer_instance_id:window.writer??"fixture"},
+      schema:"myrmeon-personal-activity/1",account:"ETH", revision:"9007199254740993",scope:{account:"ETH",writer_instance_id:window.writer??"fixture"},
       complete:true,unverified:[],requests:[
         {request_id:"waiting",state:"WAITING",available_actions:["WITHDRAW"]},
-        {request_id:"cancelable",state:"ACKED",available_actions:["CANCEL"]}],
+        {request_id:"cancelable",order_id:"o2",state:"ACKED",available_actions:["CANCEL"]}],
       orders:[{id:"o2",_request_id:"cancelable",instrument:"BTCUSDT",qty:"1",filled_qty:"0",
         state:"ACKED",venue_order_id:"2",cancelable:true,revision:"active",
         native_order:{order_type:"LIMIT",time_in_force:"GTC"}}]
     };
   }
   if(name==="personal_activity") return {
-    account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
+    schema:"myrmeon-personal-activity/1",account:"ETH", revision:"9007199254740993", scope:{account:"ETH",writer_instance_id:"fixture"},
     complete:false,reason:"MORE_REQUESTS",next_cursor:"next-page",unverified:[],requests:[
       {request_id:"submitted-on-eth",state:"REJECTED",write:"PROVEN_NOT_SENT",reason:"SERVICE_UNAVAILABLE"},
       {request_id:"r3",state:"AWAITING_JOURNAL",available_actions:[]},
-      {request_id:"r1",state:"PARTIALLY_FILLED",write:"CONFIRMED",liability:"PARTIAL_AND_RESERVED"},
+      {request_id:"r1",order_id:"o1",state:"PARTIALLY_FILLED",write:"CONFIRMED",liability:"PARTIAL_AND_RESERVED"},
       {request_id:"r4",state:"FILLED",write:"CONFIRMED",liability:"BOOK_SETTLEMENT_DUE"},
       {request_id:"r2",state:"CANCELED",write:"CONFIRMED",liability:"SETTLEMENT_PENDING"}],
     orders:[{id:"s1",_strategy_id:"trend",_activity_rank:1,instrument:"prediction",venue:"polymarket",
@@ -298,43 +298,25 @@ def check(page, verify_refresh=False):
     assert candidate["account"] == "ETH"
     assert candidate["intent"]["execution"] == dict(venue="binance", product="SPOT",
         instrument="SOLUSDT", base="SOL", quote="USDT")
-    assert candidate["intent"]["limits"]["max_position_notional"] == "500"
+    assert candidate["intent"]["limits"] == {"inherit_account_limits": True, "fee_upper_bps": 10}
     assert candidate["intent"]["limits"]["fee_upper_bps"] == 10
     assert candidate["intent"]["single_execution"]["order"] == dict(side="BUY", quantity="2",
         price="11", order_type="LIMIT", time_in_force="GTC")
     assert "wait_policy" not in candidate["intent"]["single_execution"]
     page.evaluate("window.marketPreview=true")
-    previous = None
-    for status, message in [("MARKET_CHECKING","Market checks in progress"),
-                            ("MARKET_JOURNAL","Saving market details"),
-                            ("MARKET_PENDING","Market preparation pending"),
-                            ("TIMEOUT","Market preparation unconfirmed"),
-                            ("MARKET_SUBSCRIBED","Subscribed.")]:
-        button("Review order").click()
-        expect(button("Confirm and submit")).to_have_count(0)
-        button("Prepare market data").click()
-        execution = page.evaluate("requests.pop().intent.single_execution")
-        assert execution["id"] != previous
-        previous = execution["id"]
-        if status == "MARKET_SUBSCRIBED":
-            page.evaluate("window.marketPreview=false;window.marketReady=true;finishMarket('MARKET_SUBSCRIBED')")
-            page.wait_for_function("requests.length===1")
-            retry = page.evaluate("requests.pop().intent.single_execution")
-            assert retry["id"] != previous and retry["order"] == execution["order"]
-            page.evaluate("completeReview();window.marketReady=false")
-            expect(button("Confirm and submit")).to_be_enabled()
-            expect(page.get_by_role("status").filter(has_text="Review your order.")).to_be_visible()
-            assert not page.evaluate("window.orderConfirms")
-            button("Edit").click()
-        else:
-            page.evaluate("s=>finishMarket(s)",status)
-            notice = page.get_by_role("alert" if status == "TIMEOUT" else "status").filter(has_text=message)
-            expect(notice).to_contain_text("No order queued or submitted")
-        expect(button("Prepare market data")).to_have_count(0)
-        expect(button("Review order")).to_be_enabled()
-        expect(label("Quantity")).to_have_value("2")
-        expect(label("Limit price")).to_have_value("11")
-        assert not page.evaluate("requests.length || window.orderConfirms")
+    button("Review order").click()
+    expect(page.get_by_role("alert")).to_contain_text("Market not ready")
+    expect(button("Prepare market data")).to_have_count(0)
+    expect(button("Confirm and submit")).to_have_count(0)
+    previous = page.evaluate("requests.pop().intent.single_execution.id")
+    page.evaluate("window.marketPreview=false;window.marketReady=true")
+    button("Review order").click()
+    page.wait_for_function("requests.length===1")
+    assert page.evaluate("requests.pop().intent.single_execution.id") == previous
+    page.evaluate("completeReview();window.marketReady=false")
+    expect(button("Confirm and submit")).to_be_enabled()
+    assert not page.evaluate("window.orderConfirms")
+    button("Edit").click()
     page.evaluate("rebind({service_status:'sync_unverified',ticket_defaults:{...accountsForTest(),spot_pair_review:false}})")
     expect(button("Review order")).to_be_disabled()
     expect(label("Quantity")).to_have_value("2")
@@ -344,25 +326,25 @@ def check(page, verify_refresh=False):
     page.get_by_role("checkbox", name="Allow delayed submission").check()
     button("Review order").click()
     page.wait_for_function("requests.length===1")
-    assert page.evaluate("requests.pop().intent.single_execution.id") != previous
+    assert page.evaluate("requests.pop().intent.single_execution.id") == previous
     page.evaluate("completeReview()")
     expect(button("Confirm and submit")).to_be_enabled()
     button("Edit").click()
     page.evaluate("window.marketPreview=true")
     button("Review order").click()
-    button("Prepare market data").click()
+    expect(page.get_by_role("alert")).to_contain_text("Market not ready")
     page.evaluate("requests.pop();choose('BTC')")
     expect(account).to_have_value("BTC")
-    page.evaluate("finishMarket('MARKET_SUBSCRIBED');window.marketPreview=false")
+    page.evaluate("window.marketPreview=false")
     expect(page.get_by_text("Subscribed.",exact=False)).to_have_count(0)
     page.evaluate("choose('ETH')")
     expect(account).to_have_value("ETH")
     expect(page.get_by_text("Last submission",exact=False)).to_have_count(0)
-    assert page.evaluate("marketConfirms===6 && !window.orderConfirms")
+    assert page.evaluate("!window.marketConfirms && !window.orderConfirms")
     base.fill("sol")
     label("Quantity").fill("2")
     label("Limit price").fill("11")
-    print("PASS separate market review, timeout, fresh order approval and late response")
+    print("PASS legacy market-only replies cannot submit and re-review retains ticket identity")
     original_policy = page.evaluate("accountsForTest()")
     order_type = page.locator("label").filter(has_text="Order type").locator("select")
     order_type.select_option("MARKET")
@@ -390,7 +372,7 @@ def check(page, verify_refresh=False):
     button("Review order").click()
     page.wait_for_function("requests.length===1")
     revised = page.evaluate("requests.pop().intent")
-    assert revised["limits"]["max_order"] == "20"
+    assert revised["limits"] == {"inherit_account_limits": True, "fee_upper_bps": 10}
     assert revised["single_execution"]["id"] != old["single_execution"]["id"]
     page.evaluate("completeReview()")
     expect(button("Confirm and submit")).to_be_enabled()
@@ -462,8 +444,10 @@ def check(page, verify_refresh=False):
     button("Edit").click()
     side.select_option("SELL")
     label("Quantity").fill("1")
+    label("Market order cap").fill("29")
     button("Review order").click()
     page.wait_for_function("requests.length===2")
+    assert page.evaluate("requests[1].intent.limits.max_order") == "29"
     page.evaluate("choose('BTC')")
     expect(account).to_have_value("BTC")
     page.evaluate("completeReview()")
@@ -517,9 +501,9 @@ def check(page, verify_refresh=False):
     if verify_refresh:
         assert page.evaluate("!window.activityReads")
         page.evaluate("completeSubmit()")
-        page.wait_for_function("window.activityReads===1")
-        expect(page.get_by_text("rejected · Local trading service unavailable · proven not sent")).to_be_visible()
-        button("Check original request").click()
+        expect(page.get_by_text("Submitted. Check progress in My orders or My contracts.")).to_be_visible()
+        assert page.evaluate("!window.activityReads")
+        button("My orders").click()
         expect(page.get_by_text("Account orders")).to_be_visible()
         expect(page.get_by_text("awaiting journal")).to_be_visible()
         assert page.evaluate("activityReads===1 && orderConfirms===1") and not errors, errors

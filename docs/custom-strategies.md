@@ -251,3 +251,132 @@ uses synthetic CLOB and chain responses for the graph, Rust and Python. It
 checks a budget buy followed by a sale, process loss before acknowledgement,
 and partial execution with a lost response. Finality here confirms the trade.
 Prediction outcome resolution and redemption are separate events.
+
+## Recovering a user-defined PAPER strategy
+
+Use a managed local shared Spot workspace with a supervised pause, a BACKTEST/PAPER component manifest, an order deadline, no calculation instances and no native program digest. Choose the implementation and review its state transitions **before** validating the strategy. A disconnected Worker cannot opt itself into recovery.
+
+**Trust boundary.** The PAPER Python host runs trusted code with the user's permissions. It is not a sandbox. The same trust requirement applies to a standalone Rust executable. Review both the program and its dependencies. The only persistent callback state should be the supplied state string. Do not depend on globals, random values, system time or files. Never send requests, write external state or route an order from an observation. A process can die after computing a response. An external side effect cannot be rolled back or proven unique by this protocol.
+
+### Stage one of the two examples
+
+From the extracted package root, select a writable private directory outside the package. The commands use a new directory for each demonstration. Use the same prepared Python environment for staging and running the supervised lane.
+
+```powershell
+$work = Join-Path (Split-Path -Parent $PWD.Path) ("paper-score-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $work | Out-Null
+$tools = Join-Path $PWD.Path 'tools/research'
+$prepare = Join-Path $tools 'prepare_paper_callback.py'
+$rules = Join-Path $tools 'execution_score.json'
+$profile = Join-Path $work 'callback'
+```
+
+For [Python](../tools/research/execution_score.py), stage the source file and its [state description](../tools/research/execution_score.json).
+
+```powershell
+$language = 'PYTHON'
+$programFile = Join-Path $tools 'execution_score.py'
+```
+
+For [standalone Rust](../tools/research/rust-strategy/examples/execution_score.rs), build the example from the packaged [SDK](../tools/research/rust-strategy/src/lib.rs). This uses a writable copy, a provisioned Rust toolchain and locally cached dependencies. Keep the [SDK lockfile](../tools/research/rust-strategy/Cargo.lock) in the writable copy. The frozen build uses its exact versions and checksums. Stop if dependencies are unavailable or the build fails.
+
+```powershell
+$language = 'RUST_PROCESS'
+$sdk = Join-Path $work 'rust-strategy'
+Copy-Item -LiteralPath (Join-Path $tools 'rust-strategy') -Destination $sdk -Recurse
+$manifest = Join-Path $sdk 'Cargo.toml'
+$target = Join-Path $work 'target'
+cargo build --frozen --manifest-path $manifest --target-dir $target --example execution_score
+if ($LASTEXITCODE) { throw 'Cannot build execution_score' }
+$programFile = Join-Path $target 'debug/examples/execution_score.exe'
+```
+
+For either choice, [stage the reviewed callback](../tools/research/prepare_paper_callback.py) and build its first unconditional rule.
+
+```powershell
+$stage = python -X utf8 -B $prepare $profile $programFile --language $language --replay $rules | ConvertFrom-Json
+if ($LASTEXITCODE -or !$stage.paper_replay) { throw 'PAPER profile was not staged' }
+$env:MYRMEON_PAPER_CALLBACK_ROOT = $stage.MYRMEON_PAPER_CALLBACK_ROOT
+$scoreRule = @{
+    id = 'execution_score'
+    when = @{kind = 'ALWAYS'}
+    action = @{
+        kind = 'CUSTOM_STRATEGY'
+        language = $language
+        name = 'execution_score'
+        version = 2
+        events = $true
+        source_sha256 = $stage.source_sha256
+        paper_replay = $stage.paper_replay
+        inputs = @{bid = @{kind = 'BEST_BID'}}
+        outputs = @('count')
+    }
+}
+$scoreRule | ConvertTo-Json -Depth 32
+```
+
+Place this rule first in the program's rules array. Keep the full nested declaration when serializing. Later rules may compare the STRATEGY_OUTPUT named count with a decimal score and apply their own market conditions. Use the environment containing MYRMEON_PAPER_CALLBACK_ROOT when starting the Service and Workers. Perform ordinary validation, installation and supervised PAPER approval. Staging alone cannot start a Worker or authorize a send.
+
+### Define your own deterministic state
+
+Use your own name, version, inputs and outputs with the event-enabled strategy-step/2 SDK. Keep the Rust name and version in serve_stateful consistent with the action. Review a reducer document with schema myrmeon-paper-reducer/1 and an ordered array named registers. Include one to sixteen registers, with at least one FILL_APPLIED transition. Each register maps event names to an operation and a value.
+
+| Key | Meaning |
+| --- | --- |
+| Event name | ORDER_INSTALLED, TRANSPORT_INSTALLED, ORDER_SENT, ORDER_ACKNOWLEDGED, FILL_APPLIED, ORDER_TERMINAL or RESERVATION_RELEASED |
+| op | sum adds to the register, set replaces it, min and max compare with its current value |
+| value | A canonical decimal string or an available report field named price, qty, fee, gross_quote, filled_qty or released |
+
+State starts empty. All registers have initial numeric value zero. The first matching event produces a comma-separated string of all register values in declaration order. Use canonical decimals with up to eight fractional places, no trailing fractional zeros and no exponent. Unmatched observations leave state unchanged and still advance the cursor. Each observation must return empty outputs. A decision may read the state and produce the declared outputs but must preserve the state. The declaration is limited to 8,192 bytes after staging and canonical serialization. The same checkpoint, event history and message bounds apply as for the fill-history contract below.
+
+The examples add two points per fill and three per terminal, accumulate executed quantity and retain the last fill price. Three fills of 0.2, 0.2 and 0.6 units with a final price of 102 and two terminals produce the state `12,1,102`. The output named count is the score, 12. For another strategy, change the code and reducer together. A fee reported in an observation is distinct from an account settlement. Do not apply a second posting or invent a separate callback when the account receives a later confirmation.
+
+### What the Service verifies
+
+The approved program binds the complete declaration and original source or executable digest. Python also binds the interpreter executable, profile, reviewed host and SDK. The full Rust executable digest covers the linked SDK implementation. Rebuilding the executable, changing the runtime or editing the declaration can change the contract. Retain the original bytes and profile for an existing pause. Revalidate a changed strategy separately.
+
+During a verified pause the Service accounts for fills and fees and independently computes the expected callback state for the owned observations. The restored Worker starts from the verified checkpoint and must reproduce each step with its actual program. The Service verifies the resulting checkpoint and cursor before activation. Incomplete history, missing fields, overflow, incompatible state, a changed reviewed head or a callback failure blocks continuation. Omission of the declaration leaves a new external event program ineligible. A matching display name gives no rights. Preserve the original checkpoint and reconcile the failure instead of rerunning an ambiguous callback.
+
+The first fresh decision still requires current Worker and Gateway authorization, the right session and generation, an executable book and passing risk checks. If the first decision is NO_ORDER, the first actual write rechecks the approvals and current safety conditions. STOP, revocation or expiry can still prevent that write.
+
+## Recovering reviewed PAPER fill history
+
+An approved shared Spot pause with pending orders can restore an event-driven component plan using the reviewed `paused_fills` version 1 contract. Choose one implementation before composing and installing the strategy. Run the commands from the root of an extracted package in the research Python environment. Choose a writable parent directory. Each example uses a fresh profile beside the package. Staging code does not activate a strategy or authorize sending.
+
+```powershell
+$profileDir = Join-Path (Split-Path -Parent $PWD.Path) 'paper-count-py'
+$stage = python -X utf8 -B tools/research/prepare_paper_callback.py $profileDir tools/research/paused_fill_count.py | ConvertFrom-Json
+$language = 'PYTHON'
+```
+
+For the isolated Rust process, use the Worker from the same distribution.
+
+```powershell
+$profileDir = Join-Path (Split-Path -Parent $PWD.Path) 'paper-count-rs'
+$stage = python -X utf8 -B tools/research/prepare_paper_callback.py $profileDir bin/myrmeon-strategy-worker.exe --language RUST_PROCESS | ConvertFrom-Json
+$language = 'RUST_PROCESS'
+```
+
+Use the returned root in the parent environment of both Service and Worker. The following builds the first always-on rule of the strategy program. Later rules can compare the `STRATEGY_OUTPUT` named `count` with a decimal value.
+
+```powershell
+$env:MYRMEON_PAPER_CALLBACK_ROOT = $stage.MYRMEON_PAPER_CALLBACK_ROOT
+$counter = @{
+    id = 'fill_counter'
+    when = @{kind = 'ALWAYS'}
+    action = @{
+        kind = 'CUSTOM_STRATEGY'
+        name = 'paused_fills'
+        version = 1
+        language = $language
+        events = $true
+        source_sha256 = $stage.source_sha256
+        inputs = @{bid = @{kind = 'BEST_BID'}}
+        outputs = @('count')
+    }
+}
+```
+
+Use a trusted local PAPER workspace. Keep the original profile, Worker version, approved program, book, contract generation, Journal and checkpoint together. A changed executable has a different digest. A matching callback name alone is insufficient. The contract requires a BACKTEST/PAPER manifest with an order deadline, a component plan without calculation instances and no native program digest. Each distinct applied fill advances the count once. A terminal observation records its position. The callback cannot post fees or place an order during catch-up. The state is limited to 4,096 bytes. The recovery projection is bounded to 64 observations and 65,536 bytes in total across eligible owners.
+
+Use the existing supervised pause and resume controls. The Service must prove the pause and subsequent settlement, merge overlap observed by the original owner and check the restored checkpoint. If the verified economic head changes after the recovery candidate is prepared, continuation stays blocked. Preserve the original Worker and Gateway reviews through the next decision and first write. An unexpected disconnect, changed history, unsupported callback or uncertain completion leaves continuation blocked. The Rust implementation runs as a separate process. No build of a developer example is needed. See [callback isolation](python-worker-isolation.md).

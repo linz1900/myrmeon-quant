@@ -77,19 +77,27 @@ pub(super) fn subscribe(
                 .set("wire_protocol", Json::str("polymarket"))
                 .set("wire_public_ws", Json::str(url))
                 .set("authorized_scope", Json::str("data:public:polymarket"))
-                .set("max_reconnects", Json::int(0))
                 .set("interval_ms", Json::int(0))
                 .set("publish_depth", Json::int(1)),
         )
     };
     let (mut a, mut b) = (config(0)?, config(1)?);
+    if let Some(value) = src.get("max_reconnects") {
+        let retries = value.as_i64().and_then(|n| u32::try_from(n).ok())
+            .ok_or(EconError::Unsupported("invalid managed Reader max_reconnects"))?;
+        for reader in [&mut a, &mut b] {
+            reader.max_reconnects = retries;
+            reader.retry_origin = "EXPLICIT";
+        }
+    }
     let ids = pair.assets.clone();
     let refresh = rt.rolling.as_ref().unwrap().reader_refresh.clone();
     std::thread::Builder::new()
         .name("series-books".into())
         .spawn(move || {
             let mut delay = 250;
-            while !cancel.load(Ordering::Acquire) && jsonutil::now_ns() < end_ns {
+            let mut attempts = crate::reader::ManagedAttempts::new(a.max_reconnects);
+            while !cancel.load(Ordering::Acquire) && jsonutil::now_ns() < end_ns && attempts.begin() {
                 let (tx, rx) = mpsc::sync_channel(128);
                 let generation = refresh.load(Ordering::Acquire);
                 let input = |link| {
@@ -119,10 +127,12 @@ pub(super) fn subscribe(
                     &archive.join("retry.json"),
                     &Json::object()
                         .set("generation", Json::int(a.source_generation as i64))
+                        .set("retry_exhausted", Json::Bool(!attempts.available()))
                         .set("socket_error", Json::Bool(outcome.is_err()))
                         .set("mirror_error", Json::Bool(!matches!(second, Ok(Ok(())))))
                         .set("time_ns", Json::int(jsonutil::now_ns())),
                 );
+                if !attempts.available() { break; }
                 a.source_generation += 1;
                 b.source_generation = a.source_generation;
                 if started.elapsed() >= Duration::from_secs(10) {

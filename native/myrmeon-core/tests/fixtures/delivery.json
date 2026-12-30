@@ -1,0 +1,91 @@
+{
+  "schema": "local-delivery/1",
+  "venue": "local-17",
+  "wallet": "w-31",
+  "quote": "USD",
+  "max_age_ns": 1000,
+  "listings": [
+    {
+      "listing": "i-17",
+      "base": "AAPL",
+      "revision": 1,
+      "from_ns": 1,
+      "until_ns": 2000000000000000000,
+      "available_ns": 0,
+      "model": "cash-security/1",
+      "days": 1,
+      "tick": "0.01",
+      "step": "1",
+      "fee": {
+        "schema": "myrmeon-fee/1",
+        "revision": 1,
+        "from_ns": 1,
+        "until_ns": 2000000000000000000,
+        "available_ns": 0,
+        "asset": "USD",
+        "notional_asset": "USD",
+        "scope": "ORDER",
+        "tiers": [
+          {
+            "volume": "0",
+            "maker_bps": 12,
+            "taker_bps": 10,
+            "per_unit": "0",
+            "fixed": "0",
+            "minimum": "0"
+          }
+        ]
+      }
+    },
+    {
+      "listing": "i-42",
+      "base": "SPY",
+      "revision": 1,
+      "from_ns": 1,
+      "until_ns": 2000000000000000000,
+      "available_ns": 0,
+      "model": "cash-security/1",
+      "days": 1,
+      "tick": "0.01",
+      "step": "1",
+      "fee": {
+        "schema": "myrmeon-fee/1",
+        "revision": 1,
+        "from_ns": 1,
+        "until_ns": 2000000000000000000,
+        "available_ns": 0,
+        "asset": "USD",
+        "notional_asset": "USD",
+        "scope": "ORDER",
+        "tiers": [
+          {
+            "volume": "0",
+            "maker_bps": 12,
+            "taker_bps": 10,
+            "per_unit": "0",
+            "fixed": "0",
+            "minimum": "0"
+          }
+        ]
+      }
+    }
+  ],
+  "funds": [
+    {
+      "asset": "USD",
+      "amount": "400"
+    }
+  ],
+  "allocations": [
+    {
+      "asset": "USD",
+      "amount": "250",
+      "strategy": "alpha"
+    },
+    {
+      "asset": "USD",
+      "amount": "150",
+      "strategy": "beta"
+    }
+  ]
+}

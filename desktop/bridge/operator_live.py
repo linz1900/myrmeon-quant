@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import ctypes
 import importlib.util
 import json
@@ -27,6 +28,92 @@ def _desk_stage(review):
     if action == "DESK_REUSE":
         return {"desk_activation": True}
     return {}
+
+
+def _active_book_binding(lane_id, book):
+    """Use the activated book from this receipt, including its original grant."""
+    funding = book["funding"]
+    if (funding["action"] != "DESK_REUSE"
+            or any(type(n) is not int or n < 1 for n in (book["generation"], book["grant"]))
+            or not all(isinstance(k, str) and k for k in (
+                book["contract"], funding["allocation_id"], funding["grant_id"]))):
+        raise ValueError("Invalid contract binding")
+    return dict(lane_id=lane_id, contract_id=book["contract"], generation=book["generation"],
+                grant_id=funding["grant_id"], grant_generation=book["grant"])
+
+
+def _perp_order_binding(lane, review):
+    """Recover the reviewed static USD-M allocation and grant from the original activation."""
+    book = review["book"]
+    funding = book["funding"]
+    ref = book["contract"]
+    if (funding.get("action") not in ("AUTHORIZE", "REUSE") or funding.get("product") != "PERP"
+            or funding.get("source") != "UNALLOCATED" or funding.get("account") != review["account"]
+            or funding.get("strategy") != book["strategy"] or review["strategy"] != book["strategy"]
+            or not isinstance(ref, str) or not re.fullmatch(r"desk-[0-9a-f]{32}", ref)
+            or not re.fullmatch(r"[a-z0-9_-]{1,64}", review["account"])
+            or not re.fullmatch(r"[0-9a-f]{24}", lane.name)
+            or review["lane"] != f"live/owner-{review['account']}/{lane.name}"
+            or any(type(n) is not int or n < 1 for n in (book["generation"], book["grant"]))):
+        raise ValueError("Invalid perpetual contract identity")
+
+    def original(name):
+        path = lane / ("flow-" + ref) / name
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("Invalid activation record path")
+        value = json.loads(path.read_text(encoding="utf8"))
+        if not isinstance(value, dict):
+            raise ValueError("Invalid activation record")
+        return value
+
+    if original("review.json") != dict(review=review["review"], book=book):
+        raise ValueError("Perpetual contract review changed")
+    command = original("activate.json")
+    action = command.pop("action", None)
+    pin = sha256(json.dumps(command, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    contract = command.get("contract")
+    if (action != "ACTIVATE_CONTRACT" or pin != book["activation_sha256"]
+            or command.get("command_id") != ref or type(command.get("grant_generation")) is not int
+            or command["grant_generation"] != book["grant"] or not isinstance(contract, dict)
+            or contract.get("contract_id") != ref or type(contract.get("generation")) is not int
+            or contract["generation"] != book["generation"] or contract.get("kind") != "CONTINUOUS"
+            or contract.get("strategy_id") != book["strategy"] or contract.get("execution_id") is not None
+            or not all(isinstance(k, str) and k for k in (contract.get("allocation_id"), command.get("grant_id")))):
+        raise ValueError("Perpetual contract activation changed")
+    return dict(allocation_id=contract["allocation_id"], order_binding=dict(
+        lane_id=lane.name, contract_id=ref, generation=book["generation"],
+        grant_id=command["grant_id"], grant_generation=book["grant"]))
+
+
+def _order_binding(folder, identity, review, result):
+    """Candidate for a read-only lookup. STATUS still verifies the original receipt."""
+    try:
+        account = review["account"]
+        if not isinstance(account, str) or not re.fullmatch(r"[a-z0-9_-]{1,64}", account):
+            return None
+        lane = re.fullmatch(f"live/owner-{account}/([a-f0-9]{{24}})", review["lane"])
+        book = review["book"]
+        funding = book["funding"]
+        if (not lane or book["strategy"] != review["strategy"]
+                or result["status"] != "CONTRACT_COMMITTED"):
+            return None
+        if funding["action"] == "DESK_INITIAL":
+            # The initial review identifies the funding request, not the contract.
+            activation = folder / (identity + ".activation.json")
+            if activation.is_symlink():
+                return None
+            book = json.loads(activation.read_text(encoding="utf8"))["book"]
+            if (book["strategy"] != review["strategy"]
+                    or book["funding"]["allocation_id"] != funding["allocation_id"]
+                    or book["funding"]["grant_sha256"] != funding["grant_sha256"]):
+                return None
+        if book["contract"] != result["contract"]:
+            return None
+        if funding["action"] in ("AUTHORIZE", "REUSE"):
+            return _perp_order_binding(folder.parent / review["lane"], review)
+        return dict(order_binding=_active_book_binding(lane[1], book))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return None
 
 
 def normalize_contract(value):
@@ -82,7 +169,95 @@ def _remaining_timeout(deadline, limit):
     return min(remaining, limit)
 
 
-def read_account_status(cli, lane, watch_required, summary, *, expected_scope=None):
+ACCOUNT_STOP = "ACCOUNT_EMERGENCY_STOP"
+
+
+def _stop_binding(cli, lane, service):
+    # The service digest was matched against the original registration. The
+    # adjacent control file is separate and must lead to that same service.
+    domain = service["domain"]
+    control_path = lane / "control.json"
+    scope = f"{domain['venue']}-{domain['instrument']}"
+    if control_path.resolve(strict=True) != control_path:
+        raise ValueError("Unexpected account control path")
+    control = cli.document(control_path)
+    if (control.get("mode") != "LIVE" or control.get("scope") != scope
+            or control.get("principal") != "private-operator"
+            or service["boot_file"] != str(lane / "boot")
+            or control.get("control_addr") != service["bind"]
+            or any(not service[k] or control.get(k) != service[k]
+                   for k in ("token", "control_token", "boot_file", "timeline"))):
+        raise ValueError("Account control binding differs")
+    return dict(account_id=domain["account"], risk_domain=domain["risk_domain"],
+                scope=scope, mode="LIVE", control_sha256=cli._desk_digest(control))
+
+
+def _stop_target(cli, service, writer):
+    # Opaque to the renderer. Bind a known writer even if STATUS later times out.
+    # No path, credential or control token leaves the bridge.
+    digest = cli._desk_digest(["personal-stop/1", service, writer])
+    return json.dumps([digest, writer], separators=(",", ":"), sort_keys=True)
+
+
+def _stop_writer(reply, binding):
+    if (not isinstance(reply, dict) or any(reply.get(k) != binding[k]
+            for k in ("account_id", "risk_domain", "mode", "scope"))
+            or not isinstance(reply.get("writer_instance_id"), str)
+            or not reply["writer_instance_id"]
+            or not isinstance(reply.get("boot_namespace"), str) or not reply["boot_namespace"]
+            or type(reply.get("writer_epoch")) is not int or reply["writer_epoch"] < 0):
+        return None
+    return {k: reply[k] for k in ("writer_instance_id", "boot_namespace", "writer_epoch")}
+
+
+def _stop_evidence(reply, *, ack):
+    def flag(key):
+        value = reply.get(key)
+        return value if type(value) is bool else None
+
+    reason = reply.get("reason" if ack else "stop_reason")
+    command = reply.get("command_id" if ack else "effective_stop_command_id")
+    seq = reply.get("economic_stop_sequence")
+    sequence = str(seq) if type(seq) is int and seq > 0 else None
+    return dict(service_closed=flag("memory_gate_closed" if ack else "stopped"),
+                gateway_closed=flag("gateway_stopped"),
+                local_revoked=flag("durable_ack" if ack else "stop_durability"),
+                journal_persisted=flag("journal_stop_durable") if sequence else None,
+                sequence=sequence, observed_at_ms=time.time_ns() // 1_000_000,
+                emergency=isinstance(reason, str) and "emergency" in reason.lower(),
+                command_id=command if isinstance(command, str) else None)
+
+
+def _market_reader_rows(status):
+    """Bounded local telemetry. Join only an exact subscribed binding alias."""
+    readers = status["market"]["readers"]
+    sessions = status.get("sessions")
+    sessions = sessions if isinstance(sessions, list) else []
+    rows = []
+    def count(n):
+        return n if type(n) is int and 0 <= n < 2**53 else None
+    for reader in readers[:64]:
+        if not isinstance(reader, dict) or not isinstance(reader.get("bindings"), list):
+            continue
+        at = reader.get("last_input_ns")
+        for binding in reader["bindings"][:64]:
+            if not isinstance(binding, dict) or not all(isinstance(binding.get(k), str) and 0 < len(binding[k]) <= 128
+                                                         for k in ("alias", "instrument", "product", "venue")):
+                continue
+            workers = {s["strategy"] for s in sessions if isinstance(s, dict)
+                       and isinstance(s.get("strategy"), str) and 0 < len(s["strategy"]) <= 128
+                       and isinstance(s.get("subscribed_aliases"), list)
+                       and binding["alias"] in s["subscribed_aliases"]}
+            rows.append(dict(venue=binding["venue"], product=binding["product"], symbol=binding["instrument"],
+                             strategies=sorted(workers)[:32], gaps=count(reader.get("gaps")),
+                             open_gaps=count(reader.get("open_book_gaps")), delivery_ms=count(reader.get("delivery_ms")),
+                             last_input_ns=at if isinstance(at, str) and at.isascii() and at.isdigit() and len(at)<=19 else None))
+            if len(rows) == 128:
+                return rows
+    return rows
+
+
+def read_account_status(cli, lane, watch_required, summary, *, expected_scope=None, stop_binding=None):
     try:
         status = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
                             "--action", "status", timeout=3)
@@ -100,15 +275,24 @@ def read_account_status(cli, lane, watch_required, summary, *, expected_scope=No
             try:
                 report = cli.verified_owner_exit(lane)
             except (OSError, ValueError):
+                summary["detail"] = "CONTROL_EXIT_UNVERIFIED"
                 return None
             if {"journal", "service"} <= report["components"].keys():
-                summary.update(service_status="offline", allowed_actions=["resume"], detail=None)
+                reason = cli.last_service_failure(lane, report) if hasattr(cli, "last_service_failure") else None
+                summary.update(service_status="offline", allowed_actions=["resume"], detail=reason)
         return None
     if not isinstance(status, dict) or (expected_scope is not None and (
             status.get("mode") != "LIVE" or status.get("scope") != expected_scope
             or not status.get("writer_instance_id"))):
         summary.update(service_status="control_unavailable", allowed_actions=["retry"])
         return None
+    if stop_binding is not None:
+        writer = _stop_writer(status, stop_binding)
+        if status.get("type") != "STATUS_REPORT" or writer is None:
+            summary.update(service_status="control_unavailable", allowed_actions=["retry"],
+                           detail="CONTROL_IDENTITY_UNVERIFIED")
+            return None
+        summary["stop_observation"] = _stop_evidence(status, ack=False)
     responsibilities = status.get("responsibilities") if isinstance(status.get("responsibilities"), dict) else {}
     risk = responsibilities.get("risk")
     risk = risk if isinstance(risk, dict) else {}
@@ -117,26 +301,69 @@ def read_account_status(cli, lane, watch_required, summary, *, expected_scope=No
     watch = risk.get("account_watch")
     watch = watch if isinstance(watch, dict) else {}
     summary["last_sync_at_ns"] = watch.get("last_match_ns")
+    if stop_binding is not None and isinstance(status.get("resumed_strategies"), list):
+        summary["resumed_strategies"] = [v for v in status["resumed_strategies"] if isinstance(v, str)]
+    if watch and watch.get("account") == summary.get("account_id") and watch.get("epoch") == status.get("restore_epoch"):
+        summary["local_read"] = {
+            "finished": watch.get("read_finished"), "matched": watch.get("read_matched"),
+            "trusted": watch.get("trusted") is True and watch.get("state") == "MATCHED",
+            "cash": watch.get("cash") if watch.get("trusted") is True else None,
+        }
     market = status.get("market")
     if isinstance(market, dict) and isinstance(market.get("readers"), list):
         summary["market_data_disconnected"] = not market["readers"]
+        summary["market_reader_rows"] = _market_reader_rows(status)
+    scope = cli.personal_recovery_scope(status) if hasattr(cli, "personal_recovery_scope") else status
     summary["service_control"] = {
         "send_control": status.get("send_control"),
         "stopped": status.get("stopped"),
         "gateway_stopped": status.get("gateway_stopped"),
         "restore_epoch": status.get("restore_epoch"),
         "restore_reason": status.get("restore_reason"),
+        "recovery_basis": scope.get("recovery_basis"),
+        "active_stop": scope.get("active_stop"),
+        "order_isolation": scope.get("order_isolation"),
+        "personal_review_ready": (stop_binding is not None and hasattr(cli, "personal_recovery_scope")
+                                  and scope.get("personal_review_ready") is True),
+        "economic_restore_complete": status.get("economic_restore_complete") is True,
+        "current_resources_required": scope.get("current_resources_required"),
+        "recovery_proof": scope.get("recovery_proof"),
         "journal_durable": responsibilities.get("journal_durable"),
         "writer_instance_id": status.get("writer_instance_id"),
     }
     synced = (runtime.get("sync_ready") is True and risk.get("conflict") is not True
               and (not (watch_required or watch) or watch.get("trusted") is True))
+    # Report the same current sync result even when a stop or an incomplete
+    # recovery takes precedence in the account headline.
+    summary["service_control"]["account_sync_ready"] = synced
     reason = status.get("stop_reason")
-    if status.get("economic_restore_complete") is not True:
+    # Funding reads share this function but cannot use the personal order exception.
+    restricted = scope.get("recovery_basis") == "ORDER_RESERVES_RETAINED"
+    if status.get("economic_restore_complete") is not True or restricted:
+        review = {}
+        summary["missing_evidence"], summary["recovery_conflicts"] = cli._recovery_evidence(
+            lane, status.get("restore_epoch"), status.get("writer_instance_id"),
+            **({"order_review": review} if hasattr(cli, "_order_review") else {}))
+        if review:
+            summary["service_control"]["order_review"] = review
+    # Background checks do not resume the service. Once the original writer
+    # confirms either scope, offer the existing explicit owner action only.
+    complete = summary["service_control"]["economic_restore_complete"]
+    scoped = (restricted and stop_binding is not None and hasattr(cli, "personal_order_scope")
+              and cli.personal_order_scope(status))
+    ready = summary["service_control"]["personal_review_ready"] if restricted else complete
+    waiting = (stop_binding is not None and (scoped if restricted else complete)
+               and status.get("stopped") is True and status.get("gateway_stopped") is True)
+    review_state = scope.get("order_isolation") or {}
+    if review_state and cli.shared_history_conflict(review_state):
+        summary["service_control"]["personal_review_ready"] = False
+        summary.update(service_status="needs_review", allowed_actions=[], detail="SHARED_HISTORY_CONFLICT")
+    elif (waiting and status.get("send_control") == "AWAITING_SEND_GRANT" and not reason
+            and type(status.get("restore_epoch")) is int and status["restore_epoch"] > 1):
+        summary.update(service_status="stopped", allowed_actions=["resume"], detail="AWAITING_SEND_GRANT")
+    elif not ready and not (waiting and scoped and status.get("send_control") == "PARENT_STOP"):
         summary["service_status"] = "needs_review"
         summary["detail"] = status.get("restore_reason") or "ECONOMIC_RESTORE_INCOMPLETE"
-        summary["missing_evidence"] = cli._missing_recovery_evidence(
-            lane, status.get("restore_epoch"), status.get("writer_instance_id"))
     elif (status.get("stopped") is True or status.get("gateway_stopped") is True
           or status.get("send_control") != "AUTHORIZED"):
         if isinstance(reason, str) and reason.startswith("maintenance-upgrade-"):
@@ -257,6 +484,8 @@ class Operator:
         cli = self.cli()
         cli.write(path, intent)
         args = self.args(path, account, language=language)
+        # Desktop review may subscribe this exact ticket. It has no submission digest.
+        args.prepare_ticket_market = intent.get("kind") == "SINGLE_EXECUTION"
         if (isinstance(self, PersonalOperator) and getattr(self, "bridge", None)
                 and intent.get("kind") == "CONTINUOUS"):
             from contract_funding import attach
@@ -349,7 +578,10 @@ class Operator:
             if partial and partial["contract"] == (recorded.get("book") or {}).get("contract"):
                 cli.write(folder / (identity + ".result.json"), partial)
             raise
-        if initial and result["status"] == "FUNDING_PENDING":
+        # An unanswered renewal may already be durable. Keep the original
+        # pointer and let the funding attempt resolve by exact STATUS only.
+        if initial and result["status"] in {"FUNDING_PENDING", "POSITION_RENEWAL_UNVERIFIED",
+                                            "POSITION_RENEWAL_TIMEOUT"}:
             return {"status": result["status"], "id": identity}
         cli.write(folder / (identity + ".result.json"), result)
         return {"status": result["status"], "id": identity,
@@ -364,7 +596,7 @@ class Operator:
             identity = marker.name.split(".")[0]
             if not IDENTITY.fullmatch(identity):
                 continue
-            review = {}
+            review, result = {}, {}
             try:
                 review = json.loads((folder / (identity + ".review.json")).read_text(encoding="utf8"))
                 if review.get("market_only") is True:
@@ -373,7 +605,8 @@ class Operator:
                 state = "SUBMISSION_UNKNOWN"
                 receipt = folder / (identity + ".result.json")
                 if receipt.is_file():
-                    state = json.loads(receipt.read_text(encoding="utf8"))["status"]
+                    result = json.loads(receipt.read_text(encoding="utf8"))
+                    state = result["status"]
             except (OSError, ValueError, KeyError):
                 label, state = "?", "RECEIPT_UNAVAILABLE"
             row = dict(id=identity, strategy=label, submitted=marker.stat().st_mtime, receipt=state, **_desk_stage(review))
@@ -405,6 +638,10 @@ class Operator:
                 }
                 row.update({key: value for key, value in fields.items()
                             if isinstance(value, str) and value})
+                if intent.get("kind") == "CONTINUOUS" and state == "CONTRACT_COMMITTED":
+                    binding = _order_binding(folder, identity, review, result)
+                    if binding:
+                        row.update(binding)
             rows.append(row)
         return sorted(rows, key=lambda r: r["submitted"], reverse=True)
 
@@ -441,7 +678,7 @@ class Operator:
             raise ValueError("Invalid operator reference")
         if action == "HISTORY":
             section, offset = params.get("section"), params.get("offset")
-            if (set(params) != {"id","operation","section","offset"} or section not in ("orders","decisions")
+            if (set(params) != {"id","operation","section","offset"} or section not in ("orders","fills","decisions")
                     or not isinstance(offset,str) or not re.fullmatch(r"[0-9]{1,9}",offset)):
                 raise ValueError("Invalid history request")
             params = {"id":identity, "operation":action}
@@ -507,12 +744,16 @@ class Operator:
                     or intent["execution_id"] != request_id):
                 raise ValueError("Personal request binding changed")
             if action=="HISTORY":
+                if section == "fills":
+                    raise ValueError("Personal request history does not provide a fills page")
                 status = self.manage(dict(id=identity,operation="STATUS"))
+                if section == "orders" and status["orders"] is None:
+                    raise ValueError("Personal order history is unavailable")
                 rows = [] if section=="decisions" or int(offset) else [
                     dict(o,qty=o.get("quantity"),filled_qty=o.get("filled"),
                          native_order={key:o.get(key) for key in ("time_in_force","order_type")})
                     for o in status["orders"]]
-                return dict(id=identity,data=rows,next_offset=None)
+                return dict(id=identity,data=rows,offset=int(offset),next_offset=None,total=None,execution_metrics=None)
             if action not in ("STATUS","WITHDRAW","CANCEL"):
                 raise ValueError("Unsupported personal order action")
             extra = {}
@@ -525,7 +766,7 @@ class Operator:
                 if action == "CANCEL":
                     extra = {k:params[k] for k in ("order","order_revision")}
                     if not any(o["id"]==extra["order"] and o["revision"]==extra["order_revision"]
-                               and o["cancelable"] for o in before["orders"]):
+                               and o["cancelable"] for o in (before["orders"] or [])):
                         raise ValueError("Stale cancellation request")
             response = cli.personal_control(lane,action,request_id,**extra)
             if action != "STATUS":
@@ -537,7 +778,9 @@ class Operator:
             order = terms["order"]
             personal = {k:response.get(k) for k in ("request_id","request","phase","state","reason","detail","order","write","liability","journal_sequence")}
             personal["withdraw"] = any(a in ("WITHDRAW","WITHDRAW_REQUEST") for a in response.get("actions") or [])
-            rows = response.get("orders") or []
+            rows = response.get("orders")
+            if rows is not None and not isinstance(rows, list):
+                raise ValueError("Invalid personal order snapshot")
             # Global journal progress must not invalidate an otherwise unchanged order.
             revision = sha256(json.dumps([{k:v for k,v in personal.items() if k!="journal_sequence"},rows],sort_keys=True).encode()).hexdigest()
             return dict(id=identity,revision=revision,account=terms["account_scope"],strategy="personal-order",
@@ -587,15 +830,67 @@ class Operator:
             action = "STATUS"
         if action == "STOP_STRATEGY":
             before = self.manage(dict(id=identity,operation="STATUS"))
-            if before["revision"]!=params["revision"] or not before["restored"]:
+            strategy = recorded["strategy"]
+            if (before.get("revision") != params["revision"] or before.get("restored") is not True
+                    or before.get("strategy") != strategy or before.get("contract") != contract
+                    or before.get("additional_book") != bool(book)):
                 raise ValueError("Refresh the original contract")
-            ack = cli.native("myrmeon-control","--config",str(lane/"control.json"),"--action","stop",
-                "--strategy",recorded["strategy"],"--command-id",uuid4().hex,"--reason","manual strategy stop")
-            if (ack.get("strategy")!=recorded["strategy"] or ack.get("status")!="STOPPED"
-                    or not ack.get("memory_gate_closed") or not ack.get("strategy_stopped")):
-                raise ValueError("Strategy stop not confirmed. Check orders")
-            return self.manage(dict(id=identity,operation="STATUS"))
+            reason = "manual strategy stop"
+            args = ("myrmeon-control", "--config", str(lane / "control.json"), "--action", "stop",
+                    "--strategy", strategy)
+            if book:
+                generation = before.get("capital_stop_generation")
+                if (type(generation) is not int or generation <= 0
+                        or type(book.get("generation")) is not int or book["generation"] != generation):
+                    raise ValueError("The original contract generation is no longer current")
+                digest = before.get("capital_stop_target")
+                if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError("Missing or invalid capital stop target. Refresh the original contract")
+                request = {"schema": "myrmeon-capital-stop/1", "target_digest": digest}
+                # A refreshed revision can still refer to the same stop after a lost reply.
+                key = json.dumps([identity, contract, strategy, reason, request],
+                                 sort_keys=True, separators=(",", ":"))
+                command = sha256(key.encode()).hexdigest()
+                with cli.TemporaryDirectory(dir=folder) as scratch:
+                    target = Path(scratch) / "stop.json"
+                    cli.write(target, request)
+                    ack = cli.native(*args, "--command-id", command, "--reason", reason,
+                                     "--request", str(target))
+            else:
+                generation = None
+                command = uuid4().hex
+                ack = cli.native(*args, "--command-id", command, "--reason", reason)
+            # A subsequent STATUS is an independent observation. Return the scoped
+            # receipt first, even when a later read cannot reach the owner.
+            received = str(time.time_ns())
+            domain = service["domain"]
+            evidence = ack.get("stop_record") if isinstance(ack, dict) else None
+            if (not isinstance(evidence, dict) or evidence.get("schema") != "myrmeon-gateway-stop/1"
+                    or evidence.get("target") != "STRATEGY" or evidence.get("strategy_tag") != strategy
+                    or evidence.get("reason") != reason or evidence.get("command_id") != command
+                    or ack.get("type") != "STOP_ACK" or ack.get("command_id") != command
+                    or ack.get("mode") != service["mode"] or ack.get("reason") != reason
+                    or ack.get("scope") != f"{domain['venue']}-{domain['instrument']}"
+                    or ack.get("strategy") != strategy or ack.get("status") != "STOPPED"
+                    or ack.get("durable_ack") is not True or type(ack.get("replayed", False)) is not bool
+                    or ack.get("memory_gate_closed") is not True or ack.get("strategy_stopped") is not True):
+                raise ValueError("Durable strategy stop not confirmed. Check orders")
+            return dict(schema="myrmeon-strategy-stop-receipt/1", id=identity,
+                        account=domain["account"], strategy=strategy, contract=contract,
+                        revision=params["revision"], command_id=command, received_at_ns=received,
+                        target="CAPITAL_CONTRACT" if book else "STRATEGY_TAG", generation=generation,
+                        durable_ack=True, replayed=ack.get("replayed", False))
         if action == "HISTORY":
+            static_binding = None
+            if book and not desk and isinstance(self, PersonalOperator) and service["domain"]["product"] == "PERP":
+                if (service["domain"].get("margin_policy") != "FIXED_USDM_BOOKS_V1"
+                        or recorded["account"] != service["domain"]["account"]
+                        or intent["kind"] != "CONTINUOUS"):
+                    raise ValueError("Perpetual history outside the original service")
+                static_binding = _perp_order_binding(lane, recorded)
+                current, _ = self._registration(cli, recorded["account"], deadline)
+                if current != lane:
+                    raise ValueError("Perpetual receipt is outside the registered account")
             selector = [contract] if book else []
             result = cli.native("myrmeon-control","history-live",str(lane),section,offset,"25",*selector,timeout=90)
             if (result.get("mode") not in ("LIVE","LIVE_CONTROLLED") or result.get("section") != section
@@ -603,7 +898,79 @@ class Operator:
                     or result.get("account") != service["domain"]["account"] or result.get("source") != "journal"
                     or not isinstance(result.get("data"),list)):
                 raise ValueError("History binding mismatch")
-            return {"id":identity, "data":result["data"], "next_offset":result.get("next_offset")}
+            scope = result.get("order_scope")
+            selected = result.get("contract_id")
+            if (selected is not None and (not book or selected != contract)
+                    or scope is not None and (
+                        (book and (scope != "LIVE_CONTRACT" or selected != contract))
+                        or (not book and scope not in ("LIVE_STRATEGY", "LIVE_MANUAL_BOOK")))):
+                raise ValueError("History scope mismatch")
+            # Never infer a full-scope count from the page or its continuation.
+            metrics = result.get("execution_metrics") if scope and section != "decisions" else None
+            if metrics is not None:
+                if not isinstance(metrics, dict):
+                    raise ValueError("Invalid execution metrics")
+                metrics = {key: metrics[key] for key in (
+                    "orders", "fills", "unresolved_orders", "unknown_orders", "failed_orders",
+                    "partially_filled_orders") if key in metrics}
+                if any(type(n) is not int or n < 0 for n in metrics.values() if n is not None):
+                    raise ValueError("Invalid execution count")
+                prefix, digest = result.get("durable_prefix"), result.get("durable_digest")
+                stream = result.get("journal_stream")
+                if not (result.get("coverage") == "LANE_JOURNAL_STREAM"
+                        and isinstance(stream, str) and stream.strip()
+                        and type(prefix) is int and prefix > 0
+                        and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)):
+                    metrics = None
+            end = int(offset) + len(result["data"])
+            continuation = result.get("next_offset")
+            if continuation is not None and (type(continuation) is not int
+                    or continuation != end or not result["data"]):
+                raise ValueError("Invalid history continuation")
+            total = (metrics or {}).get(section)
+            if total is not None and ((result["data"] and end > total)
+                    or (continuation is not None) != (end < total)):
+                raise ValueError("Inconsistent history total")
+            evidence = {key: result[key] for key in (
+                "section", "source", "coverage", "journal_stream", "strategy_version",
+                "durable_prefix", "durable_digest", "financial_revision", "observed_at_ns",
+                "contract_id", "order_scope") if key in result}
+            data = result["data"]
+            if desk or static_binding:
+                # This book has passed the original review and activation checks above.
+                # Decisions are scoped by contract_id, without an order_scope field.
+                if (result.get("account") != recorded.get("account") or selected != contract
+                        or result["mode"] != service["mode"] or result.get("status") != "HISTORICAL"
+                        or len(data) > 25 or any(not isinstance(row, dict) for row in data)
+                        or (continuation is not None and len(data) != 25)):
+                    raise ValueError("Contract history binding mismatch")
+                evidence.update(account=result["account"], strategy_id=result["strategy_id"])
+                evidence.update(static_binding or dict(allocation_id=book["funding"]["allocation_id"],
+                                                       order_binding=_active_book_binding(result["lane_id"], book)))
+                if "contract_economics" in result:
+                    economics = result["contract_economics"]
+                    owner = dict(evidence["order_binding"], strategy_id=evidence["strategy_id"],
+                                 allocation_id=evidence["allocation_id"], execution_id=None)
+                    del owner["lane_id"]
+                    binding = economics.get("binding") if isinstance(economics, dict) else None
+                    product = service["domain"].get("product")
+                    if (section != "orders" or scope != "LIVE_CONTRACT" or total is None
+                            or product not in ("SPOT", "PREDICTION_CLAIM", "PERP")
+                            or not isinstance(economics, dict) or economics.get("product", "SPOT") != product
+                            or ("perpetual" in economics) != (product == "PERP")
+                        or ("funding" in economics and (product != "PERP" or not isinstance(economics["funding"], dict)))
+                        or ("redemption" in economics and (product != "PREDICTION_CLAIM"
+                                                           or not isinstance(economics["redemption"], dict)))
+                            or binding != owner or type(binding["generation"]) is not int
+                            or type(binding["grant_generation"]) is not int):
+                        raise ValueError("Contract settlement binding mismatch")
+                    evidence["contract_economics"] = economics
+                # Nanosecond timestamps exceed JavaScript's exact integer range.
+                data = [{key: str(value) if key.endswith("_ns") and type(value) is int else value
+                         for key, value in row.items()} for row in data]
+            return dict(id=identity, data=data, offset=int(offset),
+                        next_offset=continuation, total=total,
+                        execution_metrics=metrics, **evidence)
         request = {"operation": action, "contract": contract, **{k: params[k] for k in required}}
         if guarded:
             request["group_guard"] = "durable_reduction"
@@ -687,7 +1054,7 @@ class Operator:
                 summary["detail"] = "BINDING_SCOPE_OR_REVISION_DIFFERS"
                 continue
             limits = service.get("limits") or {}
-            policy_sources = (service.get("account_policy") or {}).get("sources") or {}
+            evidence = cli.account_limit_evidence(service)
             claims = []
             for claim in (service.get("venue") or {}).get("claims") or []:
                 if isinstance(claim, dict) and isinstance(claim.get("market"), dict):
@@ -705,18 +1072,13 @@ class Operator:
                 "max_account_position_notional": limits.get("max_account_position_notional"),
                 "min_order_notional": limits.get("min_order_notional"),
                 "max_in_flight_notional": limits.get("max_in_flight_notional"),
-                "max_open_orders": (cli.PERSONAL_OPEN_UNBOUNDED
-                                    if (service.get("account_policy") or {}).get("schema") == "personal-policy/1"
-                                    and policy_sources.get("max_open_orders") == "DEFAULT"
-                                    else limits.get("max_open_orders")),
+                "max_open_orders": evidence["max_open_orders"]["value"],
                 "price_band_bps": limits.get("price_band_bps"),
                 "fee_upper_bps": service.get("fee_bps"),
                 "initial_margin_bps": (service.get("perp") or {}).get("initial_margin_bps"),
                 "maintenance_margin_bps": (service.get("perp") or {}).get("maintenance_margin_bps"),
-                "sources": {key: policy_sources.get(key) for key in (
-                    "capital.cap", "max_order_notional", "max_in_flight_notional",
-                    "max_open_orders", "min_order_notional", "price_band_bps",
-                    "max_position_notional", "max_account_position_notional")},
+                "sources": {key: row["source"] for key, row in evidence.items()},
+                "limit_evidence": evidence,
                 "claims": claims,
             }
             watch_required = service.get("execution_risk", {}).get("account_watch") is True
@@ -732,7 +1094,19 @@ class Operator:
                         for asset in (defaults["base"], defaults["quote"]))
                 and defaults["instrument"] == defaults["base"] + defaults["quote"]
                 and defaults["base"] != defaults["quote"])
-            self._service_summary(cli, lane, watch_required, summary)
+            try:
+                binding = _stop_binding(cli, lane, service)
+            except (OSError, ValueError, KeyError, TypeError):
+                # Never project a response from a substituted control endpoint.
+                if (lane / "control.json").exists():
+                    summary.update(service_status="needs_repair", detail="CONTROL_BINDING_DIFFERS")
+                    continue
+                binding = None
+            result = self._service_summary(cli, lane, watch_required, summary, stop_binding=binding)
+            if binding is not None:
+                writer = _stop_writer(result[1], binding) if result else None
+                summary["stop_registration"] = account["registered_lane_sha256"]
+                summary["stop_target"] = _stop_target(cli, service, writer)
             if summary["service_status"] in {"offline", "control_unavailable"}:
                 summary["database_issue"] = cli.local_database_issue(self.root, account)
             if summary["service_control"] is None:
@@ -762,6 +1136,30 @@ class Operator:
         self._service(cli, lane, account)
         return lane
 
+    def refresh_account(self, account_id):
+        """Queue one observation on the registered writer, without starting a process or changing authority."""
+        cli = self.cli()
+        lane, account = self._registration(cli, account_id, time.monotonic() + 10)
+        service = self._service(cli, lane, account)
+        binding = _stop_binding(cli, lane, service)
+        args = ("myrmeon-control", "--config", str(lane / "control.json"), "--action")
+        status = cli.native(*args, "status", timeout=3)
+        writer = _stop_writer(status, binding)
+        if not writer or status.get("type") != "STATUS_REPORT" or binding.get("account_id") != account_id:
+            return {"state": "unavailable"}
+        reply = cli.native(*args, "account-refresh", "--command-id", writer["writer_instance_id"], timeout=3)
+        ticket = reply.get("refresh_ticket")
+        if (reply.get("type") != "STATUS_REPORT" or _stop_writer(reply, binding) != writer
+                or type(ticket) is not int or ticket < 1
+                or status.get("restore_epoch") != reply.get("restore_epoch")):
+            return {"state": "unavailable"}
+        result = {"state": "queued", "writer": writer["writer_instance_id"], "ticket": ticket,
+                  "revision": account["revision"], "epoch": reply["restore_epoch"]}
+        before = cli.personal_recovery_scope(status).get("order_isolation")
+        if before:
+            result["review_before"] = before
+        return result
+
     def resume_account(self, account_id, *, deadline=None):
         """Explicit recovery for the verified current account, never receipt authority."""
         if deadline is None:
@@ -771,8 +1169,50 @@ class Operator:
             lane = self._current_lane(cli, account_id, deadline=deadline)
         except (subprocess.TimeoutExpired, TimeoutError) as error:
             raise cli.control_query_fault(error) from error
-        cli.resume_personal_account(lane, deadline=deadline)
-        return {"schema": "myrmeon-personal-resume/1", "account_id": account_id, "status": "OK"}
+        status = cli.resume_personal_account(lane, deadline=deadline)
+        scope = cli.personal_recovery_scope(status) if hasattr(cli, "personal_recovery_scope") else {}
+        return {"schema": "myrmeon-personal-resume/1", "account_id": account_id, "status": "OK", **scope}
+
+    def account_stop(self, account, target, command_id):
+        """Dispatch one owner STOP. Never call stop_lane's cached-receipt path."""
+        self.check()
+        if ("MYRMEON_AGENT_CONTROL" in os.environ or not isinstance(command_id, str)
+                or not IDENTITY.fullmatch(command_id) or not isinstance(target, str) or len(target) > 2048):
+            raise ValueError("Invalid account STOP request")
+        cli = self.cli()
+        lane, row = self._registration(cli, account, None)
+        if row.get("environment") != "LIVE" or row.get("state") != "CONFIGURED":
+            raise ValueError("Expected a configured live account")
+        service = self._service(cli, lane, row)
+        binding = _stop_binding(cli, lane, service)
+        token = json.loads(target)
+        if (not isinstance(token, list) or len(token) != 2
+                or target != _stop_target(cli, service, token[1])):
+            raise ValueError("Account STOP target changed")
+        writer = token[1]
+        if writer is not None and (not isinstance(writer, dict)
+                or set(writer) != {"writer_instance_id", "boot_namespace", "writer_epoch"}):
+            raise ValueError("Invalid account STOP writer")
+        response = dict(account_id=account, command_id=command_id,
+                        registration=row["registered_lane_sha256"], evidence=None)
+        try:
+            reply = cli.native("myrmeon-control", "--config", str(lane / "control.json"),
+                               "--action", "stop", "--reason", ACCOUNT_STOP, "--command-id", command_id,
+                               "--account-stop-binding", json.dumps({**binding, **(writer or {})}),
+                               timeout=12)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return response
+        observed = _stop_writer(reply, binding)
+        if (observed is None or writer is not None and observed != writer
+                or reply.get("type") != "STOP_ACK" or reply.get("status") not in ("STOPPED", "DEGRADED")
+                or reply.get("command_id") != command_id or reply.get("reason") != ACCOUNT_STOP
+                or reply.get("strategy") is not None or reply.get("idempotent_replay")
+                or reply.get("memory_gate_closed") is not True or reply.get("gateway_stopped") is not True
+                or type(reply.get("durable_ack")) is not bool
+                or reply["durable_ack"] != (reply["status"] == "STOPPED")):
+            return response
+        response["evidence"] = _stop_evidence(reply, ack=True)
+        return response
 
     def account_order_action(self, params):
         """Revoke/cancel an original service request identified by account and request id."""
@@ -866,7 +1306,7 @@ class Operator:
             "unverified": result["unverified"],
             "observed_at_ns": result.get("observed_at_ns"),
             "revision": str(result["revision"]),
-            "scope": result["scope"],
+            "scope": dict(result["scope"], lane_id=lane.name),
             "next_cursor": result.get("next_cursor"),
             "reason": result.get("reason"),
         }
@@ -894,6 +1334,7 @@ class PersonalOperator(Operator):
         result = super().args(*args, **kwargs)
         result.pg_config = self.config / "pg.json"
         result.personal_desktop = True
+        result.release_ticket_guard = getattr(self, "release_ticket_guard", None)
         result.callback_profile = self.callback_profile
         return result
 
@@ -980,9 +1421,20 @@ def handle(program, action, params, bridge=None):
     else:
         operator = PersonalOperator(os.environ.get("MYRMEON_DESKTOP_CONFIG_ROOT"), program)
     operator.bridge = bridge
-    if not LOCK.acquire(blocking=False):
-        raise ValueError("An operator action is in progress")
-    try:
+    if action == "account_refresh" and set(params) == {"account"}:
+        operator.check()
+        return operator.refresh_account(params["account"])
+    if action == "account_stop" and set(params) == {"account", "target", "command_id"}:
+        # Never queue an emergency behind a review or a recovery operation.
+        return operator.account_stop(**params)
+    with ExitStack() as guard:
+        if not LOCK.acquire(blocking=False):
+            raise ValueError("An operator action is in progress")
+        guard.callback(LOCK.release)
+        if isinstance(operator, PersonalOperator) and action in ("review", "confirm"):
+            # Only a pinned, already registered ticket may switch from the
+            # general bridge guard to its own cross-process request lock.
+            operator.release_ticket_guard = guard.close
         if action == "accounts" and not params:
             operator.check()
             return operator.accounts()
@@ -1002,5 +1454,3 @@ def handle(program, action, params, bridge=None):
         if action == "manage":
             return operator.manage(params)
         raise ValueError("Unknown operator action")
-    finally:
-        LOCK.release()

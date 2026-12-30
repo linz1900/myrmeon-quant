@@ -70,12 +70,15 @@ export type MarketSeries = {
   schema: string;
 };
 
+export type TradeChannel = "INDIVIDUAL_TRADE" | "TRADE";
+
 export type CaptureHistory = {
   capture_id: string;
   raw_session: string;
   content_sha256: string;
   records: number;
   channels: Record<string, number>;
+  chart_channel: TradeChannel | null;
   preview_rows: number;
   rows: Record<string, unknown>[];
   chart_error: string | null;
@@ -90,6 +93,8 @@ export type RunRow = {
   strategy_version: string | null;
   created_at_ns: string | number | null;
   outcome_status: string | null;
+  result_may_be_presented_as_complete: boolean | null;
+  result_verdict: string | null;
 };
 
 export type ReplayEntry = {
@@ -137,10 +142,87 @@ export async function capturesList(): Promise<{ captures: CaptureSummary[]; warn
   }
 }
 
+export type ImportRow = {
+  channels?: string[]; gaps?: number | null;
+  integrity?: "VERIFIED" | "INVALID" | "UNKNOWN"; usable?: boolean;
+  source_id?: string | null; instrument?: string | null;
+  receipt_sha256: string; raw_sha256: string; revision: number; trashed: boolean;
+  status: "NORMALIZED" | "RAW_ONLY" | "REJECTED";
+  provider: string | null; source: string | null; symbol: string | null;
+  venue: string | null; listing: string | null; format: string | null;
+  rows: number; field_count: number; mapped_count: number; bytes: number;
+  first_ns: string | null; last_ns: string | null;
+};
+
+export type ImportField = {
+  field: string; usage: "MAPPED" | "RETAINED_ONLY" | "UNVERIFIED"; target: string | null;
+  present: number; missing: number; null: number; empty: number;
+};
+
+type ImportPage<T> = { items: T[]; next_offset: number | null };
+const importCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const importTime = (s: string | null) => s === null || (typeof s === "string" && /^-?\d{1,20}$/.test(s));
+
+function checkImport(valid: unknown): asserts valid {
+  if (!valid) throw new FaultError({ code: "IMPORTS_UNAVAILABLE", detail: "" });
+}
+
+function validImportRow(row: ImportRow, trashed: boolean) {
+  return row && isDigest(row.receipt_sha256) && isDigest(row.raw_sha256) && row.trashed === trashed
+    && importCount(row.revision) && row.revision > 0 && ["NORMALIZED", "RAW_ONLY", "REJECTED"].includes(row.status)
+    && [row.provider, row.source, row.symbol, row.venue, row.listing, row.format].every(v => v === null || typeof v === "string")
+    && [row.rows, row.field_count, row.mapped_count, row.bytes].every(importCount)
+    && (row.source_id == null || typeof row.source_id === "string")
+    && (row.instrument == null || typeof row.instrument === "string")
+    && (row.channels === undefined || (Array.isArray(row.channels) && row.channels.every(c => typeof c === "string")))
+    && (row.gaps == null || importCount(row.gaps))
+    && row.mapped_count <= row.field_count && importTime(row.first_ns) && importTime(row.last_ns);
+}
+
+async function importPage<T>(input: { action: "list"; query: string; trashed: boolean }
+  | { action: "fields"; receipt_sha256: string }, offset: number, limit: number): Promise<ImportPage<T>> {
+  checkImport(importCount(offset) && offset <= 100000 && importCount(limit) && limit > 0 && limit <= 50);
+  try {
+    const page = await invoke<ImportPage<T>>("market_imports", { input: { ...input, offset, limit } });
+    checkImport(Array.isArray(page?.items) && page.items.length <= limit && (page.next_offset === null
+      || (page.items.length > 0 && page.next_offset === offset + page.items.length && page.next_offset <= 100000)));
+    return page;
+  } catch (error) { throw normalise(error); }
+}
+
+export async function listImports(query: string, trashed: boolean, offset: number, limit: number) {
+  checkImport(typeof query === "string" && query.length <= 128 && typeof trashed === "boolean");
+  const page = await importPage<ImportRow>({ action: "list", query, trashed }, offset, limit);
+  checkImport(page.items.every(row => validImportRow(row, trashed))
+    && new Set(page.items.map(row => row.receipt_sha256)).size === page.items.length);
+  return page;
+}
+
+export async function importFields(receipt: string, offset: number, limit: number) {
+  checkImport(isDigest(receipt));
+  const page = await importPage<ImportField>({ action: "fields", receipt_sha256: receipt }, offset, limit);
+  checkImport(page.items.every(item => item && typeof item.field === "string"
+    && ["MAPPED", "RETAINED_ONLY", "UNVERIFIED"].includes(item.usage)
+    && (item.target === null || typeof item.target === "string")
+    && [item.present, item.missing, item.null, item.empty].every(importCount)));
+  return page;
+}
+
+export async function changeImport(row: ImportRow, action: "trash" | "restore") {
+  checkImport((action === "trash" || action === "restore") && validImportRow(row, action === "restore"));
+  const input = { action, receipt_sha256: row.receipt_sha256, expected_revision: row.revision };
+  try {
+    const next = await invoke<ImportRow>("market_imports", { input });
+    checkImport(validImportRow(next, !row.trashed) && next.receipt_sha256 === row.receipt_sha256
+      && next.raw_sha256 === row.raw_sha256 && next.revision === row.revision + 1);
+    return next;
+  } catch (error) { throw normalise(error); }
+}
+
 export async function captureHistory(
   key: string,
   stepMs: number | null,
-  channel: "INDIVIDUAL_TRADE" | "TRADE" = "INDIVIDUAL_TRADE",
+  channel: TradeChannel | null = null,
 ): Promise<CaptureHistory> {
   try {
     return (await invoke("captures_history", { key, channel, stepMs })) as CaptureHistory;
@@ -152,6 +234,111 @@ export async function captureHistory(
 export async function experimentRequest<T>(action: "series" | "list" | "read" | "record" | "segments" | "select" | "events" | "study" | "freeze" | "evaluate", input: object): Promise<T> {
   try {
     return await invoke<T>("research_experiments", { action, input });
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
+export const localOperations = ["OBSERVE", "BACKTEST", "PAPER", "LIVE"] as const;
+export const capabilityFlags = ["supported", "configured", "authorized", "ready"] as const;
+type Capability = Record<typeof capabilityFlags[number], boolean> & { reason: string };
+type LocalMarket = {
+  name?: string; data_source?: string; provider?: string;
+  id: string; venue: string; listing: string; native: string | null;
+  base: string; quote: string; model: string; revision: string;
+  as_of_ns: string; status: string; terms_sha256: string;
+  operations: Record<typeof localOperations[number], Capability>;
+};
+export type LocalCapabilities = {
+  schema: "local-market-capabilities/1" | "local-market-capabilities/2";
+  scope: "PAPER";
+  catalog_sha256: string;
+  capabilities_sha256: string;
+  markets: LocalMarket[];
+};
+
+const isDigest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const isLabel = (value: unknown) => typeof value === "string" && value.length > 0;
+
+function validMarket(market: LocalMarket) {
+  return market && [market.id, market.venue, market.listing, market.base, market.quote, market.model,
+    market.revision, market.as_of_ns, market.status].every(isLabel)
+    && /^\d{1,19}$/.test(market.as_of_ns) && BigInt(market.as_of_ns) <= 9223372036854775807n
+    && (market.native === null || isLabel(market.native)) && isDigest(market.terms_sha256)
+    && localOperations.every(name => {
+      const op = market.operations?.[name];
+      return op && capabilityFlags.every(key => typeof op[key] === "boolean") && isLabel(op.reason)
+        && op.ready === (op.reason === "READY")
+        && (!op.ready || (op.supported && op.configured && op.authorized))
+        && (name !== "LIVE" || capabilityFlags.every(key => !op[key]));
+    });
+}
+
+export async function localMarketCapabilities(expectedSha256?: string): Promise<LocalCapabilities> {
+  try {
+    const input = expectedSha256 === undefined ? {} : { expected_sha256: expectedSha256 };
+    const reply = await invoke<LocalCapabilities>("research_local_markets", { input });
+    const sources = reply?.schema === "local-market-capabilities/2";
+    if ((!sources && reply?.schema !== "local-market-capabilities/1") || reply.scope !== "PAPER"
+        || !isDigest(reply.catalog_sha256) || !isDigest(reply.capabilities_sha256)
+        || !Array.isArray(reply.markets) || !reply.markets.length || !reply.markets.every(validMarket)
+        || !reply.markets.every(m => sources
+          ? isLabel(m.data_source) && isLabel(m.name) && isLabel(m.provider)
+          : m.data_source === undefined && m.name === undefined && m.provider === undefined)
+        || new Set(reply.markets.map(market => market.id)).size !== reply.markets.length) {
+      throw new FaultError({ code: "LOCAL_MARKETS_INVALID", detail: "" });
+    }
+    if (expectedSha256 !== undefined && reply.capabilities_sha256 !== expectedSha256) {
+      throw new FaultError({ code: "LOCAL_MARKETS_STALE", detail: "" });
+    }
+    return reply;
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
+export type LocalStudy = {
+  market_id: string; operation: "OBSERVE" | "BACKTEST"; status: "FRESH" | "COMPLETE" | "PENDING";
+  quote: string; samples: number | null; spread: string | null;
+  ema_fast: string | null; ema_slow: string | null;
+  trades: number | null; fees: string | null; equity: string | null; pnl: string | null; pending: number | null;
+  queued?: number; omitted?: number;
+  realized?: string; pending_sale_pnl?: string; unrealized?: string | null;
+  open_cost?: string; posted_fees?: string;
+};
+
+export async function runLocalStudy(
+  snapshot: LocalCapabilities, marketId: string, operation: "OBSERVE" | "BACKTEST",
+): Promise<LocalStudy> {
+  const market = snapshot.markets.find(m => m.id === marketId);
+  const invalid = () => new FaultError({ code: "LOCAL_MARKETS_INVALID", detail: "" });
+  if (!market || !isDigest(snapshot.capabilities_sha256) || !["OBSERVE", "BACKTEST"].includes(operation)
+      || !market.operations[operation].ready) throw invalid();
+  const input = { market_id: market.id, operation, expected_sha256: snapshot.capabilities_sha256 };
+  try {
+    const r = await invoke<LocalStudy>("research_local_study", { input });
+    const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    const amount = (n: unknown) => typeof n === "string" && /^-?\d+(\.\d+)?$/.test(n);
+    if (r?.market_id !== market.id || r.operation !== operation || r.quote !== market.quote
+        || ![r.spread, r.ema_fast, r.ema_slow, r.fees, r.equity, r.pnl].every(v => v === null || amount(v))) {
+      throw invalid();
+    }
+    const security = operation === "BACKTEST" && market.model === "cash-security/1";
+    const costs = [r.realized, r.pending_sale_pnl, r.open_cost, r.posted_fees];
+    if (security ? !costs.every(amount) || (r.unrealized === null ? !r.omitted : !amount(r.unrealized) || !!r.omitted)
+        : [...costs, r.unrealized].some(value => value !== undefined)) throw invalid();
+    if (operation === "OBSERVE") {
+      if (r.status !== "FRESH" || !count(r.samples) || r.trades !== null || r.pending !== null
+          || r.fees !== null || r.equity !== null || r.pnl !== null
+          || r.queued !== undefined || r.omitted !== undefined) throw invalid();
+    } else if (!["PENDING", "COMPLETE"].includes(r.status) || !count(r.trades)
+        || (r.pending !== null && !count(r.pending)) || !count(r.queued ?? 0) || !count(r.omitted ?? 0)
+        || (r.status === "PENDING") !== ((r.pending ?? 0) > 0 || (r.queued ?? 0) > 0)
+        || ((r.omitted ?? 0) > 0 && (r.equity !== null || r.pnl !== null))
+        || r.samples !== null || r.spread !== null || r.ema_fast !== null || r.ema_slow !== null) {
+      throw invalid();
+    }
+    return r;
   } catch (error) {
     throw normalise(error);
   }
@@ -184,11 +371,11 @@ export async function researchReport(taskId: string, stepMs: number): Promise<Re
 
 export type OutboxRecord = {
   command_id: string;
-  state: "PENDING" | "UNKNOWN" | "ACCEPTED" | "REJECTED";
+  state: "RESERVED" | "UNSENT" | "PENDING" | "UNKNOWN" | "ACCEPTED" | "REJECTED";
   task_id: string | null;
   error: string | null;
   detail: string | null;
-  created_at_ns: number;
+  created_at_ns: string | number;
   payload_sha256?: string;
 };
 
@@ -205,31 +392,60 @@ export async function prepareExample(): Promise<PreparedExample> {
   }
 }
 
-export async function submitExample(submit: Record<string, unknown>): Promise<OutboxRecord> {
-  try {
-    return (await invoke("research_submit", { submit })) as OutboxRecord;
-  } catch (error) {
-    throw normalise(error);
+export async function submitBacktest(
+  submit: Record<string, unknown>,
+  track: (commandId: string) => void,
+  current: () => boolean,
+): Promise<OutboxRecord> {
+  // Bind both calls to the same snapshot. A failed reservation never dispatches.
+  const snapshot = structuredClone(submit);
+  const reserved = await invoke<OutboxRecord>("research_reserve", { submit: snapshot })
+    .catch(error => { throw normalise(error); });
+  const commandId = reserved.command_id;
+  if (reserved.state !== "RESERVED" || !/^desk-[0-9a-f]{32}$/.test(commandId) ||
+      !/^[0-9a-f]{64}$/.test(reserved.payload_sha256 ?? "")) {
+    throw new Error("RESERVATION_INVALID");
   }
+  if (!current()) throw new Error("INPUTS_CHANGED");
+  track(commandId);
+  try {
+    const reply = await invoke<OutboxRecord>("research_submit", { commandId, submit: snapshot });
+    if (reply.command_id === commandId && reply.payload_sha256 === reserved.payload_sha256 &&
+        ["PENDING", "UNKNOWN", "REJECTED", "UNSENT", "ACCEPTED"].includes(reply.state) &&
+        (reply.state !== "ACCEPTED" || /^task-[0-9a-f]{24}$/.test(reply.task_id ?? ""))) {
+      return reply;
+    }
+  } catch {
+    // Host timeout or bridge exit after acceptance. Only query this command.
+  }
+  return { ...reserved, state: "UNKNOWN" };
 }
 
 export async function researchActivity(commandId: string): Promise<OutboxRecord> {
   try {
-    return (await invoke("research_activity", { commandId })) as OutboxRecord;
+    const record = await invoke<OutboxRecord>("research_activity", { commandId });
+    if (record.command_id !== commandId ||
+        (record.state === "ACCEPTED" && !/^task-[0-9a-f]{24}$/.test(record.task_id ?? ""))) {
+      throw new Error("COMMAND_RECEIPT_INVALID");
+    }
+    return record;
   } catch (error) {
     throw normalise(error);
   }
 }
 
-export async function researchPending(): Promise<{ pending: OutboxRecord[] }> {
+export type PendingPage = { pending: OutboxRecord[]; after: string | null; invalid: number };
+
+export async function researchPending(after: string | null): Promise<PendingPage> {
   try {
-    return (await invoke("research_pending")) as { pending: OutboxRecord[] };
+    return await invoke<PendingPage>("research_pending", { after });
   } catch (error) {
     throw normalise(error);
   }
 }
 
 export type DatasetRow = {
+  sha256?: string | null;
   dataset_id: string;
   label: string | null;
   format: string | null;
@@ -243,6 +459,12 @@ export type DatasetRow = {
 };
 
 export type StrategyRow = {
+  product?: string | null;
+  source_alias?: string | null;
+  strategy_ref?: string | null;
+  registered_at_ns?: string | null;
+  latest_registration?: boolean | null;
+  origin?: string | null;
   strategy_id: string | null;
   strategy_version: string | null;
   manifest_digest: string | null;
@@ -412,7 +634,12 @@ export async function accountsObservations(): Promise<{ accounts: Record<string,
   }
 }
 
-export async function accountsRefresh(account: string): Promise<{ ok: boolean; account: string; error?: string; detail?: string }> {
+export type AccountRefreshResult = {
+  ok: boolean; account: string; error?: string; detail?: string;
+  local?: {state: "unavailable"} | {state: "queued"; writer: string; ticket: number; revision: number; epoch: number;
+    review_before?: NonNullable<NonNullable<PersonalAccountStatus["service_control"]>["order_isolation"]>};
+};
+export async function accountsRefresh(account: string): Promise<AccountRefreshResult> {
   try {
     return (await invoke("accounts_refresh", { account })) as { ok: boolean; account: string; error?: string; detail?: string };
   } catch (error) {
@@ -428,7 +655,27 @@ export async function accountSetupStart(venue: string, product: string, account?
   }
 }
 
+export type AccountStopEvidence = {
+  service_closed: boolean | null;
+  gateway_closed: boolean | null;
+  local_revoked: boolean | null;
+  journal_persisted: boolean | null;
+  emergency: boolean;
+  sequence: string | null;
+  command_id: string | null;
+  observed_at_ms: number;
+};
+
+export function personalAccountStop(account: string, target: string, commandId: string) {
+  return invoke<{account_id: string; registration: string; command_id: string; evidence: AccountStopEvidence | null}>(
+    "personal_account_stop", { account, target, commandId },
+  ).catch(error => { throw normalise(error); });
+}
+
 export type PersonalAccountStatus = {
+  stop_target?: string;
+  stop_registration?: string;
+  stop_observation?: AccountStopEvidence;
   trading_authorized?: boolean;
   account_id: string;
   alias: string;
@@ -444,13 +691,49 @@ export type PersonalAccountStatus = {
   detail: string | null;
   database_issue?: string | null;
   missing_evidence?: string[];
+  recovery_conflicts?: string[];
   last_sync_at_ns: string | number | null;
+  resumed_strategies?: string[];
+  local_read?: {finished: number; matched: number; trusted: boolean;
+    cash?: {asset: string; venue_free: string | null; reserved: string; desk_free?: string; shared_free?: string; ledger_free: string; available: string} | null};
   service_control: {
     send_control: string | null;
     stopped: boolean | null;
     gateway_stopped: boolean | null;
     restore_epoch: number | null;
     restore_reason: string | null;
+    recovery_basis?: string | null;
+    personal_review_ready?: boolean;
+    economic_restore_complete?: boolean;
+    order_review?: { unknown_count?: number; conflict_count?: number; reasons?: string[] };
+    active_stop?: "MAINTENANCE" | "EMERGENCY" | null;
+    order_isolation?: {
+      shared_dependency?: string;
+      history_status?: "PENDING" | "CHECKING" | "RETRY_PENDING" | "AWAITING_EVIDENCE" | "VERIFIED" | "CONFLICT";
+      history_shared_conflict?: boolean;
+      history_attempts?: number;
+      history_retry_after_ms?: number;
+      stage?: string;
+      field?: string;
+      scope?: string;
+      local_ref?: string;
+      retryable?: boolean;
+      legacy_missing_position?: number;
+      legacy_missing_gross?: number;
+      held_count?: number;
+      attempts?: number;
+      retrying?: boolean;
+      retry_after_ms?: number;
+      last_result?: string;
+      last_failure?: string;
+    } | null;
+    current_resources_required?: boolean | null;
+    account_sync_ready?: boolean;
+    recovery_proof?: {
+      local_order_coverage?: boolean;
+      account_history?: boolean;
+      reverse_inventory?: boolean;
+    } | null;
     journal_durable: number | null;
     writer_instance_id?: string | null;
   } | null;
@@ -459,7 +742,8 @@ export type PersonalAccountStatus = {
     spot_pair_scope?: boolean; spot_pair_review?: boolean; max_account_position_notional?: string | null;
     capital: string | null; max_order: string | null; max_position_notional: string | null;
     min_order_notional: string | null; max_in_flight_notional: string | null;
-    max_open_orders: number | null; price_band_bps: number | null;
+    max_open_orders: number | string | null; price_band_bps: number | null;
+    limit_evidence?: Record<string, { source: string; state: "FINITE" | "DISABLED" | "UNKNOWN"; value: string | number | null }>;
     fee_upper_bps: number | null;
     initial_margin_bps: number | null; maintenance_margin_bps: number | null;
     sources: Record<string, string | null>;
@@ -501,8 +785,9 @@ export async function personalActivity(account: string, cursor: string | null = 
   }
 }
 
-export type ReportRow = {
-  id: string;
+export type ReportRevision = { id: string; sha256: string };
+
+export type ReportRow = ReportRevision & {
   title: string;
   strategy_id: string | null;
   strategy_version: string | null;
@@ -514,11 +799,21 @@ export type ReportRow = {
   excerpt: string;
 };
 
-export type ReportDetail = { id: string; markdown: string; bytes: number };
+export type ReportDetail = ReportRevision & { markdown: string; bytes: number; task_ids: string[] };
+export type ReportPage = {
+  root: string;
+  reports: ReportRow[];
+  diagnostics: Record<string, { code: string }>;
+  offset: number;
+  limit: number;
+  total: number;
+};
 
-export async function researchReports(): Promise<{ root: string; reports: ReportRow[] }> {
+export async function researchReports({ offset = 0, limit = 400, strategyId, taskIds = [] }: {
+  offset?: number; limit?: number; strategyId?: string; taskIds?: string[];
+} = {}): Promise<ReportPage> {
   try {
-    return (await invoke("research_reports")) as { root: string; reports: ReportRow[] };
+    return (await invoke("research_reports", { offset, limit, strategyId, taskIds })) as ReportPage;
   } catch (error) {
     throw normalise(error);
   }
@@ -534,9 +829,17 @@ export async function researchReportMd(id: string, sha256?: string): Promise<Rep
 
 export type ReportExport = { saved: boolean; path?: string; bytes?: number };
 
-export async function researchReportExport(id: string): Promise<ReportExport> {
+export async function researchResultExport(input: { taskId: string; sha256: string; verdict: string }): Promise<ReportExport> {
   try {
-    return (await invoke("research_report_export", { id })) as ReportExport;
+    return (await invoke("research_result_export", input)) as ReportExport;
+  } catch (error) {
+    throw normalise(error);
+  }
+}
+
+export async function researchReportExport({ id, sha256 }: ReportRevision): Promise<ReportExport> {
+  try {
+    return (await invoke("research_report_export", { id, sha256 })) as ReportExport;
   } catch (error) {
     throw normalise(error);
   }
@@ -550,9 +853,9 @@ export async function researchExportReveal(): Promise<{ opened: boolean; folder:
   }
 }
 
-export async function researchReportCopy(id: string): Promise<{ copied: boolean }> {
+export async function researchReportCopy({ id, sha256 }: ReportRevision): Promise<{ copied: boolean }> {
   try {
-    return (await invoke("research_report_copy", { id })) as { copied: boolean };
+    return (await invoke("research_report_copy", { id, sha256 })) as { copied: boolean };
   } catch (error) {
     throw normalise(error);
   }
@@ -587,6 +890,33 @@ export async function lanesList(): Promise<{ lanes: LaneRow[]; root: string | nu
   }
 }
 
+export type LaneFault = {
+  event_id: string;
+  source: string;
+  kind: string;
+  phase: string;
+  reason: string;
+  observed_at_ns: string;
+  attribution: "RUN" | "SHARED";
+  logical_run: string | null;
+  mode: string | null;
+  scope: string | null;
+};
+
+export type LaneFaults = {
+  mode: string;
+  scope: string;
+  logical_run: string;
+  run: LaneFault[];
+  shared: LaneFault[];
+  partial: boolean;
+  files_read: number;
+};
+
+export function laneFaults(laneId: string) {
+  return invoke<LaneFaults>("lane_faults", { laneId }).catch(error => { throw normalise(error); });
+}
+
 export type LaneSection = "assets" | "positions" | "orders" | "fills" | "fees" | "risk" | "performance" | "exceptions" | "decisions";
 
 export type LaneRecord = {
@@ -602,6 +932,9 @@ export type LaneRecord = {
 };
 
 export type SavedInstallation = {
+  current?: boolean;
+  run_digest?: string;
+  transition_blocked?: "PAUSE_LANE_UNAVAILABLE";
   install_id: string;
   strategy_id: string;
   strategy_version: string;
@@ -622,6 +955,16 @@ export function laneVersions(laneId: string, strategyId: string) {
 
 export function laneLiveHistory(laneId: string, section: LaneSection, offset: number) {
   return invoke<LaneRecord>("lanes_live_history", { laneId, section, offset }).catch((error) => {
+    throw normalise(error);
+  });
+}
+
+export type LaneLiveRecords =
+  | { available: true; performance: LaneRecord; assets: LaneRecord; fills: LaneRecord; selected: LaneRecord }
+  | { available: false; error: string; detail?: string };
+
+export function laneLiveRecords(laneId: string, section: LaneSection, offset: number) {
+  return invoke<LaneLiveRecords>("lanes_live_records", { laneId, section, offset }).catch((error) => {
     throw normalise(error);
   });
 }
@@ -692,6 +1035,29 @@ export function paperStrategyStop(laneId: string, strategyId: string, commandId?
   });
 }
 
+export type PaperTransitionReply = {
+  available: boolean;
+  command_id: string;
+  error?: string;
+  reason?: string;
+  state?: "REVIEWED" | "PAUSE_PENDING" | "RESUME_LAUNCHED";
+  approved?: boolean;
+  digest?: string;
+  generation?: string | number;
+  service_epoch?: string | number;
+  gateway_approval_ref?: string | null;
+  approval_command?: string | null;
+};
+
+export function paperTransition(input: {
+  laneId: string; strategyId: string; runDigest: string;
+  operation: "pause-strategy" | "resume-paused-strategy";
+  commandId: string; approvalRef: string | null; gatewayApprovalRef: string | null;
+  confirmedDigest: string | null;
+}) {
+  return paperInvoke<PaperTransitionReply>("paper_transition", input);
+}
+
 export function paperInstall(laneId: string, approvalRef: string, request: unknown, commandId?: string) {
   return paperInvoke<PaperActionReply>("paper_install", {
     laneId, approvalRef, request, commandId: commandId ?? null,
@@ -710,9 +1076,13 @@ export type ManualLiveReview = DeskReview & { funding_required?: false; initial_
 export type OperatorOrder = {
   id: string; revision: string; instrument: string; side: string; order_type: string;
   state: string; price: string; filled: string; quantity: string | null;
-  cancel_state: string | null; cancelable: boolean;
+  cancel_state: string | null; cancelable: boolean; writer_started?: boolean; handed_off?: boolean;
   liability?: string; reserved_cash?: string; reserved_qty?: string; reserved_fee?: string; released?: string;
   time_in_force?: string | null; reduce_only?: boolean; position_side?: string | null;
+};
+export type ExecutionMetrics = {
+  orders?: number | null; fills?: number | null; unresolved_orders?: number | null;
+  unknown_orders?: number | null; failed_orders?: number | null; partially_filled_orders?: number | null;
 };
 export type OperatorStatus = {
   account_activation?:string;
@@ -722,18 +1092,21 @@ export type OperatorStatus = {
   positions?: {asset?: string; instrument?: string; quantity: string; side?: string; margin?: string}[] | null;
   id: string; account: string; strategy: string; instrument: string; outcome: string; expires_at: string;
   observed_at_ns: string; revision: string; restored: boolean; stopped: boolean; stop_durable: boolean | null;
+  capital_stop_generation?: number | null;
   send_control: string; lease_active: boolean; reducing: boolean; reduction_durable: boolean;
   draining: boolean; exit_supported: boolean; handoff_protection?: boolean; exit_phase: string; attempts: number;
   additional_book?: boolean; continuous?: boolean; contract?: string; account_matched?: boolean; retirement_verified?: boolean; economic_sequence?: string;
   group_exit_ready?: boolean;
   unsettled?: boolean | null;
   ticket_wait?: string | null;
-  orders: OperatorOrder[] | null; truncated: boolean; orders_state: string; economic_state: string;
-  unknown_count: number; durable_prefix: string; journal_blocked: boolean;
+  orders: OperatorOrder[] | null; truncated: boolean; orders_state: string | null; economic_state: string | null;
+  order_scope?: "ACTIVE_AND_SELECTED" | "SELECTED_ORDER"; execution_metrics?: ExecutionMetrics | null;
+  unknown_count: number | null; durable_prefix: string; journal_blocked: boolean;
   balances: {asset: string; free: string; reserved: string; settlement_due?: string}[] | null;
 };
 export type OperatorReceipt = DeskReview & {
   id: string; strategy: string; receipt: string; submitted: number;
+  order_binding?: { lane_id: string; contract_id: string; generation: number; grant_id: string; grant_generation: number };
   account?: string; contract_id?: string; allocation_id?: string; kind?: string;
   venue?: string; product?: string; instrument?: string; market?: string; outcome?: string; expires_at?: string;
 };
@@ -744,8 +1117,45 @@ export function ticketMarket(market_id:string,asset_id="") {
   return invoke<{market:Record<string,unknown>;asset_id?:string;fee_bps?:string;tick_size?:string;asks?:string;bids?:string}>(
     "manual_live_contract",{request:{operation:"PUBLIC_TICKET_MARKET",market_id,asset_id}}).catch(e=>{throw normalise(e);});
 }
+type AssetAmounts = { asset: string; amount: string }[];
+export type ContractEconomics = {
+  product?: "SPOT" | "PREDICTION_CLAIM" | "PERP";
+  perpetual?: { quote: string; margin_added: string; margin_released: string; realized_pnl: string };
+  funding?: {
+    allocated: number; excluded_book: number; unassigned_account: number;
+    received: string; paid: string;
+  };
+  redemption?: {
+    allocated: number; excluded_book: number;
+    burned: AssetAmounts; received: AssetAmounts; fees: AssetAmounts; book_reserved: AssetAmounts;
+  };
+  binding: {
+    strategy_id: string; allocation_id: string; contract_id: string; generation: number;
+    grant_id: string; grant_generation: number; execution_id: null;
+  };
+  net_movements: AssetAmounts; remaining_lots: AssetAmounts; fill_fees: AssetAmounts;
+  order_reserves: AssetAmounts; book_settlement_due: boolean;
+  origin_inventory?: {
+    asset: string; quote: string;
+    held: string; held_cost: string; held_entry_fee: string;
+    elsewhere: string; elsewhere_cost: string; elsewhere_entry_fee: string;
+    transferred_out: string; returned: string;
+  }[];
+  recorded_charges?: AssetAmounts;
+  book_settlement_amounts?: AssetAmounts;
+};
+export type OperatorHistoryPage = {
+  contract_economics?: ContractEconomics;
+  account?: string; strategy_id?: string; allocation_id?: string; order_binding?: OperatorReceipt["order_binding"];
+  id: string; data: Record<string, unknown>[]; offset: number; next_offset: number | null;
+  total: number | null; execution_metrics: ExecutionMetrics | null;
+  section?: string; source?: string; coverage?: string; journal_stream?: string;
+  durable_prefix?: number; durable_digest?: string; observed_at_ns?: string | number;
+  strategy_version?: string | null; financial_revision?: number; contract_id?: string;
+  order_scope?: "LIVE_CONTRACT" | "LIVE_MANUAL_BOOK" | "LIVE_STRATEGY";
+};
 export function operatorHistory(id:string, section:string, offset:number) {
-  return invoke<{id:string; data:Record<string,unknown>[]; next_offset:number|null}>("manual_live_contract",
+  return invoke<OperatorHistoryPage>("manual_live_contract",
     {request:{id,operation:"HISTORY",section,offset:String(offset)}}).catch(e=>{throw normalise(e);});
 }
 export function contractStages(id: string) {
@@ -754,7 +1164,18 @@ export function contractStages(id: string) {
     "manual_live_contract", { request: { id, operation: "BOOK_STATUS" } }
   ).catch(e => { throw normalise(e); });
 }
+export type StrategyStopReceipt = {
+  schema: "myrmeon-strategy-stop-receipt/1";
+  id: string; account: string; strategy: string; contract: string; revision: string;
+  command_id: string; received_at_ns: string; durable_ack: true; replayed: boolean;
+} & ({ target: "CAPITAL_CONTRACT"; generation: number } | { target: "STRATEGY_TAG"; generation: null });
+export function stopStrategy(id: string, revision: string) {
+  return invoke<StrategyStopReceipt>("manual_live_contract", {
+    request: { id, operation: "STOP_STRATEGY", revision },
+  }).catch(e => { throw normalise(e); });
+}
 export function operatorContract(request: Record<string,string>) {
+  if (request.operation === "STOP_STRATEGY") return Promise.reject(new Error("Use stopStrategy for STOP receipts"));
   return invoke<OperatorStatus>("manual_live_contract", { request }).catch(e => { throw normalise(e); });
 }
 export function listProposals() {

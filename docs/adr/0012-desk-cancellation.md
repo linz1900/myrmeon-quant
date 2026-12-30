@@ -4,7 +4,7 @@
 
 Manual accounts have no static execution grant. Status could show an order as cancellable while both dispatch and wind-down then failed to obtain a deadline from a sole static grant.
 
-[ADR-0015](0015-risk-journal.md) revises the candidate dispatch acknowledgement boundary.
+[ADR-0015](0015-risk-journal.md) revises the candidate dispatch acknowledgement boundary. [ADR 0028](0028-cancellation-evidence.md) extends the private design to explicit refusals, fresh authorization and identity checks for superseded orders.
 
 The owner can cancel an identified cash strategy order under its current contract, including after expiry, revocation or renewal of the same Grant. Cancellation reuses the service deadline, contract, allocation, grant generation, order revision and journal receipt. Automatic wind-down still requires a lease and approved exit terms. Group exit readiness checks the lease too.
 

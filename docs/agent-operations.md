@@ -1,5 +1,11 @@
 # Agent operations by task
 
+## Market evidence and pending orders
+
+When asked about a market, report installed capabilities, current subscription health, selected interval coverage and account permissions separately. An unselected instrument cannot establish readiness. Do not infer a trading grant from a reference quote. For an external API export, retain the original and use [dataset registration](../mcp/README.md#register-a-local-research-dataset).
+
+For an interrupted user request, preserve its original reference and describe the last confirmed stage. A duplicate lookup provides information about that request. A distinct proposal still needs its own review. Never describe acknowledgement as execution. See [the manual workflow](manual-live.md).
+
 Use the applicable section only after an explicit objective. [Activation](../AGENTS.md) and the full [RSI Charter](../RSI-CHARTER.md) apply first.
 
 ## Product entry points

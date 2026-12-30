@@ -64,6 +64,33 @@ class DraftTests(unittest.TestCase):
         market.update(product="PERP",initial_margin_bps=1000,maintenance_margin_bps=500)
         self.assertFalse(self.run_tool(market=market,limits=limits,order=dict(order,reduce_only=True)).is_error)
 
+    def test_inherited_limit_is_not_a_ticket_amount(self):
+        market = dict(product="SPOT", base="ETH", quote="USDT")
+        limits = dict(inherit_account_limits=True)
+        for side in ("SELL", "BUY"):
+            order = dict(order_type="LIMIT", price="10", quantity="1", side=side, time_in_force="GTC")
+            draft = self.run_tool(market=market, limits=limits, order=order).structured_content["contract"]
+            self.assertEqual(draft["limits"], limits)
+            intent, _ = proposals.normalize_contract(draft)
+            self.assertNotIn("max_order", intent)
+            self.assertIn("inherit_account_limits", intent)
+            self.assertNotIn("999999999999999999.99999999", proposals.encode("generator", draft)[0])
+            order = dict(order_type="MARKET", quantity="1", side=side)
+            self.assertTrue(self.run_tool(market=market, limits=limits, order=order).is_error)
+            explicit = dict(limits, max_order="12.50000001")
+            self.assertEqual(self.run_tool(market=market, limits=explicit, order=order)
+                             .structured_content["contract"]["limits"], explicit)
+
+    def test_inheritance_does_not_replace_the_all_in_budget(self):
+        for kind in ("FAK", "FOK"):
+            order = dict(order_type=kind, side="BUY", price="0.02")
+            limits = dict(inherit_account_limits=True)
+            self.assertTrue(self.run_tool(limits=limits, order=dict(order, quantity="5")).is_error)
+            result = self.run_tool(limits=limits, order=dict(order, total_pusd="1.000001"))
+            draft = result.structured_content["contract"]
+            self.assertNotIn("max_order", draft["limits"])
+            self.assertEqual(draft["single_execution"]["order"]["total_pusd"], "1.000001")
+
     def test_continuous(self):
         fixture=Path(__file__).resolve().parents[2]/"examples/manual-live/binance-spot-first.synthetic.json"
         original=json.loads(fixture.read_text())

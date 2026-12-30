@@ -1,18 +1,32 @@
 //! A single authorized cancellation of an already-installed order.
 use crate::core::EconomicCoreConfig;
 use crate::error::{EconError, Result};
-use crate::event::{ApprovedOrderRef, DecisionProposal, TransportKind};
+use crate::event::{ApprovedOrderRef, DecisionProposal};
+use crate::fixed::{Cash, Price};
 use crate::ids::{AccountId, Digest, LogicalOrderId, SendAttemptId};
 use crate::json::Json;
 use crate::ledger::cash_to_qty;
 use crate::oms::OrderEntry;
 use crate::perp::PerpOrderOptions;
 
+/// Read-side facts from the installed order. Never serialized into the
+/// authorization, recorded intent or exchange request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelExecution {
+    pub filled: Cash,
+    pub close_activation: Option<Cash>,
+    pub working_price: Option<Price>,
+    pub terminal: Option<Cash>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelIntent {
     target: ApprovedOrderRef,
     account: AccountId,
     native_order_id: Option<String>,
+    execution: CancelExecution,
+    // Read-side verifier input only. It never enters the intent record or DELETE body.
+    original_order: Option<Box<OrderEntry>>,
     attempt: SendAttemptId,
 }
 
@@ -25,6 +39,12 @@ impl CancelIntent {
     }
     pub fn native_order_id(&self) -> Option<&str> {
         self.native_order_id.as_deref()
+    }
+    pub fn execution(&self) -> CancelExecution {
+        self.execution
+    }
+    pub fn original_order(&self) -> Option<&OrderEntry> {
+        self.original_order.as_deref()
     }
     pub fn attempt(&self) -> SendAttemptId {
         self.attempt
@@ -46,6 +66,9 @@ impl CancelIntent {
         key: &str, digest: Digest, generation: u64,
     ) -> Result<Self> {
         let attempt = attempt_id(key, order.id, generation);
+        if !order.can_start_cancel_attempt() || order.cancel_attempt == Some(attempt) {
+            return Err(EconError::Conflict { what: "cancellation needs a fresh authorized attempt" });
+        }
         let target = ApprovedOrderRef {
             buy_budget: order.buy_budget,
             native_order: order.native_order.clone(),
@@ -83,31 +106,51 @@ impl CancelIntent {
             target,
             account: config.descriptor.account.clone(),
             native_order_id: order.venue_order_id.clone(),
+            execution: CancelExecution {
+                filled: order.filled_qty,
+                close_activation: order.close_activation_qty,
+                working_price: order.confirmed_working_price,
+                terminal: order.terminal_cumulative_qty,
+            },
+            original_order: order.is_resting_prediction().then(|| Box::new(order.clone())),
             attempt,
         })
     }
 
     pub(crate) fn record(&self) -> Json {
-        Json::object()
-            .set("target", Json::str(self.target.logical_order_id.hex()))
-            .set("attempt", Json::str(self.attempt.hex()))
-            .set("account", Json::str(self.account.as_str()))
-            .set(
-                "strategy",
-                Json::str(self.target.strategy_instance.as_str()),
-            )
-            .set("venue", Json::str(self.target.venue.as_str()))
-            .set("instrument", Json::str(self.target.instrument.as_str()))
-            .set("product", Json::str(self.target.product.as_str()))
-            .set("deadline_mono_ns", Json::int(self.target.deadline_mono_ns))
-            .set(
-                "auth_generation",
-                Json::int(self.target.auth_generation as i64),
-            )
+        let target = &self.target;
+        binding_fields(target.logical_order_id, &self.account, target.strategy_instance.as_str(),
+            target.venue.as_str(), target.instrument.as_str(), target.product.as_str(),
+            self.attempt, target.deadline_mono_ns, target.auth_generation)
     }
 }
 
-fn attempt_id(decision: &str, target: LogicalOrderId, generation: u64) -> SendAttemptId {
+// Historical validation must not prepare a fresh intent or copy an order's fills.
+pub(crate) fn binding_record(
+    order: &OrderEntry, account: &AccountId, attempt: SendAttemptId, deadline: i64,
+) -> Json {
+    binding_fields(order.id, account, order.strategy.as_str(), order.venue.as_str(),
+        order.instrument.as_str(), order.product.as_str(), attempt, deadline, order.auth_generation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn binding_fields(
+    target: LogicalOrderId, account: &AccountId, strategy: &str, venue: &str,
+    instrument: &str, product: &str, attempt: SendAttemptId, deadline: i64, generation: u64,
+) -> Json {
+    Json::object()
+        .set("target", Json::str(target.hex()))
+        .set("attempt", Json::str(attempt.hex()))
+        .set("account", Json::str(account.as_str()))
+        .set("strategy", Json::str(strategy))
+        .set("venue", Json::str(venue))
+        .set("instrument", Json::str(instrument))
+        .set("product", Json::str(product))
+        .set("deadline_mono_ns", Json::int(deadline))
+        .set("auth_generation", Json::int(generation as i64))
+}
+
+pub(crate) fn attempt_id(decision: &str, target: LogicalOrderId, generation: u64) -> SendAttemptId {
     SendAttemptId(Digest::of_json(
         &Json::object()
             .set("schema", Json::str("myrmeon-cancel-attempt/1"))
@@ -118,9 +161,7 @@ fn attempt_id(decision: &str, target: LogicalOrderId, generation: u64) -> SendAt
 }
 
 pub(crate) fn record_attempt(order: &mut OrderEntry, attempt: SendAttemptId) -> Result<()> {
-    if order.cancel_attempt.is_some()
-        && order.cancel_transport != Some(TransportKind::CancelProvenNotSent)
-    {
+    if !order.can_start_cancel_attempt() || order.cancel_attempt == Some(attempt) {
         return Err(EconError::Conflict {
             what: "cancellation already pending",
         });

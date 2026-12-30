@@ -22,6 +22,8 @@ Appending in arrival order lets network latency determine cost. Recomputing hist
 
 This insertion rule applies only to Binance Live Spot. It excludes late sales and buys that would precede a settled sale. Reconciliation preserves legacy lots found in reverse order and blocks further order submission.
 
+[ADR 0032](0032-claim-execution-order.md) applies the intact-lot principle to a separate source of ordering evidence for prediction claims.
+
 ## Verification and review
 
 The [spot settlement tests](../../native/myrmeon-core/src/spot_settlement_tests.rs) cover reversed delivery, equal timestamps, SOR, checkpoint recovery and conflicts after a sale. Verify that replay reproduces the corrected inventory, repeated trade pages add no duplicate fills, and restart preserves the block on insertion across a settled sale.

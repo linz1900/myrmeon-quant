@@ -2,11 +2,11 @@
 import base64
 import hashlib
 import json
-import mmap
-import os
 import re
 
-from myrmeon_mcp_ledger import atomic_write_text, canonical_json, read_json
+from myrmeon_mcp_ledger import (
+    atomic_write_text, backtest_presentation, canonical_json, has_report_proof, read_json, sha256_bytes, sha256_text,
+)
 from myrmeon_mcp_rustbridge import BridgeError
 
 SPACE = re.compile(rb"\s*")
@@ -53,65 +53,120 @@ def _after_value(source, start):
     return cursor
 
 
-def _index(stream, stamp, task):
-    if not stamp["size"]:
-        raise ValueError("empty native report")
+def report_index(source, digest):
+    """Reproducible byte ranges. Only a digest anchored in the terminal task authorizes reuse."""
     fields = {}
-    with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as source:
-        cursor = SPACE.match(source, 0).end()
-        if source[cursor:cursor + 1] != b"{":
-            raise ValueError("report root must be an object")
+    cursor = SPACE.match(source, 3 if source.startswith(b"\xef\xbb\xbf") else 0).end()
+    if source[cursor:cursor + 1] != b"{":
+        raise ValueError("report root must be an object")
+    cursor = SPACE.match(source, cursor + 1).end()
+    while source[cursor:cursor + 1] != b"}":
+        if source[cursor:cursor + 1] != b'"':
+            raise ValueError("invalid report field name")
+        end = _after_string(source, cursor)
+        key = json.loads(source[cursor:end])
+        cursor = SPACE.match(source, end).end()
+        if source[cursor:cursor + 1] != b":" or key in fields:
+            raise ValueError("invalid or duplicate report field")
+        start = SPACE.match(source, cursor + 1).end()
+        end = _after_value(source, start)
+        fields[key] = {"start": start, "size": end - start, "sha256": hashlib.sha256(memoryview(source)[start:end]).hexdigest()}
+        cursor = SPACE.match(source, end).end()
+        if source[cursor:cursor + 1] == b"}":
+            break
+        if source[cursor:cursor + 1] != b",":
+            raise ValueError("invalid report field separator")
         cursor = SPACE.match(source, cursor + 1).end()
-        while source[cursor:cursor + 1] != b"}":
-            if source[cursor:cursor + 1] != b'"':
-                raise ValueError("invalid report field name")
-            end = _after_string(source, cursor)
-            key = json.loads(source[cursor:end])
-            cursor = SPACE.match(source, end).end()
-            if source[cursor:cursor + 1] != b":" or key in fields:
-                raise ValueError("invalid or duplicate report field")
-            start = SPACE.match(source, cursor + 1).end()
-            end = _after_value(source, start)
-            fields[key] = {"start": start, "size": end - start, "sha256": hashlib.sha256(memoryview(source)[start:end]).hexdigest()}
-            cursor = SPACE.match(source, end).end()
-            if source[cursor:cursor + 1] == b"}":
-                break
-            if source[cursor:cursor + 1] != b",":
-                raise ValueError("invalid report field separator")
-            cursor = SPACE.match(source, cursor + 1).end()
-        if SPACE.match(source, cursor + 1).end() != len(source) or "outcome" not in fields:
-            raise ValueError("incomplete native report")
-        outcome = fields["outcome"]
-        if outcome["size"] <= 32768:
-            summary = json.loads(source[outcome["start"]:outcome["start"] + outcome["size"]])
-        else:
-            summary = {"status": task.get("outcome_status"), "reason": task.get("outcome_reason"), "full_detail_field": "outcome"}
-        return {"stamp": stamp, "fields": fields, "field_names": list(fields), "outcome": summary, "sha256": hashlib.sha256(source).hexdigest()}
+    if SPACE.match(source, cursor + 1).end() != len(source):
+        raise ValueError("incomplete native report")
+    outcome = fields.get("outcome")
+    summary = None
+    if outcome and outcome["size"] <= 32768:
+        summary = json.loads(source[outcome["start"]:outcome["start"] + outcome["size"]])
+    return {"schema": "myrmeon-native-report-index/1", "size_bytes": len(source),
+            "sha256": digest, "fields": fields,
+            "field_names": list(fields), "outcome": summary}
+
+
+def _cached_index(index_path, task):
+    try:
+        index = read_json(index_path)
+        if (index and index.get("sha256") == task["report_sha256"]
+                and index.get("size_bytes") == task["report_size_bytes"]
+                and sha256_text(canonical_json(index)) == task["report_index_sha256"]):
+            return index
+    except (OSError, ValueError, RecursionError):
+        pass  # A missing or damaged sidecar can be recreated from verified original bytes.
+    return None
+
+
+def _verify(task, size, digest):
+    if size != task["report_size_bytes"] or digest != task["report_sha256"]:
+        raise BridgeError("NATIVE_REPORT_CHANGED", task["task_id"])
+
+
+def _verified_slice(report, task, start, stop):
+    # Do not seek back after hashing. Only release bytes from the stream just verified.
+    digest = hashlib.sha256()
+    offset = 0
+    data = bytearray()
+    while chunk := report.read(1 << 20):
+        end = offset + len(chunk)
+        if end > task["report_size_bytes"]:
+            raise BridgeError("NATIVE_REPORT_CHANGED", task["task_id"])
+        digest.update(chunk)
+        if start < end and stop > offset:
+            data.extend(chunk[max(0, start - offset):stop - offset])
+        offset = end
+    _verify(task, offset, digest.hexdigest())
+    return data
 
 
 def page(report_path, index_path, task, args):
-    with report_path.open("rb") as report:
-        info = os.fstat(report.fileno())
-        stamp = {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns, "inode": info.st_ino}
-        index = read_json(index_path)
-        if not index or index.get("stamp") != stamp:
-            try:
-                index = _index(report, stamp, task)
-            except (IndexError, ValueError) as error:
-                raise BridgeError("INVALID_NATIVE_REPORT", str(error)) from error
-            atomic_write_text(index_path, canonical_json(index))
-        selected = {"start": 0, "size": stamp["size"], "sha256": index["sha256"]}
-        if "field" in args:
-            selected = index["fields"].get(args["field"])
-            if selected is None:
-                raise BridgeError("FIELD_NOT_FOUND", args["field"])
-        start = args.get("offset", 0)
-        size = selected["size"]
-        report.seek(selected["start"] + min(start, size))
-        data = report.read(min(args.get("limit", 32768), max(0, size - start)))
+    if not has_report_proof(task):
+        raise BridgeError("NATIVE_REPORT_UNVERIFIED", task["task_id"])
+    if report_path is None:
+        raise BridgeError("NATIVE_REPORT_UNAVAILABLE", task["task_id"])
+    index = _cached_index(index_path, task)
+    start = args.get("offset", 0)
+    try:
+        with report_path.open("rb") as report:
+            source = None
+            if index is None:
+                source = report.read(task["report_size_bytes"] + 1)
+                _verify(task, len(source), sha256_bytes(source))
+                index = report_index(source, task["report_sha256"])
+                serialized = canonical_json(index)
+                if sha256_text(serialized) != task["report_index_sha256"]:
+                    raise BridgeError("NATIVE_REPORT_INDEX_MISMATCH", task["task_id"])
+                try:
+                    atomic_write_text(index_path, serialized)
+                except OSError:
+                    pass  # An unwritable cache cannot invalidate a verified report.
+            selected = index
+            if "field" in args:
+                selected = index["fields"].get(args["field"])
+                if selected is None:
+                    raise BridgeError("FIELD_NOT_FOUND", args["field"])
+            size = selected["size"] if "field" in args else index["size_bytes"]
+            begin = selected.get("start", 0) + min(start, size)
+            end = begin + min(args.get("limit", 32768), max(0, size - start))
+            data = (source[begin:end] if source is not None
+                    else _verified_slice(report, task, begin, end))
+    except OSError as error:
+        raise BridgeError("NATIVE_REPORT_UNAVAILABLE", task["task_id"]) from error
     next_offset = start + len(data) if start + len(data) < size else None
-    reply = {"task_id": task["task_id"], "outcome": index["outcome"], "fields": index.get("field_names", list(index["fields"])), "size_bytes": size,
-             "sha256": selected["sha256"], "offset": start, "next_offset": next_offset}
+    outcome = index["outcome"]
+    if outcome is None:
+        outcome = {"status": task.get("outcome_status"), "reason": task.get("outcome_reason")}
+        if "outcome" in index["fields"]:
+            outcome["full_detail_field"] = "outcome"
+    reply = {"task_id": task["task_id"], "state": task.get("state"), **backtest_presentation(task),
+             "outcome": outcome, "fields": index["field_names"],
+             "report_sha256": task["report_sha256"], "report_size_bytes": task["report_size_bytes"],
+             "size_bytes": size, "sha256": selected["sha256"], "offset": start, "next_offset": next_offset}
+    if "field" in args:
+        reply["field"] = args["field"]
     if start == 0 and len(data) == size:
         reply["result"] = json.loads(data)
     else:

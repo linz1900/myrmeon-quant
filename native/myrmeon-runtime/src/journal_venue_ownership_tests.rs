@@ -26,6 +26,7 @@ fn round9_final_pg_venue_order_ownership_accepts_status_updates_and_rejects_rema
         )
     };
     let accepted = VenueReport {
+        claim_position: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-a").unwrap(),
         instrument: InstrumentId::new("BTCUSDT").unwrap(),

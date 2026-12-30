@@ -1,5 +1,11 @@
 # Start here with Myrmeon
 
+## Choose a first task
+
+- To explore prices, open **Market data → Markets**. Choose a market and an instrument. Use **Data sources** to subscribe and optionally record. No trading account is required for supported standalone public feeds.
+- To test an idea, open **Captures** or **Imports** and inspect the available interval. [Check data readiness](docs/capabilities/Market-data.md) before choosing a backtest period.
+- To check a trade, use its original request in order history. Open **Settings → Accounts** for exchange connectivity, current resources and local Service status. [Interpret a pending order](TROUBLESHOOTING.md#when-an-order-result-is-unknown) before considering a new request.
+
 Use the Windows x64 ZIP and its matching SHA-256 from the [latest release](https://github.com/linz1900/myrmeon-quant/releases/latest). Follow the instructions in that ZIP for your installed version. GitHub shows the last change to each file in the repository listing. The release tag and the package manifest identify the build.
 
 Already installed? Say **Myrmeon** in your connected Agent. Ask separately to open the desktop, inspect data or resume a study. [Agent entry](AGENTS.md)

@@ -7,7 +7,10 @@
 
 mod common;
 
-use myrmeon_core::event::{Disposition, VenueReportKind};
+use myrmeon_core::core::EconomicCore;
+use myrmeon_core::event::{Disposition, DomainEvent, VenueReportKind};
+use myrmeon_core::ids::Digest;
+use myrmeon_core::json::Json;
 use myrmeon_core::fixed::{Cash, Price};
 use myrmeon_core::ids::{Product, Side};
 use myrmeon_core::perp::{PerpMarginParams, PerpOrderOptions};
@@ -29,9 +32,11 @@ fn funded_perp() -> Fixture {
     fixture
 }
 
-#[test]
-fn paper_margin_retains_first_breach_after_parent_stop_snapshot_and_replay() {
-    use myrmeon_core::core::EconomicCore;
+fn breached_after_parent_stop() -> (Json, Vec<DomainEvent>, Json) {
+    breach_fixture(false)
+}
+
+fn breach_fixture(late: bool) -> (Json, Vec<DomainEvent>, Json) {
     use myrmeon_core::event::DomainEventType;
     use myrmeon_core::market::{ChannelKind, Continuity, MarketPayload, NormalizedMarketEvent, SourceBinding};
 
@@ -39,10 +44,11 @@ fn paper_margin_retains_first_breach_after_parent_stop_snapshot_and_replay() {
     let opening = f.core.to_state_json();
     assert_eq!(f.core.paper_margin_policy_source(), "UNVERIFIED");
     f.core.record_opening_paper_margin(&f.logical, &f.mono).unwrap();
-    let proposal = make_proposal(&f, &strategy("s1"), 1, Side::Buy, "100", "1", Product::Perpetual, INSTRUMENT);
+    let proposal = make_proposal(&f, &strategy("s1"), 1, Side::Buy, "100", if late { "2" } else { "1" }, Product::Perpetual, INSTRUMENT);
     let reference = f.core.admit(&proposal, &f.logical, &f.mono, None).unwrap().order_refs.remove(0);
     let stop = f.core.stop("parent stop", &f.logical, &f.mono).unwrap();
-    let report = fill_report(&f, &reference, VenueReportKind::Filled, "1", "100", "0", "retained", INSTRUMENT);
+    let kind = if late { VenueReportKind::PartiallyFilled } else { VenueReportKind::Filled };
+    let report = fill_report(&f, &reference, kind, "1", "100", "0", "retained", INSTRUMENT);
     f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
     let domain = &f.core.config().descriptor;
     let mut mark = NormalizedMarketEvent {
@@ -56,6 +62,10 @@ fn paper_margin_retains_first_breach_after_parent_stop_snapshot_and_replay() {
     };
     let first = f.core.enforce_paper_perp_maintenance(&mark, Some(report.report_digest()), &f.logical, &f.mono).unwrap().unwrap();
     assert!(first > stop);
+    if late {
+        let second = fill_report(&f, &reference, VenueReportKind::Filled, "1", "99", "0", "late", INSTRUMENT);
+        f.core.apply_report(&second, &f.logical, &f.mono).unwrap();
+    }
     mark.payload = MarketPayload::PerpMark {price:Price::parse("140").unwrap()};
     assert_eq!(f.core.enforce_paper_perp_maintenance(&mark, None, &f.logical, &f.mono).unwrap(), None);
     f.core.clear_stop();
@@ -63,12 +73,124 @@ fn paper_margin_retains_first_breach_after_parent_stop_snapshot_and_replay() {
     let events = f.core.drain_events();
     assert_eq!(events[0].event_type, DomainEventType::PaperPerpMarginPolicyInstalled);
     let snapshot = f.core.to_state_json();
+    (opening, events, snapshot)
+}
+
+const BREACH: &str = "paper_perp_maintenance_breach";
+
+fn reissue(mut event: DomainEvent, payload: Json) -> DomainEvent {
+    event.payload = payload;
+    event.payload_digest = Digest::of_json(&event.payload);
+    event.event_id = event.compute_event_id();
+    event
+}
+
+#[test]
+fn paper_margin_retains_first_breach_after_parent_stop_snapshot_and_replay() {
+    let (opening, events, snapshot) = breached_after_parent_stop();
     let restored = EconomicCore::from_state_json(&snapshot).unwrap();
-    assert_eq!(restored.paper_maintenance_breach(), f.core.paper_maintenance_breach());
+    assert_eq!(restored.paper_maintenance_breach(), snapshot.get(BREACH));
     let mut replay = EconomicCore::from_state_json(&opening).unwrap();
     replay.replay_events(&events).unwrap();
     assert_eq!(replay.to_state_json(), snapshot);
     assert_eq!(replay.paper_margin_policy_source(), "OPENING_JOURNAL");
+    let stop = events.last().unwrap();
+    assert_eq!(replay.replay_event(stop).unwrap().disposition, ReplayDisposition::Duplicate);
+    let mut later = stop.clone();
+    later.sequence += 1;
+    let err = replay.replay_event(&reissue(later, stop.payload.clone())).unwrap_err();
+    assert!(err.to_string().contains("inconsistent Paper maintenance breach"), "{err}");
+    assert_eq!(replay.to_state_json(), snapshot);
+}
+
+#[test]
+fn paper_breach_recomputes_at_event_cut_and_rejects_atomic_batch_on_disagreement() {
+    use myrmeon_core::market::{MarketPayload, NormalizedMarketEvent};
+    let (opening, events, _) = breached_after_parent_stop();
+    let (stop, prefix) = events.split_last().unwrap();
+    let detail = stop.payload.get(BREACH).unwrap();
+    let mark = detail.get("mark").unwrap();
+    let mut decoded = NormalizedMarketEvent::from_json(mark).unwrap();
+    decoded.payload = MarketPayload::PerpMark { price: Price::parse("140").unwrap() };
+    let safe = decoded.to_json();
+    decoded.binding.instrument = myrmeon_core::ids::InstrumentId::new("OTHER").unwrap();
+    decoded.payload = MarketPayload::PerpMark { price: Price::parse("94").unwrap() };
+    let mut core = EconomicCore::from_state_json(&opening).unwrap();
+    let mut batch: Vec<_> = prefix.iter().collect();
+    for (key, value) in [
+        ("strategy", Json::str("other")),
+        ("position_qty", Json::str("-1")),
+        ("posted_margin", Json::str("11")),
+        ("position_equity", Json::str("3")),
+        ("maintenance_requirement", Json::str("4.70000001")),
+        ("mark", mark.clone().set("digest", Json::str(Digest::of_json(mark).hex()))),
+        ("mark", safe),
+        ("mark", decoded.to_json()),
+        ("checked_at_ns", Json::int(stop.logical_time.ticks_ns + 1)),
+        ("report_digest", Json::str(Digest::of_json(detail).hex())),
+        ("trigger", Json::str("AUTHORIZED_PERP_MARK")),
+        ("margin_params", detail.get("margin_params").unwrap().clone().set("contract_multiplier", Json::int(2))),
+    ] {
+        let changed = reissue(stop.clone(), stop.payload.clone().set(BREACH, detail.clone().set(key, value)));
+        let mut candidate = batch.clone();
+        candidate.push(&changed);
+        let err = core.replay_batch_atomic(&candidate).unwrap_err();
+        assert!(err.to_string().contains("inconsistent Paper maintenance breach"), "{key} {err}");
+        assert_eq!(core.to_state_json(), opening, "{key}");
+    }
+    batch.push(stop);
+    core.replay_batch_atomic(&batch).unwrap();
+    assert_eq!(core.stop_reason(), Some("parent stop"));
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    let policy = &events[0];
+    let changed = reissue(policy.clone(), policy.payload.clone().set("contract_multiplier", Json::int(2)));
+    let err = replay.replay_event(&changed).unwrap_err();
+    assert!(err.to_string().contains("contract_multiplier"), "{err}");
+    assert_eq!(replay.to_state_json(), opening);
+    replay.replay_events(prefix).unwrap();
+    let changed = reissue(stop.clone(), stop.payload.clone().set("reason", Json::str("other")));
+    let err = replay.replay_event(&changed).unwrap_err();
+    assert!(err.to_string().contains("inconsistent Paper maintenance breach"), "{err}");
+    assert_eq!(replay.stop_reason(), Some("parent stop"));
+    assert!(replay.paper_maintenance_breach().is_none());
+}
+
+#[test]
+fn paper_breach_snapshot_keeps_original_basis_after_late_fill() {
+    use myrmeon_core::ids::InstrumentId;
+    let (opening, events, snapshot) = breach_fixture(true);
+    let restored = EconomicCore::from_state_json(&snapshot).unwrap();
+    let historical = restored.paper_maintenance_breach().unwrap();
+    assert_eq!(historical.str_field("position_qty").unwrap(), "1");
+    assert_eq!(historical.str_field("position_equity").unwrap(), "4");
+    assert_eq!(restored.perp().signed_qty(&strategy("s1"), &InstrumentId::new(INSTRUMENT).unwrap()), cash("2"));
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&events).unwrap();
+    assert_eq!(replay.to_state_json(), snapshot);
+}
+
+#[test]
+fn paper_breach_snapshot_requires_effective_stop_and_consistent_historical_requirement() {
+    let (_, _, snapshot) = breached_after_parent_stop();
+    let detail = snapshot.get(BREACH).unwrap().clone();
+    for (field, value) in [
+        ("stopped", Json::Bool(false)),
+        ("stop_effective_event", Json::Null),
+        ("stop_effective_event", Json::int(snapshot.int_field("seq").unwrap() + 1)),
+        (BREACH, detail.clone().set("position_qty", Json::str("0"))),
+        (BREACH, detail.clone().set("posted_margin", Json::str("-1"))),
+        (BREACH, detail.clone().set("maintenance_requirement", Json::str("4.71"))),
+        (BREACH, detail.clone().set("position_equity", Json::str("4.7"))),
+        (BREACH, detail.clone().set("mark_price", Json::str("93"))),
+        (BREACH, detail.clone().set("report_digest", Json::Null)),
+    ] {
+        let Json::Object(mut fields) = snapshot.clone().set(field, value) else { unreachable!() };
+        fields.remove("digest");
+        let body = Json::Object(fields);
+        let seal = Digest::of_json(&body);
+        let err = EconomicCore::from_state_json(&body.set("digest", Json::str(seal.hex()))).err().unwrap();
+        assert!(err.to_string().contains("inconsistent Paper maintenance breach"), "{field} {err}");
+    }
 }
 
 #[test]
@@ -449,6 +571,41 @@ fn perp_snapshot_restore_and_event_replay_reproduce_live_state() {
     let outcome = replayed.replay_event(&last).unwrap();
     assert_eq!(outcome.disposition, ReplayDisposition::Duplicate);
     assert_eq!(replayed.semantic_digest(), live_digest);
+}
+
+#[test]
+fn perp_restore_reconciles_direction_and_sub_atom_cost_after_a_reduction() {
+    let mut f = funded_perp();
+    let owner = strategy("s1");
+    let axis = &["perp", "strategies", "0", "positions", "0"];
+    let buy = make_proposal(&f, &owner, 0, Side::Buy, "100.00000003", "1.25", Product::Perpetual, INSTRUMENT);
+    let open = f.core.admit(&buy, &f.logical, &f.mono, None).unwrap().order_refs.remove(0);
+    run_report(&mut f, &open, VenueReportKind::Filled, "1.25", "100.00000003", "0.125",
+               "open", INSTRUMENT, "gw-perp", 1);
+    f.core = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+
+    // Both changes leave a structurally valid position with the original absolute basis.
+    assert_snapshot_field_rejected(&f.core, axis, "qty", Some(Json::str("-1.25")));
+    assert_snapshot_field_rejected(&f.core, axis, "margin", Some(Json::str("13")));
+
+    let sell = make_proposal(&f, &owner, 1, Side::Sell, "101.00000001", "0.25", Product::Perpetual, INSTRUMENT);
+    let reduce = f.core.admit_perp(&sell, &f.logical, &f.mono, None, &[PerpOrderOptions::reduce_only()])
+        .unwrap().order_refs.remove(0);
+    run_report(&mut f, &reduce, VenueReportKind::Filled, "0.25", "101.00000001", "0.025",
+               "trim", INSTRUMENT, "gw-perp", 2);
+    let snapshot = f.core.to_state_json();
+    f.core = EconomicCore::from_state_json(&snapshot).unwrap();
+    let position = f.core.perp().position(&owner, &f.core.config().descriptor.instrument).unwrap();
+    assert_eq!(position.qty, cash("1"));
+    assert_eq!(position.realized_pnl, cash("0.24999999"));
+    assert_eq!(position.realized_remainder_raw, 50_000_000);
+    assert_snapshot_field_rejected(&f.core, axis, "realized_remainder_raw", Some(Json::str("0")));
+    assert_snapshot_field_rejected(&f.core, axis, "fees_paid", Some(Json::str("0.16")));
+
+    let duplicate = fill_report(&f, &reduce, VenueReportKind::Filled, "0.25", "101.00000001",
+                                "0.025", "trim", INSTRUMENT);
+    f.core.apply_report(&duplicate, &f.logical, &f.mono).unwrap();
+    assert_eq!(f.core.to_state_json(), snapshot);
 }
 
 #[test]

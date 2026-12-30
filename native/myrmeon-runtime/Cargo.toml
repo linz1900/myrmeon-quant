@@ -51,6 +51,11 @@ interval = ["dep:serde", "dep:chrono", "myrmeon-core/interval", "dep:alloy-primi
 candle = ["myrmeon-core/candle"]
 candle-cuda = ["candle", "myrmeon-core/candle-cuda"]
 capital-controlled-fixtures = []
+controlled-usdm-history = ["capital-controlled-fixtures"]
+controlled-claim-custody = ["polymarket-native", "capital-controlled-fixtures"]
+paper-fee-fixtures = ["capital-controlled-fixtures", "client-range-fixtures", "myrmeon-core/paper-fee-fixtures"]
+local-covered-journal = ["myrmeon-core/local-covered-journal"]
+client-range-fixtures = ["myrmeon-core/client-range-fixtures"]
 polymarket-native = ["dep:alloy-primitives", "dep:alloy-sol-types", "dep:alloy-rlp", "dep:k256", "dep:base64"]
 
 [dependencies]

@@ -1,10 +1,10 @@
-﻿//! myrmeon-supervisor
+//! myrmeon-supervisor
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 fn main() {
-    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE | --backtest-service PYTHON MCP_ENTRYPOINT | --cpu-topology | --cpu-plan FILE | --cpu-ui FILE PYTHON DASHBOARD PORT") {
+    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE | --backtest-service PYTHON MCP_ENTRYPOINT | --cpu-topology | --cpu-plan FILE | --cpu-bridge FILE PYTHON BRIDGE") {
         return;
     }
     let explicit: Vec<_> = std::env::args_os().skip(1).collect();
@@ -25,15 +25,11 @@ fn main() {
             }
         }
     }
-    if let [action, config, python, dashboard, port] = explicit.as_slice() {
-        if action == "--cpu-ui" {
+    if let [action, config, python, bridge] = explicit.as_slice() {
+        if action == "--cpu-bridge" {
             use std::path::Path;
-            let Some(port) = port.to_str().and_then(|port| port.parse::<u16>().ok()) else {
-                eprintln!("CPU_AFFINITY_UI_INVALID_PORT");
-                std::process::exit(2);
-            };
-            if let Err(error) = myrmeon_runtime::cpu_affinity::launch_ui(
-                Path::new(config), Path::new(python), Path::new(dashboard), port,
+            if let Err(error) = myrmeon_runtime::cpu_affinity::launch_bridge(
+                Path::new(config), Path::new(python), Path::new(bridge),
             ) {
                 eprintln!("{error}");
                 std::process::exit(2);
@@ -71,6 +67,7 @@ fn main() {
         eprintln!("usage: myrmeon-supervisor --config <json>");
         std::process::exit(2);
     };
+    myrmeon_runtime::installed_selection::require_writer();
     if let Err(err) = myrmeon_runtime::supervisor::run(&config) {
         myrmeon_runtime::faults::terminal("SUPERVISOR", &config, &err);
         eprintln!("myrmeon-supervisor failed: {err}");

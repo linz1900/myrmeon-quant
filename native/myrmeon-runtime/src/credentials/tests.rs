@@ -467,6 +467,9 @@ fn registered_polymarket_wallet_reopens_with_separate_public_and_private_reads()
         }).unwrap();
         assert_eq!(result.int_field("credential_revision"), Ok(1));
         let readings = result.get("readings").unwrap();
+        if !private {
+            assert_eq!(readings.get("private_authentication").unwrap().str_field("reason"), Ok("CLOB_AUTH_REJECTED"));
+        }
         assert_eq!(readings.get("balances").unwrap().str_field("status"), Ok(if private {"OBSERVED"} else {"UNAVAILABLE"}));
         assert_eq!(readings.get("positions").unwrap().str_field("status"), Ok(if public {"OBSERVED"} else {"UNAVAILABLE"}));
         let polygon = readings.get("polygon_collateral").unwrap().get("data").unwrap();
@@ -771,6 +774,43 @@ pub(super) mod account_compatibility {
             .unwrap_err().to_string().contains("DELEGATION_NOT_AUTHORIZED"));
     }
 
+    #[test]
+    fn controlled_spot_requires_confirmed_slot_and_exact_lane() {
+        use myrmeon_core::{ids::StrategyId, strategy::ExecutionAuthorization};
+        let store = test_store("controlled-capital");
+        apply(&store, &put("synthetic", "create", 0, "7819", CONTROLLED)).unwrap();
+        let grant = ExecutionAuthorization::new("operator-a", StrategyId::new("opening").unwrap(),
+            "1", Digest::of(b"manifest"), 500000, 1).unwrap().to_json();
+        let doc = personal().set("mode", Json::str(CONTROLLED))
+            .set("domain", personal().get("domain").unwrap().clone()
+                .set("account", Json::str("synthetic")))
+            .set("venue", Json::parse(r#"{"adapter":"BINANCE_NATIVE_LOOPBACK","addr":"127.0.0.1:3333",
+                "ca_der":"not-opened","credential_ref":"synthetic","credential_revision":1}"#).unwrap())
+            .set("allocations", Json::array(vec![]))
+            .set("execution_risk", Json::object().set("account_watch", Json::Bool(true))
+                .set("manual_operator", Json::str("operator-a")))
+            .set("execution_authorizations", Json::array(vec![grant]));
+        let lane = load(&store, &doc).unwrap();
+        let binding = |lane: &ServiceConfig| capital::capital_credential_binding_in(&store, lane);
+        assert!(binding(&lane).is_err());
+        let lease = lane.live_credential_ref().unwrap().load_bound(
+            &store, "binance", Product::Spot, Reference::live_owner(&lane).hex(),
+        ).unwrap();
+        assert!(lease.confirm("7820").is_err());
+        assert!(binding(&lane).is_err());
+        lease.confirm("7819").unwrap();
+        let current = binding(&lane).unwrap();
+        assert_eq!(current, myrmeon_core::core::IndependentSpotEvidence::controlled_binding(
+            7819, 1, Digest::of_json(&doc),
+        ));
+        capital::check_controlled_review(&store, current);
+        let changed = load(&store, &doc.set("order_deadline_ns", Json::int(500001))).unwrap();
+        assert_ne!(current, binding(&changed).unwrap());
+        drop(lease);
+        apply(&store, &lifecycle("synthetic", "revoke", 1)).unwrap();
+        assert!(binding(&lane).is_err());
+    }
+
     fn controlled_fixture() -> Json {
         personal().set("mode", Json::str("LIVE_CONTROLLED"))
             .set("allocations", Json::array(vec![])).set("execution_risk", Json::object())
@@ -924,4 +964,46 @@ fn empty_legacy_wallet_handoff_preserves_other_accounts_and_invalidates_old_appr
     assert_eq!(new.wallet,Some(wallet));
     new.confirm(&format!("{:#x}",wallet.funder)).unwrap();
     new.bind_live_origin(true,fresh).unwrap();
+}
+
+#[test]
+fn rv2_indexed_independent_frontier_refuses_rollback_and_survives_replacement() {
+    let store = test_store("rv2-independent-bound");
+    apply(&store, &put("rv2", "create", 0, "60438", CONTROLLED)).unwrap();
+    let mut reference = Reference { id: "rv2".into(), revision: 1 };
+    let lease = reference.load_bound(&store, "binance", Product::Spot, "owner".into()).unwrap();
+    lease.confirm("60438").unwrap();
+    let marker = |event, end| Json::object().set("event", Json::int(event))
+        .set("end_exclusive", Json::int(end)).set("opening", Json::str("unchanged-origin"))
+        .set("seed", Json::str("original-history"));
+    let first = marker(6, 100);
+    let second = marker(7, 200);
+    assert!(!lease.has_native_frontier);
+    lease.check_client_frontier(None, None).unwrap();
+    lease.check_client_frontier(None, Some(&first)).unwrap();
+    lease.check_client_frontier(None, Some(&first)).unwrap();
+    assert!(lease.check_client_frontier(None, Some(&second)).is_err());
+    assert!(lease.check_client_frontier(Some(&first), Some(&marker(8, 100))).is_err());
+    let changed = second.clone().set("seed", Json::str("different-history"));
+    assert!(lease.check_client_frontier(Some(&first), Some(&changed)).is_err());
+    lease.check_client_frontier(Some(&first), Some(&second)).unwrap();
+    assert!(lease.check_client_frontier(Some(&first), Some(&first)).is_err());
+    assert!(lease.check_client_frontier(Some(&second), Some(&first)).is_err());
+    assert!(lease.check_client_frontier(None, None).is_err());
+    drop(lease);
+    apply(&store, &lifecycle("rv2", "revoke", 1)).unwrap();
+    let disabled = reference.load_bound(&store, "binance", Product::Spot, "owner".into()).unwrap();
+    assert!(disabled.has_native_frontier);
+    assert!(disabled.check_client_frontier(Some(&second), Some(&marker(9, 300))).is_err());
+    drop(disabled);
+    apply(&store, &put("rv2", "replacement", 2, "60438", CONTROLLED)).unwrap();
+    reference.revision = 3;
+    let next = reference.load_bound(&store, "binance", Product::Spot, "owner".into()).unwrap();
+    assert!(next.has_native_frontier);
+    next.check_client_frontier(Some(&second), Some(&second)).unwrap();
+    assert!(next.check_client_frontier(Some(&first), Some(&first)).is_err());
+    assert!(!status(&store).unwrap().canonical_string().contains("original-history"));
+    drop(next);
+    assert_eq!(store.path.parent(), Some(std::env::temp_dir().as_path()));
+    std::fs::remove_dir_all(store.path).unwrap();
 }

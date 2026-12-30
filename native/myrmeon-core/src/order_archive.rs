@@ -131,10 +131,7 @@ impl EconomicCore {
 
     pub fn archived_client_possible(&self, client: &str) -> bool {
         if self.archived.count == 0 || self.client_index.contains_key(client) { return false; }
-        let Some((namespace, ordinal)) = client.rsplit_once('-') else { return false; };
-        namespace == self.config.client_namespace && ordinal.parse::<u64>().is_ok_and(|n|
-            n >= self.config.next_client_ordinal && n < self.next_client_ordinal
-                && ClientOrderId::new(namespace, n).is_ok_and(|id| id.as_str() == client))
+        ClientOrderId::from_encoded(client).is_ok_and(|id| self.client_was_allocatable(&id))
     }
 
     pub fn historical_client_read_needed(&self, client: &str) -> bool {

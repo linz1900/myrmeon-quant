@@ -6,4 +6,4 @@ Source: https://github.com/srijs/rust-crc32fast
 Package: https://crates.io/crates/crc32fast/1.5.6
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

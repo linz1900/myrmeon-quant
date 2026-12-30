@@ -37,6 +37,37 @@ class FundingView(unittest.TestCase):
         self.assertIn("risk_set", view["books"][0]["allowed_actions"])
         self.assertNotIn("credential_binding", str(view))
 
+    def test_group_turnover_preserves_zero_and_exact_amounts(self):
+        self.data.book()
+        task = self.cap["grant"]["task_limits"]["trend"]
+        task.pop("max_cumulative_notional", None)
+        self.assertNotIn("max_cumulative_notional", project(self.ctx)["grant"]["groups"]["trend"])
+        for amount in ("0", "999999999999999999.99999998"):
+            task["max_cumulative_notional"] = amount
+            group = project(self.ctx)["grant"]["groups"]["trend"]
+            self.assertEqual(group["max_cumulative_notional"], amount)
+            self.assertEqual(group["max_principal"], task["max_principal"])
+
+    def test_inventory_draw_and_nonprincipal_refund_keep_task_history_absent(self):
+        from funding_actions import build
+        row = self.data.inventory()
+        view = project(self.ctx)
+        self.assertEqual(view["allocation_targets"], {"A": "trend"})
+        self.assertIn("add", view["books"][0]["allowed_actions"])
+        self.assertNotIn("return", view["books"][0]["allowed_actions"])
+        self.assertEqual(view["books"][0]["top_up_limit"], "2000")
+        row.update(free_cash="2", trading_limit="0.4", surplus="0.4", cash_within_book_limit="0.4",
+                   deployed_capital="0", net_realized_profit="0.4", refundable_principal="0",
+                   refundable_other_cash="2")
+        self.assertEqual(project(self.ctx)["books"][0]["returnable"], "2")
+        plan, changes = build(self.ctx, dict(action="return", allocation_id="book-B", amount="2"), "review", 60000)
+        self.assertIsNone(plan["task_committed"])
+        self.assertEqual((changes["other_cash"], changes["task_after"]), ("2", "2000"))
+        self.cap["task_committed"] = {"trend": "0"}
+        invalid = project(self.ctx)
+        self.assertNotIn("allocate", invalid["allowed_actions"])
+        self.assertNotIn("add", invalid["books"][0]["allowed_actions"])
+
     def test_unset_protection_requires_explicit_policy_and_observer_evidence(self):
         self.data.book()
         view = project(self.ctx)

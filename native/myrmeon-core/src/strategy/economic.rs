@@ -362,7 +362,11 @@ impl EconomicInputs {
         Some(Self([
             avg,
             cost,
-            Some(book.realized_pnl.raw()),
+            if core.is_perp() {
+                core.perp().realized_pnl_for(strategy).ok().map(Cash::raw)
+            } else {
+                Some(book.realized_pnl.raw())
+            },
             Some(balance.reserved.raw()),
             projected.map(Cash::raw),
             projected.and_then(|p| p.raw().checked_sub(qty.raw())),

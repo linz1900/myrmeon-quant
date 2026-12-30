@@ -15,6 +15,13 @@ Call `generate_contract` with research access. This synthetic Spot example check
 }
 ~~~
 
+For the same order on an existing registered account, you can replace the
+limits object with `{"inherit_account_limits": true}`. The proposal then carries
+no separate ticket cap. The desktop checks the registered account before
+preview. To limit this ticket further, include an explicit `max_order` alongside
+the switch. Binance MARKET tickets always require that finite value. Use
+explicit limits for first activation and for continuous strategies.
+
 Use decimal strings. For Polymarket, pass market_id and outcome in market. The tool reads public market terms. For USD-M, specify PERP and both margin rates in basis points. Contract generation does not check current balances, credentials or venue acceptance.
 
 For a continuous strategy, replace order and execution_id with strategy from the exact request returned by `compose_strategy`. Match the execution scope and supply a live-compatible manifest. Cash strategies can use initial_allocation in place of limits.capital. An existing book is reused. See the [Spot worker example](custom-worker-template.md).

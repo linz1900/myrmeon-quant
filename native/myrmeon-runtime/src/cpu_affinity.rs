@@ -398,9 +398,9 @@ fn readback(plan: &Json, role: Role, pid: u32, before: &CpuSet, selected: &CpuSe
         .set("effective_processors", encode_set(selected))
 }
 
-/// Launches the existing local UI with the complement of the backend's deployed
-/// plan. The Python/Streamlit process inherits the mask at process creation.
-pub fn launch_ui(config: &Path, python: &Path, dashboard: &Path, port: u16) -> Result<()> {
+/// Start the private desktop bridge on the UI side of the deployed CPU plan.
+/// Inherited stdio carries the same ready/hello exchange as the window host.
+pub fn launch_bridge(config: &Path, python: &Path, bridge: &Path) -> Result<()> {
     let doc = jsonutil::load(config)?;
     let spec = doc
         .get("cpu_affinity")
@@ -414,10 +414,10 @@ pub fn launch_ui(config: &Path, python: &Path, dashboard: &Path, port: u16) -> R
     if !selected.is_subset(&before) {
         return Err(invalid("CPU_AFFINITY_UI_MASK_OUTSIDE_LAUNCHER_ALLOWED_SET"));
     }
-    if port == 0 || !dashboard.is_file() {
-        return Err(invalid("CPU_AFFINITY_UI_INVALID_DASHBOARD_OR_PORT"));
+    if !bridge.is_file() || bridge.file_name() != Some("workbench_bridge.py".as_ref()) {
+        return Err(invalid("CPU_AFFINITY_INVALID_BRIDGE"));
     }
-    let dashboard = std::path::absolute(dashboard).map_err(from_io)?;
+    let bridge = std::path::absolute(bridge).map_err(from_io)?;
     let anchor = config.with_extension("ui.json");
     if let Err(error) = cpu::apply_to_current(&selected) {
         cpu::apply_to_current(&before).map_err(from_io)?;
@@ -426,18 +426,12 @@ pub fn launch_ui(config: &Path, python: &Path, dashboard: &Path, port: u16) -> R
 
     let spawned = (|| {
         let mut child = std::process::Command::new(python)
-            .args(["-m", "streamlit", "run"])
-            .arg(&dashboard)
-            .args([
-                "--server.address",
-                "127.0.0.1",
-                "--server.port",
-                &port.to_string(),
-            ])
+            .args(["-I", "-B", "-u"])
+            .arg(&bridge)
             .current_dir(
-                dashboard
+                bridge
                     .parent()
-                    .ok_or_else(|| invalid("CPU_AFFINITY_UI_INVALID_DASHBOARD_OR_PORT"))?,
+                    .ok_or_else(|| invalid("CPU_AFFINITY_INVALID_BRIDGE"))?,
             )
             .env_remove(PLAN_ENV)
             .spawn()

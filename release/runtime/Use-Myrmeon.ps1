@@ -185,6 +185,7 @@ $env:MYRMEON_MCP_BACKTEST_PRESETS = Join-Path $myrmeonConfigPath 'backtest-prese
 $env:MYRMEON_MCP_APPROVAL_FILE = if (Test-Path -LiteralPath $myrmeonApprovalPath) { $myrmeonApprovalPath } else { $null }
 $env:MYRMEON_MCP_STATE_DIR = Join-Path $myrmeonRuntimePath 'mcp'
 $env:MYRMEON_DATA_ROOT = $myrmeonDataPath
+$env:MYRMEON_CAPTURE_LANE = if ($Lane) { $myrmeonLanePath } else { $null }
 $env:MYRMEON_MCP_STRATEGY_STATE_DIR = Join-Path $myrmeonRuntimePath 'strategies'
 $env:MYRMEON_MCP_AUDIT_LOG = Join-Path $myrmeonRuntimePath 'logs/mcp-audit.jsonl'
 $env:MYRMEON_STORAGE_CONFIG = $myrmeonStoragePath

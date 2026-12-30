@@ -1,4 +1,4 @@
-use super::{invalid, NativeOrder, Scope};
+use super::{conflict, invalid, NativeOrder, Scope};
 use myrmeon_core::error::Result;
 use myrmeon_core::event::{VenueReport, VenueReportKind as Kind};
 use myrmeon_core::fixed::{Cash, Price, Qty};
@@ -6,6 +6,8 @@ use myrmeon_core::ids::{AssetId, Product, Side};
 use myrmeon_core::json::Json;
 use myrmeon_core::time::LogicalTime;
 use std::collections::BTreeMap;
+
+mod rejection;
 
 // Closed set of definitive placement failures. -2010 also covers duplicate
 // client IDs. Only this exact Spot refusal disambiguates the balance case.
@@ -102,7 +104,7 @@ impl Fill {
                 Side::Sell => fill.price < limit,
             })
         {
-            return Err(invalid("invalid execution or price outside approved limit"));
+            return Err(conflict("invalid execution or price outside approved limit"));
         }
         Ok(fill)
     }
@@ -117,15 +119,38 @@ impl Fill {
     }
 }
 
+/// Volatile constraints for one original order. This carries no authority to
+/// change an OMS binding or route a child query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RejectionConstraints {
+    original: Option<i64>,
+    child: Option<i64>,
+    rejection_blocked: bool,
+    execution: rejection::ExecutionBounds,
+    trigger_seen: bool,
+}
+
 pub(super) struct Tracker {
     pub order: NativeOrder,
     pub native_id: Option<i64>,
     pub algo_id: Option<i64>,
     pub list_id: Option<i64>,
     pub children: Vec<Tracker>,
+    pub list_evidence: Option<Box<super::order_list::ListEvidence>>,
+    pub signed_list_open: bool,
+    list_rescan: Option<i64>,
     pub cumulative: Qty,
     pub accounted: Qty,
     pub terminal: bool,
+    // True only after a signed lookup of the standalone order, never an
+    // identity ACK, a pending transition, a list child or a USD-M parent.
+    signed_spot_open: bool,
+    // An extra constraint for matching an already bound USD-M order
+    // against a complete reverse inventory, never a standalone OPEN.
+    pub(super) signed_usdm_open: bool,
+    // The venue chooses its own USD-M child identifier and can replace
+    // a canceled Spot leg ID. Keep only the last validated signed echo.
+    pub(super) signed_child_client: Option<String>,
     pub unknown_reported: bool,
     pub trade_cursor: Option<i64>,
     pub allocation_cursor: Option<i64>,
@@ -134,10 +159,99 @@ pub(super) struct Tracker {
     fills: BTreeMap<(bool, i64), Fill>,
     missing_trade_times: usize,
     pub terminal_status: Option<(Kind, Qty)>,
+    // A cold lookup without full history constrains the next signed
+    // observation. It must not mark this new tracker as already terminal.
+    pub(super) required_terminal: Option<(Kind, Qty)>,
     close_child_qty: Option<Qty>,
-    working_price: Option<Price>,
+    rejection_blocked: bool,
+    rejection_candidate: Option<i64>,
+    execution: rejection::ExecutionBounds,
+    // Only a new signed order lookup supplies the total for this trade scan.
+    required_quote: Option<Cash>,
+    accounted_quote: Cash,
+    trigger_seen: bool,
+    child_candidate: Option<i64>,
+    pub(super) working_price: Option<Price>,
     awaiting_working_price_report: Option<(i64, Qty)>,
     deferred_terminal: Option<VenueReport>,
+}
+
+/// A later timeout invalidates the cached equality of cumulative and
+/// accounted. Re-read the complete signed Spot history one page per turn
+/// without discarding the prior native fills or lowering the witnessed total.
+pub(super) struct InterruptedSpotRead {
+    probe: Tracker,
+    reports: Vec<VenueReport>,
+    minimum: Qty,
+    terminal: Option<(Kind, Qty)>,
+}
+
+impl InterruptedSpotRead {
+    pub(super) fn new(previous: &Tracker) -> Box<Self> {
+        let mut probe = Tracker::new(previous.order.clone());
+        probe.native_id = previous.native_id;
+        probe.retain_rejection_constraints(previous);
+        Box::new(Self { probe, reports: Vec::new(), minimum: previous.cumulative, terminal: None })
+    }
+
+    pub(super) fn reset(&mut self) {
+        let mut probe = Tracker::new(self.probe.order.clone());
+        probe.native_id = self.probe.native_id;
+        probe.retain_rejection_constraints(&self.probe);
+        self.probe = probe;
+        self.reports.clear();
+    }
+
+    pub(super) fn poll(&mut self, client: &super::Client, previous: &mut Tracker) -> Result<Option<Vec<VenueReport>>> {
+        let fresh = &mut self.probe;
+        fresh.signed_spot_open = false;
+        let read = client.poll(fresh, &mut self.reports);
+        // A signed higher total or terminal still constrains the next attempt
+        // when this attempt fails partway through its trade pages.
+        if fresh.cumulative < self.minimum || self.terminal.is_some() && fresh.terminal_status != self.terminal {
+            return Err(conflict("interrupted Binance order regressed"));
+        }
+        self.minimum = fresh.cumulative;
+        self.terminal = fresh.terminal_status;
+        read?;
+        if !fresh.complete() && !fresh.verified_spot_open() {
+            if (fresh.terminal || fresh.signed_spot_open) && super::recovery::more_history(fresh) {
+                return Ok(None);
+            }
+            return Err(invalid("interrupted Binance order history unresolved"));
+        }
+        if previous.native_id.is_none() || fresh.native_id != previous.native_id
+            || fresh.accounted != fresh.cumulative || fresh.accounted > fresh.order.qty
+            || fresh.accounted == fresh.order.qty && fresh.terminal_status != Some((Kind::Filled, fresh.accounted))
+            || self.reports.iter().any(|r| r.kind == Kind::Accepted) {
+            return Err(conflict("interrupted Binance order identity or total changed"));
+        }
+        for (key, booked) in &previous.fills {
+            let Some(row) = fresh.fills.get(key) else {
+                return Err(conflict("booked Binance execution missing after interruption"));
+            };
+            if !row.native_time || !row.same_trade(booked) || booked.gross_quote.is_some_and(|q| row.gross_quote != Some(q)) {
+                return Err(conflict("booked Binance execution changed after interruption"));
+            }
+        }
+        // Keep timing and payment upgrades. An actual new execution changes
+        // the economic state itself, so it must not be followed by an ACK.
+        self.reports.retain(|row| {
+            let Some(id) = &row.native_trade_id else { return true; };
+            let (allocation, number) = id.strip_prefix("sor:").map_or((false, id.as_str()), |n| (true, n));
+            !number.parse::<i64>().ok().and_then(|n| previous.fills.get(&(allocation, n)))
+                .is_some_and(|prior| prior.native_time)
+        });
+        if fresh.verified_spot_open() && fresh.accounted == previous.accounted
+            && !(client.scope.live && previous.fills.values().any(|f| f.gross_quote.is_none())) {
+            let mut ack = fresh.report(&client.scope, Kind::Accepted, crate::jsonutil::now_ns(),
+                myrmeon_core::oms::RECOVERED_PARTIAL_OPEN);
+            ack.price = Price::ZERO;
+            self.reports.push(ack);
+        }
+        std::mem::swap(previous, fresh);
+        Ok(Some(std::mem::take(&mut self.reports)))
+    }
 }
 
 impl Tracker {
@@ -148,19 +262,77 @@ impl Tracker {
             algo_id: None,
             list_id: None,
             children: Vec::new(),
+            list_evidence: None,
+            signed_list_open: false,
+            list_rescan: None,
             cumulative: Qty::ZERO,
             accounted: Qty::ZERO,
             terminal: false,
+            signed_spot_open: false,
+            signed_usdm_open: false,
+            signed_child_client: None,
             unknown_reported: false,
             trade_cursor: None, allocation_cursor: None, allocation_scan_done: false, child_cursor: 0,
             fills: BTreeMap::new(),
             missing_trade_times: 0,
             terminal_status: None,
+            required_terminal: None,
             close_child_qty: None,
+            rejection_blocked: false,
+            rejection_candidate: None,
+            execution: rejection::ExecutionBounds::default(),
+            required_quote: None,
+            accounted_quote: Cash::ZERO,
+            trigger_seen: false,
+            child_candidate: None,
             working_price: None,
             awaiting_working_price_report: None,
             deferred_terminal: None,
         }
+    }
+
+    /// Identity checks can succeed before a denial or trigger status fails.
+    /// These candidates restrict other claims but cannot route a query.
+    pub(super) fn provisional_claims(&self) -> (Option<i64>, Option<i64>) {
+        (self.rejection_candidate, self.child_candidate)
+    }
+
+    pub(super) fn rejection_constraints(&self) -> RejectionConstraints {
+        let algo = self.order.terms.algo;
+        let mut execution = self.execution;
+        execution.seen |= self.cumulative.is_positive() || self.accounted.is_positive() || !self.fills.is_empty();
+        RejectionConstraints {
+            original: self.rejection_candidate,
+            child: self.child_candidate.or(if algo { self.native_id } else { None }),
+            rejection_blocked: self.rejection_blocked,
+            execution,
+            trigger_seen: self.trigger_seen || algo && self.native_id.is_some(),
+        }
+    }
+
+    pub(super) fn apply_rejection_constraints(&mut self, prior: RejectionConstraints) {
+        self.rejection_candidate = self.rejection_candidate.or(prior.original);
+        self.child_candidate = self.child_candidate.or(prior.child);
+        self.rejection_blocked |= prior.rejection_blocked;
+        self.execution.merge(prior.execution);
+        self.trigger_seen |= prior.trigger_seen;
+    }
+
+    pub(super) fn retain_rejection_constraints(&mut self, previous: &Self) {
+        self.apply_rejection_constraints(previous.rejection_constraints());
+    }
+
+    /// Lack of a writer fact disables only rejection. Prior execution or
+    /// activation also rules out a later zero-execution parent ending.
+    pub(super) fn constrain_resumed_rejection(&mut self, order: &myrmeon_core::oms::OrderEntry) {
+        use myrmeon_core::oms::OrderState;
+        self.rejection_blocked |= !order.writer_started || order.attempt_id.is_none()
+            || !matches!(order.state, OrderState::Unknown | OrderState::Sent | OrderState::Acked)
+            || order.state == OrderState::Acked && order.venue_order_id.is_none()
+            || order.terminal_cumulative_qty.is_some() || !order.fees.is_zero();
+        self.trigger_seen |= order.close_activation_qty.is_some() || order.close_position_discrepancy;
+        self.execution.seen |= !order.filled_qty.is_zero() || !order.fills.is_empty()
+            || !order.spent_principal.is_zero() || !order.estimated_fill_notional.is_zero();
     }
 
     pub fn restore_identity(&mut self, durable_id: &str) -> Result<()> {
@@ -187,11 +359,26 @@ impl Tracker {
     }
 
     pub fn algo_response(
-        &mut self, scope: &Scope, body: &Json, reports: &mut Vec<VenueReport>,
+        &mut self, scope: &Scope, body: &Json, reports: &mut Vec<VenueReport>, signed_lookup: bool,
     ) -> Result<()> {
         let (algo_id, child) = self.algo_link(body)?;
+        self.note_trigger(body, algo_id, child);
+        let status = body.str_field("algoStatus")?;
+        if child.is_none() && matches!(status, "REJECTED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")
+            && (self.trigger_seen || self.execution.seen || self.child_candidate.is_some())
+        {
+            return Err(conflict("Binance parent ending cannot exclude child or execution"));
+        }
+        if status == "REJECTED" {
+            if !signed_lookup {
+                return Err(invalid("conditional rejection requires a signed parent lookup"));
+            }
+            self.verify_rejection(scope, body, algo_id, true)?;
+        } else if self.terminal_status.is_some_and(|(kind, _)| kind == Kind::Rejected) {
+            return Err(conflict("Binance parent changed after verified rejection"));
+        }
         let ns = time_ns(body.int_field("updateTime").or_else(|_| body.int_field("createTime"))?)?;
-        let terminal = match (body.str_field("algoStatus")?, child) {
+        let terminal = match (status, child) {
             ("NEW" | "TRIGGERING", None) => None,
             ("CANCELED", None) if body.get("actualOrderId").is_some() => Some(Kind::Canceled),
             ("EXPIRED" | "EXPIRED_IN_MATCH", None) if body.get("actualOrderId").is_some() => Some(Kind::Expired),
@@ -199,9 +386,15 @@ impl Tracker {
             ("TRIGGERING" | "TRIGGERED" | "FINISHED" | "EXPIRED" | "CANCELED", Some(_)) => None,
             _ => return Err(invalid("unresolved Binance algo status")),
         };
+        if child.is_none() && self.required_terminal.is_some_and(|seen| Some(seen) != terminal.map(|k| (k, Qty::ZERO))) {
+            return Err(conflict("Binance parent terminal differs from cold lookup"));
+        }
         let first = self.algo_id.is_none();
         self.algo_id = Some(algo_id);
         self.native_id = child;
+        self.signed_usdm_open = signed_lookup && child.is_none() && status == "NEW"
+            && body.str_field("actualOrderId") == Ok("") && !self.trigger_seen
+            && !self.execution.seen && self.child_candidate.is_none();
         if first && terminal != Some(Kind::Rejected) {
             let mut report = self.report(scope, Kind::Accepted, ns, "binance:algo-order");
             if self.order.terms.approved.price_match.is_some() || self.order.terms.close_position() {
@@ -215,7 +408,8 @@ impl Tracker {
             if self.terminal_status.is_none() {
                 let mut report = self.report(scope, kind, ns, "binance:algo-order");
                 if kind == Kind::Rejected {
-                    report.provenance = status_rejection(scope.product, body);
+                    report.provenance = myrmeon_core::oms::BINANCE_VERIFIED_ALGO_REJECTION.into();
+                    report.price = Price::ZERO;
                 }
                 reports.push(report);
             }
@@ -229,7 +423,8 @@ impl Tracker {
         let algo_id = id(body, "algoId")?;
         let terms = &self.order.terms;
         let approved = &terms.approved;
-        if self.algo_id.is_some_and(|prior| prior != algo_id)
+        if algo_id <= 0 || self.algo_id.is_some_and(|prior| prior != algo_id)
+            || self.rejection_candidate.is_some_and(|prior| prior != algo_id)
             || body.str_field("clientAlgoId")? != self.order.client.as_str()
             || body.str_field("algoType")? != "CONDITIONAL"
             || body.str_field("symbol")? != self.order.instrument.as_str()
@@ -242,7 +437,7 @@ impl Tracker {
                 || Qty::parse(decimal(body, "quantity")?)? != self.order.qty))
             || (terms.priced && Price::parse(decimal(body, "price")?)? != self.order.price)
         {
-            return Err(invalid("Binance algo order terms mismatch"));
+            return Err(conflict("Binance algo order terms mismatch"));
         }
         if let Some(trigger) = approved.trigger_price {
             if Price::parse(decimal(body, "triggerPrice")?)? != trigger {
@@ -256,19 +451,70 @@ impl Tracker {
             Some(Json::Str(value)) => Some(value.parse::<i64>().map_err(|_| invalid("invalid Binance triggered order ID"))?),
             _ => return Err(invalid("invalid Binance triggered order ID")),
         };
-        if child.is_some_and(|id| id <= 0) || self.native_id.is_some_and(|prior| Some(prior) != child) {
-            return Err(invalid("Binance triggered order identity changed"));
+        if child.is_some_and(|id| id <= 0) || self.native_id.is_some_and(|prior| Some(prior) != child)
+            || self.child_candidate.is_some_and(|prior| Some(prior) != child) {
+            return Err(conflict("Binance triggered order identity changed"));
         }
         Ok((algo_id, child))
+    }
+
+    // Seed only a new cancellation probe. None of these facts are trade
+    // postings or a substitute for the signed child read.
+    pub(super) fn bind_algo_cancel(&mut self, facts: myrmeon_core::cancel::CancelExecution) -> Result<()> {
+        if !self.order.terms.algo || facts.terminal.is_some()
+            || facts.close_activation.is_some_and(|qty| !self.order.terms.close_position()
+                || !qty.is_positive() || qty <= facts.filled)
+            || facts.working_price.is_some_and(|price| !price.is_positive()
+                || self.order.terms.approved.price_match.is_none())
+        {
+            return Err(conflict("inconsistent USD-M cancel execution evidence"));
+        }
+        self.cumulative = facts.filled.to_qty()?;
+        self.close_child_qty = facts.close_activation.map(Cash::to_qty).transpose()?;
+        self.working_price = facts.working_price;
+        self.trigger_seen = self.cumulative.is_positive()
+            || self.close_child_qty.is_some() || self.working_price.is_some();
+        Ok(())
+    }
+
+    pub(super) fn cancel_link(&mut self, scope: &Scope, body: &Json) -> Result<(i64, Option<i64>)> {
+        // Use the same parent state transitions and execution constraints as
+        // the monitor. A child identifier by itself is insufficient.
+        self.algo_response(scope, body, &mut Vec::new(), true)?;
+        if self.terminal || self.native_id.is_none() && (self.trigger_seen || self.execution.seen
+            || body.str_field("algoStatus")? != "NEW" || body.str_field("actualOrderId")? != "")
+        {
+            return Err(conflict("unresolved USD-M cancellation target"));
+        }
+        Ok((self.algo_id.ok_or_else(|| invalid("missing USD-M cancel parent"))?, self.native_id))
     }
 
     pub fn effective_quantity(&self) -> Option<Qty> {
         if self.order.terms.close_position() { self.close_child_qty } else { Some(self.order.qty) }
     }
 
+    pub(super) fn partial_spot_interrupted(&self, scope: &Scope) -> bool {
+        self.unknown_reported && !self.terminal && self.cumulative.is_positive()
+            && scope.product == Product::Spot && self.order.terms.list_kind().is_none()
+            && self.order.terms.approved.quote_order_qty.is_none()
+    }
+
     // A validated open status can restore an already identified order
     // after a transient read failure. Never infer settlement from an ACK.
     pub fn confirm_recovered_status(&mut self, scope: &Scope, reports: &mut Vec<VenueReport>) {
+        // A single child status or matching zero totals cannot reopen the
+        // parent. Verified booked partials have their own transition.
+        if self.order.terms.list_kind().is_some() && (!self.signed_list_open || self.accounted.is_positive()) {
+            return;
+        }
+        if self.partial_spot_interrupted(scope) {
+            // A first execution observed after a zero-fill interruption is
+            // itself the transition. Do not re-ack it on the following poll.
+            if self.verified_spot_open() && reports.iter().any(|r| r.kind == Kind::PartiallyFilled) {
+                self.unknown_reported = false;
+            }
+            return;
+        }
         if !self.unknown_reported || self.terminal || self.needs_trade_page()
             || self.cumulative != self.accounted { return; }
         let mut ack = self.report(scope, Kind::Accepted, crate::jsonutil::now_ns(), "binance:reconciled-open");
@@ -298,6 +544,78 @@ impl Tracker {
 
     fn fill_limit(&self) -> Option<Price> {
         self.working_price.or_else(|| self.order.terms.priced.then_some(self.order.price))
+    }
+
+    pub(super) fn verified_spot_open(&self) -> bool {
+        self.signed_spot_open && !self.terminal && self.native_id.is_some()
+            && self.order.terms.approved.quote_order_qty.is_none()
+            && self.cumulative == self.accounted && self.cumulative < self.order.qty
+            && !self.needs_trade_page()
+    }
+
+    pub(super) fn has_list_trade(&self, id: i64) -> bool {
+        self.fills.contains_key(&(false, id))
+    }
+
+    pub(super) fn retry_list_history(&mut self) {
+        if self.list_id.is_some() && !self.fills.is_empty() {
+            self.trade_cursor = None;
+            self.list_rescan = Some(0);
+        }
+    }
+
+    // A signed total unchanged after interruption is insufficient. Merge
+    // the ordered retry page against the known IDs of this child only.
+    // validate_fills separately compares the economic facts and times.
+    fn next_list_rescan(&self, start: i64, fills: &[Fill]) -> Result<Option<i64>> {
+        let mut prior = self
+            .fills
+            .range((false, start)..=(false, i64::MAX))
+            .map(|((_, id), _)| *id)
+            .peekable();
+        for fill in fills {
+            if fill.id < start || prior.peek().is_some_and(|id| *id < fill.id) {
+                return Err(invalid("missing Spot list execution in retry page"));
+            }
+            if prior.peek() == Some(&fill.id) {
+                prior.next();
+            }
+        }
+        if prior.next().is_none() {
+            return Ok(None);
+        }
+        if fills.len() != 1000 {
+            return Err(invalid("short Spot list retry history"));
+        }
+        Ok(fills.last().and_then(|fill| fill.id.checked_add(1)))
+    }
+
+    /// Only a resumed list needs to defer new rows until the last booked
+    /// identity matches. Drain its existing native history one child page at
+    /// a time. A placement timestamp cannot stand in for a signed trade.
+    pub(super) fn list_trade_page(&self, scope: &Scope, after: Option<i64>) -> Vec<VenueReport> {
+        use std::ops::Bound::{Excluded, Included};
+        let start = after.map_or(Included((false, 0)), |id| Excluded((false, id)));
+        self.fills
+            .range((start, Included((false, i64::MAX))))
+            .filter(|(_, fill)| fill.native_time)
+            .take(1000)
+            .map(|(_, fill)| {
+                let mut report = self.report(
+                    scope,
+                    Kind::PartiallyFilled,
+                    fill.ns,
+                    "binance:myTrades:trade-time",
+                );
+                report.native_trade_id = Some(fill.id.to_string());
+                report.qty = fill.qty;
+                report.price = fill.price;
+                report.fee = fill.fee;
+                report.fee_asset = fill.asset.clone();
+                report.gross_quote = fill.gross_quote;
+                report
+            })
+            .collect()
     }
 
     pub fn complete(&self) -> bool {
@@ -376,11 +694,12 @@ impl Tracker {
         if self.order.terms.approved.quote_order_qty.is_some() && !self.terminal {
             return false;
         }
-        self.accounted < self.cumulative || self.missing_trade_times > 0
+        self.accounted < self.cumulative || self.missing_trade_times > 0 || self.list_rescan.is_some()
     }
 
     pub fn report(&self, scope: &Scope, kind: Kind, ns: i64, provenance: &str) -> VenueReport {
         VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: scope.venue.clone(),
             account: scope.account.clone(),
@@ -409,7 +728,7 @@ impl Tracker {
         reports: &mut Vec<VenueReport>,
     ) -> Result<()> {
         if self.order.terms.algo {
-            self.algo_response(scope, body, reports)
+            self.algo_response(scope, body, reports, false)
         } else if self.order.terms.list_kind().is_some() {
             super::order_list::observe_list(self, scope, body, false, reports)
         } else {
@@ -443,19 +762,44 @@ impl Tracker {
             && scope.product == Product::Spot
             && body.str_field("status").ok() == Some("CANCELED")
             && client == super::spot_cancel_id(&self.order.client);
-        if self.list_id.is_some_and(|id| body.int_field("orderListId") != Ok(id)) {
-            return Err(invalid("Binance child order is outside the approved OCO list"));
-        }
+        let standalone_spot = signed_lookup && scope.product == Product::Spot && self.list_id.is_none();
         let canceled_list_leg = signed_lookup && self.list_id.is_some()
             && matches!(body.str_field("status"), Ok("CANCELED" | "EXCHANGE_CANCELED" | "EXPIRED"));
         if body.str_field("symbol")? != self.order.instrument.as_str()
             || (client != self.order.client.as_str() && !canceled_spot && !child && !canceled_list_leg)
         {
-            return Err(invalid("Binance order response identity mismatch"));
+            return Err(conflict("Binance order response identity mismatch"));
         }
         let order_id = id(body, "orderId")?;
-        if self.native_id.is_some_and(|v| v != order_id) {
-            return Err(invalid("Binance native order identity changed"));
+        if standalone_spot && order_id == 0 {
+            return Err(invalid("missing Binance Spot order identity"));
+        }
+        if self.native_id.is_some_and(|v| v != order_id)
+            || !terms.algo && self.rejection_candidate.is_some_and(|prior| prior != order_id) {
+            return Err(conflict("Binance native order identity changed"));
+        }
+        // Preserve constraints as soon as the original identity matches.
+        // Later checks may fail or take the price-match ACK shortcut. Neither
+        // an incomplete denial nor a contradictory fill grants an ACK or GET key.
+        if order_id > 0 && body.get("status").and_then(Json::as_str) == Some("REJECTED") {
+            if !terms.algo && self.list_id.is_none() && terms.list_kind().is_none()
+                && client == self.order.client.as_str()
+            {
+                self.rejection_candidate.get_or_insert(order_id);
+                self.execution.observe(body);
+            } else if child {
+                self.execution.observe(body);
+            }
+        }
+        if self.list_id.is_some_and(|id| body.int_field("orderListId") != Ok(id)) {
+            return Err(conflict("Binance child order is outside the approved OCO list"));
+        }
+        if standalone_spot && body.get("orderListId").is_some() && body.int_field("orderListId")? != -1 {
+            return Err(conflict("Binance standalone order is a list leg"));
+        }
+        if standalone_spot && body.get("origClientOrderId").is_some()
+            && body.str_field("origClientOrderId")? != self.order.client.as_str() {
+            return Err(conflict("Binance original order identity mismatch"));
         }
         let ns = time_ns(
             body.get("transactTime")
@@ -466,6 +810,9 @@ impl Tracker {
         )?;
         let price_matched = scope.product == Product::Perpetual && approved.price_match.is_some();
         if price_matched && !signed_lookup {
+            if body.get("status").and_then(Json::as_str) == Some("REJECTED") {
+                return Err(invalid("price-match rejection requires a signed lookup"));
+            }
             // A placement response establishes identity only. A signed order lookup
             // must establish the working price before any execution is accounted.
             self.accept(scope, order_id, ns, true, reports);
@@ -481,6 +828,10 @@ impl Tracker {
         if let Some(status) = status {
             let quote_sized = approved.quote_order_qty.is_some();
             let cumulative = Qty::parse(decimal(body, "executedQty")?)?;
+            if cumulative.is_zero() && self.execution.seen {
+                return Err(conflict("Binance zero cumulative conflicts with prior execution evidence"));
+            }
+            let required_quote = self.execution.check(scope, body, signed_lookup, cumulative)?;
             let close_child = child && terms.close_position();
             let working_price = if price_matched && status != "REJECTED" {
                 let price = Price::parse(decimal(body, "price")?)?;
@@ -518,11 +869,11 @@ impl Tracker {
                 || (!quote_sized && !close_child && Qty::parse(decimal(body, "origQty")?)? != requested)
                 || (terms.priced && Price::parse(decimal(body, "price")?)? != self.order.price)
             {
-                return Err(invalid("Binance order response terms mismatch"));
+                return Err(conflict("Binance order response terms mismatch"));
             }
             if let Some(principal) = approved.quote_order_qty {
                 if Cash::parse(decimal(body, "origQuoteOrderQty")?)? != principal {
-                    return Err(invalid("Binance market quote principal mismatch"));
+                    return Err(conflict("Binance market quote principal mismatch"));
                 }
             }
             if scope.product == Product::Spot {
@@ -530,7 +881,7 @@ impl Tracker {
                     if (signed_lookup || body.get("stopPrice").is_some())
                         && Price::parse(decimal(body, "stopPrice")?)? != trigger
                     {
-                        return Err(invalid("Binance Spot trigger price mismatch"));
+                        return Err(conflict("Binance Spot trigger price mismatch"));
                     }
                 }
             }
@@ -540,8 +891,11 @@ impl Tracker {
             if scope.product == Product::Perpetual {
                 let position = body.str_field("positionSide")?;
                 if position != terms.position_side.as_str() || (!close_child && !terms.matches_position_intent(body, self.order.reduce_only)) {
-                    return Err(invalid("USD-M position intent mismatch"));
+                    return Err(conflict("USD-M position intent mismatch"));
                 }
+            }
+            if status == "REJECTED" {
+                self.verify_rejection(scope, body, order_id, signed_lookup)?;
             }
             let terminal = match status {
                 "NEW" | "PENDING_NEW" if cumulative == Qty::ZERO => None,
@@ -553,15 +907,18 @@ impl Tracker {
                 "EXPIRED" | "EXPIRED_IN_MATCH" => Some(Kind::Expired),
                 "CANCELED" | "EXCHANGE_CANCELED" => Some(Kind::Canceled),
                 "REJECTED" if cumulative == Qty::ZERO => Some(Kind::Rejected),
-                _ => return Err(invalid("unsupported or inconsistent native order status")),
+                "NEW" | "PENDING_NEW" | "PARTIALLY_FILLED" | "FILLED" | "REJECTED" => {
+                    return Err(conflict("Binance order status contradicts execution quantity"));
+                }
+                _ => return Err(invalid("unsupported native order status")),
             };
             if cumulative < self.cumulative
                 || (!quote_sized && cumulative > requested)
                 || self
-                    .terminal_status
+                    .terminal_status.or(self.required_terminal)
                     .is_some_and(|seen| Some(seen) != terminal.map(|k| (k, cumulative)))
             {
-                return Err(invalid("inconsistent cumulative or terminal native state"));
+                return Err(conflict("inconsistent cumulative or terminal native state"));
             }
             let fills = match body.get("fills") {
                 Some(Json::Array(_)) if quote_sized || approved.sor == Some(true) => Vec::new(),
@@ -572,7 +929,7 @@ impl Tracker {
                 None => Vec::new(),
                 _ => return Err(invalid("invalid Binance fills array")),
             };
-            self.validate_fills(&fills, cumulative)?;
+            let accounted_quote = self.validate_fills(&fills, cumulative, required_quote)?;
             self.accept(scope, order_id, ns, terminal != Some(Kind::Rejected), reports);
             if self.working_price.is_none() && working_price.is_some() {
                 self.working_price = working_price;
@@ -586,15 +943,35 @@ impl Tracker {
                 reports.push(report);
             }
             self.cumulative = cumulative;
+            self.execution.retain_signed(cumulative, required_quote);
+            self.required_quote = required_quote;
+            self.accounted_quote = accounted_quote;
             self.install(scope, fills, reports)?;
+            // A local standalone order cannot establish remote list membership.
+            // A signed OPEN requires the venue's explicit standalone sentinel.
+            self.signed_spot_open = standalone_spot && body.int_field("orderListId") == Ok(-1)
+                && matches!(status, "NEW" | "PARTIALLY_FILLED");
+            if signed_lookup && (child || self.list_id.is_some()) {
+                self.signed_child_client = Some(client.to_owned());
+            }
+            self.signed_usdm_open = signed_lookup && scope.product == Product::Perpetual
+                && matches!(status, "NEW" | "PARTIALLY_FILLED");
+            self.signed_list_open = signed_lookup && self.list_id.is_some()
+                && matches!(status, "NEW" | "PARTIALLY_FILLED");
             if let Some(kind) = terminal {
                 if self.terminal_status.is_none() && kind != Kind::Filled {
                     let mut report = self.report(scope, kind, ns, "binance:order");
                     if kind == Kind::Rejected {
-                        report.provenance = status_rejection(scope.product, body);
+                        if signed_lookup {
+                            report.provenance = myrmeon_core::oms::BINANCE_VERIFIED_ZERO_REJECTION.into();
+                            report.time = LogicalTime::new(scope.timeline.clone(), time_ns(body.int_field("updateTime")?)?);
+                            report.price = Price::ZERO;
+                        } else {
+                            report.provenance = status_rejection(scope.product, body);
+                        }
                     }
                     report.qty = cumulative;
-                    if (close_child || price_matched) && self.accounted < cumulative {
+                    if (close_child || price_matched || self.execution.constrained()) && self.accounted < cumulative {
                         self.deferred_terminal = Some(report);
                     } else {
                         reports.push(report);
@@ -629,7 +1006,7 @@ impl Tracker {
         }
     }
 
-    fn validate_fills(&self, fills: &[Fill], cumulative: Qty) -> Result<()> {
+    fn validate_fills(&self, fills: &[Fill], cumulative: Qty, required_quote: Option<Cash>) -> Result<Cash> {
         let mut page = BTreeMap::new();
         let mut qty = self.accounted;
         for fill in fills {
@@ -640,7 +1017,7 @@ impl Tracker {
                 .or_else(|| page.get(&key).copied())
             {
                 if !fill.same_trade(prior) {
-                    return Err(invalid("conflicting Binance trade identity"));
+                    return Err(conflict("conflicting Binance trade identity"));
                 }
             } else {
                 qty = qty.checked_add(fill.qty)?;
@@ -648,9 +1025,28 @@ impl Tracker {
             }
         }
         if qty > cumulative {
-            return Err(invalid("trades exceed native cumulative execution"));
+            return Err(conflict("trades exceed native cumulative execution"));
         }
-        Ok(())
+        let mut quote = self.accounted_quote;
+        if let Some(expected) = required_quote {
+            // Include any previously booked history once when the guard
+            // first activates. Subsequent pages only add new identities.
+            let prior = self.required_quote.is_none().then(|| self.fills.values());
+            for fill in prior.into_iter().flatten().chain(page.values().copied()) {
+                let payment = fill.gross_quote.ok_or_else(|| invalid("Binance trade quote unavailable"))?;
+                quote = quote.checked_add(payment)?;
+            }
+            // Every remaining native trade must have a positive payment.
+            if quote > expected || (quote == expected) != (qty == cumulative) {
+                return Err(conflict("Binance trade quotes disagree with the signed order total"));
+            }
+        }
+        Ok(quote)
+    }
+
+    fn reports_payment(&self, scope: &Scope) -> bool {
+        scope.product == Product::Spot && (scope.live || self.order.terms.approved.quote_order_qty.is_some()
+            || self.order.terms.approved.sor == Some(true))
     }
 
     fn install(
@@ -689,7 +1085,11 @@ impl Tracker {
                 (true, Product::PredictionClaim) => return Err(invalid("unsupported Binance product")),
             };
             let mut r = self.report(scope, kind, fill.ns, provenance);
-            r.gross_quote = fill.gross_quote;
+            // USD-M and fixed controlled Spot can need a native quote as a
+            // cross-check without changing their economic report schema.
+            if self.reports_payment(scope) {
+                r.gross_quote = fill.gross_quote;
+            }
             r.native_trade_id = Some(if fill.allocation { format!("sor:{}", fill.id) } else { fill.id.to_string() });
             r.price = fill.price;
             r.qty = fill.qty;
@@ -740,14 +1140,22 @@ impl Tracker {
                 || row.str_field("symbol")? != self.order.instrument.as_str()
                 || id(row, "orderId")? != order_id
             {
-                return Err(invalid("Binance trade does not match order scope"));
+                return Err(conflict("Binance trade does not match order scope"));
             }
             let key = if allocation { "allocationId" } else { "id" };
             let mut fill = Fill::parse(row, key, time_ns(row.int_field("time")?)?, &self.order, self.fill_limit())?;
-            if scope.product == Product::Spot && (scope.live || self.order.terms.approved.quote_order_qty.is_some() || self.order.terms.approved.sor == Some(true)) {
-                let amount = Cash::parse(decimal(row,"quoteQty")?)?;
+            if self.required_quote.is_some() || self.reports_payment(scope) {
+                let amount = if self.required_quote.is_some() {
+                    rejection::amount(row, "quoteQty")?
+                } else {
+                    Cash::parse(decimal(row, "quoteQty")?)?
+                };
                 if !amount.is_positive() { return Err(invalid("Binance trade has no positive quote consideration")); }
-                fill.gross_quote=Some(amount);
+                fill.gross_quote = Some(amount);
+            } else if self.list_id.is_none() && row.get("quoteQty").is_some() {
+                // A future denial may require proving this earlier payment.
+                // Keep supplied native data even when the report omits it.
+                fill.gross_quote = rejection::amount(row, "quoteQty").ok().filter(|q| q.is_positive());
             }
             if last_id.is_some_and(|last| last > fill.id) {
                 return Err(invalid("unordered Binance trade page"));
@@ -755,8 +1163,14 @@ impl Tracker {
             last_id = Some(fill.id);
             fills.push(fill);
         }
-        self.validate_fills(&fills, self.cumulative)?;
+        let accounted_quote = self.validate_fills(&fills, self.cumulative, self.required_quote)?;
+        let rescan = match self.list_rescan {
+            Some(start) => self.next_list_rescan(start, &fills)?,
+            None => None,
+        };
         self.install(scope, fills, reports)?;
+        self.accounted_quote = accounted_quote;
+        self.list_rescan = rescan;
         if rows.len() == 1000 {
             Ok(last_id.and_then(|id| id.checked_add(1)))
         } else {

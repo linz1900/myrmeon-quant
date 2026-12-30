@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { contractStages, operatorContract, submittedContracts, type OperatorOrder, type OperatorStatus } from "../../api";
+import { contractStages, operatorContract, stopStrategy, submittedContracts, type OperatorOrder, type OperatorStatus } from "../../api";
 import { fundingView } from "../../fundingApi";
 import type { Language } from "../../i18n";
 import { faultMessage } from "../../personalAccounts";
 import { useEconomicRefresh } from "../../refresh";
-import { ContractHistory, label as orderLabel, liabilityText, orderProgress } from "./OrderActivity";
+import { ContractHistory, label as orderLabel, liabilityText, orderProgress, transportText } from "./OrderActivity";
 import { groupBlocker, inspectRetirements, reviewRetirements, type GroupPhase, type RetirementRow } from "./retirement";
+import { afterStop, matchesSubmission, stopEvidence, type StopEvidence } from "./strategyStop";
 import {
   amountTone, buildMonitorItems, classifyContract, displayAmount, fromNanoseconds, isStrategyReceipt,
   closedFundingReceipt, receiptFallbackState, type MonitorStateKind, type StrategyMonitorItem,
 } from "./strategyMonitor";
+import { contractReference, instanceLabels } from "./contractLabels";
 import "./ContractMonitor.css";
 
 type Operation = "WITHDRAW" | "STOP_STRATEGY" | "REDUCE_ONLY" | "CANCEL" | "CLOSE_AND_STOP" | "EMERGENCY_STOP";
@@ -25,14 +27,30 @@ function Time({ ms }: { ms?: number }) {
   return <time dateTime={date.toISOString()} title={date.toISOString()}>{date.toLocaleString()}</time>;
 }
 
-export function ContractManagement({ language, submitted, draft, account, accountLabel, scopeKey, onBack }: {
+type ManagementProps = {
+  onRecords?: () => void;
+  onContract?: (target: import("./accountOrders").OrderContract) => void;
   language: Language; submitted?: string; draft?: OperationDraft; account?: string; accountLabel?: string; scopeKey?: string; onBack?: () => void;
-}) {
+};
+
+export function ContractManagement(props: ManagementProps) {
+  // An in-flight reply from a previous registration must never enter this inspector.
+  return <ScopedManagement key={JSON.stringify([props.account, props.scopeKey, props.draft])} {...props} />;
+}
+
+function ScopedManagement({ language, submitted, draft, account, accountLabel, scopeKey, onBack, onContract, onRecords }: ManagementProps) {
   const zh = language === "zh";
   const t = (cn: string, en: string) => zh ? cn : en;
   const refreshEconomic = useEconomicRefresh();
   const [state, setState] = useState<OperatorStatus>();
-  const [selected, setSelected] = useState("");
+  const [selected, select] = useState("");
+  const [stop, setStop] = useState<StopEvidence>();
+  const proof = stop?.receipt;
+
+  function setSelected(id: string) {
+    if (id !== selected) setStop(undefined);
+    select(id);
+  }
   const [pending, setPending] = useState<Confirmation>();
   const [tracked, setTracked] = useState("");
   const [busy, setBusy] = useState(false);
@@ -82,6 +100,10 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     ? buildMonitorItems(account, allReceipts, view?.books ?? []).sort((a, b) =>
       (b.current?.submitted ?? 0) - (a.current?.submitted ?? 0) || a.strategyId.localeCompare(b.strategyId))
     : [], [account, allReceipts, view?.books]);
+  const instances = useMemo(() => instanceLabels(items, item => item.key,
+    item => JSON.stringify([item.strategyId, contractReference(item)]), zh), [items, zh]);
+  const contractLabel = (reference?: string) => reference
+    ? t("合同 ", "Contract ") + reference : t("合同引用未记录", "Contract reference unavailable");
   const primaryIds = useMemo(() => new Set(items.flatMap(item => item.receipts.map(receipt => receipt.id))), [items]);
   const otherReceipts = useMemo(() => allReceipts
     .filter(receipt => !["personal-account", "personal-order"].includes(receipt.strategy) && !primaryIds.has(receipt.id))
@@ -91,20 +113,21 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     if (!terms.length) return items;
     return items.filter(item => {
       const haystack = [
-        item.strategyId, item.book?.allocation_id ?? "",
+        item.strategyId, accountLabel, account, contractReference(item), instances.get(item.key), item.book?.allocation_id ?? "",
         ...item.receipts.flatMap(receipt => [receipt.id, receipt.contract_id ?? "", receipt.market ?? "",
           receipt.instrument ?? "", receipt.outcome ?? "", receipt.venue ?? ""]),
       ].join(" ").toLowerCase();
       return terms.every(term => haystack.includes(term));
     });
-  }, [items, query]);
+  }, [items, query, accountLabel, account, instances]);
   const pageCount = Math.max(1, Math.ceil(matchingItems.length / MONITOR_PAGE_SIZE));
   const safePage = Math.min(Math.max(1, page), pageCount);
   const pageStart = (safePage - 1) * MONITOR_PAGE_SIZE;
   const pageItems = matchingItems.slice(pageStart, pageStart + MONITOR_PAGE_SIZE);
+  // While the receipt is open its card shares the inspector's verified read.
   const autoIds = useMemo(() => [...new Set(pageItems
-    .filter(item => !!item.book && !!item.current)
-    .map(item => item.current!.id))].sort(), [pageItems]);
+    .filter(item => !!item.book && !!item.current && item.current.id !== proof?.id)
+    .map(item => item.current!.id))].sort(), [pageItems, proof?.id]);
   const autoKey = autoIds.join(",");
   const proposalOnly = !!draft;
   const accountName = account ? (accountLabel && accountLabel !== account ? `${accountLabel} (${account})` : account) : "";
@@ -148,7 +171,9 @@ export function ContractManagement({ language, submitted, draft, account, accoun
         try {
           const status = await operatorContract({ id, operation: "STATUS" });
           if (!alive || sequence !== statusSequence.current) return;
-          if (status.id !== id) throw Error("Contract mismatch");
+          if (status?.account !== account || !matchesSubmission(status, id, allReceipts.find(row => row.id === id))) {
+            throw Error("Contract mismatch");
+          }
           const verifiedAt = fromNanoseconds(status.observed_at_ns) ?? Date.now();
           setObservations(previous => ({
             ...previous,
@@ -185,8 +210,9 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     if (draft.operation === "CANCEL" && draft.order) request.order = draft.order;
     operatorContract(request).then(row => {
       if (!current) return;
-      const order = row.orders?.find(o => o.id === draft.order);
-      if (row.id !== draft.id || row.revision !== draft.revision || row.stopped ||
+      const order = row?.orders?.find(o => o.id === draft.order);
+      if (!matchesSubmission(row, draft.id) || (account && row.account !== account) ||
+        row.revision !== draft.revision || row.stopped ||
         (draft.operation === "CANCEL" && (!order || !orderProgress(order, zh).canCancel || order.revision !== draft.order_revision)) ||
         (draft.operation === "REDUCE_ONLY" && row.reducing) ||
         (draft.operation === "CLOSE_AND_STOP" && (!row.exit_supported || row.draining || !row.lease_active)) ||
@@ -275,14 +301,14 @@ export function ContractManagement({ language, submitted, draft, account, accoun
   };
   const explanations: Record<Operation, string> = {
     WITHDRAW: t("仅在发送前撤回。以服务核对结果为准。", "Withdraw only before dispatch. Check the resulting service status."),
-    STOP_STRATEGY: t("只停止此策略的发送。挂单仍可能成交，持仓保留。", "Stop sends for this strategy. Working orders and positions remain."),
+    STOP_STRATEGY: t("停止此策略发单。合同结束后闲钱自动共享。持仓保留，挂单仍可能成交，预占释放后自动共享。", "Stop this strategy. When the contract ends, idle cash rejoins the pool. Positions remain. Orders may still fill and keep their reserves until released."),
     REDUCE_ONLY: t("继续执行原有退场规则。已发挂单可能成交。此合同无法在这里恢复开仓。", "Existing exit rules continue. Working orders can still fill. This contract cannot reopen here."),
     CLOSE_AND_STOP: t("按已批准的减仓规则退场，永续空头可能买入平仓。挂单仍可能成交，请逐笔处理。超时或次数用尽可能留仓。", "Use approved reduction rules. Shorts close with buys. Check working orders individually. Exposure can remain at the time or attempt limit."),
     EMERGENCY_STOP: t("立即停止发送，包括新的保护单和撤单。已有挂单、持仓及对账保留。", "Halt sends including new protective orders and cancellations. Working orders, positions and reconciliation remain."),
     CANCEL: t("只撤销选中订单的未成交部分。撤单期间仍可能成交。", "Request cancellation of the selected remainder only. Fills can still arrive."),
   };
 
-  async function refresh(id: string, change?: Confirmation) {
+  async function refresh(id: string, change?: Confirmation, resumeOwner = false) {
     if (busy) return;
     if (!id) { await refreshAll(); return; }
     setBusy(true);
@@ -292,20 +318,40 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     clearGroupView();
     const order = change?.order?.id ?? (selected === id ? tracked : "");
     setTracked(order);
-    const operation = change?.operation ?? "STATUS";
+    const stopping = change?.operation === "STOP_STRATEGY";
+    const operation = resumeOwner ? "RESUME_OWNER" : stopping ? "STATUS" : change?.operation ?? "STATUS";
     const request: Record<string, string> = { id, operation };
-    if (change && (operation !== "EMERGENCY_STOP" || change.origin)) request.revision = state!.revision;
+    if (change && !stopping && (operation !== "EMERGENCY_STOP" || change.origin)) request.revision = state!.revision;
     if (order && (operation === "STATUS" || operation === "CANCEL")) request.order = order;
     if (change?.order) request.order_revision = change.order.revision;
     setState(undefined);
     try {
+      const original = allReceipts.find(row => row.id === id);
+      let evidence = proof?.id === id ? stop : undefined;
+      if (stopping) {
+        if (!state || !matchesSubmission(state, id, original)) throw Error("Contract mismatch");
+        const reply = await stopStrategy(id, state.revision);
+        evidence = stopEvidence(state, reply);
+        if (!evidence) throw Error(t("停止回执未核实。", "Stop receipt unverified."));
+        setStop(evidence);
+        setObservations(previous => {
+          const remaining = { ...previous };
+          delete remaining[id];
+          return remaining;
+        });
+      }
       const next = await operatorContract(request);
-      if (next.id !== id) throw new Error("Contract mismatch");
+      if (!matchesSubmission(next, id, original)) throw Error(t("合同不匹配。", "Contract mismatch."));
+      if (evidence) {
+        const updated = afterStop(evidence, next);
+        if (!updated) throw Error(t("快照过期或范围不匹配。", "Stale or mismatched snapshot."));
+        setStop(updated);
+      }
       setState(next);
     } catch (reason) {
       setError(t("当前状态未知。请刷新原合同核对，勿重复提交。", "Status unknown. Refresh the original contract before taking further action.") + " " + String(reason));
     } finally {
-      if (change) {
+      if (change || resumeOwner) {
         void refreshEconomic();
         setStatusNonce(value => value + 1);
       }
@@ -316,6 +362,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
   async function refreshAll() {
     setError("");
     await Promise.allSettled([
+      proof ? refresh(proof.id) : Promise.resolve(),
       submittedQuery.refetch(),
       account ? fundingQuery.refetch() : Promise.resolve(),
     ]);
@@ -347,23 +394,6 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     }
   }
 
-  async function resumeOwner(id: string) {
-    setBusy(true);
-    setError("");
-    setState(undefined);
-    setPending(undefined);
-    try {
-      const row = await operatorContract({ id, operation: "RESUME_OWNER" });
-      if (row.id === id) setState(row);
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      void refreshEconomic();
-      setStatusNonce(value => value + 1);
-      setBusy(false);
-    }
-  }
-
   function stateDetail(code: string) {
     const closed = closedFundingReceipt(code, t);
     if (closed) return closed;
@@ -371,7 +401,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
       case "authorized": return t("发送已授权，策略可按合同运行。", "Sending is authorized under this contract.");
       case "reducing": return t("运行中 · 已停止开仓，仅按规则减仓。", "Running · reduce only under its rules.");
       case "stopped": return t("发送已停止，停止已持久记录。", "Sending is stopped and the stop is durable.");
-      case "stop_unconfirmed": return t("已请求停止，但持久状态尚未确认。", "Stop requested, but durable state is unconfirmed.");
+      case "stop_unconfirmed": return t("快照显示已停发，未确认停止已持久记录。", "The snapshot shows sending stopped. It does not confirm persistence.");
       case "restoring": return t("等待恢复合同状态。", "Waiting for contract state to be restored.");
       case "draining": return t("正在按已批准的规则退场。", "Winding down under its approved exit rules.");
       case "waiting_send": return t("等待发送条件。", "Waiting for its send condition.");
@@ -396,7 +426,9 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     && (!account || receipt.account === account)).length;
 
   const cards = pageItems.map(item => {
-    const itemObservations = item.current ? observations[item.current.id] : undefined;
+    const itemObservations = item.current && item.current.id === proof?.id
+      ? { account: proof.account, status: state, verifiedAt: fromNanoseconds(state?.observed_at_ns), error }
+      : item.current ? observations[item.current.id] : undefined;
     const observed = itemObservations?.account === account ? itemObservations : undefined;
     let info = receiptFallbackState(item.current, !!item.book);
     let checking = false;
@@ -421,7 +453,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     ? t(`显示第 ${pageStart + 1}–${pageEnd} 项，共 ${matchingItems.length} 项`, `Showing ${pageStart + 1}–${pageEnd} of ${matchingItems.length}`)
     : t("没有匹配的合同。", "No matching contracts.");
   const selectedReceipt = allReceipts.find(receipt => receipt.id === selected);
-  const showInspector = !!selected && (!!state || busy || !!error);
+  const showInspector = !!selected && (!!state || !!proof || busy || !!error);
   const allOtherReceipts = otherReceipts;
   function goToPage(next: number) {
     const bounded = Math.min(Math.max(1, next), pageCount);
@@ -442,13 +474,15 @@ export function ContractManagement({ language, submitted, draft, account, accoun
             `Strategy overview for ${accountName}: running state, book P&L and data freshness. Submitted contracts only; imported drafts stay in Import Strategy.`)
             : t("请先在上方选择账户，再查看该账户的合同。", "Choose an account above to see its contracts.")}</p></div>
         <div className="monitor-toolbar">
+          {onRecords && <button type="button" className="ghost" disabled={busy} onClick={onRecords}>{t("实盘记录", "Live trading records")}</button>}
           {lastUpdated && <span className="monitor-updated">{t("更新于", "Updated")} <Time ms={lastUpdated} /></span>}
           <button className="ghost" disabled={refreshing} onClick={() => void refreshAll()}>{refreshing ? t("正在刷新…", "Refreshing…") : t("刷新", "Refresh")}</button>
           {submitted && <button className="ghost" disabled={busy || refreshing} onClick={() => void refresh(submitted)}>{t("查看刚提交的合同", "Inspect latest submission")}</button>}
         </div>
       </header>
       {submittedQuery.isError && <p role="alert" className="monitor-banner">{t("合同回执不可用：", "Contract receipts unavailable: ")}{faultMessage(submittedQuery.error)}</p>}
-      {fundingQuery.isError && <p role="alert" className="monitor-banner">{t("资金与盈亏数据不可用：", "Funding and P&L unavailable: ")}{faultMessage(fundingQuery.error)}{lastFundingAt ? t(" 上一次核实时间：", " Last verified: ") : ""}{lastFundingAt && <Time ms={lastFundingAt} />}</p>}
+      {fundingQuery.isError && <p role="alert" className="monitor-banner">{t("资金与盈亏数据不可用：", "Funding and P&L unavailable: ")}{typeof fundingQuery.error === "string" || fundingQuery.error instanceof Error
+        ? faultMessage(fundingQuery.error) : t("请刷新后重试。", "Refresh to try again.")}{lastFundingAt ? t(" 上一次核实时间：", " Last verified: ") : ""}{lastFundingAt && <Time ms={lastFundingAt} />}</p>}
       {!fundingQuery.isError && view && view.stage !== "READY" && <p role="status" className="monitor-banner">{t("账户资金快照尚未核实，盈亏暂不可用。", "The account funding snapshot is not verified. P&L is unavailable.")}</p>}
       {account && fundingQuery.isPending && <p role="status" className="muted">{t("正在核对账户资金与分账…", "Checking account funding and books…")}</p>}
       {submittedQuery.isPending && <p role="status" className="muted">{t("正在读取合同回执…", "Reading contract receipts…")}</p>}
@@ -457,7 +491,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
       {account && items.length > 0 && <div className="monitor-filters">
         <div className="monitor-search">
           <input type="search" aria-label={t("搜索策略", "Search strategies")}
-            placeholder={t("搜索策略、市场、结果或编号", "Search strategy, market, outcome or ID")}
+            placeholder={t("搜索账户、合同、策略、市场或编号", "Search account, contract, strategy, market or ID")}
             value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} />
           {query && <button className="ghost" onClick={() => { setQuery(""); setPage(1); }}>{t("清除", "Clear")}</button>}
         </div>
@@ -465,7 +499,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
       </div>}
       {account && submittedQuery.isSuccess && items.length === 0 && !submittedQuery.isError && <div className="panel monitor-empty">
         <strong>{t("这个账户还没有策略合同。", "No strategy contracts for this account yet.")}</strong>
-        <p className="muted">{t("在「普通下单」或「导入策略」提交后，这里会显示它是否在运行以及分账盈亏。", "After you submit an order or import a strategy, its running state and book P&L will appear here.")}</p>
+        <p className="muted">{t("这里显示策略合同的运行状态和盈亏。单次订单请查看「我的订单」。", "Strategy status and book P&L appear here. Find individual orders in My orders.")}</p>
       </div>}
       {account && items.length > 0 && matchingItems.length === 0 && <div className="panel monitor-empty">
         <strong>{t("没有匹配的策略合同。", "No strategy contracts match this search.")}</strong>
@@ -499,6 +533,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
           <div className="monitor-card-head">
             <div className="monitor-title">
               <h3>{item.strategyId}</h3>
+              {instances.has(item.key) && <span className="badge">{instances.get(item.key)}</span>}
               <span className={`monitor-state ${shownKind}`}><span className="dot" aria-hidden="true" />{stateLabels[shownKind]}</span>
               {isLatest && <span className="badge badge-warn">{t("最新提交", "Latest submission")}</span>}
             </div>
@@ -512,6 +547,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
               {pnlReady && contractRefs > 1 && <span className="monitor-reuse">{t(`共享分账 · 关联 ${contractRefs} 份合同`, `Shared book · ${contractRefs} contracts`)}</span>}
             </div>
           </div>
+          <p className="monitor-market">{accountLabel || account} · {contractLabel(contractReference(item))}</p>
           <p className="monitor-market">{marketParts.length ? marketParts.join(" · ") : t("市场信息暂缺", "Market information unavailable")}</p>
           <p className="monitor-state-detail">{stateDetail(info.code)}</p>
           {!observed?.error && (observed?.status?.unknown_count ?? 0) > 0 &&
@@ -525,15 +561,15 @@ export function ContractManagement({ language, submitted, draft, account, accoun
               {book && <span>{t("分账", "Book")} <Time ms={pnlReady ? view?.observed_at_ms : lastFundingAt} /></span>}
             </div>
             {receipt && <button className="ghost monitor-manage" disabled={busy} onClick={() => void refresh(receipt.id)}>
-              {t("管理", "Manage")}
+              {book ? t("管理", "Manage") : t("核对合同", "Inspect contract")}
             </button>}
           </div>
-          <details className="monitor-card-details">
+          <details className="monitor-card-details" open={query.trim() && !book ? true : undefined}>
             <summary>{t("详情与原始回执", "Details and original receipts")}</summary>
             <dl className="monitor-facts">
               <div><dt>{t("账户", "Account")}</dt><dd>{account}</dd></div>
-              <div><dt>{t("合同编号", "Contract ID")}</dt><dd><code>{receipt?.id ?? "—"}</code></dd></div>
-              <div><dt>{t("合同引用", "Contract reference")}</dt><dd><code>{receipt?.contract_id ?? "—"}</code></dd></div>
+              <div><dt>{t("回执编号", "Receipt ID")}</dt><dd><code>{receipt?.id ?? "—"}</code></dd></div>
+              <div><dt>{t("合同引用", "Contract reference")}</dt><dd><code>{contractReference(item) ?? "—"}</code></dd></div>
               <div><dt>{t("分账", "Book")}</dt><dd><code>{book?.allocation_id ?? "—"}</code></dd></div>
               <div><dt>{t("授权截止", "Authorized until")}</dt><dd>{receipt?.expires_at ?? "—"}</dd></div>
               <div><dt>{t("初始本金", "Initial principal")}</dt><dd>{book ? (displayAmount(book.initial_principal) ?? "—") : "—"} {book && asset}</dd></div>
@@ -545,6 +581,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
             {item.receipts.length > 0 && <div className="monitor-receipts">
               <strong>{t("原始回执", "Original receipts")}</strong>
               {item.receipts.map(row => <div key={row.id} className="monitor-receipt-row">
+                <span style={{ overflowWrap: "anywhere" }}>{row.strategy} · {contractLabel(row.contract_id)}</span>
                 <time>{new Date(row.submitted * 1000).toLocaleString()}</time>
                 <code title={row.id}>{row.id.slice(0, 12)}</code>
                 <span>{closedFundingReceipt(row.receipt, t) || row.receipt}</span>
@@ -599,7 +636,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
             <td>{row ? <Time ms={fromNanoseconds(row.observed_at_ns)} /> : "—"}</td>
             <td>{row?.position_count ?? "—"}{row?.positions?.map((position, index) =>
               <div key={index}>{position.instrument ?? position.asset} {position.side} {position.quantity}</div>)}</td>
-            <td>{row ? row.orders_state + " / " + row.economic_state : t("未知", "Unknown")}</td>
+            <td>{row ? (row.orders_state ?? t("未知", "Unknown")) + " / " + (row.economic_state ?? t("未知", "Unknown")) : t("未知", "Unknown")}</td>
             <td>{verified ? t("已核清", "Verified") : !row ? t("状态未知", "Status unknown") :
               row.stopped ? t("已停发，未核清", "Stopped, unverified") :
               row.draining ? row.exit_phase : row.reducing ? t("只减仓", "Reducing only") : t("运行中", "Running")}
@@ -626,10 +663,10 @@ export function ContractManagement({ language, submitted, draft, account, accoun
       </button>}
       {allOtherReceipts.length > 0 && <details className="monitor-history">
         <summary>{t("其他回执与手动订单", "Other receipts and manual orders")} · {allOtherReceipts.length}</summary>
-        <p className="muted small">{t("这里保留旧回执、其他账户的回执及手动订单记录。手动订单请在「交易记录」查看；本页不会自动查询这些历史状态。",
-          "Earlier receipts, other accounts and manual orders stay available here. Check manual orders in Transaction records; this page does not automatically poll these historical states.")}</p>
+        <p className="muted small">{t("这里保留旧回执、其他账户的回执及手动订单记录。手动订单请在「我的订单」查看。本页不会自动查询这些历史状态。",
+          "Earlier receipts, other accounts and manual orders stay available here. Check manual orders in My orders. This page does not automatically poll these historical states.")}</p>
         {allOtherReceipts.map(row => <div key={row.id} className="monitor-history-row">
-          <strong>{row.strategy}</strong>
+          <strong style={{ overflowWrap: "anywhere" }}>{row.strategy} · {contractLabel(row.contract_id)}</strong>
           <code title={row.id}>{row.id.slice(0, 12)}</code>
           <span>{row.account ?? t("账户未记录", "Account not recorded")}</span>
           <time>{new Date(row.submitted * 1000).toLocaleString()}</time>
@@ -642,9 +679,29 @@ export function ContractManagement({ language, submitted, draft, account, accoun
     {showInspector && <section className="panel contract-inspector" aria-label={t("合同操作面板", "Contract controls")}>
       <div className="monitor-inspector-head">
         <div><h3>{state ? `${state.account} · ${state.strategy}` : selectedReceipt?.strategy ?? t("合同状态", "Contract status")}</h3>
+          {!proposalOnly && selectedReceipt && <p className="muted small" style={{ overflowWrap: "anywhere" }}>
+            {selectedReceipt.account && selectedReceipt.account === account && accountLabel && <>{accountLabel} · </>}
+            {contractLabel(selectedReceipt.contract_id)}
+          </p>}
           {state && <p className="muted small">{state.venue} · {state.instrument}{state.outcome ? " · " + state.outcome : ""}</p>}</div>
         <button className="ghost" disabled={busy} onClick={() => { setSelected(""); setState(undefined); setPending(undefined); setError(""); }}>{t("关闭", "Close")}</button>
       </div>
+      {proof && <section role="status" className="monitor-notice" style={{ overflowWrap: "anywhere" }}>
+        <strong>{t("策略停止已持久记录", "Durable strategy stop receipt")}</strong>
+        {" · "}{proof.replayed ? t("重放回执接收时间", "Replay received") : t("回执接收时间", "Received")}
+        {" "}<Time ms={fromNanoseconds(proof.received_at_ns)} />
+        <div>{proof.account} · {proof.strategy} · {proof.target === "CAPITAL_CONTRACT"
+          ? t(`资金合同 ${proof.contract} · 第 ${proof.generation} 代`, `Capital contract ${proof.contract} · Generation ${proof.generation}`)
+          : t("仅策略标签", "Strategy tag only")}</div>
+        <div>{t("命令", "Command")} <code>{proof.command_id}</code></div>
+        <div>{t("复核版本", "Reviewed revision")} <code>{proof.revision}</code></div>
+        <p>{t("回执仅证明当时的停止已记录。挂单仍可能成交，持仓和结算需要另行核对。",
+          "This receipt confirms the stop recorded at the time. Working orders may still fill. Check holdings and settlement separately.")}</p>
+        {!state && <div>{t("当前发送和订单状态未知。", "Current sending and order status unknown.")}</div>}
+        {!state && !busy && <button className="ghost" onClick={() => void refresh(proof.id)}>{t("刷新合同状态", "Refresh contract")}</button>}
+      </section>}
+      {proof && state && !state.stopped && <p role="alert">{t("当前快照与历史停止回执不一致。请核对原服务。",
+        "The current snapshot conflicts with the earlier stop receipt. Check the original service.")}</p>}
       {pending && state && <div role="group" className="monitor-confirm">
         {pending.origin && <p>{t("Agent 变更提案，确认前不会执行", "Agent proposal awaiting your confirmation")} · <bdi>{pending.origin}</bdi></p>}
         <strong>{labels[pending.operation]} · {state.account} · {state.strategy}</strong>
@@ -660,7 +717,7 @@ export function ContractManagement({ language, submitted, draft, account, accoun
       {error && selected === selectedReceipt?.id && selectedReceipt?.desk_activation &&
         <small>{t("请从交易账户栏核对并恢复原服务。", "Check and restore the original service from the account bar.")}</small>}
       {error && selectedReceipt && !selectedReceipt.desk_activation &&
-        <button className="ghost" disabled={busy} onClick={() => void resumeOwner(selectedReceipt.id)}>
+        <button className="ghost" disabled={busy} onClick={() => void refresh(selectedReceipt.id, undefined, true)}>
           {t("重新连接并恢复原服务", "Reconnect and restore service")}
         </button>}
       {state && <>
@@ -693,12 +750,13 @@ export function ContractManagement({ language, submitted, draft, account, accoun
         </section> : <>
           {state.restored && state.ticket_wait && <p role="status">{orderLabel(state.ticket_wait, language)} · {t("本请求尚未发送，请勿重复提交", "This request has not been sent. Do not resubmit.")}</p>}
           <p>{t("快照", "Snapshot")} <Time ms={fromNanoseconds(state.observed_at_ns)} /> · {state.send_control} · {state.lease_active ? t("授权有效", "Lease active") : t("无有效发送租约", "No active lease")}</p>
+          {proof && <div style={{ overflowWrap: "anywhere" }}>{t("快照版本", "Snapshot revision")} <code>{state.revision}</code></div>}
           <p>{state.stopped ? t("发送已停止", "Sending stopped") : state.draining ? t("退场中", "Winding down") : state.reducing ? t("已停止开仓", "Reducing only") : t("按合同运行", "Contract policy")}
             {state.draining && " · " + state.exit_phase + " · " + t("已尝试 ", "Attempts ") + state.attempts}
-            {state.stopped && state.stop_durable !== true && t(" · 停止持久化未确认", " · Stop persistence unconfirmed")}
+            {state.stopped && state.stop_durable !== true && t(" · 本次快照未确认停止持久化", " · Persistence unconfirmed in this snapshot")}
             {state.reducing && !state.reduction_durable && t(" · 限制持久化未确认", " · Restriction persistence unconfirmed")}
           </p>
-          <p>{t("订单", "Orders")} {state.orders_state} · {t("未决责任", "Liabilities")} {state.economic_state} · UNKNOWN {state.unknown_count} · Journal {state.durable_prefix}{state.journal_blocked && t("（受阻）", " (blocked)")}</p>
+          <p>{t("订单", "Orders")} {state.orders_state ?? t("未知", "Unknown")} · {t("未决责任", "Liabilities")} {state.economic_state ?? t("未知", "Unknown")} · {t("策略待核对", "Strategy unknown")} {state.unknown_count ?? "—"} · Journal {state.durable_prefix}{state.journal_blocked && t("（受阻）", " (blocked)")}</p>
           {!state.restored && <p role="alert">{t("账本尚未恢复，持仓与订单未知。", "Restoration incomplete. Positions and orders unknown.")}</p>}
           {state.draining && <p>{state.retirement_verified === true
             ? t("本次快照已核清退场。", "Exit verified at this snapshot.")
@@ -716,17 +774,27 @@ export function ContractManagement({ language, submitted, draft, account, accoun
           </div>
           {!state.exit_supported && <small>{t("合同未批准退场流程，不自动卖出。", "No managed exit approved. No automatic liquidation.")}</small>}
         </>}
+        {state.restored && state.order_scope && state.execution_metrics && <p>
+          {state.order_scope === "SELECTED_ORDER" ? t("选定订单", "Selected order") : t("活动及选定订单", "Active and selected orders")}
+          {" · "}{t("已显示", "Showing")} {state.orders?.length ?? "—"} / {state.execution_metrics.orders ?? "—"}
+          {" · "}{t("成交", "Fills")} {state.execution_metrics.fills ?? "—"}
+          {" · "}{t("责任未结", "Unresolved")} {state.execution_metrics.unresolved_orders ?? "—"}
+          {" · "}{t("待核对", "Unknown")} {state.execution_metrics.unknown_orders ?? "—"}
+        </p>}
         {state.orders?.map(order => {
           const { progress, canCancel } = orderProgress(order, zh);
           return <div key={order.id} className="monitor-order" style={{ overflowWrap: "anywhere" }}>
             <p>{order.side} {order.order_type} {order.time_in_force} {order.position_side} {order.reduce_only && t("只减仓", "Reduce only")} · {order.price} · {t("已成交", "Filled")} {order.filled}{order.quantity !== null && " / " + order.quantity} · {orderLabel(order.state, language)}</p>
+            {transportText(order, zh) && <p>{transportText(order, zh)}</p>}
             {progress && <p>{progress}</p>}
             <p>{liabilityText(order.liability, language === "zh")} · {t("预留资金 / 数量", "Reserved cash / quantity")} {order.reserved_cash ?? "—"} / {order.reserved_qty ?? "—"} · {t("单独预留手续费", "Separate fee hold")} {order.reserved_fee ?? "—"} · {t("已释放", "Released")} {order.released ?? "—"}</p>
             <code>{order.id}</code>{" "}
             {canCancel && <button className="ghost" disabled={busy} onClick={() => setPending({ operation: "CANCEL", order })}>{labels.CANCEL}</button>}
           </div>;
         })}
-        {state.continuous && <ContractHistory key={state.id} id={state.id} language={language} />}
+        {state.continuous && <ContractHistory key={state.id} id={state.id} language={language} onContract={onContract}
+          receipt={state.product === "PERP" && state.additional_book && state.account === account &&
+            selectedReceipt?.account === account && selectedReceipt?.id === state.id ? selectedReceipt : undefined} />}
         {state.truncated && <p>{t("仅展示部分订单。", "Partial order list.")}</p>}
       </>}
     </section>}

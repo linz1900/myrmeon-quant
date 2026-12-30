@@ -1,10 +1,30 @@
 # Manual Live contracts
 
+## After you submit
+
+Open an account-bound single-order proposal or fill out an order ticket. Eligible drafts prepare market data automatically. Check the price, size and expiry, then choose **Confirm and submit** once. Registration alone never submits a ticket. Open **Receipt details** for the request reference. Use **My orders** for delivery and fills. Use **My contracts** for strategy status. An initial allocation or account activation is explicitly described when required.
+
+For unresolved history, follow **Review orders** from account settings or open **My orders → Unknown**. The prompt checks the first local order page and appears once for new items. Filters apply to the current page. **Delete** removes the local review task after confirmation. The original order remains in **All**, including its outstanding holds. It does not cancel a venue order. The desktop stores opaque markers in this profile. A material change can create a new task. Unchanged held history has no periodic scan. Use **Refresh account connection** for an explicit fresh check. A Binance -2015 refusal can involve the key, allowed IP or product permissions.
+
+## Available balance
+
+The account summary reports manual buying capacity before individual contract checks. A stopped gateway can still report cash. Open Balance details for desk and eligible strategy cash. Do not add the exchange balance to that total. See [desktop funds](desktop-funding.md).
+
+## After an interrupted submission
+
+Use the original request ID and review digest to read the existing result. A repeated confirmation of that request must not generate another submission. If its result is UNKNOWN, keep the ID, funding hold and fee allowance. A different economic intent uses a fresh review and can use the remaining verified resources. Even on the same instrument a new same-side order can be independent. A crossing price or a sale whose cost basis depends on an unconfirmed purchase can prevent submission.
+
+The account's explicit STOP and the original grant still apply. An account refresh or completed history scan cannot authorize trading. Acknowledgement, partial fill, cancellation of the remainder and final posting are separate events. See [execution protection](execution-protection.md).
+
 See [operator controls](wind-down-design.md) for order status, manual
 cancellation and staged wind-down. A reviewed continuous contract may
 opt into `wind_down.handoff_protection` when the user chooses Close and
 stop. The workbench warns that a local interruption after cancellation
 can leave the position unprotected. Existing contracts default to off.
+
+## Pending capital-backed orders in 2.5.0 development
+
+While a strategy placement is queued, a change in account risk can invalidate that placement even if the restriction clears before the gateway writes. A valid lease may remain usable for a fresh decision. No extra approval step is required by this check. Keep earlier uncertain attempts under reconciliation. See [the funding guide](desktop-funding.md#queued-orders-and-account-restrictions-in-250-development).
 
 ## Live accounts and order authority
 
@@ -13,6 +33,17 @@ can leave the position unprotected. Existing contracts default to off.
 A manual ticket uses one `SINGLE_EXECUTION` request. The desktop, imported orders and operator CLI use the same native `PREVIEW` and `SUBMIT` operations. The preview binds the exact order to the account and its current authorization generation. Confirmation permits that order once. The Service records its request ID and sends it through the account's normal risk and order checks. It creates no strategy Worker for the ticket.
 
 A `CONTINUOUS` strategy has its own program, authority, budget and Worker. Both kinds of request use the same account ledger, reservations, order management, Journal and reconciliation.
+
+### When you need to confirm again
+
+| Action | Your decision |
+| --- | --- |
+| Start a new continuous contract | Review the contract and confirm activation. Its Worker can act within those terms without asking you to confirm each signal. |
+| Submit one manual ticket or an Agent proposal for a Live order or change | Review the exact request and confirm it in the desktop. A new proposal needs a new decision. |
+| Inspect orders, fills or decisions | Read only. Opening history cannot start a Worker or release a stop. |
+| Recover an interrupted account | Use Connect / restore account. Check the original order before submitting again. A waiting request from the previous process needs fresh review. Recovery cannot renew expired authority or clear a user emergency stop. |
+
+The engine checks limits and current authority automatically. A refusal is recorded or shown to you. It does not ask for a second approval to override a risk limit. A Binance market ticket requires an explicit order cap. See the ticket settings below for the rules on inheriting account limits.
 
 Open the installed desktop yourself. It uses the saved configuration and data roots.
 No Agent or additional Windows login is required. Configure the account in Accounts
@@ -25,9 +56,23 @@ result as Settings → Accounts. One verified account is selected automatically;
 with several accounts choose the alias explicitly. Accounts that have never been
 enabled are marked view-only. Choose Order for a market or limit ticket, Import
 contract for a strategy or single order, My contracts for strategy controls, or
-Activity for the selected account's original orders. Review shows a summary.
+My orders for the selected account’s orders. Review shows a summary.
 Only Confirm and submit initiates an existing operator handoff. A ticket's
 initial receipt is in its details. Opening a new draft does not cancel an order.
+
+### Reviewing live records in 2.5.0 development
+
+Open **My contracts** and choose **Live trading records**. Select a run to inspect performance, positions, orders and fills, including fees. Strategy runs also show decisions. The history is read-only. It covers a strategy or manual book and can span contract versions. For a single order's original contract, start in **My orders** instead.
+
+With an account selected, only its runs appear. Clear the selection to browse prepared records by their recorded account. Use **← My contracts** to return to the contract list.
+
+### Finding the original strategy in 2.5.0 development
+
+Select an account and open **My orders**. Personal tickets show `manual`. Strategy orders show the strategy name and, when available, the original contract version. A strategy named `manual` still carries a strategy label. Select the strategy link to inspect that order under **My contracts**. Choose **All contracts** to return to contract management. Order inspection is read-only. In the development version a filled order can still be inspected after a managed subscription expires and a later version takes over the same book. The order remains attached to the version that submitted it.
+
+In the original contract, select **Orders**, **Fills** or **Decisions**. Orders shows the number of orders with unresolved obligations, including filled orders still awaiting settlement. Fills shows the price, quantity, fee and currency. For multiple pages, choose **Calculate fees across all fills**. Totals are separate for each currency. A change of contract or Journal revision stops the calculation. If the order page predates the Service status, the Spot summary stays hidden. Select **Refresh history** to read both again. Expand **IDs** for the venue trade ID. Check the time label before comparing a fill with a statement. Decisions include accepted and rejected proposals. If a new Journal entry arrives between pages, select **Refresh history** to verify the contract again and return to the first order page.
+
+If the original receipt cannot be verified, the view keeps the ownership recorded at order entry and marks the status unavailable. An external or unassigned row cannot be treated as a personal order. If the list is incomplete, check the account's trading records and original receipts before acting. The mixed list requires the registered personal account service.
 
 ### Personal requests and recovery
 
@@ -37,7 +82,7 @@ its supervisor. The desktop verifies the current native service registration,
 credential revision and approved configuration digest. Historical receipts
 and launch markers cannot establish account ownership. Refreshing the page
 only reads status. Recovery checks the Journal and exchange evidence before
-accepting new risk. Check prior orders in Activity before submitting again.
+accepting new risk. Check prior orders in My orders before submitting again.
 
 If offline venue exports are absent, this recovery path requires a verified
 Journal, a fresh matching account check, no outstanding responsibilities
@@ -80,13 +125,13 @@ enabled account and confirm its instrument, units, price protection and expiry.
 The service records a request ID before admission. Only resting GTC limit
 orders can opt to wait until the deadline. During synchronization use
 **Withdraw request** while it is not yet admitted. After admission, use Cancel on
-the exact working order in Activity. Check the final status and remaining quantity.
+the exact working order in My orders. Check the final status and remaining quantity.
 For an already bound account, saved policy values come from the account service
 and are shown read-only with their source. Explicit limits are preserved; a
 missing policy value is not replaced with zero, infinity, a previous ticket or a
 guessed fee.
 
-A submitted request is a local receipt. Check Activity for delivery, fills or a refusal. The receipt refreshes while the request is waiting for dispatch. A disconnected feed and a disconnected account are shown separately.
+A submitted request is a local receipt. Check My orders for delivery, fills or a refusal. Receipt details stay collapsed on the draft. Open My orders for current status. A disconnected feed and a disconnected account are shown separately.
 
 For a registered market, a fixed GTC limit needs no local quote unless the account uses a price band or a spot buy needs a valuation for a position cap. Market orders and quote-based controls still need current market data. A continuous contract runs on its declared inputs after activation. Closing a tab does not stop the Worker. If the feed disconnects, wait for a fresh snapshot before relying on new signals.
 
@@ -103,7 +148,7 @@ After an acknowledged ticket choose **New order on this account**. Recheck
 the account, market, side, time in force and limits. Price and size are
 cleared and each ticket gets its own ID. For a new strategy use Import
 contract and give it a distinct strategy ID. Confirm every new contract.
-A recorded contract is a local commitment. Use Activity for venue status.
+A recorded contract is a local commitment. Use My orders for venue status.
 
 For desktop Binance Spot and Polymarket, Manual (`desk-tickets`) owns the
 cash and inventory used by successive orders. To run a strategy on the
@@ -115,6 +160,8 @@ One confirmation authorizes the first transfer and activation. See
 the principal twice or automatically replenish a loss. An active contract
 blocks principal changes. A recorded expiry closes that generation even
 after a clock rollback, replay or restart.
+
+On expiry the original manual desk and authorized shared strategies can use settled idle cash automatically. The strategy book still shows its attributed cash until an order draws on it. Never add this figure to the displayed manual spending limit. Open orders keep their holds and fees. A late fill belongs to the original order. Check the new order separately and do not repeat the old request.
 
 Keep the credential revision, product, settlement currency, fees, margin terms
 and risk limits unchanged. For manual Binance Spot and one-way USD-M orders,
@@ -162,9 +209,9 @@ Manual sales use the settled inventory of the same book. Cash, positions,
 fees and open orders survive consumption of the one-use authority. Reservations
 and account limits determine whether another order may be submitted while a
 previous order remains open. Expiry does not cancel a resting order. Use
-Activity to cancel the exact order. The service checks ownership, revision, grant
+My orders to cancel the exact order. The service checks ownership, revision, grant
 generation, STOP and journal health. Cancellation still needs venue evidence.
-Refresh unknown results before taking action. New contracts must fit the
+Refresh the original result before changing or retrying that order. New contracts must fit the
 approved window.
 Stopping one strategy leaves the other books in place. Emergency stop
 applies to the account. Neither operation implies a fill or cancellation.
@@ -243,7 +290,20 @@ Optional `limits.ticket_settings` on the first confirmation sets
 `max_open_orders` and `price_band_bps` (integers). The optional price band defaults to off (JSON null). An explicit numeric
 zero allows no deviation. Personal accounts use the available balance and
 reservations independently of the ticket budget. An explicit order-count
-limit remains in force across orders and restarts.
+limit remains in force across orders and restarts. Leave the count blank to
+inherit. The first ticket accepts counts from 1 through 4096 and a band from
+0 through 10000 bps. An existing account count of zero blocks new orders.
+A positive position cap still requires a valuation for a Spot buy, even when
+its digits match a historical default for another field.
+
+On an existing account a single order may use `limits.inherit_account_limits`
+set to true. Omit capital, position limits and ticket settings in this form.
+A priced order may include a separate `max_order` or leave it absent. Review shows
+the account policy independently. For every Binance MARKET order, specify a
+positive `max_order` below 999999999999999999.99999999. This caps quote payment
+before fees for a Spot buy. For Spot sales and USD-M it limits the order
+valuation and cannot guarantee a fill price. A Polymarket FAK or FOK buy
+still requires its explicit all-in pUSD budget. Inheritance cannot open an account.
 
 In a managed Polymarket personal account with no user capital cap, two
 independent, verified wallet cuts can update free quote cash. A transfer
@@ -318,7 +378,8 @@ Set execution.venue to binance and product to SPOT or PERP. The instrument
 must equal base followed by quote. The manual form recognizes this execution
 scope in a compose request. Specify both assets explicitly. A reader venue
 such as binance-usdm identifies a feed and cannot replace the execution venue.
-Supply max_order and positive max_position_notional in quote units and expires_at.
+Supply expires_at. For opening terms and strategies, supply max_order and
+positive max_position_notional in quote units.
 Tickets and continuous strategies may omit fee_upper_bps. Binance reads
 account commissions for the symbol at first setup. Polymarket uses the market
 schedule. Review checks any explicit strategy ceiling against the reserve basis.
@@ -327,7 +388,7 @@ side and either MARKET without price or time in force, or LIMIT with
 price and GTC, IOC or FOK. USD-M also accepts a boolean reduce_only. A continuous contract carries the
 exact native request with matching reader bindings and supported depth.
 
-Supply limits.capital only for a single execution or PERP. Continuous Spot and
+Supply limits.capital only for a single execution with opening terms or a PERP strategy. Continuous Spot and
 Polymarket strategies use the approved book. Omit limits.capital and execution.inventory.
 See [Cash books](cash-books.md). Single-ticket opening inventory requires quantity and cost evidence. The first-owner USD-M path
 requires a flat account and explicit initial_margin_bps and maintenance_margin_bps.

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type FundingAction =
-  | "authorize" | "renew" | "revoke" | "allocate" | "add" | "split" | "return" | "exit"
+  | "authorize" | "renew" | "revoke" | "allocate" | "add" | "split" | "return" | "exit" | "exit_position"
   | "risk_set" | "risk_disable" | "risk_resume" | "risk_select" | "contract_check"
   | "paper_recovery" | "paper_activate" | "paper_once";
 
@@ -9,15 +9,17 @@ export type FundingScope = { environment: "live" | "paper"; account_id: string }
 export type FundingAllocation = {
   allocation_id: string; strategy_id: string; amount: string; allow_additional_principal?: boolean;
 };
+type GrantTerm = string | {mode: "OFF"};
 
 export type FundingInput = {
   action: FundingAction;
   allocation_id?: string; strategy_id?: string; task_id?: string;
+  quantity?: string; asset?: string; instrument?: string; financial_revision?: string;
   amount?: string; allow_additional_principal?: boolean;
   allocations?: FundingAllocation[]; allow_rotation?: boolean;
   scope?: string; metric?: string; value?: string;
   reason?: string; contract_id?: string; execution_id?: string; approval_id?: string;
-  grant_id?: string; max_principal?: string; task_limit?: string; task_limits?: Record<string,string>; expires_at_ms?: string;
+  grant_id?: string; max_principal?: GrantTerm; max_cumulative_notional?: string; task_limit?: string; task_limits?: Record<string,string>; expires_at_ms?: GrantTerm;
   contract_kind?: string; strategy_ids?: string[];
 };
 
@@ -33,6 +35,7 @@ export type FundingBook = {
   principal: string | null; net_inflow: string | null; deployed: string | null; committed: string | null;
   initial_principal?: string | null; quote_realized_net?: string | null; unrealized_profit?: string | null;
   free: string | null; loss: string | null; trading_limit: string | null; profit: string | null;
+  exit_position?: { instrument: string; asset: string; available: string; financial_revision: string };
   returnable: string | null; top_up_limit?: string; surplus: string | null;
   allowed_actions: FundingAction[]; blocked_reasons: string[];
   task_limit?: string; task_remaining?: string;
@@ -62,14 +65,18 @@ export type FundingView = FundingScope & {
   asset: string | null; account_limit?: string; manual_free: string | null; managed_principal: string | null;
   reserved?: string; settlement_due?: string;
   allocatable: string | null; loss: string | null; in_transit: string | null;
+  grant_switches_available?: boolean;
   grant?: {
-    grant_id: string; principal_limit?: string; remaining: string | null; expires_at_ms: number;
+    grant_id: string; grant_generation?: string; principal_limit?: string; remaining?: string | null; expires_at_ms?: number;
+    principal_limit_disabled?: boolean; deadline_disabled?: boolean; extension_available?: boolean;
     revoked: boolean; expired?: boolean; instruments?: string[];
     committed?: string | null; shared_budget?: boolean;
     groups?: Record<string, {strategies: string[]; targets?: string[]; max_principal: string; committed?: string | null;
-      allow_rotation: boolean; allow_additional_principal: boolean}>;
+      max_cumulative_notional?: string; allow_rotation: boolean; allow_additional_principal: boolean}>;
   };
   allocation_targets?: Record<string,string>;
+  aggregate_allocatable?: string;
+  allocatable_by_task?: Record<string,string>;
   books: FundingBook[]; strategies: string[]; tasks: string[];
   risk?: FundingRisk; manual_risk?: FundingRisk; operation?: FundingOperation; contracts?: string[]; approvals?: string[];
 };

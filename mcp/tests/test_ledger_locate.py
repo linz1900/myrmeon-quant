@@ -45,6 +45,7 @@ from myrmeon_mcp_ledger import (  # noqa: E402
     DurableLedger,
     LedgerIntegrityError,
     canonical_json,
+    read_native_report,
     sha256_bytes,
     sha256_text,
 )
@@ -557,15 +558,16 @@ class LedgerLocateTest(unittest.TestCase):
             {
                 "task_id": task_id,
                 "task_type": "BACKTEST",
-                "state": "SUCCEEDED",
+                "state": "RUNNING",
                 "principal": "test",
                 "created_at_ns": 1,
                 "updated_at_ns": 1,
             }
         )
         result_path = self.base / "report.json"
-        document = b'{"outcome": {"status": "COMPLETE"}, "trace": [1,2,3]}'
+        document = b'{"outcome": {"status": "COMPLETE"}, "deterministic":true, "trace": [1,2,3]}'
         result_path.write_bytes(document)
+        ledger.finalize_backtest_task(task_id, read_native_report(result_path), 0)
         cache_path = self.base / "report-index.json"
         ready = self.base / "writer-held"
         holder = self.spawn("hold-lock", self.root, ready, "0.9")

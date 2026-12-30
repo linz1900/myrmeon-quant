@@ -449,7 +449,12 @@ pub struct SourceDataQuality {
     pub logical_time_origin_ns: Option<i64>,
     /// Uniform shift applied to every recorded timestamp of this source (0 = none).
     pub logical_time_shift_ns: i64,
+    /// Configuration and observed modeled delay are independent. Recorded
+    /// receipt/visibility clocks have no modeled delay, even for a zero request.
+    pub requested_visibility_delay_ns: Option<i64>,
     pub archive_visibility_delay_ns: Option<i64>,
+    /// First visible occurrence, receipt and availability after window selection and rebasing.
+    pub first_visible_clocks: Option<(Option<i64>, i64, i64)>,
     pub duplicates_dropped: u64,
 }
 
@@ -462,6 +467,35 @@ pub struct DepthInterval {
 }
 
 impl SourceDataQuality {
+    pub(crate) fn rebase_summary(&self) -> &'static str {
+        if self.logical_time_shift_ns != 0 {
+            "UNIFORM_REBASE_TO_DECLARED_ORIGIN"
+        } else if self.archive_visibility_delay_ns.is_some() {
+            "MODELED_RECEIPT_AND_AVAILABILITY"
+        } else {
+            "RECORDED_TIMESTAMPS"
+        }
+    }
+
+    pub(crate) fn visibility_json(&self) -> Json {
+        if HistoricalFormat::parse(&self.format).is_err() { return Json::Null; }
+        let modeled = self.archive_visibility_delay_ns;
+        let clock = if modeled.is_some() {
+            "MODELED_RECEIPT_AND_AVAILABILITY"
+        } else {
+            "RECORDED_RECEIPT_AND_AVAILABILITY"
+        };
+        Json::object()
+            .set("clock", Json::str(clock))
+            .set("requested_delay_ns", self.requested_visibility_delay_ns.map_or(Json::Null, Json::int))
+            .set("applied_delay_ns", Json::int(modeled.unwrap_or(0)))
+            .set("shift_ns", Json::int(self.logical_time_shift_ns))
+            .set("first_visible_event", self.first_visible_clocks.map_or(Json::Null, |(occurred, received, available)|
+                Json::object().set("occurred_at_ns", occurred.map_or(Json::Null, Json::int))
+                    .set("received_at_ns", Json::int(received))
+                    .set("available_at_ns", Json::int(available))))
+    }
+
     fn observe_book(&mut self, observation: BookApplication, time: i64) {
         self.sequence_break_events += u64::from(observation.sequence_break);
         self.projected_sequence_jumps += u64::from(observation.projected_jump);
@@ -702,7 +736,11 @@ impl SourceDataQuality {
                     .set("count", Json::int(self.duplicates_dropped as i64))
                     .set(
                         "note",
-                        Json::str("exact redelivery of one occurrence; counted, never applied twice"),
+                        Json::str(if self.format == HistoricalFormat::B13BinanceBookDataset.as_str() {
+                            "repeated occurrence or already covered Spot depth range counted once"
+                        } else {
+                            "exact redelivery of one occurrence; counted, never applied twice"
+                        }),
                     ),
             );
         }
@@ -751,9 +789,19 @@ impl SourceDataQuality {
                 self.depth_json(),
             )
             .set("selected_window_depth", self.selected_window_depth.clone().unwrap_or(Json::Null))
-            .set("archive_visibility", self.archive_visibility_delay_ns.map_or(Json::Null, |delay|
+            .set("visibility", self.visibility_json())
+            // Existing consumers use the presence of this object as a modeled-clock flag.
+            .set("archive_visibility", self.archive_visibility_delay_ns.map_or(Json::Null, |delay| {
+                let field = if self.format == HistoricalFormat::BinanceIndividualTradeZip.as_str()
+                    || self.format == HistoricalFormat::BinanceAggregateTradeZip.as_str()
+                {
+                    "delay_from_exchange_trade_ns"
+                } else {
+                    "delay_from_synthetic_event_ns"
+                };
                 Json::object().set("clock", Json::str("MODELED_RECEIPT_AND_AVAILABILITY"))
-                    .set("delay_from_exchange_trade_ns", Json::int(delay))))
+                    .set(field, Json::int(delay))
+            }))
             .set(
                 "cadence",
                 Json::object()
@@ -795,12 +843,7 @@ impl SourceDataQuality {
                         },
                     )
                     .set("shift_ns", Json::int(self.logical_time_shift_ns))
-                    .set("rebase_summary",
-                        Json::str(if self.logical_time_shift_ns == 0 {
-                            "RECORDED_TIMESTAMPS"
-                        } else {
-                            "UNIFORM_REBASE_TO_DECLARED_ORIGIN"
-                        })),
+                    .set("rebase_summary", Json::str(self.rebase_summary())),
             )
             .set("duplicates_dropped", Json::int(self.duplicates_dropped as i64))
             .set("issues", Json::array(self.issues()))
@@ -963,7 +1006,6 @@ fn analyze_source_quality(
     first: Option<i64>,
     last: Option<i64>,
     count: u64,
-    observed: SourceDataQuality,
 ) -> SourceDataQuality {
     SourceDataQuality {
         alias: feed.binding.alias.clone(),
@@ -987,12 +1029,13 @@ fn analyze_source_quality(
         recorded_first_available_at_ns,
         logical_time_origin_ns: options.logical_time_origin_ns,
         logical_time_shift_ns: shift_ns,
-        archive_visibility_delay_ns: options.archive_visibility_delay_ns,
-        ..observed
+        requested_visibility_delay_ns: options.archive_visibility_delay_ns,
+        ..Default::default()
     }
 }
 
 fn observe_event_quality(quality: &mut SourceDataQuality, previous: Option<&NormalizedMarketEvent>, event: &NormalizedMarketEvent) {
+        quality.first_visible_clocks.get_or_insert((event.occurred_at_ns, event.received_at_ns, event.available_at_ns));
         if let Some(previous) = previous {
             let delta = event.available_at_ns.saturating_sub(previous.available_at_ns);
             if quality.quality_complete + quality.quality_partial + quality.quality_gap > 1 {
@@ -1223,7 +1266,8 @@ pub struct HistoricalFeedOptions {
     /// recorded dataset with a live Paper run's runtime-generated logical clock; it never
     /// changes ordering or relative timing and the shift is recorded in the report.
     pub logical_time_origin_ns: Option<i64>,
-    /// Official trade archive receipt/visibility are modeled because no receipt stamps are published.
+    /// Synthetic rows default to zero modeled receipt/visibility delay. Trade ZIP
+    /// requires an explicit value. Recorded clocks only accept zero or omission.
     pub archive_visibility_delay_ns: Option<i64>,
     /// Optional absolute visibility range to allocate. The archive is still read and verified.
     pub archive_visibility_window: Option<(i64, i64)>,
@@ -2053,10 +2097,13 @@ fn decode_native_events(
     Ok(stats)
 }
 
+// Both synthetic projections use the data-row ordinal for identity. The physical
+// line index belongs only to parse diagnostics, never to book continuity.
 fn decode_synthetic_book(
     feed: &HistoricalFeedConfig,
     input: &ReplayInput,
     timeline: &TimelineId,
+    delay_ns: i64,
     mut stats: DecodeStats,
     mut emit: impl FnMut(NormalizedMarketEvent, Option<ArchiveProjection>) -> Result<()>,
 ) -> Result<DecodeStats> {
@@ -2070,7 +2117,8 @@ fn decode_synthetic_book(
         stats.note_row();
         let row = dataset_line(&line, index)?;
         let occurred = row.int_field("ts_ns")?;
-        stats.note_unknown(&unknown_keys(&row, SYNTHETIC_BOOK_KEYS),occurred);
+        let visible = occurred.checked_add(delay_ns).ok_or(EconError::Overflow("synthetic book visibility"))?;
+        stats.note_unknown(&unknown_keys(&row, SYNTHETIC_BOOK_KEYS), visible);
         let bids = parse_levels_bid_ask(
             row.get("bids")
                 .ok_or_else(|| EconError::InvalidJson("synthetic row lacks bids".into()))?,
@@ -2084,7 +2132,7 @@ fn decode_synthetic_book(
             "qty",
         )?;
         validate_book_levels(&bids, &asks)?;
-        let sequence = (index + 1) as u64;
+        let sequence = stats.input_rows_total;
 
         emit(synthesize_event(
             &feed.binding,
@@ -2096,8 +2144,8 @@ fn decode_synthetic_book(
                 update_id: Some(sequence),
             },
             occurred,
-            occurred,
-            occurred,
+            visible,
+            visible,
             sequence,
             1,
             format!("{}:1:{}", feed.binding.alias, sequence),
@@ -2114,6 +2162,7 @@ fn decode_synthetic_observation(
     feed: &HistoricalFeedConfig,
     input: &ReplayInput,
     timeline: &TimelineId,
+    delay_ns: i64,
     mut stats: DecodeStats,
     mut emit: impl FnMut(NormalizedMarketEvent, Option<ArchiveProjection>) -> Result<()>,
 ) -> Result<DecodeStats> {
@@ -2127,9 +2176,10 @@ fn decode_synthetic_observation(
         stats.note_row();
         let row = dataset_line(&line, index)?;
         let occurred = row.int_field("ts_ns")?;
-        stats.note_unknown(&unknown_keys(&row, SYNTHETIC_OBSERVATION_KEYS),occurred);
+        let visible = occurred.checked_add(delay_ns).ok_or(EconError::Overflow("synthetic observation visibility"))?;
+        stats.note_unknown(&unknown_keys(&row, SYNTHETIC_OBSERVATION_KEYS), visible);
         let close = Price::parse(row.str_field("last_price")?)?;
-        let sequence = (index + 1) as u64;
+        let sequence = stats.input_rows_total;
 
         emit(synthesize_event(
             &feed.binding,
@@ -2138,8 +2188,8 @@ fn decode_synthetic_observation(
                 volume: None,
             },
             occurred,
-            occurred,
-            occurred,
+            visible,
+            visible,
             sequence,
             1,
             format!("{}:1:{}", feed.binding.alias, sequence),
@@ -2204,6 +2254,110 @@ fn b13_spot_rules(document: &Json, binding: &SourceBinding) -> Result<SymbolRule
     })
 }
 
+/// Each B13 book is an absolute image after a Spot diff. Its seed is repeated
+/// in timings and is not a new liquidity baseline on every row.
+#[derive(Clone, Copy)]
+struct B13DepthBatch {
+    snapshot: Option<u64>,
+    first: Option<u64>,
+    last: Option<u64>,
+}
+
+impl B13DepthBatch {
+    fn from_timing(timing: &Json) -> Self {
+        // Normalized event and spool IDs must round-trip through signed JSON integers.
+        let id = |key: &str| {
+            let value = timing.get(key)?;
+            let number = value.as_i64().or_else(|| {
+                let text = value.as_str()?;
+                if !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                text.parse::<i64>().ok()
+            })?;
+            u64::try_from(number).ok()
+        };
+        Self {
+            snapshot: id("snapshot_last_update_id"),
+            first: id("event_first_update_id"),
+            last: id("event_final_update_id"),
+        }
+    }
+
+    fn occurrence(self, alias: &str, timing: &Json) -> String {
+        let id = |value: Option<u64>| value.map_or_else(|| "?".into(), |n| n.to_string());
+        let raw = timing.str_field("event_raw_sha256").map(str::to_owned)
+            .unwrap_or_else(|_| Digest::of_json(timing).hex());
+        format!("{alias}:diff:{raw}:snapshot:{}:range:{}-{}", id(self.snapshot), id(self.first), id(self.last))
+    }
+}
+
+#[derive(Default)]
+struct B13DepthBridge {
+    snapshot: Option<u64>,
+    boundary: Option<u64>,
+    fenced: bool,
+}
+
+impl B13DepthBridge {
+    fn classify(&self, batch: B13DepthBatch) -> (crate::market_adapter::DepthBridgeStep, Option<ArchiveProjection>) {
+        use crate::market_adapter::{depth_bridge_step, DepthBridgeStep, WireProtocol};
+        let (Some(snapshot), Some(first), Some(last)) = (batch.snapshot, batch.first, batch.last) else {
+            return (DepthBridgeStep::Gap("b13 missing or invalid depth proof"), None);
+        };
+        if first > last {
+            return (DepthBridgeStep::Gap("b13 inverted depth range"), None);
+        }
+        let bridge = |anchor, initial| {
+            depth_bridge_step(WireProtocol::BinanceSpot, anchor, initial, first, last, None)
+        };
+        let prior = bridge(self.boundary, false);
+        if matches!(prior, DepthBridgeStep::Duplicate) {
+            return (DepthBridgeStep::Duplicate, None);
+        }
+        let fresh_seed = self.snapshot != Some(snapshot);
+        if self.snapshot.is_some_and(|old| snapshot < old)
+            || self.fenced && (!fresh_seed || self.boundary.is_some_and(|id| snapshot < id))
+        {
+            return (DepthBridgeStep::Gap("b13 fresh depth snapshot required"), None);
+        }
+        if fresh_seed {
+            // A reconnect must prove its own first diff even if the prior
+            // connection would have covered the same range.
+            match bridge(Some(snapshot), true) {
+                DepthBridgeStep::Apply => {}
+                other => return (other, None),
+            }
+        } else if !matches!(prior, DepthBridgeStep::Apply) {
+            return (prior, None);
+        }
+        // Only a range spanning the previous cursor proves the open interval.
+        // A newer seed beyond a genuine gap can rebase, but cannot erase the break.
+        let proof = self.boundary.filter(|&id| !self.fenced
+            && matches!(prior, DepthBridgeStep::Apply) && last > id + 1)
+            .map(|previous_sequence| ArchiveProjection { previous_sequence, last_omitted_book_sequence: None });
+        (DepthBridgeStep::Apply, proof)
+    }
+}
+
+// Overlapping deliveries can describe different ranges ending at the same
+// update. Their absolute books must agree. A raw event also binds the diff
+// range and exchange time, independently of a reconnect's seed or receipt.
+fn b13_repeated_book(seen: &mut Seen, event: &NormalizedMarketEvent) -> Result<bool> {
+    let mut check = |key: String, digest: Digest| match seen.insert(key.clone(), digest)? {
+        Some(old) if old != digest => Err(EconError::DuplicateConflict { key }),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    };
+    let (raw, range) = event.native_occurrence_id.rsplit_once(":snapshot:")
+        .and_then(|(raw, evidence)| Some((raw, evidence.split_once(":range:")?.1)))
+        .ok_or(EconError::Conflict { what: "missing B13 occurrence evidence" })?;
+    let book = Digest::of_json(&event.payload.to_json());
+    let diff = Json::array(vec![Json::str(range), Json::str(book.hex()),
+        event.occurred_at_ns.map_or(Json::Null, Json::int)]);
+    let repeated = check(format!("b13-raw:{raw}"), Digest::of_json(&diff))?;
+    let MarketPayload::Book { update_id: Some(last), .. } = &event.payload else { return Ok(repeated); };
+    check(format!("b13-book:{}:{last}", event.binding.alias), book)
+}
+
 fn decode_b13_binance_dataset(
     feed: &HistoricalFeedConfig,
     input: &ReplayInput,
@@ -2255,7 +2409,9 @@ fn decode_b13_binance_dataset(
             )));
         }
     }
-    for (index, (book, timing)) in books.iter().zip(timings.iter()).enumerate() {
+    let mut bridge = B13DepthBridge::default();
+    let mut seen = Seen::default();
+    for (book, timing) in books.iter().zip(timings) {
         if book.str_field("instrument_id")? != dataset_instrument {
             return Err(EconError::InvalidInput(
                 "b13 dataset book instrument mismatch".into(),
@@ -2285,43 +2441,48 @@ fn decode_b13_binance_dataset(
         let mut unknown=unknown_keys(book,B13_BOOK_KEYS);
         unknown.extend(unknown_keys(timing,B13_TIMING_KEYS));
         stats.note_unknown(&unknown,available);
-        let final_update_id = timing
-            .get("event_final_update_id")
-            .and_then(Json::as_str)
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or((index + 1) as u64);
+        let batch = B13DepthBatch::from_timing(timing);
         let quality = book.get("quality").and_then(Json::as_str).unwrap_or("unknown");
-        let occurrence = timing
-            .get("event_raw_sha256")
-            .and_then(Json::as_str)
-            .map(|sha| format!("{}:diff:{}", feed.binding.alias, sha))
-            .unwrap_or_else(|| {
-                format!(
-                    "{}:book:{final_update_id}",
-                    feed.binding.alias
-                )
-            });
+        // A gap with no final ID cannot advance the cursor. Keep update_id
+        // absent and report the last known boundary (zero before any evidence).
+        let boundary = bridge.boundary.max(batch.last);
         let provenance = format!("b13:{dataset_instrument}:{evidence_origin}");
-        emit(synthesize_event(
+        let mut event = synthesize_event(
             &feed.binding,
             MarketPayload::Book {
                 image: None,
                 is_snapshot: true,
                 bids,
                 asks,
-                update_id: Some(final_update_id),
+                update_id: batch.last,
             },
             occurred,
             received,
             available,
-            final_update_id,
+            boundary.unwrap_or_default(),
             1,
-            occurrence,
+            batch.occurrence(&feed.binding.alias, timing),
             timeline,
             &provenance,
             rules_version,
             continuity_for_quality(quality),
-        )?, None)?;
+        )?;
+        b13_repeated_book(&mut seen, &event)?;
+        let (step, proof) = bridge.classify(batch);
+        match step {
+            crate::market_adapter::DepthBridgeStep::Duplicate => {
+                stats.duplicates_dropped += 1;
+                continue;
+            }
+            crate::market_adapter::DepthBridgeStep::Gap(reason) => {
+                event.continuity = Continuity { status: QualityStatus::Gap, reason: reason.into() };
+            }
+            crate::market_adapter::DepthBridgeStep::Apply => {}
+        }
+        bridge.fenced = event.continuity.status == QualityStatus::Gap;
+        bridge.snapshot = bridge.snapshot.max(batch.snapshot);
+        bridge.boundary = boundary;
+        emit(event, proof)?;
     }
     Ok((stats, rules))
 }
@@ -2463,17 +2624,43 @@ impl LoadedHistoricalAdapter {
         isolated_non_book_source: bool,
     ) -> Result<Self> {
         feed.binding.validate()?;
+        let delay = options.archive_visibility_delay_ns.unwrap_or(0);
+        if delay < 0 {
+            return Err(EconError::InvalidInput("archive_visibility_delay_ns must be nonnegative".into()));
+        }
+        let modeled = match feed.format {
+            HistoricalFormat::SyntheticSpotBookJsonl | HistoricalFormat::SyntheticSpotObservationJsonl
+            | HistoricalFormat::BinanceIndividualTradeZip | HistoricalFormat::BinanceAggregateTradeZip => true,
+            HistoricalFormat::B13BinanceBookDataset | HistoricalFormat::B13FundingObservationJsonl
+            | HistoricalFormat::NormalizedMarketEventJsonl | HistoricalFormat::NormalizedMarketEventParquet => {
+                if delay != 0 {
+                    return Err(EconError::InvalidInput(format!(
+                        "{} has recorded receipt and availability clocks and does not support nonzero archive_visibility_delay_ns",
+                        feed.format.as_str()
+                    )));
+                }
+                false
+            }
+        };
         let input = ReplayInput::open(&feed.path)?;
         let mut symbol_rules = None;
         let mut events = Vec::new();
         let mut spool = spooled.then(SpoolWriter::create).transpose()?;
         let mut archive_projections = BTreeMap::new();
-        let mut observed = SourceDataQuality { expected_interval_ns: options.expected_interval_ns, ..Default::default() };
         let mut recorded_first = None;
         let mut previous: Option<NormalizedMarketEvent> = None;
         let mut shift_ns = 0;
         let mut event_count = 0;
+        let mut measured_delay = None;
         let mut emit = |mut event: NormalizedMarketEvent, proof| -> Result<()> {
+            // Validate the decoder's result before the separate uniform rebase.
+            // The ZIP reader already applies its delay before archive selection.
+            if modeled {
+                measured_delay = event.occurred_at_ns.and_then(|at| event.available_at_ns.checked_sub(at));
+                if measured_delay != Some(delay) || event.received_at_ns != event.available_at_ns {
+                    return Err(EconError::Conflict { what: "modeled historical visibility differs from request" });
+                }
+            }
             if recorded_first.is_none() {
                 recorded_first = Some(event.available_at_ns);
                 if let Some(origin) = options.logical_time_origin_ns {
@@ -2486,8 +2673,6 @@ impl LoadedHistoricalAdapter {
             if previous.as_ref().is_some_and(|previous| order(previous) > order(&event)) {
                 return Err(EconError::InvalidInput(format!("historical source {} is not in availability order", feed.binding.alias)));
             }
-            observe_trade_continuity(&mut observed, previous.as_ref(), &event);
-            observe_event_quality(&mut observed, previous.as_ref(), &event);
             event_count += 1;
             previous = Some(event.clone());
             if let Some(spool) = &mut spool {
@@ -2512,7 +2697,7 @@ impl LoadedHistoricalAdapter {
                         "synthetic book feed requires a BOOK_SNAPSHOT binding".into(),
                     ));
                 }
-                decode_synthetic_book(&feed, &input, timeline, stats, &mut emit)?
+                decode_synthetic_book(&feed, &input, timeline, delay, stats, &mut emit)?
             }
             HistoricalFormat::SyntheticSpotObservationJsonl => {
                 if feed.binding.channel != ChannelKind::Observation {
@@ -2520,7 +2705,7 @@ impl LoadedHistoricalAdapter {
                         "synthetic observation feed requires an OBSERVATION binding".into(),
                     ));
                 }
-                decode_synthetic_observation(&feed, &input, timeline, stats, &mut emit)?
+                decode_synthetic_observation(&feed, &input, timeline, delay, stats, &mut emit)?
             }
             HistoricalFormat::B13BinanceBookDataset => {
                 if feed.binding.channel != ChannelKind::BookSnapshot {
@@ -2601,8 +2786,8 @@ impl LoadedHistoricalAdapter {
             first,
             last,
             event_count,
-            observed,
         );
+        quality.archive_visibility_delay_ns = measured_delay;
         quality.input_sha256 = match stats.identity_sha256.take() {
             Some(identity) => identity,
             None => input.fingerprint()?,
@@ -2674,10 +2859,17 @@ impl LoadedHistoricalAdapter {
             let mut quality = self.quality.clone();
             let mut view = ReplayMarketView::default();
             let mut ladders = RecordedLadders::new();
+            let mut prior = None;
             for event in &self.events {
                 let observation = view.apply_with_projection(event, &mut ladders, self.recorded_clock.as_ref().map(TimelineId::as_str), self.archive_projections.get(&(event.source_generation, event.source_sequence)).copied())
                     .unwrap_or(BookApplication { unknown: Some("INVALID_SOURCE_BOOK"), ..Default::default() });
+                if observation.stale_generation {
+                    continue;
+                }
+                observe_trade_continuity(&mut quality, prior, event);
+                observe_event_quality(&mut quality, prior, event);
                 quality.observe_book(observation, event.available_at_ns);
+                prior = Some(event);
             }
             quality
         })
@@ -3107,6 +3299,7 @@ impl HistoricalEventStream {
         let mut ambiguous = false;
         let recorded_first = merged.sources.iter().map(|source| source.merge_first).min()
             .expect("merge requires sources");
+        let mut stale_by_alias = BTreeMap::<String, i64>::new();
         let mut visible_events = 0;
         let mut selected_events = 0;
         let mut component_writer = spooled.then(|| ComponentRowsWriter::create(&bindings)).transpose()?;
@@ -3120,9 +3313,13 @@ impl HistoricalEventStream {
             let alias = &event.binding.alias;
             // Native validation already proves unique occurrence identity per source.
             // Synthetic occurrences embed their line number and ZIP IDs are strictly monotone.
-            if alias_counts[alias] > 1 || matches!(source.feed.format,
-                HistoricalFormat::B13BinanceBookDataset | HistoricalFormat::B13FundingObservationJsonl)
-            {
+            if source.feed.format == HistoricalFormat::B13BinanceBookDataset {
+                if alias_counts[alias] > 1 && b13_repeated_book(&mut seen, &event)? {
+                    duplicates_dropped += 1;
+                    *duplicates_by_source.entry(alias.clone()).or_default() += 1;
+                    continue;
+                }
+            } else if alias_counts[alias] > 1 || source.feed.format == HistoricalFormat::B13FundingObservationJsonl {
                 let identity = format!("{}:{}:{}:{}", alias, event.binding.channel.as_str(),
                     event.source_generation, event.native_occurrence_id);
                 match seen.insert(identity.clone(), event.digest())? {
@@ -3136,17 +3333,27 @@ impl HistoricalEventStream {
                 }
             }
             let time = event.available_at_ns;
-            visible_events += 1;
-            if matches!(event.binding.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta) {
-                book_horizons.insert(ReplayMarketView::scope_key(&event), time);
-            }
             let clock = |alias: &str| recorded_clocks.get(alias).map(TimelineId::as_str);
             while pending_takeovers.peek().is_some_and(|t| t.takeover_visible_at_ns <= time) {
                 let takeover = pending_takeovers.next().expect("peeked takeover");
                 view.apply_takeover(takeover, &mut ladders, clock(&takeover.alias))?;
             }
             let observation = view.apply_with_projection(&event, &mut ladders, clock(alias), proof)?;
+            // Only the merged scan sees the producer boundary across sibling
+            // channels. Reject older generations before cadence, horizon, warm
+            // prefix, scheduling or any execution state can observe their rows.
+            if observation.stale_generation {
+                *stale_by_alias.entry(alias.clone()).or_default() += 1;
+                continue;
+            }
+            visible_events += 1;
+            if matches!(event.binding.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta) {
+                book_horizons.insert(ReplayMarketView::scope_key(&event), time);
+            }
+            let prior = previous_by_alias.insert(alias.clone(), event.clone());
             let quality = qualities.get_mut(alias).expect("loaded alias");
+            observe_trade_continuity(quality, prior.as_ref(), &event);
+            observe_event_quality(quality, prior.as_ref(), &event);
             quality.observe_book(observation, time);
 
             let new_tie = previous.as_ref().is_none_or(|a: &NormalizedMarketEvent| a.available_at_ns != time);
@@ -3166,7 +3373,6 @@ impl HistoricalEventStream {
             tie.0 += 1;
             let inside = window.is_none_or(|(start, end)| (start..=end).contains(&time));
             if let Some(((start, end), selected)) = window.zip(selected.as_mut()) {
-                let prior = previous_by_alias.insert(alias.clone(), event.clone());
                 let q = selected.get_mut(alias).expect("loaded alias");
                 Self::observe_window_event(q, prior.as_ref(), &event, observation, start, end);
                 tie.1 += u64::from(inside);
@@ -3215,9 +3421,7 @@ impl HistoricalEventStream {
             stream_issues: Vec::new(),
             accounting: Json::Null,
         };
-        // The stream-level row accounting proof: every decoded event is dispatched exactly
-        // once (duplicate redeliveries are counted, never silently dropped). Accounting is
-        // informational, not a defect: a clean run stays COMPLETE.
+        // Preserve raw input accounting independently of the visible stream.
         let total_input: u64 = quality.sources.iter().map(|source| source.input_rows_total).sum();
         let total_consumed: u64 = quality
             .sources
@@ -3233,9 +3437,18 @@ impl HistoricalEventStream {
             .set("duplicates_dropped", Json::int(duplicates_dropped as i64))
             .set(
                 "proof",
-                Json::str("every decoded recorded row is either dispatched as a visible event or counted as an exact duplicate redelivery"),
+                Json::str(if quality.sources.iter().any(|source|
+                    source.format == HistoricalFormat::B13BinanceBookDataset.as_str() && source.duplicates_dropped > 0)
+                {
+                    "each decoded row is visible, a duplicate, a covered B13 depth range or a discarded stale generation"
+                } else {
+                    "each decoded row is visible, an exact duplicate or a discarded stale generation"
+                }),
             );
         quality.accounting = quality.accounting.clone()
+            .set("stale_generation_events_dropped", Json::int(stale_by_alias.values().sum()))
+            .set("stale_generation_events_by_source", Json::Object(stale_by_alias.into_iter()
+                .map(|(alias, count)| (alias, Json::int(count))).collect()))
             .set("depth_refresh_takeovers", Json::int(takeovers.len() as i64));
         // Exact per-input-class I/O accounting. Identity bytes are the mandatory whole-file
         // fingerprint scope; decoded rows/bytes are what this decode actually read. When a
@@ -3346,6 +3559,7 @@ impl HistoricalEventStream {
             alias:source.alias.clone(),channel:source.channel.clone(),format:source.format.clone(),path:source.path.clone(),
             input_sha256:source.input_sha256.clone(),required_depth:source.required_depth,expected_interval_ns:source.expected_interval_ns,
             logical_time_origin_ns:source.logical_time_origin_ns,logical_time_shift_ns:source.logical_time_shift_ns,
+            requested_visibility_delay_ns:source.requested_visibility_delay_ns,
             archive_visibility_delay_ns:source.archive_visibility_delay_ns,
             recorded_first_available_at_ns:source.recorded_first_available_at_ns,..Default::default()
         };
@@ -3624,6 +3838,7 @@ struct RecordedLadder {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct BookApplication {
+    stale_generation: bool,
     ambiguous: bool,
     depth: Option<(usize, usize)>,
     unknown: Option<&'static str>,
@@ -3656,7 +3871,7 @@ impl IntervalView {
     }
     pub(crate) fn update_projected(&mut self, e: &NormalizedMarketEvent, proof: Option<ArchiveProjection>) -> Result<Option<Price>> {
         let applied = self.view.apply_with_projection(e, &mut self.ladders, Some("interval"), proof)?;
-        if applied.unknown.is_some() {
+        if applied.stale_generation || applied.unknown.is_some() {
             return Ok(None);
         }
         Ok(self.view.books.get(&ReplayMarketView::scope_key(e))
@@ -3695,6 +3910,11 @@ impl ReplayMarketView {
             };
             RecordedLadder { cow: crate::market_adapter::CowBook::for_wire_protocol(protocol), ..Default::default() }
         });
+        // The existing ladder key includes the recorded producer clock and
+        // authority. Never let an old snapshot, mark or gap rewind that cursor.
+        if row.seen && event.source_generation < row.generation {
+            return Ok(BookApplication { stale_generation: true, ..Default::default() });
+        }
         let contiguous = row.generation == event.source_generation
             && row.sequence.checked_add(1) == Some(event.source_sequence);
         let gap = event.continuity.status == QualityStatus::Gap
@@ -4123,15 +4343,18 @@ impl ReplayDriver {
                 what: "scheduled historical event identity mismatch",
             });
         }
+        let applied = self.view.apply_with_projection(&event, &mut self.ladders,
+            stream.recorded_clocks.get(&event.binding.alias).map(TimelineId::as_str),
+            proof)?;
+        if applied.stale_generation {
+            return Err(EconError::Conflict { what: "stale generation escaped historical scan" });
+        }
         let logical = self.clock.advance_to(event.available_at_ns)?;
         if event.available_at_ns > logical.ticks_ns {
             return Err(EconError::InvalidInput(
                 "historical driver advanced past availability".into(),
             ));
         }
-        let applied = self.view.apply_with_projection(&event, &mut self.ladders,
-            stream.recorded_clocks.get(&event.binding.alias).map(TimelineId::as_str),
-            proof)?;
         if let Some(reason) = applied.unknown {
             // Partial deltas are observations. The market view has already fenced
             // execution depth, so they can be counted without supplying liquidity.
@@ -4389,6 +4612,379 @@ mod tests {
             QualityStatus::Partial
         );
         assert_eq!(continuity_for_quality("unknown").status, QualityStatus::Partial);
+    }
+
+    fn f5_feed(format: HistoricalFormat, channel: ChannelKind) -> HistoricalFeedConfig {
+        HistoricalFeedConfig {
+            format,
+            path: std::env::temp_dir().join(format!("myrmeon-f5-{:016x}.jsonl", getrandom::u64().unwrap())),
+            binding: SourceBinding {
+                alias: "clock".into(), venue: VenueId::new("binance-spot").unwrap(), product: Product::Spot,
+                instrument: InstrumentId::new("BTCUSDT").unwrap(), channel,
+                schema_version: myrmeon_core::wire_capabilities::BINANCE_SPOT_SCHEMA.into(),
+                required_fields: vec![], required_depth: 0, freshness_ns: 100, authorized_scope: "data:spot:read".into(),
+            },
+            provenance: "fixture".into(), rules_version: "fixture".into(),
+            dataset_instrument: None, expected_evidence_origin: None,
+        }
+    }
+
+    fn f5_options(delay: i64) -> HistoricalFeedOptions {
+        HistoricalFeedOptions { archive_visibility_delay_ns: Some(delay), ..Default::default() }
+    }
+
+    fn assert_visibility(quality: &SourceDataQuality, requested: Option<i64>, modeled: Option<i64>,
+        clocks: (i64, i64, i64), shift: i64)
+    {
+        let report = quality.to_json();
+        let visibility = report.get("visibility").unwrap();
+        assert_eq!(visibility.get("requested_delay_ns"), Some(&requested.map_or(Json::Null, Json::int)));
+        assert_eq!(visibility.int_field("applied_delay_ns"), Ok(modeled.unwrap_or(0)));
+        assert_eq!(visibility.int_field("shift_ns"), Ok(shift));
+        assert_eq!(report.get("archive_visibility") != Some(&Json::Null), modeled.is_some());
+        let first = visibility.get("first_visible_event").unwrap();
+        assert_eq!(first.int_field("occurred_at_ns"), Ok(clocks.0));
+        assert_eq!(first.int_field("received_at_ns"), Ok(clocks.1));
+        assert_eq!(first.int_field("available_at_ns"), Ok(clocks.2));
+    }
+
+    #[test]
+    fn f5_synthetic_delay_precedes_rebase_window_and_dispatch() {
+        let timeline = TimelineId::new("f5").unwrap();
+        for (format, channel) in [
+            (HistoricalFormat::SyntheticSpotBookJsonl, ChannelKind::BookSnapshot),
+            (HistoricalFormat::SyntheticSpotObservationJsonl, ChannelKind::Observation),
+        ] {
+            let feed = f5_feed(format, channel);
+            let row = r#"{"ts_ns":100,"bids":[{"price":"99","qty":"1"}],"asks":[{"price":"101","qty":"1"}],"last_price":"100","extra":1}"#;
+            std::fs::write(&feed.path, row).unwrap();
+            let feeds = [HistoricalSource { feed: feed.clone(), source_rank: 0 }];
+            for (request, origin) in [(None, None), (Some(0), None), (Some(50), None), (Some(50), Some(1000))] {
+                let delay = request.unwrap_or(0);
+                let visible = origin.unwrap_or(100 + delay);
+                let shift = visible - (100 + delay);
+                let options = BTreeMap::from([(feed.binding.alias.clone(), HistoricalFeedOptions {
+                    archive_visibility_delay_ns: request, logical_time_origin_ns: origin, ..Default::default()
+                })]);
+                let mut resident = HistoricalEventStream::load_with_options(&feeds, &timeline, &options).unwrap();
+                resident.select_visibility_window(visible, visible).unwrap();
+                let spooled = HistoricalEventStream::load_component(&feeds, &timeline, &options, Some((visible, visible))).unwrap();
+                assert_eq!(resident.digest(), spooled.digest());
+                for stream in [resident, spooled] {
+                    let quality = &stream.quality().sources[0];
+                    assert_eq!(quality.unknown_field_rows, 1);
+                    assert_visibility(quality, request, Some(delay), (100 + shift, visible, visible), shift);
+                    let mut driver = ReplayDriver::new(&stream, timeline.clone(), 10).unwrap();
+                    let step = driver.next_step(&stream).unwrap().unwrap();
+                    assert_eq!(step.event.occurred_at_ns, Some(100 + shift));
+                    assert_eq!(step.event.received_at_ns, visible);
+                    assert_eq!(step.event.available_at_ns, visible);
+                    assert_eq!(step.logical_time.ticks_ns, visible);
+                    assert_eq!(step.cut.cut_ref.available_at_ns, visible);
+                }
+            }
+            for delay in [-1, i64::MAX] {
+                assert!(LoadedHistoricalAdapter::load_with_options(feed.clone(), f5_options(delay), &timeline, 0).is_err());
+            }
+            std::fs::remove_file(feed.path).unwrap();
+        }
+    }
+
+    #[test]
+    fn f5_trade_zip_delay_is_required_and_applied_once_before_selection() {
+        use std::io::Write;
+        let timeline = TimelineId::new("f5").unwrap();
+        for (format, channel, stream, csv) in [
+            (HistoricalFormat::BinanceIndividualTradeZip, ChannelKind::IndividualTrade, "trades", "1,100,1,100,100,false,true"),
+            (HistoricalFormat::BinanceAggregateTradeZip, ChannelKind::Trade, "aggTrades", "1,100,1,1,1,100,false,true"),
+        ] {
+            let mut feed = f5_feed(format, channel);
+            feed.path.set_extension("zip");
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&feed.path).unwrap());
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(format!("BTCUSDT-{stream}-2024-01-01.csv"), options).unwrap();
+            writer.write_all(csv.as_bytes()).unwrap();
+            writer.finish().unwrap();
+            assert!(LoadedHistoricalAdapter::load(feed.clone(), &timeline, 0).is_err());
+            for delay in [0, 50] {
+                let occurred = 100_000_000;
+                let visible = occurred + delay;
+                let options = HistoricalFeedOptions { archive_visibility_window: Some((visible, visible)), ..f5_options(delay) };
+                let adapter = LoadedHistoricalAdapter::load_with_options(feed.clone(), options, &timeline, 0).unwrap();
+                assert_visibility(adapter.quality(), Some(delay), Some(delay), (occurred, visible, visible), 0);
+                assert_eq!(adapter.events()[0].available_at_ns, visible);
+                assert_eq!(adapter.quality().to_json().get("archive_visibility").unwrap()
+                    .int_field("delay_from_exchange_trade_ns"), Ok(delay));
+            }
+            std::fs::remove_file(feed.path).unwrap();
+        }
+    }
+
+    #[test]
+    fn f5_recorded_clocks_preserve_receipt_and_visibility_and_reject_extra_delay() {
+        let timeline = TimelineId::new("f5").unwrap();
+        let native = f5_feed(HistoricalFormat::NormalizedMarketEventJsonl, ChannelKind::Observation);
+        let payload = MarketPayload::Observation { close: Price::parse("100").unwrap(), volume: None };
+        let event = synthesize_event(&native.binding, payload, 100, 120, 150, 1, 1, "observation".into(),
+            &timeline, &native.provenance, &native.rules_version, Continuity::complete()).unwrap();
+        std::fs::write(&native.path, event.to_json().canonical_bytes()).unwrap();
+        let parquet = HistoricalFeedConfig { path: native.path.with_extension("parquet"),
+            format: HistoricalFormat::NormalizedMarketEventParquet, ..native.clone() };
+        crate::historical_parquet::normalize(&native, false, &parquet.path).unwrap();
+        let book = b13_source(vec![b13_timing(100, 101, 105)], false).feed;
+        let mut funding = f5_feed(HistoricalFormat::B13FundingObservationJsonl, ChannelKind::PerpFunding);
+        funding.binding.product = Product::Perpetual;
+        funding.binding.venue = VenueId::new("binance-usdm").unwrap();
+        std::fs::write(&funding.path, r#"{"profile":"usdm-funding-observation/2","symbol":"BTCUSDT","funding_time":"2026-01-01T00:00:01Z","received_at":"2026-01-01T00:00:02Z","available_at":"2026-01-01T00:00:03Z","funding_rate":"0.0001"}"#).unwrap();
+        let t = parse_utc_ns("2026-01-01T00:00:01Z").unwrap();
+        let b13 = (t, t + 1_000_000_000, t + 2_000_000_000);
+        for (feed, clocks) in [(native, (100, 120, 150)), (parquet, (100, 120, 150)), (book, b13), (funding, b13)] {
+            for request in [None, Some(0)] {
+                let options = HistoricalFeedOptions { archive_visibility_delay_ns: request, ..Default::default() };
+                let adapter = LoadedHistoricalAdapter::load_with_options(feed.clone(), options, &timeline, 0).unwrap();
+                assert_visibility(adapter.quality(), request, None, clocks, 0);
+                assert_eq!(adapter.events()[0].available_at_ns, clocks.2);
+            }
+            let error = LoadedHistoricalAdapter::load_with_options(feed.clone(), f5_options(50), &timeline, 0).unwrap_err();
+            assert!(error.to_string().contains("recorded receipt and availability clocks"));
+            std::fs::remove_file(feed.path).unwrap();
+        }
+    }
+
+    fn b13_timing(seed: i64, first: i64, last: i64) -> Json {
+        Json::object().set("snapshot_last_update_id", Json::str(seed.to_string()))
+            .set("event_first_update_id", Json::str(first.to_string()))
+            .set("event_final_update_id", Json::str(last.to_string()))
+    }
+
+    fn b13_source(timings: Vec<Json>, conflicting_ask: bool) -> HistoricalSource {
+        let path = std::env::temp_dir().join(format!("myrmeon-f3-{:016x}.json", getrandom::u64().unwrap()));
+        let instrument = Json::parse(r#"{
+            "instrument_id":"engineering:binance:BTCUSDT", "product_type":"spot_pair",
+            "position_asset_id":"binance:BTC", "quote_asset_id":"binance:USDT",
+            "quantity_unit":"BTC", "price_unit":"binance:USDT/BTC", "rules_version":"fixture",
+            "price_tick":"1", "quantity_step":"1", "minimum_quantity":"1", "minimum_notional":"1"
+        }"#).unwrap();
+        let book = Json::parse(r#"{
+            "instrument_id":"engineering:binance:BTCUSDT", "quality":"bounded_reconstructed",
+            "event_time":"2026-01-01T00:00:01Z", "received_at":"2026-01-01T00:00:02Z",
+            "bids":[{"price":"99","quantity":"5"}], "asks":[{"price":"100","quantity":"5"}]
+        }"#).unwrap();
+        let mut books: Vec<_> = (0..timings.len()).map(|i| book.clone().set("available_at", Json::str(
+            if i == 0 { "2026-01-01T00:00:03Z" } else { "2026-01-01T00:00:04Z" }
+        ))).collect();
+        if conflicting_ask {
+            let asks = Json::parse(r#"[{"price":"101","quantity":"5"}]"#).unwrap();
+            books[1] = books[1].clone().set("asks", asks);
+        }
+        let document = Json::object().set("instrument", instrument)
+            .set("books", Json::array(books)).set("timings", Json::array(timings));
+        std::fs::write(&path, document.canonical_bytes()).unwrap();
+        HistoricalSource { source_rank: 0, feed: HistoricalFeedConfig {
+            format: HistoricalFormat::B13BinanceBookDataset, path,
+            binding: SourceBinding {
+                alias: "book".into(), venue: VenueId::new("binance-spot").unwrap(), product: Product::Spot,
+                instrument: InstrumentId::new("BTCUSDT").unwrap(), channel: ChannelKind::BookSnapshot,
+                schema_version: "binance-spot-book/2.5".into(), required_fields: vec![], required_depth: 1,
+                freshness_ns: 6_000_000_000, authorized_scope: "data:spot:read".into(),
+            },
+            provenance: "b13:engineering:binance:BTCUSDT:UNRECORDED".into(), rules_version: "fixture".into(),
+            dataset_instrument: None, expected_evidence_origin: None,
+        }}
+    }
+
+    fn b13_streams(timings: Vec<Json>, window: Option<(i64, i64)>) -> [HistoricalEventStream; 2] {
+        let timeline = TimelineId::new("f3").unwrap();
+        let feeds = [b13_source(timings, false)];
+        let mut resident = HistoricalEventStream::load(&feeds, &timeline).unwrap();
+        if let Some((start, end)) = window {
+            resident.select_visibility_window(start, end).unwrap();
+        }
+        let spooled = HistoricalEventStream::load_component(&feeds, &timeline, &BTreeMap::new(), window).unwrap();
+        std::fs::remove_file(&feeds[0].feed.path).unwrap();
+        assert_eq!(resident.digest(), spooled.digest());
+        [resident, spooled]
+    }
+
+    #[test]
+    fn f3_b13_conflicting_final_book_or_raw_diff_fails_before_deduplication() {
+        let same_raw = |last| b13_timing(100, 101, last).set("event_raw_sha256", Json::str("repeated"));
+        for source in [
+            b13_source(vec![b13_timing(100, 101, 105), b13_timing(100, 102, 105)], true),
+            b13_source(vec![same_raw(105), same_raw(106)], false),
+        ] {
+            let error = LoadedHistoricalAdapter::load(source.feed.clone(), &TimelineId::new("f3").unwrap(), 0)
+                .unwrap_err();
+            std::fs::remove_file(source.feed.path).unwrap();
+            assert!(matches!(error, EconError::DuplicateConflict { .. }));
+        }
+    }
+
+    #[test]
+    fn f3_b13_same_time_splits_overlaps_and_repeats_preserve_consumed_depth() {
+        use myrmeon_core::ids::Side;
+        use myrmeon_core::simulation::{FeeSchedule, SimulatedBook};
+
+        for (batches, duplicates) in [
+            (vec![b13_timing(99, 101, 105)], 0),
+            (vec![b13_timing(99, 101, 102), b13_timing(99, 103, 105)], 0),
+            (vec![b13_timing(99, 98, 105), b13_timing(99, 101, 105), b13_timing(99, 99, 102),
+                b13_timing(99, 100, 100)], 3),
+            (vec![b13_timing(100, 99, 105)], 0),
+        ] {
+            let timings: Vec<_> = std::iter::once(b13_timing(99, 100, 100)).chain(batches).collect();
+            let time = parse_utc_ns("2026-01-01T00:00:04Z").unwrap();
+            for window in [None, Some((time, time))] {
+                for stream in b13_streams(timings.clone(), window) {
+                    assert_eq!(stream.duplicates_dropped(), duplicates);
+                    let quality = &stream.quality().sources[0];
+                    assert_eq!((quality.sequence_break_events, quality.quality_gap), (0, 0));
+                    assert_eq!(quality.input_rows_total, quality.consumed_events);
+                    if duplicates > 0 && window.is_none() {
+                        assert!(stream.quality().accounting.str_field("proof").unwrap().contains("covered B13"));
+                    }
+                    assert!(quality.projected_sequence_jumps > 0);
+                    let mut driver = ReplayDriver::new(&stream, TimelineId::new("f3").unwrap(), 10).unwrap();
+                    let mut pool = SimulatedBook::default();
+                    let buy = |pool: &mut SimulatedBook| pool.execute_ioc(Side::Buy, Price::parse("100").unwrap(),
+                        Qty::parse("5").unwrap(), &FeeSchedule::default()).unwrap().filled_qty().unwrap();
+                    let mut last = 0;
+                    while let Some(step) = driver.next_step(&stream).unwrap() {
+                        assert!(!step.new_liquidity_baseline);
+                        assert_eq!(step.event.continuity.reason, "bounded_reconstruction");
+                        assert!(step.event.native_occurrence_id.contains(":range:"));
+                        last = step.event.source_sequence;
+                        pool.observe(&step.cut.bids, &step.cut.asks).unwrap();
+                        if last == 100 { assert_eq!(buy(&mut pool), Qty::parse("5").unwrap()); }
+                    }
+                    assert_eq!(last, 105);
+                    if window.is_none() { assert!(buy(&mut pool).is_zero()); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f3_b13_gap_fences_images_until_a_fresh_snapshot_bridges() {
+        let timings = vec![
+            b13_timing(99, 100, 100), b13_timing(99, 102, 105), b13_timing(99, 106, 107),
+            b13_timing(110, 112, 112), b13_timing(112, 113, 115), b13_timing(112, 116, 120),
+        ];
+        for stream in b13_streams(timings, None) {
+            let quality = &stream.quality().sources[0];
+            assert_eq!((quality.quality_gap, quality.unknown_depth_events), (3, 3));
+            let mut driver = ReplayDriver::new(&stream, TimelineId::new("f3").unwrap(), 10).unwrap();
+            for (last, gap, rebase) in [(100, false, false), (105, true, false), (107, true, false),
+                (112, true, false), (115, false, true), (120, false, false)]
+            {
+                let step = driver.next_step(&stream).unwrap().unwrap();
+                assert_eq!(step.event.source_sequence, last);
+                assert_eq!(step.event.continuity.status == QualityStatus::Gap, gap);
+                assert_eq!(step.cut.asks.is_empty(), gap);
+                assert_eq!(step.new_liquidity_baseline, rebase);
+            }
+            assert!(driver.next_step(&stream).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn f3_b13_first_batch_requires_a_seed_and_a_valid_covering_range() {
+        let valid = b13_timing(100, 101, 105);
+        for (timing, gap) in [
+            (valid.clone(), false),
+            (b13_timing(100, 98, 105), false),
+            (b13_timing(100, 102, 105), true),
+            (b13_timing(100, 106, 105), true),
+            (valid.clone().set("snapshot_last_update_id", Json::Null), true),
+            (valid.clone().set("event_first_update_id", Json::str("bad")), true),
+            (valid.set("event_final_update_id", Json::Null), true),
+        ] {
+            let has_last = timing.str_field("event_final_update_id").is_ok();
+            for stream in b13_streams(vec![timing], None) {
+                let mut driver = ReplayDriver::new(&stream, TimelineId::new("f3").unwrap(), 10).unwrap();
+                let step = driver.next_step(&stream).unwrap().unwrap();
+                assert_eq!(step.event.continuity.status == QualityStatus::Gap, gap);
+                assert_eq!(step.cut.asks.is_empty(), gap);
+                if !has_last {
+                    assert!(matches!(step.event.payload, MarketPayload::Book { update_id: None, .. }));
+                    assert_eq!(step.event.source_sequence, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f1_window_uses_shared_producer_prefix_without_fencing_an_independent_clock() {
+        let timeline = TimelineId::new("replay").unwrap();
+        let scratch = std::env::temp_dir().join(format!("myrmeon-f1-{:016x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&scratch).unwrap();
+        let mut feeds = Vec::new();
+        let level = |price| Level { price: Price::from_raw(price), qty: Qty::from_raw(10) };
+        for (alias, clock, channel, rows) in [
+            ("snap", "reader", ChannelKind::BookSnapshot, &[(10, 2, 1), (40, 1, 9)][..]),
+            ("diff", "reader", ChannelKind::BookDelta, &[(20, 1, 8), (30, 2, 2)][..]),
+            ("quote", "other", ChannelKind::Quote, &[(22, 1, 1)][..]),
+        ] {
+            let binding = SourceBinding {
+                alias: alias.into(), venue: VenueId::new("sim").unwrap(), product: Product::Spot,
+                instrument: InstrumentId::new("BTCUSDT").unwrap(), channel,
+                schema_version: "fixture/1".into(), required_fields: vec![], required_depth: 0,
+                freshness_ns: 100, authorized_scope: "data:test".into(),
+            };
+            let path = scratch.join(format!("{alias}.jsonl"));
+            let mut text = String::new();
+            for &(time, generation, sequence) in rows {
+                let payload = match channel {
+                    ChannelKind::Quote => MarketPayload::Quote { bid: Some(Price::from_raw(90)), ask: None },
+                    _ => MarketPayload::Book {
+                        image: None, is_snapshot: channel == ChannelKind::BookSnapshot,
+                        bids: vec![level(79)], asks: vec![level(if generation == 1 { 80 } else { 100 })],
+                        update_id: Some(sequence),
+                    },
+                };
+                let event = synthesize_event(&binding, payload, time, time, time, sequence, generation,
+                    format!("{alias}-{time}"), &TimelineId::new(clock).unwrap(), "fixture", "v1",
+                    Continuity::complete()).unwrap();
+                text.push_str(&event.to_json().canonical_string());
+                text.push('\n');
+            }
+            std::fs::write(&path, text).unwrap();
+            feeds.push(HistoricalSource { source_rank: feeds.len() as u16, feed: HistoricalFeedConfig {
+                format: HistoricalFormat::NormalizedMarketEventJsonl, path, binding,
+                provenance: "fixture".into(), rules_version: "v1".into(), dataset_instrument: None,
+                expected_evidence_origin: None,
+            }});
+        }
+        let mut resident = HistoricalEventStream::load(&feeds, &timeline).unwrap();
+        assert_eq!(resident.market_horizon("sim", Product::Spot, "BTCUSDT"), 30);
+        let mut view = ReplayMarketView::default();
+        let mut ladders = RecordedLadders::new();
+        let mut baseline = resident.events()[0].clone();
+        let mut delta = resident.events()[2].clone();
+        view.apply(&baseline, &mut ladders, Some("reader")).unwrap();
+        delta.source_generation = 3;
+        assert!(view.apply(&delta, &mut ladders, Some("reader")).unwrap().unknown.is_some());
+        assert!(view.books.is_empty());
+        assert!(view.apply(&baseline, &mut ladders, Some("reader")).unwrap().stale_generation);
+        baseline.source_generation = 3;
+        baseline.source_sequence = 3;
+        assert!(view.apply(&baseline, &mut ladders, Some("reader")).unwrap().new_baseline);
+
+        resident.select_visibility_window(20, 40).unwrap();
+        let spooled = HistoricalEventStream::load_component(&feeds, &timeline, &BTreeMap::new(), Some((20, 40))).unwrap();
+        for stream in [&resident, &spooled] {
+            assert_eq!(stream.quality().accounting.int_field("stale_generation_events_dropped"), Ok(2));
+            let mut driver = ReplayDriver::new(stream, timeline.clone(), 100).unwrap();
+            let quote = driver.next_step(stream).unwrap().unwrap();
+            assert_eq!(quote.event.binding.alias, "quote");
+            let next = driver.next_step(stream).unwrap().unwrap();
+            assert_eq!(next.event.available_at_ns, 30);
+            assert_eq!(next.cut.asks[0].price, Price::from_raw(100));
+            assert!(!next.new_liquidity_baseline);
+            assert!(driver.next_step(stream).unwrap().is_none());
+        }
+        for source in feeds { std::fs::remove_file(source.feed.path).unwrap(); }
+        std::fs::remove_dir(scratch).unwrap();
     }
 
     #[test]

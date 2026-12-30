@@ -5,6 +5,7 @@ import json
 import time
 
 import funding_bridge as funding
+import funding_view
 
 
 def attach(args, bridge, cli, identity, amount):
@@ -24,6 +25,78 @@ def activation_record(cli, folder, identity, original, binding):
             or book["funding"]["grant_sha256"] != original["funding"]["grant_sha256"]):
         raise ValueError("Activation differs from the confirmed allocation")
     return book, activation["review_sha256"]
+
+
+def _replacement_impact(cli, status, owner, now_ms):
+    """Identify contracts that Core will close when replacing this grant."""
+    try:
+        grant = cli._confirmed_desk_grant(status, owner)
+        cap = status["capital"]
+        if (cap["pending"] is not None or type(cap["grant_expired"]) is not bool
+                or not isinstance(cap["allocations"], list) or "task_id" in cap
+                or any(row.get("truncated", False) is not False for row in (cap, status))):
+            raise ValueError
+        # Use the Funding view's ownership and generation checks. Its set of
+        # busy books includes Workers and excludes some unclosed contracts.
+        funding_view._contracts(cli, cap, status["workers"], now_ms)
+        books = {row["allocation_id"]: row for row in cap["allocations"]}
+        if len(books) != len(cap["allocations"]):
+            raise ValueError
+        affected = []
+        for row in cap["contracts"]:
+            book = books[row["allocation_id"]]
+            # Core's retire_grant_contracts uses durable closure, even if the
+            # wall clock has passed the deadline or the Worker is absent.
+            if book["revolving"]["closed_contract_generation"] < row["generation"]:
+                if cap["grant_expired"] or row["grant_generation"] != grant["grant_generation"]:
+                    raise ValueError
+                cli._desk_id(row["strategy_id"])
+                cli._desk_label(row["contract_id"])
+                affected.append({k: row[k] for k in ("strategy_id", "allocation_id", "contract_id",
+                                                     "generation", "expires_at_ms")})
+        return dict(grant_sha256=cli._desk_digest(grant), generation=grant["grant_generation"],
+                    expired=cap["grant_expired"], contracts=sorted(affected, key=lambda r: r["strategy_id"]))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("无法核实原合同，请刷新。 / Refresh to verify the affected contracts.") from None
+
+
+def _replacement_renewal(cli, ctx, grant, impact, data):
+    first = funding._preview(dict(ctx, takeover_impact=impact), data)
+    plan = funding._review(ctx, first["review_id"])["plan"]["request"]
+    if (plan["action"] != "AUTHORIZE" or plan["grant_id"] != grant["grant_id"]
+            or plan["grant_generation"] <= impact["generation"]):
+        raise ValueError("Expected a replacement grant")
+    first.update(replacement=impact, added_strategy=data.get("strategy_id"))
+    grant = {k: v for k, v in plan.items() if k not in ("action", "command_id", "reviewed_replacement_digest")}
+    grant.update(principal="private-operator", credential_binding=ctx["owner"]["binding"], revoked=False)
+    return grant, first
+
+
+def _extension_sources_idle(cli, ctx, allocation):
+    status = ctx["status"]
+    cap = status["capital"]
+    busy = funding_view._contracts(cli, cap, status["workers"], ctx["now_ms"])
+    participants = {allocation["strategy_id"], *(row["source_strategy"] for row in allocation["sources"])}
+    return not any(book["strategy_id"] in participants and book["allocation_id"] in busy
+                   for book in cap["allocations"])
+
+
+def _position_renewal(cli, ctx, grant, impact, data):
+    if impact["expired"]:
+        return _replacement_renewal(cli, ctx, grant, impact, data)
+    if not _extension_sources_idle(cli, ctx, ctx["position_allocation"]):
+        raise ValueError("请先核对仍在运行的划拨账户。 / Review active source and destination contracts first.")
+    first = funding._preview(ctx, data)
+    plan = funding._review(ctx, first["review_id"])["plan"]["request"]
+    if (plan["action"] != "EXTEND_GRANT" or plan["grant_id"] != grant["grant_id"]
+            or plan["grant_generation"] != impact["generation"]
+            or plan["previous_expires_at_ms"] != grant["expires_at_ms"]
+            or str(plan["expires_at_ms"]) != data["expires_at_ms"]):
+        raise ValueError("Expected a deadline extension")
+    # The combined review pins the financial inputs separately. They never
+    # enter the owner's standalone authorization digest.
+    first["extension"] = impact
+    return dict(grant, expires_at_ms=plan["expires_at_ms"]), first
 
 
 def _positions(cli, ctx, lane, intent, status, strategy, instrument, identity, owner, expiry):
@@ -60,17 +133,85 @@ def _positions(cli, ctx, lane, intent, status, strategy, instrument, identity, o
                       sources=sources, financial_revision=str(revision))
     if not cap["grant_expired"] and strategy not in groups[task]:
         raise ValueError("Strategy outside the active grant.")
+    if (type(grant.get("expires_at_ms")) is not int or not isinstance(grant.get("principal_limit"), str)):
+        raise ValueError("Position transfer requires a finite reviewed Grant")
     if cap["grant_expired"] or expiry > grant["expires_at_ms"]:
+        impact = _replacement_impact(cli, ctx["status"], owner, ctx["now_ms"])
+        if (impact != _replacement_impact(cli, status, owner, ctx["now_ms"])
+                or ctx["status"]["capital"]["source_balance"]["financial_revision"] != revision):
+            raise ValueError("授权或合同已变更，请刷新。 / Grant or contracts changed. Refresh the review.")
         data = dict(action="renew", expires_at_ms=str(expiry))
         if strategy not in groups[task]:
             data.update(task_id=task, strategy_id=strategy)
-        first = funding._preview(ctx, data)
-        plan = funding._review(ctx, first["review_id"])["plan"]["request"]
-        grant = {k:v for k,v in plan.items() if k not in ("action","command_id")}
-        grant.update(principal="private-operator", credential_binding=owner, revoked=False)
+        grant, first = _position_renewal(cli, dict(ctx, position_allocation=allocation), grant, impact, data)
     else:
         first = funding._preview(ctx, allocation)
     return grant, allocation, first
+
+
+def _attempted_transfer(ctx, first, allocation, transfer):
+    """Only observe an existing attempt, even after an older authorization."""
+    identity = transfer["review_id"]
+    review = funding._review(ctx, identity)
+    attempt = funding._folder(ctx) / (identity + ".attempt.json")
+    digest = funding._digest(review)
+    grant = funding._review(ctx, first["review_id"])["plan"]["request"]
+    request = review["plan"]["request"]
+    revision = request.get("financial_revision")
+    if (digest != transfer["digest"] or request.get("command_id") != identity or request.get("action") != "TRANSFER_POSITION"
+            or any(request.get(k) != grant[k] for k in ("grant_id", "grant_generation"))
+            or type(revision) is not int or not 0 <= revision < 2**63
+            or review["input"] != dict(allocation, financial_revision=str(revision))):
+        raise ValueError("Transfer attempt differs from confirmation")
+    if not attempt.exists():
+        return None
+    # The attempt may be torn. Only STATUS can recover the exact original
+    # command after the durable review and its inputs have been checked.
+    return funding._status(ctx, identity) or {"stage": "UNKNOWN"}
+
+
+def _retire_transfer_preview(ctx, transfer):
+    """Compete for the same exclusive file used by confirmation before a write."""
+    path = funding._folder(ctx) / (transfer["review_id"] + ".attempt.json")
+    try:
+        funding._record(path, dict(digest=transfer["digest"], not_sent=True))
+    except FileExistsError:
+        # Another process won. Only original-ID observation can settle its attempt.
+        return False
+    return True
+
+
+def _renewal_revision(ctx, first, allocation):
+    """Require the exact authorization or extension receipt before transferring inventory."""
+    review = funding._review(ctx, first["review_id"])
+    request = review["plan"]["request"]
+    extension = "extension" in first
+    if (funding._digest(review) != first["digest"]
+            or request["action"] != ("EXTEND_GRANT" if extension else "AUTHORIZE")
+            or request["command_id"] != first["review_id"]
+            or (not extension and review["changes"].get("financial_revision") != allocation["financial_revision"])):
+        return None
+    try:
+        reply = funding._lookup(ctx, review)
+        if not isinstance(reply, dict) or funding._result(review, reply)["stage"] != "DURABLE":
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # A cached DURABLE status alone cannot attribute any balance movement.
+        return None
+    receipt = reply["receipt"]
+    effect = receipt.get("effect")
+    if receipt.get("command_id") != first["review_id"] or not isinstance(effect, dict):
+        return None
+    before, after = effect.get("financial_revision_before"), effect.get("financial_revision_after")
+    if (type(before) is not int or type(after) is not int or not 0 <= before <= after < 2**63
+            or str(before) != allocation["financial_revision"]
+            or extension and (after <= before or effect.get("grant_extension") != request)):
+        return None
+    balance = (ctx["status"].get("capital") or {}).get("source_balance") or {}
+    current = balance.get("financial_revision")
+    if type(current) is not int or current != after:
+        return None
+    return after
 
 
 def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expires, status, owner, binding, task=None):
@@ -90,6 +231,8 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
 
     def context():
         ctx = funding._resolve(bridge, "live", svc["domain"]["account"])
+        if args.confirm and "personal_view" in ctx and "lane" not in ctx:
+            return None
         if (ctx.get("lane") != lane or ctx["svc"] != svc or ctx["owner"]["binding"] != owner):
             raise ValueError("Account unavailable or changed")
         return ctx
@@ -147,9 +290,30 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
             lines[1] = ("持仓划拨 · 新增现金 0" if zh else "Transfer positions · No additional cash")
             lines.extend(f"{r['source_strategy']} → {strategy} · {r['quantity']} {allocation['asset']}"
                          for r in allocation["sources"])
-            if first["action"] == "renew":
-                lines.append(("授权续期至合同截止时间，原资金限额不变。" if zh else
-                              "Extend authorization to the contract expiry. Funding limits stay unchanged."))
+            if "extension" in first:
+                lines.append(("延长授权 " if zh else "Extend grant ") + f"{grant['grant_id']} · {grant['grant_generation']}")
+                lines.append("服务确认后，授权将延长至本合同截止时间，资金限额不变。" if zh else
+                             "Once the service confirms the extension, the grant runs until this contract's deadline. Funding limits stay unchanged.")
+                lines.append("原合同各自的截止时间不变。" if zh else "Existing contracts keep their own deadlines.")
+                lines.append("划拨失败不会撤销已确认的延期。" if zh else
+                             "A failed transfer will not undo a confirmed extension.")
+            elif first["action"] == "renew":
+                impact = first["replacement"]
+                change = f"{grant['grant_id']} · {impact['generation']} → {grant['grant_generation']}"
+                lines.append(("替换授权 " if zh else "Replace grant ") + change)
+                lines.append("新授权期限至合同截止时间，原资金限额不变。" if zh else
+                             "The new grant expires with this contract. Funding limits stay unchanged.")
+                if first["added_strategy"]:
+                    lines.append(f"任务 {allocation['task_id']} 新增策略 {strategy}" if zh else
+                                 f"Add strategy {strategy} to task {allocation['task_id']}.")
+                count = len(impact["contracts"])
+                lines.append(f"划拨前将关闭的合同数为 {count}。" if zh else
+                             f"The replacement will retire {count} contract{'s' if count != 1 else ''} before transfer.")
+                for row in impact["contracts"]:
+                    lines.append(f"{row['strategy_id']} · {row['contract_id']} · "
+                                 + ("合同代次 " if zh else "generation ") + str(row["generation"]))
+                lines.append("划拨失败也不会撤销授权替换或恢复合同。" if zh else
+                             "A failed transfer will not undo the replacement or reopen retired contracts.")
         elif task is None:
             lines.append("仅授权此策略使用本次划拨金额，不自动追加。" if zh else
                          "Funding is limited to this strategy and this transfer. No automatic top-ups.")
@@ -184,6 +348,24 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
     if done.exists():
         return cli.document(done)
     ctx = context()
+    if ctx is None:
+        return waiting
+    if (positions and first["action"] == "renew"
+            and not (funding._folder(ctx) / (first["review_id"] + ".attempt.json")).exists()):
+        try:
+            current = _replacement_impact(cli, ctx["status"], owner, ctx["now_ms"])
+            if "extension" in first:
+                revision = ctx["status"]["capital"]["source_balance"]["financial_revision"]
+                if (type(revision) is not int or str(revision) != terms["allocation"]["financial_revision"]
+                        or not _extension_sources_idle(cli, ctx, terms["allocation"])):
+                    current = None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            current = None
+        if current is None or current != first.get("extension", first.get("replacement")):
+            return dict(status="POSITION_RENEWAL_STALE", renewal_id=first["review_id"],
+                        activation_requested=False, order_sent=False)
+        if "extension" not in first:
+            ctx = dict(ctx, takeover_impact=current)
     reply = funding._confirm(ctx, first["review_id"], first["digest"])
     stage = reply["stage"]
     if positions and first["action"] == "renew" and stage in {"UNKNOWN", "REJECTED", "STALE"}:
@@ -198,20 +380,42 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
         return _transfer_outcome(reply) if first["action"] == "transfer_position" else _outcome(stage)
     if first["action"] in ("authorize", "renew"):
         ctx = context()
+        if ctx is None:
+            return waiting
         path = folder / (identity + ".transfer.json")
         allocation = terms["allocation"]
-        if positions:
-            allocation = dict(allocation, financial_revision=str(int(allocation["financial_revision"]) + 1))
-        if not path.exists():
+        saved = cli.document(path) if positions and path.exists() else None
+        observed = _attempted_transfer(ctx, first, allocation, saved) if saved is not None else None
+        if positions and observed is None:
+            if (folder / (identity + ".activation.json")).exists():
+                return waiting
+            cap = ctx["status"].get("capital") or {}
+            if cap.get("projection") == "AWAITING_JOURNAL":
+                return waiting
+            revision = _renewal_revision(ctx, first, allocation)
+            if revision is None:
+                if saved is not None and not _retire_transfer_preview(ctx, saved):
+                    return waiting
+                return _transfer_outcome(dict(stage="BLOCKED", message="TRANSFER_NOT_SENT"))
+            current = cap.get("grant") or {}
+            if (cap["source_balance"].get("funding_evidence_ready") is False
+                    and current.get("revoked") is False and cap.get("grant_expired") is False
+                    and type(current.get("expires_at_ms")) is int and current["expires_at_ms"] > ctx["now_ms"]):
+                return waiting
+            allocation = dict(allocation, financial_revision=str(revision))
+        if observed is None and not path.exists():
             grant = cli._confirmed_desk_grant(ctx["status"], owner)
             if cli._desk_digest(grant) != terms["grant_sha256"] or not positions and any(
                     b["strategy_id"] == strategy for b in ctx["status"]["capital"]["allocations"]):
                 return _outcome("STALE")
             funding._record(path, funding._preview(ctx, allocation))
-        transfer = cli.document(path)
-        if funding._review(ctx, transfer["review_id"])["input"] != allocation:
-            raise ValueError("Transfer differs from confirmation")
-        reply = funding._confirm(ctx, transfer["review_id"], transfer["digest"])
+        if observed is not None:
+            reply = observed
+        else:
+            transfer = cli.document(path)
+            if funding._review(ctx, transfer["review_id"])["input"] != allocation:
+                raise ValueError("Transfer differs from confirmation")
+            reply = funding._confirm(ctx, transfer["review_id"], transfer["digest"])
         if reply["stage"] != "DURABLE":
             return _transfer_outcome(reply) if positions else _outcome(reply["stage"])
 
@@ -223,6 +427,8 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
     if not activation.exists():
         try:
             preview = cli._desk_contract(child, lane, svc, intent, request, expires)
+        except cli.DeskFundingPending:
+            return waiting
         except ValueError:
             return _outcome("STALE")
         funding._record(activation, dict(book=preview["book"], review_sha256=preview["review_sha256"]))
@@ -237,7 +443,7 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
         return _outcome("STALE")
     try:
         return cli._desk_contract(child, lane, svc, intent, request, expires)
-    except cli.BookSubmissionError:
+    except (cli.BookSubmissionError, cli.DeskFundingPending):
         return waiting
     except ValueError:
         if cli._book_folder(lane, inner["contract"], inner["attempt"]).exists():

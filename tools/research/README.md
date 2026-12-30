@@ -9,6 +9,10 @@ For custom strategies start with [the three-way example](../../examples/custom-s
 [myrmeon_strategy.py](myrmeon_strategy.py) drives native offline Replay from Python.
 [prepare_paper_callback.py](prepare_paper_callback.py) stages the same trusted
 callback for an isolated [Paper Worker](../../docs/custom-strategies.md#paper-with-the-same-python-source).
+For approved PAPER pause recovery see [user-defined strategy staging](../../docs/custom-strategies.md#recovering-a-user-defined-paper-strategy).
+The [Python callback](execution_score.py) and [external Rust example](rust-strategy/examples/execution_score.rs)
+implement the same [state declaration](execution_score.json). Review the program and dependencies before use.
+The local PAPER Python host runs trusted code with the user's permissions.
 [myrmeon_export.py](myrmeon_export.py) converts a restricted decision tree to native
 rules before composition. Neither tool needs account credentials.
 

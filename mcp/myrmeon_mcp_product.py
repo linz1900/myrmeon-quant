@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -14,12 +15,13 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import myrmeon_mcp_polymarket as polymarket
+import myrmeon_paper_trace as paper_trace
 import myrmeon_mcp_workbench as workbench
 import myrmeon_mcp_experiments as experiments
 import myrmeon_mcp_segments as segments
 import myrmeon_mcp_studies as studies
 from myrmeon_mcp_reports import page as report_page
-from myrmeon_mcp_ledger import EFFECT_CONTROL, atomic_write_text, canonical_json, sha256_text
+from myrmeon_mcp_ledger import EFFECT_CONTROL, atomic_write_text, backtest_presentation, canonical_json, sha256_text
 from myrmeon_mcp_rustbridge import BridgeError, sha256_file
 from myrmeon_mcp_schema import validate
 
@@ -170,7 +172,8 @@ SCHEMAS = {
                 "initial_margin_bps":POSITIVE_INT,"maintenance_margin_bps":POSITIVE_INT},
                 ("product","base","quote"))]},
         "limits": schema({**{k:{"type":"string"} for k in ("capital","max_order","max_position_notional")},
-                          "fee_upper_bps":{"type":"integer","minimum":0,"maximum":10000}}, ("max_order",)),
+                          "inherit_account_limits":{"type":"boolean","const":True},
+                          "fee_upper_bps":{"type":"integer","minimum":0,"maximum":10000}}),
         "execution_id":ID, "order":schema({"side":{"enum":["BUY","SELL"]},
             "order_type":{"enum":["GTC","FAK","FOK","LIMIT","MARKET"]},
             "time_in_force":{"enum":["GTC","IOC","FOK"]},"reduce_only":{"type":"boolean"},
@@ -243,7 +246,7 @@ DESCRIPTIONS = {
     "list_market_captures": "List existing Reader captures under the configured local data root, with their current observed status and archive verification.",
     "read_market_capture": "Read a bounded preview from a finalized, verified Reader archive. Filter by channel and inclusive venue occurrence times. For a running capture this does not supply recent history.",
     "read_recent_market": "Read a bounded live Raw window by local event availability time for a capture found with list_market_captures. Inspect freshness, actual time coverage, feed gaps and truncation. Use a fixed window and next_after_raw_seq for paging.",
-    "generate_contract": "Build a draft only. Choose Polymarket market_id/outcome or Binance product/base/quote. Provide order and stable execution_id, or the exact compose_strategy request as strategy. Limits need max_order, capital for tickets and PERP, max_position_notional for Binance. Cash strategies may request initial_allocation or position_transfer.sources for existing holdings. Each source uses a strategy ID (desk-tickets for manual holdings) and a quantity in shares or base units. The destination is the contract strategy. Amounts are decimal strings. Returns contract for propose_contract. No inbox write or trading.",
+    "generate_contract": "Build a draft only. Choose Polymarket market_id/outcome or Binance product/base/quote. Provide order and stable execution_id, or the exact compose_strategy request as strategy. For a ticket on an existing account use limits.inherit_account_limits=true and omit capital and position limits. Binance MARKET requires an explicit finite max_order, the payment cap for Spot buys. Other inherited tickets may omit max_order. Opening and strategy terms require max_order, capital for opening tickets and PERP, and max_position_notional for Binance. Cash strategies may request initial_allocation or position_transfer.sources for existing holdings. Each source uses a strategy ID (desk-tickets for manual holdings) and a quantity in shares or base units. The destination is the contract strategy. Amounts are decimal strings. Returns contract for propose_contract. No inbox write or trading.",
     "propose_contract": "[OPERATIONS] Write a draft to Agent proposals for user confirmation. Research scope. Pass myrmeon-manual-contract/1 or myrmeon-operation-proposal/1 with shared id, revision, operation (REDUCE_ONLY, CLOSE_AND_STOP, EMERGENCY_STOP or CANCEL with order and order_revision). No credentials or code files. For delegated execution use the scoped contract tools.",
     "risk_select":"[OPERATIONS] Select or tighten a delegated strategy threshold. Use the current revisions from risk_status. Requires independent risk_select authority. Cannot disable or unlock.",
     "risk_status":"[OPERATIONS] Read only the authorized strategy protection, valuation and revisions. Requires risk_select.",
@@ -262,7 +265,7 @@ DESCRIPTIONS = {
     "list_backtest_versions": "List locally validated or operator-registered strategy artifacts eligible for Backtest, with exact market and input bindings.",
     "list_backtest_runs": "List recent durable Backtest task IDs for the authenticated research principal.",
     "prepare_backtest_data": "Materialize explicitly selected, operator-registered public archives in the verified local cache. Uses dataset IDs and immutable checksum-pinned sources.",
-    "read_backtest_result": "Read the complete Rust report or a named top-level field for your backtest. Large reports use byte-offset base64 pages with SHA-256 for exact reassembly.",
+    "read_backtest_result": "Read a verified Rust report or one top-level field. Compare report_sha256 and report_size_bytes with get_task on every page. Large values use byte-offset base64 pages and a separate sha256 for reassembly.",
 }
 
 for module in (experiments, segments, studies):
@@ -467,6 +470,16 @@ class Product:
         except (KeyError, TypeError, ValueError):
             raise BridgeError("INVALID_DATASET_DOWNLOAD", item["id"])
 
+    def _dataset_summary(self, item):
+        row = {"dataset_id": item["id"], "label": item.get("label", item["id"]),
+               "binding": item["binding"], "format": item["feed"]["format"],
+               "provenance": item["feed"]["provenance"], "availability": self._source_status(item)}
+        # Advertise only the registered identity. Discovery never reads or downloads the data.
+        pin = item.get("sha256")
+        if item.get("download") is None and isinstance(pin, str) and re.fullmatch("[a-f0-9]{64}", pin):
+            row["sha256"] = pin
+        return row
+
     def _source_status(self, item):
         spec = self._download_spec(item)
         if spec is not None:
@@ -539,7 +552,7 @@ class Product:
 
     def _backtest_artifacts(self, ledger):
         rows = {}
-        def add(request, provenance, manifest_digest=None):
+        def add(request, provenance, manifest_digest=None, registered=None):
             if not isinstance(request, dict):
                 return
             manifest = request.get("manifest") or {}
@@ -550,7 +563,12 @@ class Product:
                     or not isinstance(manifest.get("strategy_version"), str)):
                 return
             reference = sha256_text(canonical_json(request))
-            if manifest_digest is None and reference in rows:
+            # An artifact can be registered again under an old label. Use
+            # evidence from the exact reference, never its file mtime or label.
+            if type(registered) is not int or not 0 < registered <= 2**63 - 1:
+                registered = None
+            previous = rows.get(reference)
+            if previous and (registered or 0, provenance) <= (previous[3] or 0, previous[1]):
                 return
             if manifest_digest is None:
                 validated = self.bridge.validate_manifest(request)
@@ -558,10 +576,11 @@ class Product:
                     return
                 manifest_digest = next(value["sha256"] for value in validated["digests"]["values"]
                                        if value["name"] == "manifest")
-            rows[reference] = (request, provenance, manifest_digest)
+            rows[reference] = (request, provenance, manifest_digest, registered)
         for row in self._catalog().get("strategies", []):
             try:
-                add(json.loads(self._path(row["path"]).read_text(encoding="utf-8-sig")), "OPERATOR_CATALOG")
+                add(json.loads(self._path(row["path"]).read_text(encoding="utf-8-sig")), "OPERATOR_CATALOG",
+                    registered=row.get("registered_at_ns"))
             except (KeyError, OSError, TypeError, ValueError):
                 continue
         for path in (self.state / "backtest-versions").glob("*.json"):
@@ -569,12 +588,13 @@ class Product:
                 stored = json.loads(path.read_text(encoding="utf-8"))
                 request = stored.get("request", stored)
                 if path.stem == sha256_text(canonical_json(request)):
-                    add(request, "VALIDATED_COMPOSITION", stored.get("manifest_digest"))
+                    add(request, "VALIDATED_COMPOSITION", stored.get("manifest_digest"), stored.get("registered_at_ns"))
             except (OSError, ValueError):
                 continue
         for task in ledger.iter_tasks():
             if task.get("principal") == self.principal and task.get("task_type") == "STRATEGY_PLAN" and task.get("manifest_digest"):
-                add(task.get("request"), "VALIDATED_SUBMISSION", task["manifest_digest"])
+                # The task is created after validation, before deployment.
+                add(task.get("request"), "VALIDATED_SUBMISSION", task["manifest_digest"], task.get("created_at_ns"))
         return rows
 
     @staticmethod
@@ -838,23 +858,35 @@ class Product:
             return polymarket.call(name, args, self.bridge)
         if name=="list_datasets":
             cat=self._catalog()
-            return {"datasets":[{"dataset_id":i["id"],"label":i.get("label",i["id"]),"binding":i["binding"],"format":i["feed"]["format"],"provenance":i["feed"]["provenance"],"availability":self._source_status(i)} for i in cat["datasets"]],
+            return {"datasets":[self._dataset_summary(i) for i in cat["datasets"]],
                     "targets":[{"target_id":t["id"],"execution_scope":t["execution_scope"],"mode":"BACKTEST","base":t["base"],
                                 "quote":t["quote"],"default_capital":t["allocation"]["amount"],"capital_cap":t["allocation"]["amount"],
                                 **{k:t[k] for k in ("price_tick","min_qty","min_notional") if k in t}} for t in cat["targets"]]}
         if name=="list_backtest_versions":
-            versions=[]
-            for ref,(request,provenance,digest) in self._backtest_artifacts(ledger).items():
+            groups = {}
+            for ref,(request,provenance,digest,registered) in self._backtest_artifacts(ledger).items():
                 manifest=request["manifest"]
                 row = {"strategy_ref":ref,"strategy_id":manifest["strategy_id"],"manifest_digest":digest,
                         "strategy_version":manifest["strategy_version"],"execution_scope":request["execution_scope"],
                         "source_bindings":manifest["source_bindings"],"origin":provenance}
-                if self._backtest_identity_matches(row, args):
-                    versions.append(row)
-            return {"versions":sorted(versions,key=lambda row:(row["strategy_id"],row["strategy_version"],row["strategy_ref"]))}
+                row["registered_at_ns"] = str(registered) if registered else None
+                groups.setdefault(row["strategy_id"], []).append(row)
+            versions = []
+            for strategy_id in sorted(groups):
+                group = sorted(groups[strategy_id],
+                               key=lambda r: (-int(r["registered_at_ns"] or 0), r["strategy_ref"]))
+                # Compute the verdict before a version filter can hide a newer
+                # registration. A tie at the top does not prove which came last.
+                known = all(r["registered_at_ns"] for r in group) and (
+                    len(group) == 1 or group[0]["registered_at_ns"] != group[1]["registered_at_ns"])
+                for index, row in enumerate(group):
+                    row["latest_registration"] = (index == 0) if known else None
+                    if self._backtest_identity_matches(row, args):
+                        versions.append(row)
+            return {"versions": versions}
         if name=="list_backtest_runs":
             keys=("task_id","strategy_id","strategy_version","manifest_digest","execution_scope","state",
-                  "outcome_status","result_may_be_presented_as_complete","created_at_ns","research_window","initial_capital","quote_asset")
+                  "created_at_ns","research_window","initial_capital","quote_asset")
             def position(row):
                 return (row.get("created_at_ns") or 0, row["task_id"])
             before = position(args["before"]) if "before" in args else None
@@ -867,7 +899,8 @@ class Product:
             if len(page) > limit:
                 created, task_id = position(page[limit - 1])
                 next_page = {"created_at_ns": created, "task_id": task_id}
-            return {"runs": [{key: row.get(key) for key in keys} for row in page[:limit]], "before": next_page}
+            return {"runs": [{**{key: row.get(key) for key in keys}, **backtest_presentation(row)}
+                             for row in page[:limit]], "before": next_page}
         if name=="prepare_backtest_data":
             return {"inputs":[self._materialize(self._find("datasets",dataset_id))
                                for dataset_id in dict.fromkeys(args["dataset_ids"])]}
@@ -886,33 +919,22 @@ class Product:
             meta=self._view(args)
             # The authenticated local Service, not the caller, resolved this version's
             # concrete trace. File I/O stays outside the economic Service event loop.
-            path=Path(meta.pop("trace_file"))
-            limit=args.get("limit",25)
-            end_page="offset" not in args
             try:
-                with path.open("rb") as trace:
-                    size=trace.seek(0,os.SEEK_END)
-                    start=max(0,size-512_000) if end_page else min(args["offset"],size)
-                    trace.seek(start)
-                    if end_page and start:trace.readline()
-                    rows=[]
-                    while len(rows)<limit or end_page:
-                        pos=trace.tell()
-                        line=trace.readline(2_000_001)
-                        if not line or not line.endswith(b"\n"):
-                            break
-                        row=json.loads(line)
-                        if row.get("schema")!="myrmeon-worker-trace/1" or row.get("strategy",args["strategy_id"])!=args["strategy_id"]:
-                            raise ValueError("strategy trace identity mismatch")
-                        rows.append(row)
-                        if end_page and len(rows)>limit:rows.pop(0)
-                        if trace.tell()>=size:pos=trace.tell();break
-                    else:pos=trace.tell()
+                if (meta.get("strategy_id") != args["strategy_id"]
+                        or not all(isinstance(meta.get(k), str) and meta[k].strip()
+                                   for k in ("strategy_version", "scope", "logical_run"))
+                        or "strategy_version" in args and meta["strategy_version"] != args["strategy_version"]):
+                    raise ValueError("unbound trace")
+                path = paper_trace.service_path(Path(meta.pop("trace_file")), meta["validation_digest"],
+                                                meta["install_id"], meta["trace_layout"])
+                page = paper_trace.read_page(path, meta["strategy_id"], meta["logical_run"],
+                                             offset=args.get("offset"), limit=args.get("limit", 25),
+                                             allow_legacy=meta["trace_layout"] == "LEGACY")
             except FileNotFoundError:
                 return {**meta,"data":[],"trace_status":"WAITING_FOR_WORKER_TRACE","next_offset":None}
-            except (ValueError,OSError) as exc:
-                raise BridgeError("WORKER_TRACE_UNAVAILABLE",str(exc)) from exc
-            return {**meta,"data":rows,"trace_status":"OBSERVED","next_offset":pos if pos<size else None,"end_offset":pos}
+            except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+                raise BridgeError("WORKER_TRACE_UNAVAILABLE", "Cannot verify or read the selected trace") from exc
+            return {**meta, **page}
         if name=="get_paper_strategy":
             if "strategy_version" in args:raise BridgeError("INVALID_VERSION_FILTER","Version selection is available for decision traces")
             return self._view({"offset":0,"limit":25,**args})
@@ -969,16 +991,18 @@ class Product:
                             if value["name"]=="manifest")
                 ref=sha256_text(canonical_json(request))
                 atomic_write_text(self.state/"backtest-versions"/(ref+".json"),
-                                  canonical_json({"request":request,"manifest_digest":digest}))
+                                  canonical_json({"request":request,"manifest_digest":digest,
+                                                  "registered_at_ns":time.time_ns()}))
                 data["plan_id"]=plan_id
             return data
         if name=="read_backtest_result":
             task=ledger.get_task(args["task_id"])
-            if not task or task.get("principal")!=self.principal or task.get("task_type")!="BACKTEST":
+            if (not task or task.get("task_id") != args["task_id"]
+                    or task.get("principal") != self.principal or task.get("task_type") != "BACKTEST"):
                 raise BridgeError("TASK_NOT_FOUND",args["task_id"])
-            path=Path(task["result_path"])
-            if task.get("state") not in ("SUCCEEDED","ABORTED","REFUSED") or not path.is_file():
+            if task.get("state") not in ("SUCCEEDED","ABORTED","REFUSED"):
                 raise BridgeError("RESULT_NOT_READY",str(task.get("state")))
+            path = Path(task["result_path"]) if task.get("result_path") else None
             cache = self.state / "report-index" / (task["task_id"] + ".json")
             return report_page(path, cache, task, args)
         raise BridgeError("UNKNOWN_TOOL",name)

@@ -99,6 +99,7 @@ fn historical_receipts_require_the_original_private_service() {
     sim_grant(&mut sim, false);
     let mut grant = sim.rt.core().capital().grant().unwrap().clone();
     let original = CapitalCommand {
+        reviewed_replacement_digest: None,
         command_id: "AUTHORIZE".into(),
         action: CapitalAction::Authorize(grant.clone()),
     }.to_json();
@@ -111,6 +112,7 @@ fn historical_receipts_require_the_original_private_service() {
     assert_eq!(before.get("receipts").unwrap().as_array().unwrap().len(), 1);
     grant.grant.generation += 1;
     let renewal = CapitalCommand {
+        reviewed_replacement_digest: None,
         command_id: "extend".into(),
         action: CapitalAction::Authorize(grant),
     };
@@ -161,6 +163,7 @@ fn t25_session_and_risk_wait_for_grant_acknowledgment() {
     let mut renewed = sim.rt.core().capital().grant().unwrap().clone();
     renewed.grant.generation += 1;
     let renewal = CapitalCommand {
+        reviewed_replacement_digest: None,
         command_id: "renew".into(),
         action: CapitalAction::Authorize(renewed),
     };
@@ -251,7 +254,7 @@ fn t25_grant_deadline_precedes_delegation_deadline() {
     let cap = simulated_capability(&delegation()).unwrap();
     let mut grant = sim.rt.core().capital().grant().unwrap().clone();
     assert!(cap.covers(&grant));
-    grant.expires_at_ms = 1;
+    grant.expires_at_ms = Some(1);
     assert!(!cap.covers(&grant));
 }
 
@@ -379,6 +382,7 @@ fn t25_worker_visibility_matches_bound_instrument() {
             grant.instruments.remove(&symbol);
         }
         propose(&mut sim.rt, CapitalCommand {
+            reviewed_replacement_digest: None,
             command_id: format!("renew-{generation}"),
             action: CapitalAction::Authorize(grant),
         }.to_json());
@@ -418,7 +422,6 @@ fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
         sim.rt.sessions.insert(
             id,
             Session {
-                #[cfg(feature = "interval")]
                 reader_closed: Default::default(),
                 #[cfg(feature = "interval")]
                 managed_reader: false,
@@ -567,6 +570,7 @@ fn t25_control_dispatch_rechecks_retained_peer_and_counts_writes() {
     propose(
         &mut sim.rt,
         CapitalCommand {
+            reviewed_replacement_digest: None,
             command_id: "renew-peer".into(),
             action: CapitalAction::Authorize(grant),
         }

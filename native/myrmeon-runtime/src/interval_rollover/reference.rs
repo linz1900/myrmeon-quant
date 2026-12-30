@@ -1,5 +1,5 @@
 //! Public reference channels. One bounded merger per physical market stream.
-mod external;
+pub(crate) mod external;
 use super::book_sources::{Mode, Policy};
 
 fn depth_quote(text: &str, perp: bool, recv: i64) -> Result<Tick> {

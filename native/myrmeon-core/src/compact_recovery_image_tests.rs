@@ -7,6 +7,74 @@ fn reseal_image(mut body: Json) -> Json {
     body.set("image_digest", Json::str(digest.hex()))
 }
 
+mod account_count_recovery {
+    use super::*;
+
+    #[test]
+    fn exact_count_and_admission_survive_full_and_compact_images() {
+        for raw in [0, 2, 9_007_199_254_740_993, i64::MAX] {
+            let Ok(count) = usize::try_from(raw) else { continue };
+            let mut f = fixture();
+            f.core.config.limits.max_open_orders = count;
+            if count > 0 {
+                accepted_order(&mut f, 0);
+                accepted_order(&mut f, 1);
+            }
+            f.core.drain_events();
+            let full = f.core.recovery_image().unwrap();
+            let compact = f.core.compact_recovery_image().unwrap();
+            let proposal = make_proposal(&f, 2, Side::Buy, "100", "1");
+            for image in [full, compact] {
+                let parsed = Json::parse_persisted_economic_state(&image.canonical_string()).unwrap();
+                let mut restored = EconomicCore::from_recovery_image(parsed).unwrap();
+                assert_eq!(restored.to_state_json(), f.core.to_state_json());
+                assert_eq!(restored.config().limits.max_open_orders, count);
+                let receipt = restored.admit(&proposal, &f.logical, &f.mono, None).unwrap();
+                if count <= 2 {
+                    assert_eq!(receipt.disposition, Disposition::Rejected { code: "RISK_LIMIT".into() });
+                    assert_eq!(restored.risk_view(&f.strategy).unwrap().open_orders, count);
+                    assert!(receipt.order_refs.is_empty());
+                } else {
+                    assert_eq!(receipt.disposition, Disposition::Accepted);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sealed_negative_counts_overflow_and_corrupt_digests_are_rejected() {
+        let mut f = fixture();
+        f.core.config.limits.max_open_orders = 2;
+        f.core.drain_events();
+        let body = f.core.state_body_json();
+        let config = body.get("config").unwrap();
+        let limits = config.get("limits").unwrap().clone().set("max_open_orders", Json::int(-1));
+        let negative = config.clone().set("limits", limits);
+        let digest = Digest::of_json(&body.clone().set("config", negative.clone()));
+        for image in [f.core.recovery_image().unwrap(), f.core.compact_recovery_image().unwrap()] {
+            let state = image.get("state").unwrap().clone();
+            let invalid = state.clone().set("config", negative.clone()).set("digest", Json::str(digest.hex()));
+            let sealed = reseal_image(image.clone().set("state", invalid));
+            assert!(matches!(EconomicCore::from_recovery_image(sealed),
+                Err(EconError::InvalidJson(message)) if message.contains("max_open_orders")));
+
+            // JSON has no integer above i64::MAX. Reject at the persisted document boundary.
+            let overflow = image.canonical_string().replace(
+                r#""max_open_orders":2"#, r#""max_open_orders":9223372036854775808"#);
+            assert!(matches!(Json::parse_persisted_economic_state(&overflow),
+                Err(EconError::InvalidJson(message)) if message.contains("integer out of range")));
+
+            let corrupt = Json::str(Digest::of(b"corrupt").hex());
+            let damaged = image.clone().set("image_digest", corrupt.clone());
+            assert!(matches!(EconomicCore::from_recovery_image(damaged),
+                Err(EconError::Conflict { what: "economic recovery image digest mismatch" })));
+            let damaged = reseal_image(image.set("state", state.set("digest", corrupt)));
+            assert!(matches!(EconomicCore::from_recovery_image(damaged),
+                Err(EconError::Conflict { what: "semantic state digest mismatch" })));
+        }
+    }
+}
+
 #[test]
 fn round9_compact_recovery_image_spot_and_perp_preserve_identity_and_economics() {
     let mark = Price::parse("100").unwrap();

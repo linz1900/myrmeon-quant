@@ -73,7 +73,7 @@ class OwnerLockTests(unittest.TestCase):
             names = {"journal","service","reader","reader_route1"}
             report = lane/"supervisor-report.json"
             cli.write(lane/"launch.json", {})
-            cli.write(lane/"service.json",dict(account_schema="myrmeon-account/2",domain=dict(venue="binance",product="SPOT",risk_domain="demo",spot_instruments=[{}]), account_policy=dict(schema="personal-policy/1"),
+            cli.write(lane/"service.json",dict(mode="LIVE", account_schema="myrmeon-account/2",domain=dict(venue="binance",product="SPOT",risk_domain="demo",spot_instruments=[{}]), account_policy=dict(schema="personal-policy/1"),
                       execution_risk=dict(manual_operator="private-operator")))
             cli.write(lane/"supervisor.json",dict(work_dir=str(lane),report_path=str(report),
                 components={k:dict(config=str(lane/(k+".json")),program=str(cli.component_program(k))) for k in names}))
@@ -245,7 +245,7 @@ class OwnerLockTests(unittest.TestCase):
             path.write_text(json.dumps(ticket))
             args = SimpleNamespace(config_root=root, input=path, manual_operator=True,
                                    personal_desktop=True, account="demo")
-            self.enterContext(patch.object(cli, "live_account", return_value={"account_id": "demo"}))
+            self.enterContext(patch.object(cli, "live_account", return_value={"account_id": "demo", "live_enabled": True}))
             connect = self.enterContext(patch.object(cli, "desktop_contract"))
             native = self.enterContext(patch.object(cli, "native"))
             with subprocess.Popen([sys.executable, "-B", __file__, str(root / "live/demo.lock")],

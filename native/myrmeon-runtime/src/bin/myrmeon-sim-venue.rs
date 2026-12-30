@@ -1,4 +1,4 @@
-﻿//! myrmeon-sim-venue
+//! myrmeon-sim-venue
 
 use std::path::PathBuf;
 
@@ -21,6 +21,7 @@ fn main() {
         eprintln!("usage: myrmeon-sim-venue --config <json>");
         std::process::exit(2);
     };
+    myrmeon_runtime::installed_selection::require_writer();
     let run = myrmeon_runtime::cpu_affinity::child_startup(
         myrmeon_runtime::cpu_affinity::Role::Backend, &config,
     ).and_then(|()| myrmeon_runtime::venue::run(&config));

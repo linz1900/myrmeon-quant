@@ -25,11 +25,39 @@ def reject_secret_fields(value):
             pending.extend(node)
 
 
+def _check_ticket_limits(intent):
+    if intent.get("kind") != "SINGLE_EXECUTION":
+        if "inherit_account_limits" in intent:
+            raise ValueError("Inheritance requires a personal ticket")
+        return
+    if not isinstance(intent.get("execution", {}), dict) or not isinstance(intent.get("order", {}), dict):
+        raise ValueError("Invalid ticket execution or order")
+    inherited = "inherit_account_limits" in intent
+    if inherited and (intent["inherit_account_limits"] is not True
+                      or {"capital", "max_position_notional", "ticket_settings"} & intent.keys()):
+        raise ValueError("Choose account inheritance or opening limits")
+    options = intent.get("ticket_settings", {})
+    if not isinstance(options, dict):
+        raise ValueError("Invalid ticket settings")
+    for key, low, high in (("max_open_orders", 1, 4096), ("price_band_bps", 0, 10000)):
+        if key in options and (type(options[key]) is not int or not low <= options[key] <= high):
+            raise ValueError(f"Invalid {key}")
+    if "max_order" in intent:
+        _amount(intent["max_order"])
+    if ((intent.get("execution") or {}).get("venue") == "binance"
+            and (intent.get("order") or {}).get("order_type") == "MARKET"
+            and ("max_order" not in intent or intent["max_order"] == "999999999999999999.99999999")):
+        raise ValueError("A Binance market order requires a finite ticket cap")
+
+
 def normalize_contract(value):
     """Versioned data interface. Adapters retain their native financial units."""
     if not isinstance(value, dict):
         raise ValueError("Expected contract JSON")
     reject_secret_fields(value)
+    if "restart_policy_v1" in value and (value["restart_policy_v1"] != "RESUME_IF_RUNNING"
+            or "strategy" not in value or "single_execution" in value or value.get("kind", "CONTINUOUS") != "CONTINUOUS"):
+        raise ValueError("Only a continuous strategy can request restart permission")
     if "position_transfer" in value and ("initial_allocation" in value or "single_execution" in value
             or not isinstance(value.get("execution", {}), dict) or value.get("execution", {}).get("product") == "PERP"):
         raise ValueError("Position transfers require a continuous cash strategy without initial_allocation")
@@ -49,10 +77,11 @@ def normalize_contract(value):
         if ("reinvest_bps" in value or value.get("kind") == "CONTINUOUS" and {"capital", "opening_budget"} & value.keys()
                 and value.get("execution", {}).get("product") != "PERP"):
             raise ValueError("Remove legacy capital or profit settings. Manage cash strategies in Funding.")
+        _check_ticket_limits(value)
         return value, None
     if value["schema"] != "myrmeon-manual-contract/1":
         raise ValueError("Unsupported manual contract schema")
-    if set(value) - {"schema", "strategy", "single_execution", "execution", "limits", "validity", "account", "wind_down", "additional_markets", "position_transfer"}:
+    if set(value) - {"schema", "strategy", "single_execution", "execution", "limits", "validity", "account", "wind_down", "additional_markets", "position_transfer", "restart_policy_v1"}:
         raise ValueError("Unknown manual contract field")
     if ("strategy" in value) == ("single_execution" in value):
         raise ValueError("Supply strategy or single_execution")
@@ -61,14 +90,17 @@ def normalize_contract(value):
             raise ValueError(f"Required object: {key}")
     execution, limits, validity = (value[k] for k in ("execution", "limits", "validity"))
     limits = dict(limits)
-    required = {"max_order"}
+    inherited = "inherit_account_limits" in limits
+    required = {"inherit_account_limits"} if inherited else {"max_order"}
+    if inherited and "max_order" in limits:
+        required.add("max_order")
     if "fee_upper_bps" in limits:
         required.add("fee_upper_bps")
     if "fee_upper_bps" in limits and (type(limits["fee_upper_bps"]) is not int or not 0 <= limits["fee_upper_bps"] <= 10000):
         raise ValueError("Expected a fee ceiling in integer basis points")
-    if "single_execution" in value or execution.get("product") == "PERP":
+    if not inherited and ("single_execution" in value or execution.get("product") == "PERP"):
         required.add("capital")
-    if execution.get("venue") == "binance":
+    if not inherited and execution.get("venue") == "binance":
         required.add("max_position_notional")
     settings = limits.pop("ticket_settings", None)
     if "ticket_settings" in value["limits"] and ("single_execution" not in value or not isinstance(settings,dict)):
@@ -127,6 +159,8 @@ def normalize_contract(value):
         intent["position_transfer"] = dict(sources=sources)
     if "strategy" in value:
         intent.update(kind="CONTINUOUS", strategy=value["strategy"])
+        if "restart_policy_v1" in value:
+            intent["restart_policy_v1"] = value["restart_policy_v1"]
     else:
         single = value["single_execution"]
         if not isinstance(single, dict) or set(single) - {"wait_policy"} != {"id", "order"}:
@@ -136,6 +170,7 @@ def normalize_contract(value):
                 raise ValueError("Unsupported waiting policy")
             intent["wait_policy"] = single["wait_policy"]
         intent.update(kind="SINGLE_EXECUTION", execution_id=single["id"], order=single["order"])
+    _check_ticket_limits(intent)
     return intent, value.get("account")
 
 
@@ -224,16 +259,17 @@ def _ticket(args, execution, limits):
             fields.add("reduce_only")
     if fields != set(order):
         raise ValueError("Expected order fields: " + ", ".join(sorted(fields)))
-    cap = _amount(limits["max_order"])
+    cap = _amount(limits["max_order"]) if "max_order" in limits else None
     if "total_pusd" in order:
         total = _amount(order["total_pusd"])
-        if total > cap or total % Decimal("0.000001"):
+        if (cap is not None and total > cap) or total % Decimal("0.000001"):
             raise ValueError("Budget exceeds max_order or is not in whole micro-pUSD")
     else:
         qty = _amount(order["quantity"])
         with localcontext() as context:
             context.prec = 60
-            if "price" in order and qty * _amount(order["price"]) > cap:
+            notional = qty * _amount(order["price"]) if "price" in order else None
+            if notional is not None and cap is not None and notional > cap:
                 raise ValueError("Order value exceeds max_order")
     return dict(id=key, order=order)
 

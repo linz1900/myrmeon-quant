@@ -211,6 +211,7 @@ fn fund(md: &mut MultiDomain, domain: &RiskDomainId) {
 
 fn cancel_report(client_order_id: &str, signal: &str) -> VenueReport {
     VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-a").unwrap(),
@@ -695,6 +696,30 @@ fn deadline_lateness_is_measured_and_reported_separately() {
     assert_eq!(report.admission_deadline_late_ns_max, 1);
     assert_eq!(report.engineering_retries, 0);
     assert!(report.engineering_codes().is_empty());
+}
+
+#[test]
+fn conflicting_lane_envelope_never_installs_an_economic_owner() {
+    let timeline = timeline().id;
+    let mut original = MultiDomain::new("source", timeline.clone()).unwrap();
+    let id = original.install_lane(spot("desk", "risk", "wallet", "BTCUSDT", "a")).unwrap();
+    let saved = original.lane(&id).unwrap().to_state_json();
+    let mut restored = MultiDomain::new("replacement", timeline).unwrap();
+    let before = restored.to_state_json();
+    for (field, wrong) in [
+        ("account", "other"), ("mode", "BACKTEST"), ("venue", "another"), ("product", "PERP"),
+        ("wallet", "other"), ("schema", "future"),
+    ] {
+        let route = saved.get("route").unwrap().clone().set(field, myrmeon_core::Json::str(wrong));
+        let bad = saved.clone().set("route", route);
+        assert!(restored.restore_lane(&bad).is_err());
+        assert_eq!(restored.to_state_json(), before);
+    }
+    let bad = saved.clone().set("risk_domain", myrmeon_core::Json::str("other"));
+    assert!(restored.restore_lane(&bad).is_err());
+    assert_eq!(restored.to_state_json(), before);
+    assert_eq!(restored.restore_lane(&saved).unwrap(), id);
+    assert_eq!(restored.lane(&id).unwrap().to_state_json(), saved);
 }
 
 #[test]

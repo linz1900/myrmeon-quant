@@ -657,6 +657,9 @@ impl FillSettlement {
 /// Per-domain ledger: strategy sub-accounts plus unallocated and suspense buckets.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DomainLedger {
+    // Net quote received for shared reservations. Balances already include
+    // this flow. It is neither principal, realized P&L nor an additional asset.
+    pub(crate) shared_net: BTreeMap<StrategyId, Cash>,
     strategies: BTreeMap<StrategyId, StrategyBook>,
     unallocated: BTreeMap<AssetId, Cash>,
     suspense: BTreeMap<AssetId, Cash>,
@@ -1186,6 +1189,16 @@ impl DomainLedger {
 
     /// Structural invariants that never depend on external expected totals.
     pub fn check_invariants(&self) -> Result<()> {
+        let mut shared = Cash::ZERO;
+        for (id, amount) in &self.shared_net {
+            if amount.is_zero() || self.strategy(id).is_none() {
+                return Err(EconError::Conflict { what: "invalid shared quote owner" });
+            }
+            shared = shared.checked_add(*amount)?;
+        }
+        if !shared.is_zero() {
+            return Err(EconError::Conflict { what: "unbalanced shared quote" });
+        }
         for balance in self.unallocated.values() {
             if balance.is_negative() {
                 return Err(EconError::Conflict {
@@ -1249,8 +1262,13 @@ impl DomainLedger {
                     .set("amount", cash_json(*amount))
             })
             .collect();
-        Json::object()
-            .set("schema", Json::str(LEDGER_STATE_SCHEMA))
+        let mut state = Json::object();
+        if !self.shared_net.is_empty() {
+            state = state.set("shared_quote_net_v1", Json::array(self.shared_net.iter().map(|(id, amount)|
+                Json::object().set("strategy", Json::str(id.as_str())).set("amount", cash_json(*amount))
+            ).collect()));
+        }
+        state.set("schema", Json::str(LEDGER_STATE_SCHEMA))
             .set("strategies", Json::array(strategies))
             .set("unallocated", Json::array(unallocated))
             .set("suspense", Json::array(suspense))
@@ -1305,7 +1323,17 @@ impl DomainLedger {
                 return Err(EconError::InvalidJson("duplicate suspense".into()));
             }
         }
+        let mut shared_net = BTreeMap::new();
+        if let Some(entries) = value.get("shared_quote_net_v1") {
+            for row in entries.as_array().ok_or_else(|| EconError::InvalidJson("shared quote flows".into()))? {
+                let id = StrategyId::new(row.str_field("strategy")?)?;
+                if shared_net.insert(id, cash_field(row, "amount")?).is_some() {
+                    return Err(EconError::InvalidJson("duplicate shared quote flow".into()));
+                }
+            }
+        }
         let ledger = DomainLedger {
+            shared_net,
             strategies,
             unallocated,
             suspense,

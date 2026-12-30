@@ -14,12 +14,16 @@ pub mod faults;
 pub mod gateway;
 pub mod historical_adapter;
 pub mod history;
+pub mod installed_selection;
 mod historical_parquet;
 #[cfg(feature = "interval")]
 pub mod interval_paper;
 #[cfg(feature = "interval")]
 pub mod interval_rollover;
 pub mod journal;
+pub mod local_depth;
+#[cfg(test)]
+mod local_spot_probe;
 mod economic_checkpoint;
 pub(crate) mod instrument_precision;
 pub mod market_adapter;
@@ -32,6 +36,7 @@ mod account_watch;
 mod lag_sample;
 mod exchange_network;
 mod product_env;
+mod perp_config;
 pub mod protocol;
 pub mod reader;
 pub mod custom_source;

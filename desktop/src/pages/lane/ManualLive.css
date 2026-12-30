@@ -1,0 +1,177 @@
+.dealing > .personal-account-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px 20px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+  padding: 16px 20px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.dealing > .personal-account-bar > label {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  max-width: 100%;
+}
+.dealing > .personal-account-bar select { min-width: 0; max-width: 100%; font-weight: 400; }
+.dealing > .personal-account-bar > .toolbar { flex-wrap: wrap; min-width: 0; }
+.dealing > .personal-account-bar > p { margin: 0; }
+.dealing > .personal-account-bar > [role="alert"] { flex-basis: 100%; }
+.dealing > .personal-account-bar > .account-stop {
+  flex-basis: 100%;
+  min-width: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.dealing > .personal-account-bar .account-stop-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.dealing > .personal-account-bar .account-stop-action > span { flex: 1 1 38ch; }
+.dealing > .personal-account-bar .account-stop-status {
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dealing > .live-navigation {
+  margin: 16px 0;
+  gap: 4px;
+  border: 0;
+}
+.dealing > .live-navigation button {
+  padding: 8px 14px;
+  border-radius: var(--btn-radius);
+  border: 1px solid transparent;
+  font-size: 14px;
+}
+.dealing > .live-navigation button:not(:disabled):hover { background: var(--border-soft); }
+.dealing > .live-navigation button[aria-pressed="true"] {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 11%, var(--panel));
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.dealing .deal-grid > .panel { margin-top: 0; }
+.dealing .deal-grid dl > div { flex-wrap: wrap; gap: 4px 14px; }
+.dealing .deal-grid dt { max-width: 100%; }
+.dealing .deal-grid dd { margin-inline-start: auto; }
+.dealing .deal-grid fieldset > :is(p, small) { margin: 0; }
+.dealing .deal-grid :is(input, textarea):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.dealing :is(.live-account-orders, .live-account-prompt, .proposal-inbox) {
+  padding: 18px 22px;
+  font-size: 14px;
+}
+.dealing :is(.live-account-orders, .live-account-prompt, .proposal-inbox) :is(h2, h3) {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.dealing .live-account-orders > .toolbar:first-child { justify-content: space-between; }
+.dealing .live-account-orders .order-activity { --order-source-width: max(8rem, 17cqi); }
+.dealing .live-account-orders .order-activity > .toolbar {
+  gap: 0 6px;
+  padding-bottom: 0;
+  color: var(--secondary);
+}
+.dealing .live-account-orders .order-activity > .toolbar > span { margin-right: 6px; }
+.dealing .live-account-orders .order-activity > .toolbar button {
+  padding: 6px 9px;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+}
+.dealing .live-account-orders .order-activity > .toolbar button:hover { color: var(--text); }
+.dealing .live-account-orders .order-activity > .toolbar button[aria-pressed="true"] {
+  border-bottom-color: currentColor;
+  color: var(--accent-strong);
+}
+.dealing .order-with-contract {
+  display: grid;
+  grid-template-columns: var(--order-source-width) minmax(0, 1fr);
+  align-items: center;
+}
+.dealing .order-with-contract .order-detail { grid-column: 1 / -1; }
+.dealing .order-activity .order-with-source {
+  grid-template-columns: calc(var(--order-source-width) - 12px) 1.4fr 1fr 1fr 1.4fr auto;
+}
+.dealing .order-source { overflow-wrap: anywhere; }
+.dealing .order-activity .order-contract-link {
+  display: block;
+  justify-self: start;
+  background: transparent;
+  border: 0;
+  padding: 8px;
+  height: auto;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+.dealing .order-contract-link:hover > span { text-decoration: underline; }
+.dealing .order-contract-detail { overflow-wrap: anywhere; }
+.dealing .order-contract-detail > .toolbar { justify-content: space-between; margin-bottom: 20px; }
+.dealing .order-contract-detail :is(h2, p) { margin: 6px 0; }
+.dealing .order-contract-detail > h2 { font-size: 20px; }
+.dealing .order-contract-detail > details { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.dealing .order-contract-detail dd { min-width: 0; }
+.dealing .contract-ledger { margin-top: 18px; font-size: 14px; }
+.dealing .contract-ledger > .toolbar { border-bottom: 1px solid var(--border-soft); padding-bottom: 0; flex-wrap: wrap; }
+.dealing .contract-ledger > .toolbar > button:last-child { margin: 0 0 6px auto; }
+.dealing .contract-ledger > .toolbar > button[aria-pressed] {
+  color: var(--secondary);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+.dealing .contract-ledger > .toolbar > button[aria-pressed=true] {
+  color: var(--accent-strong);
+  border-bottom-color: currentColor;
+}
+.dealing .ledger-table { overflow-x: auto; }
+.dealing .ledger-table table { min-width: 680px; width: 100%; font-variant-numeric: tabular-nums; }
+.dealing .ledger-table :is(td, th) { text-align: left; padding: 12px 8px; font-size: 14px; }
+.dealing .ledger-table td:last-child { width: 14%; max-width: 24ch; white-space: normal; }
+.dealing .ledger-table time { white-space: nowrap; }
+.dealing .ledger-table small { display: block; color: var(--secondary); }
+.dealing .contract-ledger .ledger-selected { color: var(--accent-strong); }
+.dealing :is(.contract-fees, .contract-charges, .lot-balances, .book-settlement) { display: flex; gap: 4px 16px; flex-wrap: wrap; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dealing .original-lots { border-block: 1px solid var(--border-soft); padding-block: 12px; }
+.dealing .original-lots > summary { cursor: pointer; font-weight: 600; }
+.dealing .original-lots p { margin: 6px 0 0; }
+.dealing .original-lots > div + div { border-top: 1px solid var(--border-soft); margin-top: 10px; padding-top: 4px; }
+@container (max-width: 840px) {
+  .dealing .order-with-contract { grid-template-columns: minmax(0, 1fr); }
+  .dealing .order-activity .order-contract-link { padding: 12px 8px 0; }
+  .dealing .order-activity .order-with-source { grid-template-columns: 1.4fr 1fr 1fr 1.4fr auto; }
+  .dealing .order-source { grid-column: 1 / -1; }
+}
+@container (max-width: 680px) {
+  .dealing .order-activity .order-with-source { grid-template-columns: 1fr 1fr; }
+}
+.dealing .live-account-prompt > p { margin: 6px 0 0; }
+.dealing .proposal-inbox > div:first-child { justify-content: space-between; padding-top: 0; }
+.dealing .proposal-inbox > p { max-width: 74ch; }
+
+@container (max-width: 620px) {
+  .dealing > .personal-account-bar { padding: 14px; }
+  .dealing > .personal-account-bar > label { width: 100%; }
+  .dealing > .personal-account-bar select { width: 100%; }
+  .dealing > .live-navigation button { padding: 8px 10px; }
+}
+
+.review-inbox {grid-column: 1 / -1; padding: .6rem 1rem; overflow-wrap: anywhere;}
+.review-inbox p {margin: .4rem 0; font-size: .92em;}

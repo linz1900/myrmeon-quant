@@ -224,6 +224,19 @@ class CandleTests(unittest.TestCase):
         bars.observe_quality({"gaps": [{"clock": "occurred_at_ns", "start_ns": START + SECOND, "end_ns": START + 2 * SECOND}]})
         self.assertEqual(bars.result().series.gaps, (((START + SECOND) // 1_000_000, (START + 2 * SECOND) // 1_000_000),))
 
+    def test_overlapping_source_time_gaps_count_elapsed_time_once_at_ms_resolution(self):
+        minute = 60 * SECOND
+        bars = RecordedBars(60_000, channel="INDIVIDUAL_TRADE")
+        for index, offset in enumerate((0, 1, 60), 1):
+            bars.add(trade(index, at=START + offset * minute))
+        bars.observe_quality({"gaps": [
+            {"clock": "occurred_at_ns", "start_ns": START + left, "end_ns": START + right}
+            for left, right in ((0, 999), (minute, 30 * minute), (20 * minute, 61 * minute))
+        ]})
+        series = bars.result().series
+        self.assertEqual(len(series.candles), 3)
+        self.assertEqual(series.gaps, (((START + minute) // 1_000_000, (START + 60 * minute) // 1_000_000),))
+
     def test_no_empty_price_or_volume_buckets_and_both_edges_partial(self):
         result = self.aggregate([trade(), trade(2, at=START + 3 * 60 * SECOND)], step=60_000)
         self.assertEqual(len(result.series.candles), 2)

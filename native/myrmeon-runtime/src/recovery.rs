@@ -55,7 +55,7 @@ use myrmeon_core::time::{AuthorityClock, AuthorityClockHandle, LogicalTime, Mono
 use myrmeon_platform::clock::boot_namespace;
 use myrmeon_platform::durable::DurableLog;
 use myrmeon_platform::pg::{self, PgConfig, PgConnection, PgError, QueryBudget};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// PostgreSQL schema shared with the independent Journal.
@@ -63,10 +63,27 @@ pub const JOURNAL_SCHEMA: &str = "myrmeon_journal";
 /// Hard bound on the number of replayed events; recovery refuses to allocate unbounded.
 pub const DEFAULT_MAX_REPLAY_EVENTS: usize = 2_000_000;
 
+// A controlled full-replay comparison only. No Service selection or checkpoint.
+#[cfg(test)]
+mod paging;
+mod terminal;
+mod paper_unsent;
+pub(crate) mod paper_settlement;
+#[cfg(all(test, feature = "paper-fee-fixtures"))]
+pub(crate) mod paper_first_adapter;
+mod managed_fee;
+mod external_client_hints;
+pub mod overlap;
+#[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+pub(crate) mod empty_spot;
+#[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+pub(crate) mod spot_archive;
+
 /// One local order needs independent observation when its fate, fill detail or
 /// reservation is not fully settled locally. This is a read-only projection of
 /// the existing Core state (including pending fills via `order_obligation_open`),
-/// shared by the native collector and the post-collection coverage check.
+/// equivalent to the indexed Core recovery_obligations iterator for a
+/// resident row. The late review can also check an immutable order copy.
 pub(crate) fn order_needs_recovery_observation(
     core: &EconomicCore,
     order: &myrmeon_core::oms::OrderEntry,
@@ -77,6 +94,84 @@ pub(crate) fn order_needs_recovery_observation(
         || !order.reserved_cash.is_zero()
         || !order.reserved_qty.is_zero()
         || !order.reserved_fee.is_zero()
+}
+
+fn paper_venue_terminals<'a>(
+    core: &EconomicCore,
+    records: &[VenueTerminalWitness],
+    approvals: impl Iterator<Item = &'a myrmeon_core::event::ApprovedOrderRef>,
+) -> bool {
+    use myrmeon_core::ids::{Mode, Product};
+    use myrmeon_core::oms::OrderState;
+
+    let scope = &core.config().descriptor;
+    if scope.mode != Mode::Paper || scope.product != Product::Spot
+        || records.is_empty() || core.archived_order_count() != 0
+    {
+        return false;
+    }
+    // The simulator assigns native IDs across this account. Consume each
+    // witness once against its original replayed order, including siblings
+    // and zero-fill cancellations. Never infer ownership from tape order.
+    let mut by_client = BTreeMap::new();
+    let mut native = BTreeSet::new();
+    for record in records {
+        let r = &record.report;
+        if r.client_order_id.trim().is_empty() || r.venue_order_id.trim().is_empty()
+            || !native.insert(r.venue_order_id.as_str())
+            || by_client.insert(r.client_order_id.as_str(), record).is_some()
+        {
+            return false;
+        }
+    }
+    for approved in approvals {
+        let client = approved.client_order_id.as_str();
+        let Some(order) = core.order_by_client_id(client) else { return false; };
+        let Some(record) = by_client.remove(client) else { return false; };
+        let r = &record.report;
+        let total = Cash::from(record.cumulative_qty);
+        if approved.logical_order_id != order.id || approved.client_order_id != order.client_order_id
+            || approved.strategy_instance != order.strategy || approved.side != order.side
+            || approved.venue != order.venue || approved.instrument != order.instrument
+            || approved.product != order.product || approved.mode != scope.mode
+            || approved.domain != scope.risk_domain || order_needs_recovery_observation(core, order)
+            || r.account != scope.account || r.venue != scope.venue || r.venue != order.venue
+            || r.instrument != order.instrument || r.time.timeline_id != *core.timeline()
+            || record.product != scope.product || record.product != order.product
+            || order.venue_order_id.as_ref() != Some(&r.venue_order_id)
+            || order.terminal_cumulative_qty != Some(total) || order.filled_qty != total
+            || r.claim_position.is_some()
+        {
+            return false;
+        }
+        match (order.state, r.kind) {
+            (OrderState::Filled, VenueReportKind::Filled) => {
+                // FILLED carries the last execution, not the cumulative size.
+                let Some(fill) = order.fills.last() else { return false; };
+                if fill.native_trade_id.trim().is_empty()
+                    || r.native_trade_id.as_ref() != Some(&fill.native_trade_id)
+                    || !r.qty.is_positive() || fill.venue_order_id != r.venue_order_id
+                    || fill.qty != Cash::from(r.qty) || fill.price != r.price
+                    || fill.gross_quote != r.gross_quote || fill.fee != r.fee
+                    || fill.fee_asset != r.fee_asset || fill.at_ns != r.time.ticks_ns
+                {
+                    return false;
+                }
+            }
+            (OrderState::Canceled, VenueReportKind::Canceled)
+            | (OrderState::Expired, VenueReportKind::Expired)
+            | (OrderState::Rejected, VenueReportKind::Rejected) => {
+                if r.qty != record.cumulative_qty || r.native_trade_id.is_some()
+                    || !r.fee.is_zero() || r.gross_quote.is_some()
+                    || (r.kind == VenueReportKind::Rejected && !total.is_zero())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    by_client.is_empty()
 }
 
 /// Narrow interface the Economic Core exposes to durable replay.
@@ -92,16 +187,57 @@ pub(crate) fn order_needs_recovery_observation(
 /// - `reconcile_observed` installs observed native fills without fabricating orders and
 ///   returns the Economic Core reconciliation report.
 pub trait RecoveryKernel {
+    /// A reserved range can include orders missing from both local records
+    /// and the trade tape. Local lookup coverage cannot establish absence.
+    fn requires_reverse_inventory(&self) -> bool { false }
+    fn closed_paper_range(&self) -> Option<&DomainEvent> { None }
+    fn paper_range_terminals(&self, _records: &[VenueTerminalWitness]) -> bool { false }
+    #[cfg(feature = "client-range-fixtures")]
+    fn quarantine_unranged_spot(&mut self, _cut: &myrmeon_core::core::SpotInventoryScan,
+                               _logical: &LogicalTime, _mono: &MonoTime) -> Result<bool> {
+        Err(EconError::Unsupported("controlled Spot inventory"))
+    }
+    fn external_order_count(&self) -> usize { 0 }
+    fn external_client_diagnostics(&self, doc: Json) -> Json { doc }
+    /// Outstanding clients from the recorded close, independent of later
+    /// STOP escalation. Older journals have no such handoff.
+    fn shutdown_rescan(&self) -> Option<(myrmeon_core::ids::Mode, Vec<String>)> { None }
     fn prior_risk_cut(&self) -> Result<Json> { Ok(Json::Null) }
     /// Select the new writer generation only after the old prefix was verified and replayed.
     fn begin_recovery_epoch(&mut self, _epoch: u64) {}
+    /// Native Service streams and venue cuts share the UTC time basis.
+    /// Synthetic replay timelines may instead be relative.
+    fn account_history_floor(&self, _durable_horizon: i64) -> i64 { 0 }
     fn reconcile_close_activation(&mut self, _report: &myrmeon_core::event::VenueReport,
                                   _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
         Err(EconError::Unsupported("native close activation"))
     }
+    /// Only independently verified, typed native observations can repair
+    /// missing acceptances. Other kernels must explicitly support that proof.
+    #[doc(hidden)]
+    fn reconcile_native_open(&mut self, batch: &mut RecoveryOpenOrders<'_>, _logical: &LogicalTime, _mono: &MonoTime) {
+        for row in &batch.report.orders {
+            if row.state == RecoveryOrderState::Open {
+                batch.refused.insert(row.client_order_id.clone(), "native OPEN proof unsupported by recovery kernel");
+            }
+        }
+    }
     fn reconcile_terminal(&mut self, _record: &VenueTerminalWitness, _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
         Err(EconError::Unsupported("terminal order witness"))
     }
+    /// A versioned local tape must be consistent with this recovery domain
+    /// before any of its executions can affect the real ledger.
+    fn preflight_paper_tape(&self, _header: &Json, _trades: &[VenueTrade], _terminals: &[VenueTerminalWitness],
+        _logical: &LogicalTime, _mono: &MonoTime) -> Result<()> {
+        Err(EconError::Unsupported("simulator history preflight"))
+    }
+    /// Separate pre-apply proof for shared PAPER. A kernel that only exposes
+    /// outstanding obligations cannot prove coverage of already closed orders.
+    fn paper_terminal_coverage(&self, _records: &[VenueTerminalWitness]) -> bool { false }
+    fn paper_unsent_coverage(&self, _epochs: &[DurableEpoch]) -> bool { false }
+    fn paper_mixed_coverage(&self, _epochs: &[DurableEpoch], _records: &[VenueTerminalWitness]) -> bool { false }
+    fn paper_settlement_witness(&self, _epochs: &[DurableEpoch]) -> Option<Json> { None }
+    fn fee_confirmation_core(&self) -> Option<&EconomicCore> { None }
     fn reconcile_account(&mut self, _witness: &Json, _logical: &LogicalTime, _mono: &MonoTime) -> Result<Vec<String>> {
         Err(EconError::Unsupported("account witness"))
     }
@@ -173,6 +309,37 @@ pub trait RecoveryKernel {
 /// live-equivalent transitions; `semantic_snapshot` is the deterministic state document
 /// whose digest is `EconomicCore::semantic_digest()`.
 impl RecoveryKernel for EconomicCore {
+    fn requires_reverse_inventory(&self) -> bool { self.client_range_head().is_some() }
+    fn closed_paper_range(&self) -> Option<&DomainEvent> {
+        use myrmeon_core::ids::{Mode, Product};
+        let scope = &self.config().descriptor;
+        let row = self.client_range_head()?;
+        (scope.mode == Mode::Paper && scope.product == Product::Spot
+            && self.at_shutdown_boundary() && self.is_stopped()
+            && row.stream_epoch == self.stream_epoch()
+            && self.reserved_client_upper_bound() == row.payload.uint_field("end_exclusive").ok()
+            && !self.client_range_pending()).then_some(row)
+    }
+    fn paper_range_terminals(&self, records: &[VenueTerminalWitness]) -> bool {
+        if records.is_empty() {
+            self.orders().next().is_none() && self.archived_order_count() == 0
+                && self.accepted_receipts().all(|receipt| receipt.order_refs.is_empty())
+        } else {
+            self.paper_terminal_coverage(records)
+        }
+    }
+    #[cfg(feature = "client-range-fixtures")]
+    fn quarantine_unranged_spot(&mut self, cut: &myrmeon_core::core::SpotInventoryScan,
+                               logical: &LogicalTime, mono: &MonoTime) -> Result<bool> {
+        self.observe_unranged_spot_inventory(cut, logical, mono)
+    }
+    fn external_order_count(&self) -> usize { self.external_order_obligations().len() }
+    fn external_client_diagnostics(&self, doc: Json) -> Json {
+        external_client_hints::append(self, doc)
+    }
+    fn shutdown_rescan(&self) -> Option<(myrmeon_core::ids::Mode, Vec<String>)> {
+        self.shutdown_handoff_clients().map(|ids| (self.config().descriptor.mode, ids))
+    }
     // Taken before this boot installs any witness. A price-only interruption
     // cannot be disproved by replay of a flat cash balance at a later cut.
     fn prior_risk_cut(&self) -> Result<Json> {
@@ -199,7 +366,18 @@ impl RecoveryKernel for EconomicCore {
         self.set_stream_epoch(epoch);
     }
 
+    fn account_history_floor(&self, durable_horizon: i64) -> i64 {
+        if self.config().descriptor.mode.uses_native_venue() { durable_horizon } else { 0 }
+    }
+
     fn reconcile_account(&mut self, witness: &Json, logical: &LogicalTime, mono: &MonoTime) -> Result<Vec<String>> {
+        #[cfg(all(test, feature = "paper-fee-fixtures"))]
+        if paper_first_adapter::enabled() {
+            return paper_first_adapter::reconcile(self, witness, logical, mono).map(|_| Vec::new());
+        }
+        if self.split_paper_terminals().next().is_some() {
+            return self.reconcile_split_paper_quotes(witness, logical, mono).map(|_| Vec::new());
+        }
         self.reconcile_account_witness(witness, logical, mono)
     }
 
@@ -226,11 +404,59 @@ impl RecoveryKernel for EconomicCore {
         self.apply_report(report, logical, mono)
     }
 
+    fn reconcile_native_open(&mut self, batch: &mut RecoveryOpenOrders<'_>, logical: &LogicalTime, mono: &MonoTime) {
+        batch.install(self, logical, mono);
+    }
+
+    fn paper_unsent_coverage(&self, epochs: &[DurableEpoch]) -> bool {
+        paper_unsent::covered(self, epochs, &[])
+    }
+
+    fn paper_mixed_coverage(&self, epochs: &[DurableEpoch], records: &[VenueTerminalWitness]) -> bool {
+        !records.is_empty() && paper_unsent::covered(self, epochs, records)
+    }
+
+    fn paper_terminal_coverage(&self, records: &[VenueTerminalWitness]) -> bool {
+        self.orders().count() == records.len() && paper_venue_terminals(
+            self, records, self.accepted_receipts().flat_map(|receipt| &receipt.order_refs),
+        )
+    }
+
+    fn preflight_paper_tape(&self, header: &Json, trades: &[VenueTrade], terminals: &[VenueTerminalWitness],
+        logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
+        let scope = &self.config().descriptor;
+        if logical.timeline_id != *self.timeline()
+            || header.str_field("account")? != scope.account.as_str()
+            || header.str_field("venue")? != scope.venue.as_str()
+            || header.str_field("instrument")? != scope.instrument.as_str()
+            || header.str_field("product")? != scope.product.as_str()
+            || terminals.iter().any(|t| t.report.time.timeline_id != *self.timeline())
+        {
+            return Err(EconError::Conflict { what: "terminal witness is outside the account scope" });
+        }
+        // A cumulative mismatch or a changed order identity can surface
+        // only after applying the trades. Discard the entire shadow.
+        if !terminals.is_empty() {
+            let mut image = self.clone();
+            let observed = ObservedVenueState { trades: trades.to_vec(), open_client_order_ids: Vec::new() };
+            image.reconcile_observed(&observed, logical, mono)?;
+            for terminal in terminals {
+                image.reconcile_terminal(terminal, logical, mono)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reconcile_terminal(&mut self, record: &VenueTerminalWitness, logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
         let report = &record.report;
         let descriptor = &self.config().descriptor;
         if descriptor.account != report.account || descriptor.venue != report.venue
             || descriptor.product != record.product || self.instrument_base(&report.instrument).is_none()
+            || report.time.timeline_id != *self.timeline() || logical.timeline_id != *self.timeline()
+            || matches!(report.kind, VenueReportKind::Canceled | VenueReportKind::Expired
+                | VenueReportKind::Rejected | VenueReportKind::FilledCumulative)
+                && (report.qty != record.cumulative_qty || !report.fee.is_zero()
+                    || report.gross_quote.is_some() || report.native_trade_id.is_some())
         {
             return Err(EconError::Conflict { what: "terminal witness is outside the account scope" });
         }
@@ -249,21 +475,34 @@ impl RecoveryKernel for EconomicCore {
             VenueReportKind::Rejected => myrmeon_core::oms::OrderState::Rejected,
             _ => return Err(EconError::Unsupported("witness lacks a terminal order state")),
         };
+        if self.terminal_disputed(&order.id) {
+            return Err(EconError::Conflict { what: "previously disputed terminal remains restricted" });
+        }
+        if order.state.is_terminal() && (order.state != expected
+            || order.terminal_cumulative_qty.is_some_and(|total| total != Cash::from(record.cumulative_qty)))
+        {
+            return Err(EconError::Conflict { what: "terminal reason or cumulative quantity changed" });
+        }
+        let mut terminal = report.clone();
+        // A signed zero-execution rejection has a fixed proof tag and
+        // display category. Prefixing it would lose both during recovery.
+        if terminal.kind != VenueReportKind::Rejected {
+            terminal.provenance = format!("recovery-terminal:{}", report.provenance);
+        }
         if report.kind == VenueReportKind::Filled && order.product == myrmeon_core::ids::Product::Spot
             && order.buy_budget.is_some()
         {
-            let mut terminal = report.clone();
-            terminal.provenance = format!("recovery-terminal:{}", report.provenance);
             return self.complete_recovered_quote_buy(&terminal, record.cumulative_qty, logical, mono);
         }
         if order.state == expected && order.terminal_fills_complete() { return Ok(()); }
-        let mut terminal = report.clone();
-        if matches!(terminal.kind, VenueReportKind::Canceled | VenueReportKind::Expired) {
-            terminal.qty = record.cumulative_qty;
-        }
-        terminal.provenance = format!("recovery-terminal:{}", report.provenance);
         self.apply_report(&terminal, logical, mono)?;
         Ok(())
+    }
+
+    fn fee_confirmation_core(&self) -> Option<&EconomicCore> { Some(self) }
+
+    fn paper_settlement_witness(&self, epochs: &[DurableEpoch]) -> Option<Json> {
+        paper_settlement::witness(self, epochs)
     }
 
     fn replay_event(&mut self, event: &DomainEvent) -> Result<()> {
@@ -302,9 +541,8 @@ impl RecoveryKernel for EconomicCore {
 
     fn recovery_obligation_client_order_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
-            .orders()
-            .filter(|(_, order)| order_needs_recovery_observation(self, order))
-            .map(|(_, order)| order.client_order_id.as_str().to_string())
+            .recovery_obligations()
+            .map(|order| order.client_order_id.as_str().to_string())
             .collect();
         ids.sort();
         ids.dedup();
@@ -320,9 +558,8 @@ impl RecoveryKernel for EconomicCore {
     }
 
     fn recovery_obligations_gtc_only(&self) -> bool {
-        self.orders()
-            .filter(|(_, order)| order_needs_recovery_observation(self, order))
-            .all(|(_, order)| {
+        self.recovery_obligations()
+            .all(|order| {
                 order
                     .native_order
                     .as_ref()
@@ -541,8 +778,8 @@ pub struct ReconciliationOutcome {
     /// The Economic Core's own send gate after reconciliation (diagnostic only: a
     /// restarted core is intentionally stopped, so this is not the restore gate).
     pub core_can_send: bool,
-    /// True iff a tape was checked and every unresolved/unknown/unattributable list is
-    /// empty.
+    /// Requires checked evidence, no pending order installation and no
+    /// unresolved settlement, unknown order or unattributable trade.
     pub complete: bool,
 }
 
@@ -578,6 +815,17 @@ impl RecoveryOutcome {
                 .set("status", Json::str("BLOCKED"))
                 .set("reason", Json::str(reason)),
         }
+    }
+
+    /// Extracted only from the current in-memory reconciliation, never from
+    /// the published file. A point lookup cannot supersede a batch conflict.
+    pub(crate) fn monitor_quarantine(&self) -> Result<BTreeSet<String>> {
+        let Some(rows) = self.diagnostics.get("monitor_quarantine") else {
+            return Ok(BTreeSet::new());
+        };
+        let bad = || EconError::Unsupported("invalid recovery monitor quarantine");
+        rows.as_array().ok_or_else(bad)?.iter()
+            .map(|id| id.as_str().map(str::to_owned).ok_or_else(bad)).collect()
     }
 
     /// Distinct assessment of Myrmeon's own outstanding liability evidence.
@@ -655,6 +903,13 @@ pub struct RecoveryAnchor {
     pub event_id: Digest,
 }
 
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+std::thread_local! {
+    // Only the calling test reader waits. The real Journal writer and other readers run normally.
+    pub(crate) static AFTER_WATERMARK: std::cell::Cell<Option<Box<dyn FnOnce(&mut PgConnection, &str)>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Verify the checkpoint's own stored event, all epoch watermark transitions and
 /// every event after the checkpoint. The pre-checkpoint state must already be trusted.
 /// This intentionally does NOT re-read all pre-checkpoint event bodies.
@@ -688,6 +943,10 @@ fn load_durable_epochs_after(
             )))
         }
     };
+    #[cfg(all(test, feature = "capital-controlled-fixtures"))]
+    if let Some(pause) = AFTER_WATERMARK.take() {
+        pause(pg, &watermark_sql);
+    }
     let mut epochs = Vec::new();
     let mut total_events = 0usize;
     let mut durable_so_far = 0u64;
@@ -781,6 +1040,24 @@ fn load_durable_epochs_after(
         return Err(EconError::Conflict { what: "economic checkpoint anchor not found in durable history" });
     }
     Ok(epochs)
+}
+
+// A sequence-one quarantine is valid only after a proven empty writer epoch.
+// For replay, include all rows before the first event, even non-durable ones.
+// On startup inspect the whole stream, so a newer writer also invalidates zero.
+pub(crate) fn verified_empty_spot_stream(
+    pg: &mut PgConnection, stream: &str, epoch: u64, replay: bool,
+) -> Result<bool> {
+    if epoch == 0 || epoch > i64::MAX as u64 { return Ok(false); }
+    let id = pg::quote_literal(stream);
+    let scope = if replay { format!("AND epoch <= {epoch}") } else { String::new() };
+    let rows = pg.simple_query(&format!(
+        "SELECT CASE WHEN MAX(epoch) = {epoch} AND MIN(epoch) > 0
+         AND bool_and(durable_prefix = 0 AND durable_digest = repeat('0',64))
+         AND NOT EXISTS (SELECT 1 FROM {JOURNAL_SCHEMA}.journal_events WHERE stream_id = {id} {scope})
+         THEN 1 ELSE 0 END FROM {JOURNAL_SCHEMA}.journal_streams WHERE stream_id = {id} {scope}"
+    )).map_err(|_| EconError::Conflict { what: "unverified empty Spot Journal prefix" })?;
+    Ok(rows.len() == 1 && rows[0].first().and_then(Option::as_deref) == Some("1"))
 }
 
 fn load_epoch_events(
@@ -891,6 +1168,11 @@ pub(crate) fn visit_epoch_event_pages_until(
                     "journal event_type mismatch at epoch {epoch} sequence {sequence}"
                 )));
             }
+            if event.sequence == 1 && event.payload.str_field("schema") == Ok("myrmeon-spot-unranged-inventory/3")
+                && (epoch < 2 || event.payload.uint_field::<u64>("previous_writer_epoch")? != epoch - 1
+                    || !verified_empty_spot_stream(pg, stream_id, epoch - 1, true)?) {
+                return Err(EconError::Conflict { what: "missing empty Spot predecessor" });
+            }
             if event.payload_digest != Digest::of_json(&event.payload)
                 || event.logical_run.as_str() != row_text(row, 4, "logical_run")?
                 || event.auth_generation != row_u64(row, 5, "auth_generation")?
@@ -943,6 +1225,15 @@ pub(crate) fn visit_epoch_event_pages_until(
 pub fn replay_durable_epochs<K: RecoveryKernel>(
     epochs: &[DurableEpoch],
     kernel: &mut K,
+) -> Result<ReplayOutcome> {
+    replay_durable_epochs_with(epochs, kernel, |kernel, tail| kernel.replay_batch(tail))
+}
+
+// History can inspect a verified tail during the same replay.
+pub(crate) fn replay_durable_epochs_with<K: RecoveryKernel>(
+    epochs: &[DurableEpoch],
+    kernel: &mut K,
+    apply: impl FnOnce(&mut K, &[&DomainEvent]) -> Result<()>,
 ) -> Result<ReplayOutcome> {
     let already_applied = kernel.current_sequence();
     let kernel_last_before = kernel.last_event_id();
@@ -1022,7 +1313,7 @@ pub fn replay_durable_epochs<K: RecoveryKernel>(
     if expected_sequence != last_durable_sequence {
         return Err(EconError::Conflict { what: "replay did not reach the declared durable prefix" });
     }
-    kernel.replay_batch(&tail)?;
+    apply(kernel, &tail)?;
     if events == 0 {
         if already_applied != last_durable_sequence {
             return Err(EconError::Conflict {
@@ -1070,10 +1361,18 @@ pub fn read_venue_tape(path: &Path) -> Result<Vec<VenueTrade>> {
     let records = DurableLog::read_verified(path).map_err(|error| {
         EconError::InvalidInput(format!("venue tape {}: {error}", path.display()))
     })?;
+    decode_venue_tape(records)
+}
+
+fn decode_venue_tape(records: Vec<myrmeon_platform::durable::Record>) -> Result<Vec<VenueTrade>> {
     let mut trades = Vec::with_capacity(records.len());
     for record in records {
         let payload = &record.payload;
+        if payload.get("claim_position_v1").is_some() {
+            return Err(EconError::InvalidInput("Polygon position in simulated venue tape".into()));
+        }
         trades.push(VenueTrade {
+            claim_position: None,
             gross_quote: payload.get("gross_quote").map(|_|myrmeon_core::fixed::Cash::parse(payload.str_field("gross_quote")?)).transpose()?,
             instrument: payload
                 .get("instrument")
@@ -1147,6 +1446,7 @@ fn add_unobserved_local_open<K: RecoveryKernel>(
     outcome.unknown_open_orders.sort();
     outcome.unknown_open_orders.dedup();
     outcome.complete = outcome.attempted
+        && kernel.pending_recovery_installations() == 0
         && !kernel.has_unresolved_settlement()
         && outcome.unresolved_fills.is_empty()
         && outcome.unknown_open_orders.is_empty()
@@ -1164,6 +1464,10 @@ pub(crate) fn reconcile_observed_evidence<K: RecoveryKernel>(
     logical_ns: i64,
     mono_ns: i64,
 ) -> Result<ReconciliationOutcome> {
+    // This convenience path has no typed order history or terminal witnesses.
+    if kernel.shutdown_rescan().is_some() {
+        return Err(EconError::Conflict { what: "SHUTDOWN_HANDOFF_RESCAN_REQUIRED" });
+    }
     let observed_open: BTreeSet<String> = observed_open_client_order_ids.iter().cloned().collect();
     let mut outcome = reconcile_observed_raw(
         kernel,
@@ -1203,7 +1507,13 @@ pub fn reconcile_venue_tape<K: RecoveryKernel>(
     logical_ns: i64,
     mono_ns: i64,
 ) -> Result<ReconciliationOutcome> {
-    let trades = read_venue_tape(tape_path)?;
+    let (records, terminals, header) = crate::venue::read_venue_history(tape_path)?;
+    let trades = decode_venue_tape(records)?;
+    if let Some(header) = header {
+        let at = trades.iter().map(|trade| trade.at_ns).fold(logical_ns, i64::max);
+        kernel.preflight_paper_tape(&header, &trades, &terminals,
+            &LogicalTime::new(timeline.clone(), at), &MonoTime::new(boot, mono_ns))?;
+    }
     reconcile_observed_trades(kernel, &trades, timeline, boot, logical_ns, mono_ns)
 }
 
@@ -1215,7 +1525,8 @@ pub fn reconcile_venue_tape<K: RecoveryKernel>(
 /// independent venue reconciliation.
 ///
 /// `restore_complete == true` only when:
-/// - at least one durable epoch verified and every durable event replayed, and
+/// - at least one durable epoch verified and every durable event replayed,
+/// - every accepted order has its durable installation, and
 /// - a configured independent venue tape was reconciled with no unresolved fill,
 ///   unattributable trade or unknown open order.
 ///
@@ -1235,7 +1546,102 @@ pub fn restore<K: RecoveryKernel>(
 pub(crate) enum RecoveryAccount<'a> {
     TradeTapeOnly,
     ClosedLocalSimulator,
-    External(Option<(&'a Path, Option<Digest>)>),
+    LocalPaperRange(PaperRange),
+    External(Option<WitnessFile<'a>>),
+}
+
+/// Supplied only by an exclusive local writer with the matching epoch record.
+#[derive(Clone, Copy)]
+pub(crate) struct PaperRange {
+    pub(crate) opening: Digest,
+    pub(crate) session: Digest,
+    pub(crate) epoch: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    // Original registrations are /1. A /2 extension also pins its exact ACK.
+    pub(crate) receipt: Option<(u64, Digest)>,
+}
+
+impl PaperRange {
+    pub(crate) fn matches(self, event: &DomainEvent) -> bool {
+        let schema = match self.receipt {
+            None => "myrmeon-client-range/1",
+            Some((sequence, id)) if event.sequence == sequence && event.event_id == id => {
+                "myrmeon-client-range/2"
+            }
+            Some(_) => return false,
+        };
+        event.event_type == myrmeon_core::event::DomainEventType::ClientRangeReserved
+            && event.payload.str_field("schema") == Ok(schema)
+            && event.stream_epoch == self.epoch
+            && event.payload.uint_field("writer_epoch") == Ok(self.epoch)
+            && event.payload.str_field("format") == Ok("DECIMAL")
+            && event.payload.str_field("session_id") == Ok(self.session.hex().as_str())
+            && event.payload.str_field("opening_digest") == Ok(self.opening.hex().as_str())
+            && event.payload.uint_field("start") == Ok(self.start)
+            && event.payload.uint_field("end_exclusive") == Ok(self.end)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WitnessFile<'a> {
+    path: &'a Path,
+    pin: Option<WitnessPin>,
+}
+
+#[derive(Clone, Copy)]
+enum WitnessPin {
+    LegacyCanonical(Digest),
+    RawBytesV1(Digest),
+}
+
+impl<'a> WitnessFile<'a> {
+    pub(crate) fn configured(block: &'a Json) -> Result<Option<Self>> {
+        let field = |name| block.get(name).map(|v| v.as_str()
+            .ok_or(EconError::Unsupported("invalid external account witness configuration"))).transpose();
+        let path = field("account_witness")?;
+        let format = field("account_witness_digest_format")?;
+        let pin = field("account_witness_sha256")?.map(|value| {
+            if !value.is_ascii() {
+                return Err(EconError::Unsupported("invalid account witness SHA-256"));
+            }
+            Digest::parse_hex(value)
+        }).transpose()?;
+        let pin = match (format, pin) {
+            (None, pin) => pin.map(WitnessPin::LegacyCanonical),
+            (Some("RAW_BYTES_V1"), Some(digest)) => Some(WitnessPin::RawBytesV1(digest)),
+            _ => return Err(EconError::Unsupported("account witness digest format requires a supported pin")),
+        };
+        match path {
+            None if pin.is_none() => Ok(None),
+            Some(name) if !name.is_empty() && name == name.trim() && !name.contains('\0') =>
+                Ok(Some(Self { path: Path::new(name), pin })),
+            _ => Err(EconError::Unsupported("invalid or missing account witness path")),
+        }
+    }
+
+    pub(crate) fn reserved_only(self) -> bool {
+        self.pin.is_none() && matches!(self.path.try_exists(), Ok(false))
+    }
+
+    fn read(self) -> Result<Json> {
+        // Hash and parse the same read. A mismatch never selects another format.
+        let text = std::fs::read_to_string(self.path)
+            .map_err(|e| EconError::InvalidInput(format!("cannot read account witness: {e}")))?;
+        let mismatch = || EconError::Conflict { what: "configured external account witness digest differs" };
+        if let Some(WitnessPin::RawBytesV1(pin)) = self.pin {
+            if Digest::of(text.as_bytes()) != pin {
+                return Err(mismatch());
+            }
+        }
+        let value = Json::parse(&text)?;
+        if let Some(WitnessPin::LegacyCanonical(pin)) = self.pin {
+            if Digest::of_json(&value) != pin {
+                return Err(mismatch());
+            }
+        }
+        Ok(value)
+    }
 }
 
 /// Private disk checkpoint for the trusted economic authority. Identity includes
@@ -1298,6 +1704,59 @@ fn save_economic_checkpoint(path: &Path, stream: &str, opening: Digest, checkpoi
     jsonutil::save_bytes_durable(path, &bytes)
 }
 
+/// A tape validator may reject coverage before any independent observations
+/// are applied. It cannot replace a missing tape with an empty native report.
+pub(crate) enum RecoveryProbe<'a, K> {
+    Native(&'a mut dyn FnMut(&K) -> Result<NativeRecoveryReport>),
+    #[cfg(feature = "polymarket-native")]
+    ValidateTape(&'a mut dyn FnMut(&K) -> Result<()>),
+}
+
+// An event's issue time orders local replay. A correction booked after a
+// restart can describe an earlier venue execution or account cut. Preserve
+// the venue time for those facts so replaying the same verified statement
+// does not make itself stale. Unrecognized evidence keeps the stricter clock.
+fn account_event_floor(event: &DomainEvent) -> i64 {
+    use myrmeon_core::event::DomainEventType::*;
+    let p = &event.payload;
+    let local = event.logical_time.ticks_ns;
+    let report_time = || {
+        let time = p.get("report")?.get("time")?;
+        if time.str_field("timeline").ok()? != event.logical_time.timeline_id.as_str() {
+            return None;
+        }
+        time.int_field("ticks_ns").ok().filter(|t| *t > 0)
+    };
+    match event.event_type {
+        FillApplied | OrderTerminal => report_time(),
+        OrderAcknowledged => match p.get("report").and_then(|r| r.str_field("provenance").ok()) {
+            // Verified OPEN repairs a pre-existing order. Its issue time is
+            // synthetic. The original installation and transport still count.
+            Some("recovery-native-open" | myrmeon_core::oms::RECOVERED_PARTIAL_OPEN) => Some(0),
+            _ => report_time(),
+        },
+        RecoveryObserved => match p.str_field("disposition").ok() {
+            Some("ACCOUNT_DIFFERENCES") => p.get("witness").and_then(|w| w.int_field("cutoff_ns").ok()),
+            Some("ACCOUNT_SETTLEMENT") => p.int_field("cutoff_ns").ok(),
+            Some("FILL_TIME_EVIDENCE") => report_time(),
+            // The account tape appends this receipt after the economic
+            // FILL_APPLIED. Its observation time is local bookkeeping.
+            None if event.fill_ref.is_some() && event.order_ref.is_some()
+                && p.get("disposition").is_none()
+                && p.str_field("source") == Ok("venue-account-trade-tape")
+                && p.int_field("observed_logical_ns") == Ok(local) =>
+                    p.int_field("occurrence_ns").ok().filter(|ns| *ns > 0),
+            _ => None,
+        },
+        _ => None,
+    }.filter(|ns| *ns >= 0).unwrap_or(local)
+}
+
+fn witnessed_account_event(event: &DomainEvent) -> bool {
+    matches!(event.payload.get("disposition").and_then(Json::as_str),
+        Some("ACCOUNT_SETTLEMENT" | "ACCOUNT_DIFFERENCES"))
+}
+
 fn restore_prefix<K: RecoveryKernel>(
     config: &RecoveryConfig,
     kernel: &mut K,
@@ -1306,7 +1765,7 @@ fn restore_prefix<K: RecoveryKernel>(
     account_source: RecoveryAccount<'_>,
     journal_head: Option<(u64, Digest)>,
     checkpoint_path: Option<&Path>,
-    collect: Option<&mut dyn FnMut(&K) -> Result<NativeRecoveryReport>>,
+    probe: Option<RecoveryProbe<'_, K>>,
 ) -> Result<RecoveryOutcome> {
     // A checkpoint is allowed only with an independent, current Journal head.
     if checkpoint_path.is_some() && (journal_head.is_none() || kernel.current_sequence() != 0) {
@@ -1343,9 +1802,8 @@ fn restore_prefix<K: RecoveryKernel>(
             ReconciliationOutcome::not_attempted(),
         ));
     }
-    let previously_witnessed_account = checkpoint_account || epochs.iter().flat_map(|epoch| &epoch.events).any(|event|
-        matches!(event.payload.get("disposition").and_then(Json::as_str), Some("ACCOUNT_SETTLEMENT" | "ACCOUNT_DIFFERENCES")));
-    let mut observations = load_reconciliation_inputs(config, account_source, previously_witnessed_account);
+    let previously_witnessed_account = checkpoint_account || epochs.iter().flat_map(|epoch| &epoch.events).any(witnessed_account_event);
+    let observations = load_reconciliation_inputs(config, account_source, previously_witnessed_account);
     let timeline = TimelineId::new(config.timeline.clone())?;
     let prior_epoch = epochs.last().expect("nonempty durable history").epoch;
     let next_epoch = target_epoch.unwrap_or(prior_epoch.checked_add(1)
@@ -1358,13 +1816,65 @@ fn restore_prefix<K: RecoveryKernel>(
     if let Some(checkpoint) = checkpoint {
         kernel.install_economic_image(checkpoint.image, &checkpoint.anchor)?;
     }
+    let paper_settlement = if matches!(account_source, RecoveryAccount::External(Some(_)))
+        && probe.is_none() && checkpoint_path.is_none() && config.venue_tape.is_some()
+    {
+        paper_settlement::for_resume(kernel, &epochs, observations.account.as_ref())
+    } else { None };
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    let mut wallet_guard = None;
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    let observations = {
+        use paper_settlement::partial;
+        let mut inputs = observations;
+        let invalid = || EconError::Conflict { what: "controlled PAPER fee confirmation history mismatch" };
+        if partial::first_marker() != paper_first_adapter::enabled()
+            || partial::first_fee() != paper_first_adapter::enabled()
+        {
+            return Err(invalid());
+        }
+        if paper_first_adapter::enabled() {
+            if probe.is_some() || checkpoint_path.is_some()
+                || !matches!(account_source, RecoveryAccount::External(Some(_)))
+                || !matches!(next_epoch, 2..=5) || next_epoch != prior_epoch + 1
+            {
+                return Err(invalid());
+            }
+            let opening = kernel.fee_confirmation_core().ok_or_else(invalid)?;
+            if next_epoch == 2 && !partial::verify_first_prefix(opening, &epochs) {
+                return Err(invalid());
+            }
+            // Later stopped starts still need the complete original /6 prefix.
+            let wallet = Path::new("fixture-wallet-only.json");
+            if wallet.try_exists().unwrap_or(true) {
+                if paper_settlement.is_some() { return Err(invalid()); }
+                let pin = jsonutil::load(wallet)?;
+                wallet_guard = Some(partial::fee::Guard::wallet_only(
+                    opening, &epochs, next_epoch, inputs.account.as_ref().ok_or_else(invalid)?, &pin,
+                ).ok_or_else(invalid)?);
+            } else if next_epoch > 3 && partial::witness(opening, epochs.get(..2).ok_or_else(invalid)?)
+                .is_none_or(|p| p.str_field("schema") != Ok(partial::FIRST_SCHEMA))
+            {
+                return Err(invalid());
+            }
+            paper_first_adapter::project(&mut inputs)?;
+        }
+        inputs
+    };
     let replay = replay_durable_epochs(&epochs, kernel)?;
-    let tail_horizon = epochs.iter().flat_map(|epoch| &epoch.events)
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    let observations = if paper_first_adapter::enabled() {
+        let core = kernel.fee_confirmation_core().ok_or(EconError::Unsupported("missing PAPER replay"))?;
+        let mut inputs = observations;
+        inputs.unsent = paper_first_adapter::verify_unsent(core, &epochs)?;
+        inputs
+    } else { observations };
+    let base = if checkpoint_anchor.is_some() { checkpoint_horizon } else { 0 };
+    let (prior_horizon, account_horizon) = epochs.iter().flat_map(|epoch| &epoch.events)
         .filter(|event| event.logical_time.timeline_id == timeline)
-        .map(|event| event.logical_time.ticks_ns).max();
-    let prior_horizon = if checkpoint_anchor.is_some() {
-        tail_horizon.map_or(checkpoint_horizon, |tail| checkpoint_horizon.max(tail))
-    } else { tail_horizon.unwrap_or(0) };
+        .fold((base, base), |(clock, floor), event| {
+            (clock.max(event.logical_time.ticks_ns), floor.max(account_event_floor(event)))
+        });
     // Publish only the verified old durable state, before reconciliation emits new
     // facts. A failed save is a recorded diagnostic, never permission to discard
     // the previous image or claim a newer durable boundary.
@@ -1379,12 +1889,141 @@ fn restore_prefix<K: RecoveryKernel>(
             };
         }
     }
-    let mut native_report = None;
-    if let Some(collect) = collect {
-        match collect(&*kernel) {
+    // A quiet PAPER restart can still append a reconciliation receipt. Retain
+    // the two verified epoch ends for the two-replacement pause experiment.
+    // Do not infer this evidence from a checkpoint or a native account report.
+    let paper_ends = (matches!(account_source, RecoveryAccount::External(Some(_)))
+        && probe.is_none() && checkpoint_path.is_none())
+        .then(|| Json::array(epochs.iter().rev().take(2).map(|epoch| Json::object()
+            .set("epoch", Json::int(epoch.epoch as i64))
+            .set("sequence", Json::int(epoch.durable_prefix as i64))
+            .set("event_id", Json::str(epoch.durable_digest.hex()))).collect()));
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    let fee_guard = {
+        use paper_settlement::partial;
+        let enrolled = partial::enabled() && partial::fee_marker();
+        let proof = paper_settlement.as_ref().and_then(|p| p.str_field("schema").ok());
+        #[cfg(not(feature = "paper-fee-fixtures"))]
+        let wallet_guard: Option<partial::fee::Guard> = None;
+        #[cfg(feature = "paper-fee-fixtures")]
+        if paper_first_adapter::enabled() && (!enrolled || !partial::first_fee() || paper_ends.is_none()) {
+            return Err(EconError::Conflict { what: "controlled PAPER fee confirmation history mismatch" });
+        }
+        if wallet_guard.is_some() {
+            wallet_guard
+        } else if (enrolled && paper_ends.is_some() && matches!(next_epoch, 2 | 3))
+            || matches!(proof, Some(partial::FEE_SCHEMA | partial::SIBLING_SCHEMA | partial::FIRST_SCHEMA))
+        {
+            let invalid = || EconError::Conflict { what: "controlled PAPER fee confirmation history mismatch" };
+            if !enrolled { return Err(invalid()); }
+            Some(partial::fee::Guard::prepare(kernel.fee_confirmation_core().ok_or_else(invalid)?,
+                &epochs, next_epoch, observations.account.as_ref().ok_or_else(invalid)?,
+                paper_settlement.as_ref()).ok_or_else(invalid)?)
+        } else { None }
+    };
+    let mut observations = observations;
+    if paper_ends.is_some() && config.venue_tape.is_some() {
+        observations.verify_paper_unsent(kernel, &epochs);
+    }
+    let mut outcome = probe_and_reconcile(config, kernel, clock, next_epoch, observations, RestoredPrefix {
+        replay, prior_horizon, account_horizon, checkpoint_status,
+        checkpoint_base: checkpoint_anchor.map_or(0, |anchor| anchor.sequence),
+        checkpoint_details: Json::Null,
+        native_report: None,
+        previously_witnessed_account,
+    }, probe)?;
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    if paper_settlement::partial::first_marker() && !paper_settlement::partial::first_fee() {
+        return Err(EconError::Conflict { what: "controlled PAPER fee profile changed" });
+    }
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    if paper_first_adapter::enabled() && (!outcome.restore_complete || !paper_settlement::partial::first_fee()
+        || (next_epoch <= 3 && fee_guard.is_none()))
+    {
+        return Err(EconError::Conflict { what: "controlled PAPER fee outbox incomplete" });
+    }
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    if let Some(guard) = fee_guard {
+        if !kernel.fee_confirmation_core().is_some_and(|core| guard.matches(core)) {
+            return Err(EconError::Conflict { what: "controlled PAPER fee confirmation outbox mismatch" });
+        }
+    }
+    if let Some(ends) = paper_ends {
+        outcome.diagnostics = outcome.diagnostics.set("verified_epoch_ends", ends);
+        if let Some(witness) = paper_settlement {
+            // Keep the actual replayed envelope digest independent of the
+            // fixture's live buffer and the test parent's earlier SQL read.
+            #[cfg(test)]
+            if let [original, _] = epochs.as_slice() {
+                if let Ok(start) = witness.uint_field::<usize>("durable_prefix") {
+                    let count = 4;
+                    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                    let count = if matches!(witness.str_field("schema"),
+                        Ok(paper_settlement::partial::SCHEMA | paper_settlement::partial::FEE_SCHEMA
+                            | paper_settlement::partial::SIBLING_SCHEMA | paper_settlement::partial::FIRST_SCHEMA))
+                    {
+                        use paper_settlement::partial;
+                        let sibling = matches!(witness.str_field("schema"), Ok(partial::SIBLING_SCHEMA | partial::FIRST_SCHEMA));
+                        if sibling {
+                            let rejected = partial::SIBLING_MUTATIONS.into_iter().map(Json::str).collect();
+                            outcome.diagnostics = outcome.diagnostics.set("fixture_sibling_rejections", Json::array(rejected));
+                        }
+                        if sibling || witness.str_field("schema") == Ok(partial::FEE_SCHEMA) {
+                            let rejected = paper_settlement::partial::fee::MUTATIONS.into_iter().map(Json::str).collect();
+                            outcome.diagnostics = outcome.diagnostics.set("fixture_fee_rejections", Json::array(rejected));
+                        }
+                        let rejected = paper_settlement::partial::MUTATIONS.into_iter().map(Json::str).collect();
+                        outcome.diagnostics = outcome.diagnostics.set("fixture_partial_rejections", Json::array(rejected));
+                        if sibling { 7 } else { 5 }
+                    } else { count };
+                    if let Some(rows) = original.events.get(start..).filter(|rows| rows.len() == count) {
+                        let tail = Json::array(rows.iter().map(DomainEvent::to_json).collect());
+                        outcome.diagnostics = outcome.diagnostics.set("fixture_epoch_one_tail",
+                            Json::str(Digest::of_json(&tail).hex()));
+                        // The last projected pre-pause event is independent of
+                        // the callback checkpoint and the buffered tail.
+                        #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                        if let Some(owner) = rows.first().and_then(|row| row.strategy_instance.as_ref()) {
+                            let owned = original.events[..start].iter()
+                                .filter(|row| row.strategy_instance.as_ref() == Some(owner));
+                            if !owned.clone().any(|row| row.event_type == myrmeon_core::event::DomainEventType::FillApplied) {
+                                if let Some(last) = owned.rev().find_map(crate::python_worker::observation) {
+                                    outcome.diagnostics = outcome.diagnostics.set("fixture_callback_prior", last);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(history) = crate::worker::reviewed_events::history(&epochs, &witness) {
+                let mut ids = Json::object();
+                let origin = witness.uint_field::<u64>("service_epoch").unwrap_or(1);
+                if let Some(source) = epochs.iter().find(|epoch| epoch.epoch == origin) {
+                    for e in source.events.iter().rev().take(512) {
+                        ids = ids.set(e.sequence.to_string(), Json::str(e.event_id.hex()));
+                    }
+                }
+                outcome.diagnostics = outcome.diagnostics.set("paper_window_events", ids);
+                outcome.diagnostics = outcome.diagnostics.set("paper_callback_history", history);
+            }
+            outcome.diagnostics = outcome.diagnostics.set("paper_settlement_witness", witness);
+        }
+    }
+    Ok(outcome)
+}
+
+fn probe_and_reconcile<K: RecoveryKernel>(
+    config: &RecoveryConfig, kernel: &mut K, clock: &AuthorityClockHandle, next_epoch: u64,
+    mut observations: ReconciliationInputs, mut prefix: RestoredPrefix, probe: Option<RecoveryProbe<'_, K>>,
+) -> Result<RecoveryOutcome> {
+    match probe {
+        #[cfg(feature = "polymarket-native")]
+        Some(RecoveryProbe::ValidateTape(validate)) => validate(&*kernel)?,
+        None => {}
+        Some(RecoveryProbe::Native(collect)) => match collect(&*kernel) {
             Ok(report) => {
                 apply_native_recovery_report(&mut observations, &report);
-                native_report = Some(report);
+                prefix.native_report = Some(report);
             }
             Err(error) => {
                 let issue = format!("NATIVE_RECOVERY_EVIDENCE: {error}");
@@ -1393,13 +2032,7 @@ fn restore_prefix<K: RecoveryKernel>(
             }
         }
     }
-    reconcile_restored(config, kernel, clock, next_epoch, observations, RestoredPrefix {
-        replay, prior_horizon, checkpoint_status,
-        checkpoint_base: checkpoint_anchor.map_or(0, |anchor| anchor.sequence),
-        checkpoint_details: Json::Null,
-        native_report,
-        previously_witnessed_account,
-    })
+    reconcile_restored(config, kernel, clock, next_epoch, observations, prefix)
 }
 
 /// Read-only facts returned by a native venue adapter after durable replay.
@@ -1468,18 +2101,364 @@ impl RecoveryOrderObservation {
     }
 }
 
+/// Account-wide working orders are a point-in-time observation, separate
+/// from ledger-owned obligations and from historical trade coverage.
+#[derive(Clone)]
+pub(crate) enum WalletOpenInventory {
+    Unverified,
+    Observed { open_count: usize, external: Vec<Json> },
+}
+
+impl WalletOpenInventory {
+    pub(crate) fn diagnostics(&self, doc: Json, recorded: usize) -> Json {
+        let (count, inventory) = match self {
+            Self::Unverified => (Json::Null, Json::object().set("status", Json::str("UNVERIFIED"))),
+            Self::Observed { open_count, external } => {
+                let n = external.len();
+                let details = Json::object()
+                    .set("status", Json::str("OBSERVED"))
+                    .set("open_count", Json::int(*open_count as i64))
+                    .set("external_count", Json::int(n as i64))
+                    .set("details_truncated", Json::Bool(n > 32))
+                    .set("external_orders", Json::array(external.iter().take(32).cloned().collect()));
+                // A duplicate between durable and observed identities cannot
+                // be excluded without a typed join. Never sum unknown overlap.
+                let total = if recorded == 0 || n == 0 { Json::int(recorded.max(n) as i64) } else { Json::Null };
+                (total, details)
+            }
+        };
+        doc.set("recorded_external_order_count", Json::int(recorded as i64))
+            .set("external_order_count", count).set("wallet_open_inventory", inventory)
+    }
+}
+
 /// Typed result of a native recovery collection. `order_coverage_complete` is
 /// true only for collectors that enumerated every local obligation needing
 /// observation. A compatibility wrapper built from raw evidence therefore
 /// cannot accidentally satisfy the narrower liability verdict.
+#[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
 pub(crate) struct NativeRecoveryReport {
+    // Digest of the native inventory bracketing the signed point lookups.
+    // The adopting writer must independently reproduce the same cut.
+    pub local_client_inventory: Option<Digest>,
+    // Display only after matching authenticated cuts. Never an order or liability witness.
+    pub unmatched_client_candidates: Option<Json>,
+    pub wallet_open_inventory: Option<WalletOpenInventory>,
+    pub wallet_fill_history: Option<Json>,
+    #[cfg(feature = "controlled-usdm-history")]
+    pub usdm_history: Option<Json>,
     pub evidence: NativeRecoveryEvidence,
     pub orders: Vec<RecoveryOrderObservation>,
     pub issues: Vec<String>,
     pub order_coverage_complete: bool,
+    #[cfg(feature = "client-range-fixtures")]
+    pub unranged_spot: Option<myrmeon_core::core::SpotInventoryScan>,
+    // Only a strict, fresh CLOB read can qualify an explicitly refused
+    // attempt. A generic OPEN status alone may include DELAYED orders.
+    pub refused_cancel_opens: BTreeMap<String, myrmeon_core::ids::SendAttemptId>,
 }
 
+/// The signed adapters verify the remote account, market, terms and cumulative
+/// size. Only this module can assemble the corresponding replayed obligation set.
+/// A kernel that does not support this proof must leave OPEN rows unresolved.
+#[doc(hidden)]
+pub struct RecoveryOpenOrders<'a> {
+    report: &'a NativeRecoveryReport,
+    expected: &'a BTreeSet<String>,
+    refused: BTreeMap<String, &'static str>,
+}
+
+impl RecoveryOpenOrders<'_> {
+    fn install(&mut self, core: &mut EconomicCore, logical: &LogicalTime, mono: &MonoTime) {
+        use myrmeon_core::oms::OrderState;
+        let orders = &self.report.orders;
+        let evidence = &self.report.evidence;
+        let mut native = BTreeMap::new();
+        let mut executions = BTreeMap::new();
+        let mut history = BTreeMap::<&str, Vec<&VenueTrade>>::new();
+        let mut clients = BTreeSet::new();
+        let open: BTreeSet<_> = orders.iter().filter(|o| o.state == RecoveryOrderState::Open)
+            .map(|o| o.client_order_id.as_str()).collect();
+        let mut staged = Vec::new();
+        let mut refused_cancels = Vec::new();
+        let effects: BTreeSet<&str> = evidence.trades.iter().map(|t| t.client_order_id.as_str())
+            .chain(evidence.terminals.iter().map(|t| t.report.client_order_id.as_str()))
+            .chain(evidence.close_activations.iter().map(|a| a.client_order_id.as_str()))
+            .collect();
+        // Collect every claimant before installing anything. A duplicate
+        // discovered in the last row must invalidate the first one too.
+        for row in orders {
+            let client = row.client_order_id.as_str();
+            if !clients.insert(client) {
+                self.refused.insert(client.into(), "duplicate native order observation");
+            }
+            let Some(order) = core.order_by_client_id(client) else {
+                self.refused.insert(client.into(), "native observation has no local order");
+                continue;
+            };
+            // An unresolved lookup with no proposed effect already has its own
+            // blocking issue. An OPEN sibling must not create a second dispute
+            // for that missing observation. Still check all competing claims.
+            if !self.expected.contains(client)
+                || (!row.is_resolved() && (row.state != RecoveryOrderState::Unknown || effects.contains(client)))
+            {
+                self.refused.insert(client.into(), "order outside verified recovery obligations");
+            }
+            if let Some(id) = row.venue_order_id.as_deref() {
+                register_claim(&mut native, &order.instrument, id, client, &mut self.refused);
+            }
+            for id in &row.native_trade_ids {
+                register_claim(&mut executions, &order.instrument, id, client, &mut self.refused);
+            }
+        }
+        for trade in &evidence.trades {
+            let client = trade.client_order_id.as_str();
+            history.entry(client).or_default().push(trade);
+            if !clients.contains(client) {
+                self.refused.insert(client.into(), "native trade outside observed orders");
+            }
+            if let Some(instrument) = &trade.instrument {
+                register_claim(&mut native, instrument, &trade.venue_order_id, client, &mut self.refused);
+                register_claim(&mut executions, instrument, &trade.native_trade_id, client, &mut self.refused);
+            }
+        }
+        for report in evidence.terminals.iter().map(|t| &t.report).chain(&evidence.close_activations) {
+            let client = report.client_order_id.as_str();
+            if !clients.contains(client) || open.contains(client) {
+                self.refused.insert(client.into(), "conflicting terminal or close activation");
+            }
+            register_claim(&mut native, &report.instrument, &report.venue_order_id, client, &mut self.refused);
+        }
+        // A fill waiting for payment or an earlier execution is neither a
+        // booked lot nor necessarily an acknowledged order. Protect both
+        // identities before any sibling can install a new native binding.
+        for pending in core.pending_execution_claims() {
+            let client = pending.client_order_id.as_str();
+            if !pending.venue_order_id.is_empty() {
+                register_claim(&mut native, &pending.instrument, &pending.venue_order_id, client, &mut self.refused);
+            }
+            if let Some(id) = pending.native_trade_id.as_deref() {
+                register_claim(&mut executions, &pending.instrument, id, client, &mut self.refused);
+            }
+        }
+        // Resident settled orders may already own an id without appearing
+        // in this recovery report. Native numbers are scoped to a symbol.
+        for (_, order) in core.orders() {
+            let client = order.client_order_id.as_str();
+            if let Some(id) = &order.venue_order_id {
+                if let Some(owner) = native.get(&(&order.instrument, id.as_str())).filter(|&&c| c != client) {
+                    self.refused.insert((*owner).into(), "native order already bound to a different client");
+                }
+            }
+            for fill in &order.fills {
+                if let Some(owner) = executions.get(&(&order.instrument, fill.native_trade_id.as_str())).filter(|&&c| c != client) {
+                    self.refused.insert((*owner).into(), "native fill already bound to a different client");
+                }
+            }
+        }
+        // A contradictory terminal must be durable before a new fill in this
+        // batch can close the old gap. Do not charge or release anything here.
+        terminal::preflight(self.report, &history, &mut self.refused, core, logical, mono);
+        for row in orders.iter().filter(|row| row.state == RecoveryOrderState::Open) {
+            let client = row.client_order_id.as_str();
+            if self.refused.contains_key(client) { continue; }
+            let trades = history.get(client).map(Vec::as_slice).unwrap_or_default();
+            let Some(order) = core.order_by_client_id(client) else { continue; };
+            if !self.report.order_coverage_complete || logical.timeline_id != *core.timeline()
+                || !verified_open(core, order, row, trades, self.report.local_client_inventory.is_some())
+            {
+                self.refused.insert(client.into(), "native OPEN identity or execution history unverified");
+                continue;
+            }
+            // The trade pass deduplicates previously booked executions. The
+            // acceptance itself must therefore recover the correct state.
+            let (expected, provenance) = if order.filled_qty.is_positive() {
+                (OrderState::PartiallyFilled, myrmeon_core::oms::RECOVERED_PARTIAL_OPEN)
+            } else {
+                (OrderState::Acked, "recovery-native-open")
+            };
+            // This batch comes only from a fresh native collector. An
+            // offline tape, an uncertain DELETE, or a new unbooked trade
+            // cannot make another attempt eligible. Bind the attempt from
+            // before any acceptance correction, including after restart.
+            if order.cancel_transport == Some(myrmeon_core::event::TransportKind::CancelRefused)
+                && order.cancel_attempt.is_some_and(|attempt|
+                    self.report.refused_cancel_opens.get(client) == Some(&attempt))
+                && order.product == myrmeon_core::ids::Product::PredictionClaim
+                && verified_execution_total(core, order, row, trades) == Some(order.filled_qty)
+            {
+                if let (Some(attempt), Some(id), Ok(total)) = (
+                    order.cancel_attempt, order.venue_order_id.as_deref(),
+                    myrmeon_core::ledger::cash_to_qty(order.filled_qty),
+                ) {
+                    refused_cancels.push((client, order.id, attempt, id.to_owned(), total));
+                }
+            }
+            if order.state == expected { continue; }
+            staged.push((expected, order.filled_qty, myrmeon_core::event::VenueReport {
+                claim_position: None,
+                venue: order.venue.clone(),
+                account: core.config().descriptor.account.clone(),
+                instrument: order.instrument.clone(),
+                client_order_id: client.into(),
+                venue_order_id: row.venue_order_id.clone().expect("verified native order id"),
+                native_trade_id: None, kind: VenueReportKind::Accepted,
+                gross_quote: None, qty: Qty::ZERO, price: Price::ZERO,
+                fee: Cash::ZERO, fee_asset: core.config().quote.clone(),
+                time: logical.clone(), provenance: provenance.into(),
+            }));
+        }
+        for (expected, booked, ack) in staged {
+            if core.apply_report(&ack, logical, mono).is_err()
+                || core.order_by_client_id(&ack.client_order_id).is_none_or(|o|
+                    o.state != expected || o.filled_qty != booked
+                    || o.venue_order_id.as_deref() != Some(&ack.venue_order_id))
+            {
+                self.refused.insert(ack.client_order_id, "native OPEN acceptance refused");
+            }
+        }
+        for (client, order, attempt, id, total) in refused_cancels {
+            if !self.refused.contains_key(client)
+                && core.confirm_cancel_refusal_open(order, attempt, &id, total, logical, mono).is_err()
+            {
+                self.refused.insert(client.into(), "native cancellation refusal remains unresolved");
+            }
+        }
+    }
+}
+
+fn register_claim<'a>(
+    claims: &mut BTreeMap<(&'a myrmeon_core::ids::InstrumentId, &'a str), &'a str>,
+    instrument: &'a myrmeon_core::ids::InstrumentId,
+    id: &'a str,
+    client: &'a str,
+    refused: &mut BTreeMap<String, &'static str>,
+) {
+    if let Some(previous) = claims.insert((instrument, id), client).filter(|&last| last != client) {
+        for owner in [client, previous] {
+            refused.insert(owner.into(), "conflicting clients for native order or trade id");
+        }
+    }
+}
+
+fn verified_prediction_id(native: &str) -> bool {
+    native.strip_prefix("0x").is_some_and(|id| id.len() == 64
+        && Digest::parse_hex(id).is_ok_and(|d| d != Digest::ZERO && d.hex() == id))
+}
+
+fn verified_open(
+    core: &EconomicCore,
+    order: &myrmeon_core::oms::OrderEntry,
+    row: &RecoveryOrderObservation,
+    trades: &[&VenueTrade],
+    indexed: bool,
+) -> bool {
+    use myrmeon_core::ids::{Mode, Product};
+    use myrmeon_core::oms::OrderState;
+    let descriptor = &core.config().descriptor;
+    let Some(native) = row.venue_order_id.as_deref() else { return false; };
+    let Some(terms) = order.native_order.as_ref() else { return false; };
+    if !matches!(descriptor.mode, Mode::Live | Mode::LiveControlled)
+        || descriptor.venue != order.venue || descriptor.product != order.product
+        || core.instrument_base(&order.instrument).is_none()
+        || order.client_order_id.as_str() != row.client_order_id
+        || !order.is_open() || order.terminal_cumulative_qty.is_some()
+        || order.close_authority_ref.is_some() || order.close_activation_qty.is_some()
+        || order.venue_order_id.as_deref().is_some_and(|old| old != native)
+        || order.state == OrderState::PartiallyFilled && !order.filled_qty.is_positive()
+        || (order.filled_qty.is_positive() || order.state == OrderState::Acked) && order.venue_order_id.is_none()
+    { return false; }
+    // Indexed list and USD-M OPEN reports can retain a known liability
+    // only. They can neither repair a missing identity nor book an execution.
+    if indexed && order.venue.as_str() == "binance" && (order.product == Product::Perpetual
+        || order.product == Product::Spot && matches!(terms.order_type.as_str(), "OCO" | "OTO" | "OTOCO"))
+    {
+        let known = order.venue_order_id.as_deref() == Some(native)
+            && matches!((order.state, order.filled_qty.is_zero()),
+                (OrderState::Acked, true) | (OrderState::PartiallyFilled, false));
+        let mut parts = native.split(':');
+        let tag = parts.next();
+        let id = parts.next();
+        if parts.next().is_some() { return false; }
+        let valid = match order.product {
+            Product::Spot => tag.is_some_and(|s| s == terms.order_type.to_ascii_lowercase())
+                && id.is_some_and(|s| s.parse::<u64>().is_ok_and(|n| s == n.to_string())),
+            Product::Perpetual => (id.is_none() || tag == Some("algo"))
+                && id.or(tag).is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0 && s == n.to_string())),
+            _ => false,
+        };
+        return known && valid && order.filled_qty < order.qty
+            && verified_execution_total(core, order, row, trades) == Some(order.filled_qty);
+    }
+    let supported = match (order.venue.as_str(), order.product) {
+        ("binance" | "binance-spot", Product::Spot) => {
+            native.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == native)
+                && terms.quote_order_qty.is_none()
+                && !matches!(terms.order_type.as_str(), "OCO" | "OTO" | "OTOCO")
+        }
+        ("polymarket", Product::PredictionClaim) => {
+            matches!(terms.order_type.as_str(), "GTC" | "GTD")
+                && verified_prediction_id(native)
+        }
+        _ => false,
+    };
+    if !supported { return false; }
+    verified_execution_total(core, order, row, trades).is_some_and(|total| total < order.qty)
+}
+
+/// The same typed history must support both an OPEN and a terminal verdict.
+/// Each execution occurs exactly once and accounts for the original booked
+/// quantity, fee, consideration and occurrence time before any correction.
+fn verified_execution_total(
+    core: &EconomicCore,
+    order: &myrmeon_core::oms::OrderEntry,
+    row: &RecoveryOrderObservation,
+    trades: &[&VenueTrade],
+) -> Option<Cash> {
+    let native = row.venue_order_id.as_deref()?;
+    // OPEN requires explicit resting terms. A legacy terminal may instead
+    // have the adapter's implicit LIMIT/IOC or FAK contract.
+    let descriptor = &core.config().descriptor;
+    let mut ids = BTreeSet::new();
+    let mut cumulative = Cash::ZERO;
+    let booked: BTreeMap<_, _> = order.fills.iter().map(|f| (f.native_trade_id.as_str(), f)).collect();
+    let mut verified_booked = 0;
+    let mut booked_qty = Cash::ZERO;
+    let native_quote = descriptor.mode.requires_native_consideration(order.product)
+        || order.native_order.as_ref().is_some_and(|t| t.sor == Some(true)) || order.buy_budget.is_some();
+    for trade in trades {
+        if !ids.insert(trade.native_trade_id.as_str()) || trade.native_trade_id.trim().is_empty()
+            || trade.instrument.as_ref() != Some(&order.instrument)
+            || trade.client_order_id != row.client_order_id || trade.venue_order_id != native
+            || trade.side != order.side || !trade.qty.is_positive() || !trade.price.is_positive()
+            || trade.fee_asset.is_none() || trade.gross_quote.is_some() != native_quote
+            || trade.gross_quote.is_some_and(|v| !v.is_positive())
+            || trade.claim_position.is_some_and(|position| {
+                descriptor.venue.as_str() != "polymarket" || position.validate(&trade.native_trade_id).is_err()
+            })
+        { return None; }
+        let Ok(next) = cumulative.checked_add(Cash::from(trade.qty)) else { return None; };
+        cumulative = next;
+        if let Some(fill) = booked.get(trade.native_trade_id.as_str()) {
+            if fill.venue_order_id != native || fill.qty != Cash::from(trade.qty)
+                || fill.price != trade.price || fill.fee != trade.fee
+                || trade.fee_asset.as_ref() != Some(&fill.fee_asset)
+                || fill.gross_quote.is_some_and(|q| trade.gross_quote != Some(q))
+                || fill.claim_position.is_some() && fill.claim_position != trade.claim_position
+                || fill.trade_occurrence_ns.is_some_and(|t| trade.at_ns != t)
+            { return None; }
+            let Ok(next) = booked_qty.checked_add(fill.qty) else { return None; };
+            booked_qty = next;
+            verified_booked += 1;
+        }
+    }
+    (verified_booked == order.fills.len() && booked_qty == order.filled_qty
+        && row.native_trade_ids.len() == ids.len()
+        && row.native_trade_ids.iter().all(|id| ids.remove(id.as_str()))).then_some(cumulative)
+}
+
+#[cfg(test)]
 impl NativeRecoveryReport {
     pub(crate) fn from_evidence(evidence: NativeRecoveryEvidence) -> Self {
         Self {
@@ -1487,6 +2466,7 @@ impl NativeRecoveryReport {
             orders: Vec::new(),
             issues: Vec::new(),
             order_coverage_complete: false,
+            ..Default::default()
         }
     }
 }
@@ -1504,7 +2484,9 @@ fn apply_native_recovery_report(inputs: &mut ReconciliationInputs, report: &Nati
     inputs.observed_open_client_order_ids.dedup();
     inputs.differences.retain(|row| !row.starts_with("VENUE_TAPE:") && !row.starts_with("TERMINAL_WITNESS:"));
     inputs.liability_differences.retain(|row| !row.starts_with("VENUE_TAPE:") && !row.starts_with("TERMINAL_WITNESS:"));
-    if let Some(account) = &report.evidence.account {
+    // A selected file is authoritative, even when a native adapter could
+    // supply a different cut. A failed pin cannot be erased by collection.
+    if let Some(account) = report.evidence.account.as_ref().filter(|_| !inputs.account_witness_configured) {
         inputs.account = Some(account.clone());
         inputs.account_witness_configured = true;
         inputs.account_source = "NATIVE_READ_ONLY";
@@ -1534,11 +2516,19 @@ fn apply_native_recovery_report(inputs: &mut ReconciliationInputs, report: &Nati
     }
 }
 
+#[cfg(test)]
 fn apply_native_recovery_evidence(inputs: &mut ReconciliationInputs, evidence: NativeRecoveryEvidence) {
     apply_native_recovery_report(inputs, &NativeRecoveryReport::from_evidence(evidence));
 }
 
 struct ReconciliationInputs {
+    paper_range: Option<PaperRange>,
+    venue_exports_absent: bool,
+    paper_unsent_coverage: bool,
+    paper_mixed_coverage: bool,
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    unsent: Option<paper_first_adapter::Unsent>,
+    simulator_header: Option<Json>,
     differences: Vec<String>,
     /// Issues that say something about Myrmeon's own orders, fills or terminal
     /// coverage. Account-proof gaps are intentionally not recorded here.
@@ -1551,55 +2541,78 @@ struct ReconciliationInputs {
     account_source: &'static str,
 }
 
+impl ReconciliationInputs {
+    // The trade reader also accepts legacy tapes without a companion. That
+    // format cannot witness an empty venue history for a new execution.
+    fn verify_paper_unsent<K: RecoveryKernel>(&mut self, kernel: &K, epochs: &[DurableEpoch]) {
+        let witnessed = self.account_source == "EXTERNAL"
+            && self.account_witness_configured && self.account.is_some()
+            && self.simulator_header.is_some() && self.observed_open_client_order_ids.is_empty();
+        self.paper_unsent_coverage = witnessed && self.terminals.is_empty()
+            && self.observed_trades.as_ref().is_some_and(Vec::is_empty)
+            && kernel.paper_unsent_coverage(epochs);
+        self.paper_mixed_coverage = witnessed && !self.terminals.is_empty()
+            && self.observed_trades.is_some()
+            && kernel.paper_mixed_coverage(epochs, &self.terminals);
+    }
+}
+
 fn load_reconciliation_inputs(
     config: &RecoveryConfig,
     account_source: RecoveryAccount<'_>,
     previously_witnessed_account: bool,
 ) -> ReconciliationInputs {
+    let venue_exports_absent = config.venue_tape.as_deref().is_none_or(crate::venue::venue_history_absent);
     // 2. Load the independent tape before mutating the kernel, so an unavailable tape
     //    cannot leave a half-restored core behind.
     let mut differences = Vec::new();
     let mut liability_differences = Vec::new();
-    let observed_trades = config.venue_tape.as_deref().and_then(|path| match read_venue_tape(path) {
-        Ok(trades) => Some(trades),
-        Err(err) => {
-            let row = format!("VENUE_TAPE: {err}");
-            differences.push(row.clone());
-            liability_differences.push(row);
-            None
+    // The terminal and trade evidence form one batch. A valid trade-only
+    // legacy tape and a valid prefix interrupted before a terminal still
+    // pass this check. A contradictory companion invalidates both inputs.
+    let (observed_trades, terminals, simulator_header) = config.venue_tape.as_deref().and_then(|path| {
+        let pair = crate::venue::read_venue_history(path)
+            .map_err(|err| format!("TERMINAL_WITNESS: {err}"))
+            .and_then(|(records, terminals, header)| {
+                decode_venue_tape(records).map(|trades| (Some(trades), terminals, header))
+                    .map_err(|err| format!("VENUE_TAPE: {err}"))
+            });
+        match pair {
+            Ok(evidence) => Some(evidence),
+            Err(row) => {
+                differences.push(row.clone());
+                liability_differences.push(row);
+                None
+            }
         }
-    });
-    let terminals = config.venue_tape.as_deref().map(crate::venue::read_terminal_witness).transpose()
-        .unwrap_or_else(|err| {
-            let row = format!("TERMINAL_WITNESS: {err}");
-            differences.push(row.clone());
-            liability_differences.push(row);
-            None
-        }).unwrap_or_default();
+    }).unwrap_or_default();
     let account_witness_path = match account_source {
-        RecoveryAccount::External(source) => source,
+        RecoveryAccount::External(source) => source.filter(|file| !file.reserved_only()),
         _ => None,
     };
     let external_account = matches!(account_source, RecoveryAccount::External(_)) || previously_witnessed_account;
     if external_account && account_witness_path.is_none() {
         differences.push("EXTERNAL_ACCOUNT_WITNESS_REQUIRED: balances, settlements and coverage are unobserved".into());
     }
-    let account = account_witness_path.map(|(path, pin)| {
-        let value = jsonutil::load(path)?;
-        if pin.is_some_and(|expected| Digest::of_json(&value) != expected) {
-            return Err(EconError::Conflict { what: "configured external account witness digest differs" });
-        }
-        Ok(value)
-    }).transpose()
+    let account = account_witness_path.map(WitnessFile::read).transpose()
         .unwrap_or_else(|err| { differences.push(format!("ACCOUNT_WITNESS: {err}")); None });
     let source = if external_account { "EXTERNAL" } else {
         match account_source {
-            RecoveryAccount::ClosedLocalSimulator => "CLOSED_LOCAL_SIMULATOR",
+            RecoveryAccount::ClosedLocalSimulator | RecoveryAccount::LocalPaperRange(_) => "CLOSED_LOCAL_SIMULATOR",
             _ => "TRADE_TAPE_ONLY",
         }
     };
     ReconciliationInputs {
-        differences, liability_differences, observed_trades, terminals, account,
+        paper_range: match account_source {
+            RecoveryAccount::LocalPaperRange(range) if !external_account => Some(range),
+            _ => None,
+        },
+        paper_unsent_coverage: false,
+        paper_mixed_coverage: false,
+        #[cfg(all(test, feature = "paper-fee-fixtures"))]
+        unsent: None,
+        venue_exports_absent,
+        differences, liability_differences, observed_trades, terminals, simulator_header, account,
         observed_open_client_order_ids: Vec::new(), account_source: source,
         account_witness_configured: account_witness_path.is_some(),
     }
@@ -1608,6 +2621,7 @@ fn load_reconciliation_inputs(
 struct RestoredPrefix {
     replay: ReplayOutcome,
     prior_horizon: i64,
+    account_horizon: i64,
     checkpoint_status: String,
     checkpoint_base: u64,
     checkpoint_details: Json,
@@ -1624,12 +2638,17 @@ fn reconcile_restored<K: RecoveryKernel>(
     prefix: RestoredPrefix,
 ) -> Result<RecoveryOutcome> {
     let ReconciliationInputs {
-        mut differences, mut liability_differences, observed_trades, terminals,
+        paper_range,
+        paper_unsent_coverage, paper_mixed_coverage,
+        #[cfg(all(test, feature = "paper-fee-fixtures"))]
+        unsent,
+        venue_exports_absent,
+        mut differences, mut liability_differences, mut observed_trades, mut terminals, simulator_header,
         observed_open_client_order_ids, account, account_source, account_witness_configured,
     } = observations;
     let RestoredPrefix {
-        replay, prior_horizon, checkpoint_status, checkpoint_base, checkpoint_details,
-        native_report, previously_witnessed_account,
+        replay, prior_horizon, account_horizon, checkpoint_status, checkpoint_base, checkpoint_details,
+        mut native_report, previously_witnessed_account,
     } = prefix;
     let timeline = TimelineId::new(config.timeline.clone())?;
     let prior_risk = kernel.prior_risk_cut()?;
@@ -1638,13 +2657,59 @@ fn reconcile_restored<K: RecoveryKernel>(
     // vacuous and lets a non-GTC order escape the narrow lane.
     let pending_installations_before = kernel.pending_recovery_installations();
     let pending_redemptions_before = kernel.pending_recovery_redemptions();
+    // Acceptance reserves capital before installation creates a client row.
+    // Neither an empty venue set nor a matching balance can complete that row.
+    if pending_installations_before != 0 {
+        let issue = format!("PENDING_ORDER_INSTALL: missing OMS installation evidence for {pending_installations_before} accepted order(s)");
+        differences.push(issue.clone());
+        liability_differences.push(issue);
+    }
+    // A valid companion prefix can end before a terminal while the trade
+    // tape and account balances still reconcile. Capture that gap before any
+    // recovery observation can supply an identity missing from durable replay.
+    let mut paper_terminal_coverage = native_report.is_none() && config.venue_tape.is_some()
+        && observed_trades.is_some() && pending_installations_before == 0
+        && !pending_redemptions_before && kernel.paper_terminal_coverage(&terminals);
+    // Capture the exact old close before begin_recovery_epoch advances the writer.
+    let local_close = paper_range.is_some_and(|pin| {
+        kernel.closed_paper_range().is_some_and(|event| pin.matches(event))
+    });
     let pre_apply_gtc_only = kernel.recovery_obligations_gtc_only();
-    kernel.begin_recovery_epoch(next_epoch);
     let mut expected_liability_ids = kernel.recovery_obligation_client_order_ids();
     expected_liability_ids.sort();
     expected_liability_ids.dedup();
     let expected_liability_set: BTreeSet<String> = expected_liability_ids.iter().cloned().collect();
-    let observed_open: BTreeSet<String> = observed_open_client_order_ids.into_iter().collect();
+    let mut observed_open: BTreeSet<String> = observed_open_client_order_ids.into_iter().collect();
+    // A trade-only export can close an order without ever looking up its
+    // original identity. Do not install it and lose the obligation on retry.
+    // Native batches still pass the per-order history and coverage checks
+    // below. The simulator verifies terminal totals against its full tape.
+    let missing_rescan = kernel.shutdown_rescan().is_some_and(|(mode, handed_off)| {
+        use myrmeon_core::ids::Mode;
+        let source = match mode {
+            Mode::LiveControlled => native_report.as_ref().is_some_and(|r| r.order_coverage_complete),
+            Mode::Live => native_report.as_ref().is_some_and(|r| {
+                r.local_client_inventory.is_some() && r.order_coverage_complete
+                    && r.issues.is_empty() && r.orders.iter().all(RecoveryOrderObservation::is_resolved)
+                    && handed_off.iter().all(|id| r.orders.iter().any(|row| &row.client_order_id == id))
+            }),
+            Mode::Paper if native_report.is_none() && simulator_header.is_some() => {
+                let covered: BTreeSet<_> = terminals.iter().map(|t| t.report.client_order_id.as_str()).collect();
+                handed_off.iter().all(|id| covered.contains(id.as_str()))
+            }
+            _ => false,
+        };
+        !source || kernel.external_order_count() != 0
+    });
+    if missing_rescan {
+        let issue = "SHUTDOWN_HANDOFF_RESCAN_REQUIRED".to_owned();
+        differences.push(issue.clone());
+        liability_differences.push(issue);
+        observed_open.clear();
+        observed_trades = None;
+        terminals.clear();
+        native_report = None;
+    }
     let mono = clock.now();
     let observed_utc_ns = clock.utc_now_ns();
     let trade_horizon = observed_trades.iter().flatten().map(|trade| trade.at_ns).max().unwrap_or(0);
@@ -1656,15 +2721,127 @@ fn reconcile_restored<K: RecoveryKernel>(
         .map(|r| r.time.ticks_ns).max().unwrap_or(0);
     let logical_ns = prior_horizon.max(observed_utc_ns).max(trade_horizon).max(terminal_horizon).max(activation_horizon);
     let logical = LogicalTime::new(timeline.clone(), logical_ns);
+    kernel.begin_recovery_epoch(next_epoch);
+    if let Some(core) = kernel.fee_confirmation_core().filter(|c| c.split_paper_terminals().next().is_some()) {
+        if !differences.is_empty() || !observed_open.is_empty() || native_report.is_some()
+            || simulator_header.is_none() || account_source != "EXTERNAL" || !account_witness_configured
+            || pending_redemptions_before || account.as_ref().is_none_or(|w|
+                !w.int_field("cutoff_ns").is_ok_and(|cut| cut <= observed_utc_ns && cut >= trade_horizon.max(terminal_horizon)))
+        {
+            return Err(managed_fee::invalid());
+        }
+        managed_fee::project(core, observed_trades.as_deref_mut().ok_or_else(managed_fee::invalid)?,
+            &mut terminals, account.as_ref().ok_or_else(managed_fee::invalid)?, &logical, &mono)?;
+        // Compare the verified gross-only view to the original replayed
+        // owner, never to the shadow that already consumed a new debit.
+        paper_terminal_coverage = core.paper_terminal_coverage(&terminals);
+    }
+    if native_report.is_none() {
+        if let (Some(header), Some(trades)) = (simulator_header.as_ref(), observed_trades.as_deref()) {
+            if let Err(error) = kernel.preflight_paper_tape(header, trades, &terminals, &logical, &mono) {
+                let issue = format!("TERMINAL_WITNESS: {error}");
+                differences.push(issue.clone());
+                liability_differences.push(issue);
+                paper_terminal_coverage = false;
+                observed_trades = None;
+                terminals.clear();
+            }
+        }
+    }
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    if paper_first_adapter::enabled() {
+        if !differences.is_empty() || native_report.is_some() || simulator_header.is_none() {
+            return Err(EconError::Conflict { what: "controlled PAPER first fee tape incomplete" });
+        }
+        paper_first_adapter::validate_coverage(
+            kernel.fee_confirmation_core(), observed_trades.as_deref(), &terminals, account.as_ref(), &logical, &mono, unsent,
+        )?;
+    }
+    // Never infer acceptance from an offline tape or a client id alone.
+    // Validate the whole typed batch against pre-apply obligations before
+    // modifying any order. Keep independently verified siblings in FIFO order.
+    if let Some(report) = native_report.as_mut().filter(|r|
+        r.order_coverage_complete || !r.orders.is_empty())
+    {
+        let mut batch = RecoveryOpenOrders {
+            report, expected: &expected_liability_set, refused: BTreeMap::new(),
+        };
+        kernel.reconcile_native_open(&mut batch, &logical, &mono);
+        let refused = batch.refused;
+        if !refused.is_empty() {
+            observed_open.retain(|id| !refused.contains_key(id));
+            if let Some(trades) = &mut observed_trades {
+                trades.retain(|t| !refused.contains_key(&t.client_order_id));
+            }
+            terminals.retain(|t| !refused.contains_key(&t.report.client_order_id));
+            report.evidence.close_activations.retain(|a| !refused.contains_key(&a.client_order_id));
+            for row in &mut report.orders {
+                if let Some(issue) = refused.get(&row.client_order_id) {
+                    row.state = RecoveryOrderState::Conflict;
+                    row.issue.get_or_insert_with(|| (*issue).into());
+                }
+            }
+            #[cfg(feature = "controlled-usdm-history")]
+            if report.usdm_history.is_some() {
+                report.usdm_history = Some(Json::object().set("status", Json::str("UNVERIFIED")));
+            }
+            if report.wallet_fill_history.is_some() {
+                report.wallet_fill_history = Some(Json::object().set("status", Json::str("UNVERIFIED")));
+            }
+            if report.wallet_open_inventory.is_some() {
+                report.wallet_open_inventory = Some(WalletOpenInventory::Unverified);
+            }
+            for (client, issue) in refused {
+                let detail = format!("LIABILITY_ORDER: {client}: {issue}");
+                differences.push(detail.clone());
+                liability_differences.push(detail);
+            }
+        }
+    }
+    let mut covered_ids: BTreeSet<String> = BTreeSet::new();
+    let mut coverage_unique = true;
+    if let Some(report) = &native_report {
+        for order in &report.orders {
+            if !covered_ids.insert(order.client_order_id.clone()) {
+                coverage_unique = false;
+            }
+        }
+    }
+    let coverage_complete = native_report.as_ref().is_some_and(|report| {
+        report.order_coverage_complete && coverage_unique && covered_ids == expected_liability_set
+    });
+    // Account-wide gaps do not erase verified local matches. This is a
+    // diagnostic distinction only. Both admission verdicts still use all issues.
+    let local_coverage = pending_installations_before == 0 && coverage_complete && native_report.as_ref().is_some_and(|report| {
+        report.orders.iter().all(RecoveryOrderObservation::is_resolved)
+            && report.issues.iter().all(|issue| matches!(issue.as_str(),
+                "SPOT_OPEN_SET_MISMATCH" | "EXTERNAL_SPOT_OBLIGATION_UNRESOLVED"))
+    });
+    // Keep the original prefix unchanged until the entire native batch has
+    // been checked. Never fold a fresh ACK, disputed sibling or execution
+    // into a quarantine that claims to describe the pre-recovery ledger.
+    #[cfg(feature = "client-range-fixtures")]
+    if let Some((report, cut)) = native_report.as_ref().and_then(|r| r.unranged_spot.as_ref().map(|cut| (r, cut))) {
+        if replay.last_sequence == 0 || kernel.current_sequence() != replay.last_sequence
+            || !local_coverage || report.orders.iter().any(|row| row.state != RecoveryOrderState::Open)
+            || kernel.quarantine_unranged_spot(cut, &logical, &mono).is_err()
+        {
+            let row = "UNRANGED_SPOT_OBSERVATION_REFUSED".to_string();
+            differences.push(row.clone());
+            liability_differences.push(row);
+        }
+    }
+    let activations = native_report.as_ref().map(|report| report.evidence.close_activations.as_slice())
+        .unwrap_or_default();
     // 4. Install witnessed whole-side child quantities before their fills.
     // Missing or conflicting authority blocks recovery without applying this tape.
     for report in activations {
         kernel.reconcile_close_activation(report, &logical, &mono)?;
     }
-    let mut reconciliation = match observed_trades {
+    let mut reconciliation = match &observed_trades {
         Some(trades) => reconcile_observed_raw(
             kernel,
-            &trades,
+            trades,
             &observed_open,
             &timeline,
             &mono.boot_namespace,
@@ -1691,29 +2868,32 @@ fn reconcile_restored<K: RecoveryKernel>(
         // every locally open id.
         add_unobserved_local_open(kernel, &observed_open, &mut reconciliation);
     }
-    if let Some(witness) = &account {
+    let mut history_verified = false;
+    // A zero-fill OPEN has no trade or terminal timestamp. History predating
+    // the original durable order still cannot certify the recovered account.
+    let history_floor = kernel.account_history_floor(account_horizon)
+        .max(trade_horizon).max(terminal_horizon).max(activation_horizon);
+    if let Some(witness) = account.as_ref().filter(|_| !missing_rescan) {
         match witness.int_field("cutoff_ns") {
-            Ok(cutoff) if cutoff >= trade_horizon.max(terminal_horizon) && cutoff <= observed_utc_ns => {
+            Ok(cutoff) if cutoff >= history_floor && cutoff <= observed_utc_ns => {
+                if kernel.fee_confirmation_core().is_some_and(|c| c.split_paper_terminals().next().is_some())
+                    && (!differences.is_empty() || !reconciliation.attempted
+                        || !reconciliation.unknown_open_orders.is_empty() || !reconciliation.unresolved_fills.is_empty()
+                        || !reconciliation.unattributable_trades.is_empty())
+                {
+                    return Err(managed_fee::invalid());
+                }
                 match kernel.reconcile_account(witness, &logical, &mono) {
-                    Ok(items) => differences.extend(items),
+                    Ok(items) => {
+                        history_verified = items.is_empty();
+                        differences.extend(items);
+                    }
                     Err(err) => differences.push(format!("ACCOUNT_WITNESS: {err}")),
                 }
             }
             _ => differences.push("ACCOUNT_WITNESS: cutoff does not cover the observed venue history at recovery".into()),
         }
     }
-    let mut covered_ids: BTreeSet<String> = BTreeSet::new();
-    let mut coverage_unique = true;
-    if let Some(report) = &native_report {
-        for order in &report.orders {
-            if !covered_ids.insert(order.client_order_id.clone()) {
-                coverage_unique = false;
-            }
-        }
-    }
-    let coverage_complete = native_report.as_ref().is_some_and(|report| {
-        report.order_coverage_complete && coverage_unique && covered_ids == expected_liability_set
-    });
     // A typed report that claims to have enumerated obligations must really
     // cover the pre-apply local obligation set. Raw-evidence compatibility
     // reports (order_coverage_complete=false) keep the old strict path.
@@ -1726,10 +2906,43 @@ fn reconcile_restored<K: RecoveryKernel>(
         differences.push(row.clone());
         liability_differences.push(row);
     }
+    // A sealed local simulator can prove its entire finite order set, including
+    // handed-off orders now resolved by the companion. Never generalize this
+    // to a trade tape, native venue, archived order, or unclean writer.
+    let local_range_covered = local_close && !missing_rescan && native_report.is_none()
+        && account_source == "CLOSED_LOCAL_SIMULATOR" && simulator_header.is_some()
+        && observed_trades.is_some() && differences.is_empty() && pending_installations_before == 0
+        && !pending_redemptions_before && kernel.external_order_count() == 0
+        && observed_open.is_empty() && kernel.paper_range_terminals(&terminals);
+    let native_range_covered = native_report.as_ref().is_some_and(|report| {
+        // The inventory runs on both sides of native observation. Preserve
+        // actual open orders and their holds, with no recovered send queue.
+        // The account proof is assessed independently of the namespace.
+        report.local_client_inventory.is_some() && coverage_complete
+            && report.issues.is_empty() && report.orders.iter().all(RecoveryOrderObservation::is_resolved)
+            && history_verified && account_witness_configured
+            && ((account_source == "NATIVE_READ_ONLY" && report.evidence.account.is_some())
+                || account_source == "EXTERNAL" && account.is_some())
+            && pending_installations_before == 0 && !pending_redemptions_before
+            && !missing_rescan && differences.is_empty() && kernel.external_order_count() == 0
+            && observed_open == report.orders.iter().filter(|row| row.state == RecoveryOrderState::Open)
+                .map(|row| row.client_order_id.clone()).collect::<BTreeSet<_>>()
+    });
+    let requires_reverse_inventory = kernel.requires_reverse_inventory()
+        && !local_range_covered && !native_range_covered;
+    if requires_reverse_inventory {
+        let row = "CLIENT_RANGE_REVERSE_INVENTORY_REQUIRED".to_string();
+        differences.push(row.clone());
+        liability_differences.push(row);
+    }
     reconciliation.complete = reconciliation.attempted && !kernel.has_unresolved_settlement()
         && reconciliation.unknown_open_orders.is_empty() && reconciliation.unresolved_fills.is_empty()
         && reconciliation.unattributable_trades.is_empty() && differences.is_empty();
-    let (restore_complete, reason) = if !reconciliation.attempted {
+    let (restore_complete, reason) = if requires_reverse_inventory {
+        (false, "CLIENT_RANGE_REVERSE_INVENTORY_REQUIRED")
+    } else if missing_rescan {
+        (false, "SHUTDOWN_HANDOFF_RESCAN_REQUIRED")
+    } else if !reconciliation.attempted {
         (false, "VENUE_TAPE_NOT_CONFIGURED")
     } else if !reconciliation.complete {
         (false, "VENUE_RECONCILIATION_INCOMPLETE")
@@ -1754,14 +2967,66 @@ fn reconcile_restored<K: RecoveryKernel>(
                 && reconciliation.unknown_open_orders.is_empty()
                 && reconciliation.unattributable_trades.is_empty()
                 && !kernel.has_unresolved_settlement()));
+    // Preserve contrary observations even if a later balance cycle matches
+    // and all local orders were unsent. Only a missing export is optional.
+    let unsent_review_eligible = !restore_complete && venue_exports_absent
+        && !previously_witnessed_account && !account_witness_configured
+        && account.is_none() && account_source == "EXTERNAL"
+        && !requires_reverse_inventory && kernel.external_order_count() == 0
+        && pending_installations_before == 0 && !pending_redemptions_before
+        && !kernel.has_unresolved_settlement() && expected_liability_ids.is_empty()
+        && replay.last_sequence == kernel.current_sequence()
+        && match &native_report {
+            Some(report) => liability_recovered && report.orders.is_empty()
+                && report.evidence.trades.is_empty() && report.evidence.terminals.is_empty()
+                && report.evidence.close_activations.is_empty() && report.refused_cancel_opens.is_empty(),
+            None => observed_trades.is_none() && terminals.is_empty() && simulator_header.is_none(),
+        };
     let narrow_personal_recovery_eligible = !restore_complete
         && liability_recovered
         && pre_apply_gtc_only
+        && !account_witness_configured
         && !previously_witnessed_account;
+    // Only a missing per-order observation can be revisited in process.
+    // Preserve the pre-application set even after a terminal report is applied.
+    // A malformed, partial or conflicting collection needs cold recovery.
+    // A verified native balance/history is stronger than an absent export.
+    // It cannot clear a missing order, override an external pin, or prove a range.
+    let native_history_matched = account_source == "NATIVE_READ_ONLY" && history_verified
+        && account_witness_configured && differences == liability_differences
+        && native_report.as_ref().is_some_and(|r| r.evidence.account.is_some()
+            && r.issues.is_empty() && r.orders.iter().any(|o| o.state == RecoveryOrderState::Unknown));
+    let order_scoped_recheck = !restore_complete && !missing_rescan
+        && !requires_reverse_inventory
+        && (!previously_witnessed_account && !account_witness_configured || native_history_matched)
+        && pending_installations_before == 0 && !pending_redemptions_before
+        && !expected_liability_set.is_empty() && coverage_complete
+        && reconciliation.attempted && reconciliation.unresolved_fills.is_empty()
+        && reconciliation.unattributable_trades.is_empty() && !kernel.has_unresolved_settlement()
+        && native_report.as_ref().is_some_and(|report| {
+            let missing: BTreeSet<_> = report.orders.iter()
+                .filter(|o| o.state == RecoveryOrderState::Unknown)
+                .map(|o| &o.client_order_id).collect();
+            // Missing reads are eligible for *recollection*, not admission.
+            // No exception for a disagreement or an observed external fill.
+            let pending_sources = usize::from(matches!(report.wallet_open_inventory,
+                Some(WalletOpenInventory::Unverified)))
+                + usize::from(report.wallet_fill_history.as_ref().is_some_and(|doc|
+                    doc.str_field("status") == Ok("UNVERIFIED")));
+            pending_sources == report.issues.len()
+                && report.issues.iter().all(|issue| matches!(issue.as_str(),
+                    "WALLET_OPEN_INVENTORY_UNVERIFIED" | "WALLET_FILL_HISTORY_UNVERIFIED"))
+                && report.orders.iter().all(|o| o.is_resolved() || o.state == RecoveryOrderState::Unknown)
+                && missing.len() + pending_sources == liability_differences.len()
+                && reconciliation.unknown_open_orders.iter().all(|id| missing.contains(id))
+        });
+    let can_recheck_personal = pre_apply_gtc_only && order_scoped_recheck
+        && native_report.as_ref().is_some_and(|report| report.issues.is_empty());
     let mut open_count = 0i64;
     let mut terminal_count = 0i64;
     let mut unknown_count = 0i64;
     let mut conflict_count = 0i64;
+    let mut quarantined = BTreeSet::new();
     let mut orders_json = Vec::new();
     if let Some(report) = &native_report {
         for order in &report.orders {
@@ -1769,7 +3034,10 @@ fn reconcile_restored<K: RecoveryKernel>(
                 RecoveryOrderState::Open => open_count += 1,
                 RecoveryOrderState::Terminal => terminal_count += 1,
                 RecoveryOrderState::Unknown => unknown_count += 1,
-                RecoveryOrderState::Conflict => conflict_count += 1,
+                RecoveryOrderState::Conflict => {
+                    conflict_count += 1;
+                    quarantined.insert(&order.client_order_id);
+                }
             }
             orders_json.push(order.to_json());
         }
@@ -1805,18 +3073,37 @@ fn reconcile_restored<K: RecoveryKernel>(
             Json::array(liability_differences.iter().map(Json::str).collect()),
         )
         .set("orders", Json::array(orders_json));
+    let refusal_history_complete = restore_complete && native_report.is_none()
+        && history_verified && expected_liability_ids.is_empty()
+        && pending_installations_before == 0 && !pending_redemptions_before
+        && kernel.external_order_count() == 0 && differences.is_empty();
     let diagnostics = Json::object()
         .set("status", Json::str(if restore_complete { "RECONCILED" } else { "BLOCKED" }))
         .set("reason", Json::str(reason))
         .set("liability_recovered", Json::Bool(liability_recovered))
+        // Point-in-time recovery evidence. A matching local set or a balance
+        // witness cannot certify a reverse scan, even for an empty order set.
+        .set("recovery_proof", Json::object()
+            .set("local_order_coverage", Json::Bool(local_coverage))
+            .set("account_history", Json::Bool(history_verified))
+            .set("reverse_inventory", Json::Bool(native_range_covered)))
+        .set("local_paper_range_covered", Json::Bool(local_range_covered))
+        .set("external_order_count", Json::int(kernel.external_order_count() as i64))
         .set("liability_recovery", liability_diagnostics)
+        .set("monitor_quarantine", Json::array(quarantined.into_iter().map(Json::str).collect()))
         .set("previously_witnessed_account", Json::Bool(previously_witnessed_account))
         .set("pending_installations", Json::int(pending_installations_before as i64))
         .set("pending_prediction_redemptions", Json::Bool(pending_redemptions_before))
         .set("pre_apply_gtc_only", Json::Bool(pre_apply_gtc_only))
         .set("narrow_personal_recovery_eligible", Json::Bool(narrow_personal_recovery_eligible))
+        .set("order_scoped_recheck", Json::Bool(order_scoped_recheck))
+        .set("can_recheck_personal", Json::Bool(can_recheck_personal))
+        .set("unsent_review_eligible", Json::Bool(unsent_review_eligible))
         .set("current_epoch", Json::int(next_epoch as i64))
         .set("terminal_witnesses", Json::int(terminals.len() as i64))
+        .set("paper_terminal_coverage", Json::Bool(paper_terminal_coverage))
+        .set("paper_unsent_coverage", Json::Bool(paper_unsent_coverage && refusal_history_complete))
+        .set("paper_mixed_coverage", Json::Bool(paper_mixed_coverage && refusal_history_complete))
         .set("account_authority", Json::str(account_source))
         .set("account_witness_configured", Json::Bool(account_witness_configured))
         .set("account_witness_digest", account.as_ref().map(|w| Json::str(Digest::of_json(w).hex())).unwrap_or(Json::Null))
@@ -1826,6 +3113,7 @@ fn reconcile_restored<K: RecoveryKernel>(
         .set("correction_end", Json::int(kernel.current_sequence() as i64))
         .set("risk_before_reconciliation", prior_risk)
         .set("prior_durable_logical_ns", Json::int(prior_horizon))
+        .set("account_history_floor_ns", Json::int(history_floor))
         .set("observation_utc_ns", Json::int(observed_utc_ns))
         .set("installation_logical_time", Json::object()
             .set("timeline", Json::str(timeline.as_str())).set("ticks_ns", Json::int(logical_ns)))
@@ -1867,6 +3155,29 @@ fn reconcile_restored<K: RecoveryKernel>(
             Json::int(reconciliation.unattributable_trades.len() as i64),
         )
         .set("core_can_send", Json::Bool(reconciliation.core_can_send));
+    #[cfg(all(test, feature = "paper-fee-fixtures"))]
+    let diagnostics = match unsent {
+        Some(proof) => diagnostics.set("paper_zero_prefix_order", Json::str(proof.order_id())),
+        None => diagnostics,
+    };
+    #[cfg(feature = "controlled-usdm-history")]
+    let diagnostics = match native_report.as_ref().and_then(|r| r.usdm_history.as_ref()) {
+        Some(history) => diagnostics.set("usdm_history", history.clone()),
+        None => diagnostics,
+    };
+    let diagnostics = match native_report.as_ref().and_then(|r| r.wallet_fill_history.as_ref()) {
+        Some(history) => diagnostics.set("wallet_fill_history", history.clone()),
+        None => diagnostics,
+    };
+    let diagnostics = match native_report.as_ref().and_then(|r| r.wallet_open_inventory.as_ref()) {
+        Some(cut) => cut.diagnostics(diagnostics, kernel.external_order_count()),
+        None => diagnostics,
+    };
+    let diagnostics = kernel.external_client_diagnostics(diagnostics);
+    let diagnostics = match native_report.as_ref().and_then(|r| r.unmatched_client_candidates.as_ref()) {
+        Some(detail) => diagnostics.set("unmatched_client_candidates", detail.clone()),
+        None => diagnostics,
+    };
     let diagnostics = if checkpoint_details == Json::Null { diagnostics } else {
         diagnostics.set("economic_checkpoint_details", checkpoint_details)
     };
@@ -1912,7 +3223,7 @@ pub(crate) fn restore_with_periodic_checkpoint(
         "NONE_FULL_REPLAY"
     } else { "VERIFIED_PREFIX_AND_TAIL" };
     let outcome = reconcile_restored(&scoped, &mut recovered.core, clock, next_epoch, observations, RestoredPrefix {
-        replay, prior_horizon: recovered.prior_horizon,
+        replay, prior_horizon: recovered.prior_horizon, account_horizon: recovered.prior_horizon,
         checkpoint_status: checkpoint_status.into(), checkpoint_base: recovered.base_sequence,
         checkpoint_details: Json::object()
             .set("generation", Json::int(recovered.generation as i64))
@@ -1955,6 +3266,9 @@ pub(crate) fn restore_with_clock<K: RecoveryKernel>(
     journal_head: Option<(u64, Digest)>,
 ) -> Result<RecoveryOutcome> {
     if current_epoch <= 1 {
+        if kernel.requires_reverse_inventory() {
+            return Err(EconError::Conflict { what: "reserved client history cannot be a fresh start" });
+        }
         return Ok(RecoveryOutcome {
             restore_complete: true,
             reason: "FRESH_START_NO_RESTORE_REQUIRED".into(),
@@ -1972,34 +3286,8 @@ pub(crate) fn restore_with_clock<K: RecoveryKernel>(
     restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None, None)
 }
 
-/// LIVE native adapter closure: durable replay happens first, then the adapter
-/// reads authoritative venue facts and the same recovery verifier consumes them.
-pub(crate) fn restore_with_clock_collected<K: RecoveryKernel>(
-    config: &RecoveryConfig,
-    kernel: &mut K,
-    current_epoch: u64,
-    clock: &AuthorityClockHandle,
-    account_source: RecoveryAccount<'_>,
-    journal_head: Option<(u64, Digest)>,
-    collect: &mut dyn FnMut(&K) -> Result<NativeRecoveryEvidence>,
-) -> Result<RecoveryOutcome> {
-    let mut adapted = |kernel: &K| {
-        collect(kernel).map(NativeRecoveryReport::from_evidence)
-    };
-    restore_with_clock_collected_report(
-        config,
-        kernel,
-        current_epoch,
-        clock,
-        account_source,
-        journal_head,
-        &mut adapted,
-    )
-}
-
-/// Native collection entry point that preserves the adapter's typed per-order
-/// coverage and issues. `restore_with_clock_collected` remains the raw-evidence
-/// compatibility wrapper for the existing Binance collector.
+/// Native collection preserves the adapter's per-order coverage and issues.
+/// Verified offline tapes continue through the separate tape probe.
 pub(crate) fn restore_with_clock_collected_report<K: RecoveryKernel>(
     config: &RecoveryConfig,
     kernel: &mut K,
@@ -2007,14 +3295,14 @@ pub(crate) fn restore_with_clock_collected_report<K: RecoveryKernel>(
     clock: &AuthorityClockHandle,
     account_source: RecoveryAccount<'_>,
     journal_head: Option<(u64, Digest)>,
-    collect: &mut dyn FnMut(&K) -> Result<NativeRecoveryReport>,
+    probe: RecoveryProbe<'_, K>,
 ) -> Result<RecoveryOutcome> {
     if current_epoch <= 1 {
         return restore_with_clock(config, kernel, current_epoch, clock, account_source, journal_head);
     }
     let mut scoped = config.clone();
     scoped.replay_through_epoch = Some(current_epoch - 1);
-    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None, Some(collect))
+    restore_prefix(&scoped, kernel, Some(current_epoch), clock, account_source, journal_head, None, Some(probe))
 }
 
 /// Startup-only checkpoint pilot for a Service with an exclusive writer lease.
@@ -2201,8 +3489,8 @@ impl StrategyPrivateState {
             manifest_digest: Some(Digest::parse_hex(value.str_field("manifest_digest")?)?),
             state_schema: value.str_field("state_schema")?.to_string(),
             state_digest: declared_digest,
-            warmup_samples: value.int_field("warmup_samples")? as u64,
-            accepted_cursor: value.int_field("accepted_cursor")? as u64,
+            warmup_samples: value.uint_field("warmup_samples")?,
+            accepted_cursor: value.uint_field("accepted_cursor")?,
             raw_state,
         })
     }
@@ -2845,6 +4133,12 @@ pub fn assemble_recovery_proofs(
     }
 }
 
+#[cfg(all(test, feature = "polymarket-native"))]
+pub(crate) use tests::native_outcome as reconcile_fixture_report;
+
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+pub(crate) use tests::native_outcome;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2861,6 +4155,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     mod gateway_recovery_checks { include!("recovery_gateway_tests.rs"); }
+    mod paging_checks { include!("recovery/paging_tests.rs"); }
+    mod terminal_checks { include!("recovery/terminal_tests.rs"); }
+    mod paper_terminal_checks { include!("recovery/paper_terminal_tests.rs"); }
+    mod pending_cycle_checks {
+        include!("recovery/paper_pending_cycle_tests.rs");
+        include!("recovery/paper_settlement_split_tests.rs");
+        include!("recovery/paper_settlement_sim_tests.rs");
+    }
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    mod empty_spot_checks { include!("recovery/empty_spot_tests.rs"); }
     const DOMAIN: &str = "recovery-risk-test";
 
     fn test_timeline() -> TimelineId {
@@ -3075,6 +4379,20 @@ mod tests {
     }
 
     impl RecoveryKernel for MockKernel {
+        // The mock only represents known, open client ids. It has no OMS
+        // bindings or economic events to repair. Real ACK tests use Core.
+        fn reconcile_native_open(&mut self, batch: &mut RecoveryOpenOrders<'_>, _: &LogicalTime, _: &MonoTime) {
+            for row in &batch.report.orders {
+                // The hook receives the entire batch for collision detection.
+                // This mock only verifies OPEN. Retain UNKNOWN and CONFLICT as supplied.
+                if row.state != RecoveryOrderState::Open { continue; }
+                if !self.open_orders.contains(&row.client_order_id) || !row.is_resolved()
+                    || row.venue_order_id.as_deref() != Some("0x01") {
+                    batch.refused.insert(row.client_order_id.clone(), "mock OPEN evidence not verified");
+                }
+            }
+        }
+
         fn replay_event(&mut self, event: &DomainEvent) -> Result<()> {
             self.replay_calls += 1;
             if let Some(existing) = self.applied.get(&event.sequence) {
@@ -3263,10 +4581,14 @@ mod tests {
     }
 
     fn core_fixture_for(mode: Mode, venue: &str) -> CoreFixture {
+        core_fixture_for_domain(mode, venue, "risk-sim")
+    }
+
+    fn core_fixture_for_domain(mode: Mode, venue: &str, risk_domain: &str) -> CoreFixture {
         let timeline = TimelineId::new("tl-core-recovery").unwrap();
         let descriptor = myrmeon_core::core::descriptor_for(
             "dom-sim",
-            "risk-sim",
+            risk_domain,
             mode,
             venue,
             "acct-sim",
@@ -3379,6 +4701,7 @@ mod tests {
         fee: &str,
     ) -> myrmeon_core::event::VenueReport {
         myrmeon_core::event::VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: VenueId::new("sim").unwrap(),
             account: AccountId::new("acct-sim").unwrap(),
@@ -3435,6 +4758,7 @@ mod tests {
         let page = ObservedVenueState {
             open_client_order_ids: vec![],
             trades: vec![VenueTrade {
+                claim_position: None,
                 gross_quote: fill.gross_quote, instrument: Some(fill.instrument.clone()),
                 fee_asset: Some(fill.fee_asset.clone()), venue_order_id: fill.venue_order_id.clone(),
                 client_order_id: fill.client_order_id.clone(), native_trade_id: "99".into(),
@@ -3893,6 +5217,33 @@ mod tests {
         );
         assert!(!outcome.complete);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn paper_terminal_invalid_companion_quarantines_even_a_readable_trade_batch() {
+        let dir = temp_dir("terminal-batch");
+        let tape = dir.join("venue-tape.jsonl");
+        write_tape(&tape, &[("ns-open", "simt-1")]);
+        let config = reconciliation_config(0, Some(tape.clone()), dir.join("boot"));
+        let load = || load_reconciliation_inputs(&config, RecoveryAccount::TradeTapeOnly, false);
+        // A legacy tape on its own retains its historical interpretation.
+        let plain = load();
+        assert!(plain.differences.is_empty());
+        assert_eq!(plain.observed_trades.unwrap().len(), 1);
+        let companion = dir.join("venue-tape.jsonl.market-journal");
+        let mut journal = DurableLog::open(&companion).unwrap();
+        journal.append(&Json::object().set("kind", Json::str("TERMINAL")), true).unwrap();
+        drop(journal);
+        let blocked = load();
+        assert!(blocked.observed_trades.is_none());
+        assert!(blocked.terminals.is_empty());
+        assert_eq!(blocked.differences, blocked.liability_differences);
+        assert_eq!(blocked.differences.len(), 1);
+        assert!(blocked.differences[0].starts_with("TERMINAL_WITNESS:"));
+        let mut kernel = MockKernel::default();
+        assert!(reconcile_venue_tape(&mut kernel, &tape, &test_timeline(), "boot-test", 1000, 0).is_err());
+        assert!(kernel.fills.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -4583,6 +5934,488 @@ mod tests {
         assert!(outcome.complete);
     }
 
+    fn lost_ack_order(f: &mut CoreFixture, slot: u32, instrument: &str, unknown: bool) -> String {
+        lost_ack_order_sized(f, slot, instrument, unknown, "1")
+    }
+
+    fn lost_ack_order_sized(f: &mut CoreFixture, slot: u32, instrument: &str, unknown: bool, qty: &str) -> String {
+        let mut proposal = core_proposal(f, slot, Side::Buy, "100", qty);
+        let price = Price::parse("100").unwrap();
+        proposal.actions = vec![Action::PlaceNative {
+            venue: f.core.config().descriptor.venue.clone(),
+            instrument: InstrumentId::new(instrument).unwrap(),
+            product: Product::Spot, side: Side::Buy, price, qty: Qty::parse(qty).unwrap(),
+            total_pusd: None, reduce_only: false,
+            native_order: myrmeon_core::native_order::NativeOrder {
+                order_type: "LIMIT".into(), time_in_force: Some("GTC".into()), ..Default::default()
+            },
+        }];
+        hand_off_order(f, slot, &proposal, unknown)
+    }
+
+    fn hand_off_order(f: &mut CoreFixture, slot: u32, proposal: &DecisionProposal, unknown: bool) -> String {
+        use myrmeon_core::event::{TransportFact, TransportKind};
+        use myrmeon_core::ids::SendAttemptId;
+        let price = Price::parse("100").unwrap();
+        let receipt = f.core.admit(proposal, &f.logical, &f.mono, Some(price)).unwrap();
+        let order = receipt.order_refs.first().unwrap_or_else(|| panic!("{:?}", receipt.disposition));
+        let id = order.logical_order_id;
+        let mut fact = TransportFact {
+            writer_id: "gw".into(), writer_sequence: u64::from(slot) * 2 + 1,
+            attempt_id: SendAttemptId::derive(id, 1, 0), logical_order_id: id,
+            kind: TransportKind::WriterStarted, wire_digest: Digest::of(b"wire"),
+            clock: f.mono.clone(), causal_ref: None,
+        };
+        f.core.install_transport_fact(&fact, &f.logical, &f.mono).unwrap();
+        fact.writer_sequence += 1;
+        fact.kind = if unknown { TransportKind::PossiblySent } else { TransportKind::HandedOff };
+        f.core.install_transport_fact(&fact, &f.logical, &f.mono).unwrap();
+        order.client_order_id.as_str().to_owned()
+    }
+
+    fn open_report(rows: &[(&str, &str)]) -> NativeRecoveryReport {
+        NativeRecoveryReport {
+            orders: rows.iter().map(|(client, native)| RecoveryOrderObservation {
+                venue_order_id: Some((*native).into()), ..open_observation(client)
+            }).collect(),
+            order_coverage_complete: true,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn native_outcome(core: &mut EconomicCore, report: NativeRecoveryReport, epoch: u64) -> RecoveryOutcome {
+        let mut config = reconciliation_config(1, None, PathBuf::from("unused-open-boot"));
+        config.timeline = core.timeline().as_str().to_owned();
+        let mut observations = load_reconciliation_inputs(&config, RecoveryAccount::External(None), false);
+        apply_native_recovery_report(&mut observations, &report);
+        let replay = ReplayOutcome {
+            last_sequence: core.seq(), last_event_id: core.last_event_id().unwrap(),
+            ..Default::default()
+        };
+        reconcile_restored(&config, core, &AuthorityClockHandle::new("boot-native-open"),
+            epoch, observations, RestoredPrefix {
+                replay, prior_horizon: 0, account_horizon: 0, checkpoint_status: "DISABLED".into(), checkpoint_base: 0,
+                checkpoint_details: Json::Null, native_report: Some(report), previously_witnessed_account: false,
+            }).unwrap()
+    }
+
+    fn open_trade(client: &str, native: &str, trade: &str) -> VenueTrade {
+        VenueTrade {
+            claim_position: None,
+            gross_quote: None,
+            instrument: Some(InstrumentId::new("BTCUSDT").unwrap()),
+            fee_asset: Some(AssetId::new("USDT").unwrap()),
+            venue_order_id: native.into(), client_order_id: client.into(), native_trade_id: trade.into(),
+            side: Side::Buy, qty: Qty::parse("0.25").unwrap(), price: Price::parse("100").unwrap(),
+            fee: Cash::parse("0.025").unwrap(), at_ns: 1200,
+        }
+    }
+
+    #[test]
+    fn shutdown_handoff_needs_original_order_history_before_recovery() {
+        check_shutdown_handoff(false);
+    }
+
+    #[test]
+    fn shutdown_handoff_survives_emergency_escalation_and_checkpoint() {
+        check_shutdown_handoff(true);
+    }
+
+    fn check_shutdown_handoff(emergency: bool) {
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let client = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+        f.core.stop_for_command("lane", "stop", "maintenance-upgrade-restart", &f.logical, &f.mono).unwrap();
+        f.core.drain_events();
+        let mut restored = f.core.clone();
+        let cut = myrmeon_core::core::ShutdownCut {
+            scope: ScopeId::new("lane").unwrap(), writer_instance: Digest::of(b"writer"),
+            shutdown_command: "drain".into(), stop_command: "stop".into(),
+            gateway_facts: 2, venue_reports: 0, monitor_clients: vec![client.clone()],
+            durable_prefix: f.core.seq(), durable_digest: f.core.last_event_id().unwrap(),
+        };
+        f.core.record_shutdown_boundary(&cut, &f.logical, &f.mono).unwrap();
+        let close = f.core.drain_events();
+        let obligations = close[0].payload.get("obligations").and_then(Json::as_array).unwrap();
+        assert_eq!(obligations.len(), 1);
+        assert_eq!(obligations[0].str_field("client_order_id"), Ok(client.as_str()));
+        assert_eq!(obligations[0].str_field("rescan"), Ok("FROM_ORIGINAL_ORDER_BEFORE_REOPEN"));
+        restored.replay_events(&close).unwrap();
+        if emergency {
+            // The close is durable but the supervisor has not yet committed.
+            f.core.stop_for_command("lane", "urgent", "emergency", &f.logical, &f.mono).unwrap();
+            restored.replay_events(&f.core.drain_events()).unwrap();
+            assert_eq!(restored.shutdown_handoff_clients(), Some(vec![client.clone()]));
+            restored = EconomicCore::from_recovery_image(restored.compact_recovery_image().unwrap()).unwrap();
+            assert_eq!(restored.active_stop_command_id(), Some("urgent"));
+            assert_eq!(restored.stop_command("stop").unwrap().1, "maintenance-upgrade-restart");
+        }
+        assert_eq!(restored.shutdown_handoff_clients(), Some(vec![client.clone()]));
+        let before = restored.order_by_client_id(&client).unwrap().clone();
+        let fill = open_trade(&client, "101", "11");
+        assert!(reconcile_observed_trades(&mut restored, std::slice::from_ref(&fill),
+            &f.timeline, "raw", 2000, 0).is_err());
+        let mut raw = NativeRecoveryReport::default();
+        raw.evidence.trades.push(fill.clone());
+        let denied = native_outcome(&mut restored, raw, 2);
+        assert_eq!(denied.reason, "SHUTDOWN_HANDOFF_RESCAN_REQUIRED");
+        assert!(!denied.restore_complete && !denied.liability_recovered());
+        assert_eq!(restored.order_by_client_id(&client), Some(&before));
+        assert!(restored.drain_events().is_empty() && restored.is_stopped());
+        let mut scan = open_report(&[(&client, "101")]);
+        scan.orders[0].native_trade_ids.push("11".into());
+        scan.evidence.trades.push(fill);
+        let recovered = native_outcome(&mut restored, scan.clone(), 3);
+        assert!(recovered.liability_recovered(), "{:?}", recovered.diagnostics);
+        let posted = restored.order_by_client_id(&client).unwrap().clone();
+        assert!(posted.reserved_cash.is_positive() && posted.reserved_cash < before.reserved_cash);
+        assert_eq!(posted.fills.len(), 1);
+        restored.drain_events();
+        assert!(native_outcome(&mut restored, scan.clone(), 4).liability_recovered());
+        assert!(restored.is_stopped() && restored.drain_events().is_empty());
+        assert_eq!(restored.order_by_client_id(&client), Some(&posted));
+        assert_eq!(restored.shutdown_handoff_clients(), Some(vec![client.clone()]));
+
+        // Only confirmed terminal coverage of the remaining hold retires this
+        // obligation. No scan or settlement clears either kind of STOP.
+        scan.orders[0].state = RecoveryOrderState::Terminal;
+        let qty = Qty::parse("0.25").unwrap();
+        scan.evidence.terminals.push(VenueTerminalWitness {
+            product: Product::Spot, cumulative_qty: qty,
+            report: VenueReport {
+                claim_position: None, venue: VenueId::new("binance").unwrap(),
+                account: AccountId::new("acct-sim").unwrap(), instrument: InstrumentId::new("BTCUSDT").unwrap(),
+                client_order_id: client.clone(), venue_order_id: "101".into(), native_trade_id: None,
+                kind: VenueReportKind::Canceled, qty, price: Price::ZERO, fee: Cash::ZERO,
+                fee_asset: AssetId::new("USDT").unwrap(), gross_quote: None,
+                time: LogicalTime::new(f.timeline.clone(), 1500), provenance: "synthetic".into(),
+            },
+        });
+        let closed = native_outcome(&mut restored, scan, 5);
+        assert!(closed.liability_recovered(), "{:?}", closed.diagnostics);
+        assert_eq!(restored.order_by_client_id(&client).unwrap().state, myrmeon_core::oms::OrderState::Canceled);
+        assert!(restored.is_stopped() && restored.shutdown_handoff_clients().is_none());
+        if !emergency {
+            // The previous close cannot turn a new order into an inherited one.
+            restored.end_personal_maintenance(&f.logical, &f.mono, None).unwrap();
+            f.core = restored;
+            let later = lost_ack_order(&mut f, 1, "BTCUSDT", true);
+            f.core.stop_for_command("lane", "later-stop", "emergency", &f.logical, &f.mono).unwrap();
+            assert_eq!(f.core.recovery_obligation_client_order_ids(), vec![later]);
+            assert!(f.core.shutdown_handoff_clients().is_none());
+        }
+    }
+
+    #[test]
+    fn native_open_repairs_lost_sent_and_unknown_once_and_replays_the_exact_hold() {
+        use myrmeon_core::oms::OrderState;
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let mut replay = f.core.clone();
+        let sent = lost_ack_order(&mut f, 0, "BTCUSDT", false);
+        let unknown = lost_ack_order(&mut f, 1, "BTCUSDT", true);
+        let rows = [(sent.as_str(), "101"), (unknown.as_str(), "102")];
+        assert_eq!(f.core.order_by_client_id(&sent).unwrap().state, OrderState::Sent);
+        assert_eq!(f.core.order_by_client_id(&unknown).unwrap().state, OrderState::Unknown);
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        let outcome = native_outcome(&mut f.core, open_report(&rows), 2);
+        assert!(outcome.liability_recovered(), "{:?}", outcome.diagnostics);
+        assert!(!outcome.restore_complete && !outcome.diagnostics.bool_field("narrow_personal_recovery_eligible").unwrap());
+        for (client, native) in rows {
+            let mut expected = replay.order_by_client_id(client).unwrap().clone();
+            expected.state = OrderState::Acked;
+            expected.venue_order_id = Some(native.into());
+            assert_eq!(f.core.order_by_client_id(client), Some(&expected));
+        }
+        let events = f.core.drain_events();
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.event_type, DomainEventType::OrderAcknowledged);
+            assert_eq!(event.stream_epoch, 2);
+            let ack = VenueReport::from_json(event.payload.get("report").unwrap()).unwrap();
+            assert_eq!(ack.kind, VenueReportKind::Accepted);
+            assert!(ack.qty.is_zero() && ack.price.is_zero() && ack.fee.is_zero());
+            assert!(ack.gross_quote.is_none() && ack.native_trade_id.is_none());
+        }
+        replay.replay_events(&events).unwrap();
+        assert_eq!(replay.semantic_snapshot(), f.core.semantic_snapshot());
+        assert!(native_outcome(&mut replay, open_report(&rows), 3).liability_recovered());
+        assert!(replay.drain_events().is_empty());
+        let mut rebound = open_report(&rows);
+        rebound.orders[0].venue_order_id = Some("999".into());
+        assert!(!native_outcome(&mut replay, rebound, 4).liability_recovered());
+        assert_eq!(replay.order_by_client_id(&sent).unwrap().venue_order_id.as_deref(), Some("101"));
+        assert!(replay.drain_events().is_empty());
+    }
+
+    #[test]
+    fn native_open_isolates_unverified_and_disputed_siblings_before_mutation() {
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let suspect = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+        let sibling = lost_ack_order(&mut f, 1, "BTCUSDT", false);
+        f.core.drain_events();
+        for case in 0..16 {
+            let mut core = f.core.clone();
+            let mut report = open_report(&[(&suspect, "51"), (&sibling, "52")]);
+            let mut trade = open_trade(&suspect, "51", "11");
+            report.orders[0].native_trade_ids.push("11".into());
+            match case {
+                0 => report.orders[0].venue_order_id = None,
+                1 => report.orders[0].venue_order_id = Some(String::new()),
+                2 => report.orders[0].venue_order_id = Some("051".into()),
+                3 => report.orders[0].issue = Some("unverified".into()),
+                4 => report.orders[0].state = RecoveryOrderState::Unknown,
+                5 => report.orders.push(report.orders[0].clone()),
+                6 => report.orders[0].client_order_id = "not-ours".into(),
+                7 => trade.instrument = Some(InstrumentId::new("ETHUSDT").unwrap()),
+                8 => trade.side = Side::Sell,
+                9 => trade.venue_order_id = "777".into(),
+                10 => trade.native_trade_id = "12".into(),
+                11 => trade.qty = Qty::parse("1").unwrap(),
+                12 => report.evidence.trades.push(trade.clone()),
+                15 => trade.gross_quote = Some(Cash::parse("25").unwrap()),
+                13 | 14 => {
+                    let row = VenueReport {
+                        claim_position: None,
+                        venue: VenueId::new("binance").unwrap(), account: AccountId::new("acct-sim").unwrap(),
+                        instrument: InstrumentId::new("BTCUSDT").unwrap(), client_order_id: suspect.clone(),
+                        venue_order_id: "51".into(), native_trade_id: None, kind: VenueReportKind::Canceled,
+                        qty: Qty::ZERO, price: Price::ZERO, fee: Cash::ZERO, fee_asset: AssetId::new("USDT").unwrap(),
+                        gross_quote: None, time: f.logical.clone(), provenance: "synthetic".into(),
+                    };
+                    if case == 13 {
+                        report.evidence.terminals.push(VenueTerminalWitness {
+                            report: row, product: Product::Spot, cumulative_qty: Qty::ZERO,
+                        });
+                    } else {
+                        report.evidence.close_activations.push(row);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            report.evidence.trades.push(trade);
+            let result = native_outcome(&mut core, report, 2);
+            assert!(!result.restore_complete && !result.liability_recovered(), "case {case}");
+            assert_eq!(core.order_by_client_id(&suspect), f.core.order_by_client_id(&suspect), "case {case}");
+            assert_eq!(core.order_by_client_id(&sibling).unwrap().venue_order_id.as_deref(), Some("52"), "case {case}");
+            let events = core.drain_events();
+            assert_eq!(events.len(), 1, "case {case}");
+            assert_eq!(events[0].event_type, DomainEventType::OrderAcknowledged);
+        }
+    }
+
+    #[test]
+    fn native_open_cannot_take_a_pending_execution_before_it_posts() {
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let first = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+        let second = lost_ack_order(&mut f, 1, "BTCUSDT", false);
+        let held = VenueReport {
+            claim_position: None, gross_quote: None,
+            venue: VenueId::new("binance").unwrap(), account: AccountId::new("acct-sim").unwrap(),
+            instrument: InstrumentId::new("BTCUSDT").unwrap(), client_order_id: first.clone(),
+            venue_order_id: "51".into(), native_trade_id: Some("11".into()),
+            kind: VenueReportKind::PartiallyFilled, qty: Qty::parse("0.25").unwrap(),
+            price: Price::parse("100").unwrap(), fee: Cash::parse("0.025").unwrap(),
+            fee_asset: AssetId::new("BNB").unwrap(), time: f.logical.clone(), provenance: "synthetic".into(),
+        };
+        // This quote-only account cannot post a charge in a third asset.
+        assert!(f.core.apply_report(&held, &f.logical, &f.mono).is_err());
+        assert_eq!(f.core.pending_fill_count(), 1);
+        let events = f.core.drain_events();
+        assert!(events.iter().any(|event| event.payload.str_field("disposition") == Ok("FILL_PENDING")));
+        let image = f.core.recovery_image().unwrap();
+        for (order, trade, collision) in [("52", "11", true), ("51", "12", true), ("52", "12", false)] {
+            let mut core = EconomicCore::from_recovery_image(image.clone()).unwrap();
+            let mut report = open_report(&[(&first, "51"), (&second, order)]);
+            report.orders[0].state = RecoveryOrderState::Unknown;
+            report.orders[0].venue_order_id = None;
+            report.orders[1].native_trade_ids.push(trade.into());
+            report.evidence.trades.push(open_trade(&second, order, trade));
+            let expected = BTreeSet::from([first.clone(), second.clone()]);
+            let mut batch = RecoveryOpenOrders { report: &report, expected: &expected, refused: BTreeMap::new() };
+            batch.install(&mut core, &f.logical, &f.mono);
+            assert_eq!(batch.refused.contains_key(&second), collision, "{order}/{trade}");
+            assert_eq!(batch.refused.contains_key(&first), collision, "{order}/{trade}");
+            assert_eq!(core.pending_fill_count(), 1);
+            assert_eq!(core.order_by_client_id(&first), f.core.order_by_client_id(&first));
+            if collision {
+                assert_eq!(core.order_by_client_id(&second), f.core.order_by_client_id(&second));
+                assert!(core.drain_events().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn native_open_and_terminal_only_collisions_quarantine_every_claimant() {
+        for state in [RecoveryOrderState::Open, RecoveryOrderState::Terminal] {
+            let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+            let first = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+            let second = lost_ack_order(&mut f, 1, "BTCUSDT", false);
+            f.core.drain_events();
+            let mut report = open_report(&[(&first, "51"), (&second, "51")]);
+            for row in &mut report.orders {
+                row.state = state;
+                if state == RecoveryOrderState::Terminal {
+                    report.evidence.terminals.push(VenueTerminalWitness {
+                        report: VenueReport {
+                            claim_position: None,
+                            venue: VenueId::new("binance").unwrap(), account: AccountId::new("acct-sim").unwrap(),
+                            instrument: InstrumentId::new("BTCUSDT").unwrap(), client_order_id: row.client_order_id.clone(),
+                            venue_order_id: "51".into(), native_trade_id: None, kind: VenueReportKind::Canceled,
+                            qty: Qty::ZERO, price: Price::ZERO, fee: Cash::ZERO, fee_asset: AssetId::new("USDT").unwrap(),
+                            gross_quote: None, time: f.logical.clone(), provenance: "synthetic".into(),
+                        },
+                        product: Product::Spot, cumulative_qty: Qty::ZERO,
+                    });
+                }
+            }
+            let outcome = native_outcome(&mut f.core, report, 2);
+            assert!(!outcome.restore_complete && !outcome.liability_recovered());
+            assert_eq!(outcome.monitor_quarantine().unwrap(), BTreeSet::from([first, second]));
+            assert!(f.core.drain_events().is_empty());
+        }
+    }
+
+    #[test]
+    fn native_open_does_not_duplicate_a_missing_sibling_issue() {
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let missing = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+        let sibling = lost_ack_order(&mut f, 1, "BTCUSDT", false);
+        f.core.drain_events();
+        let mut report = open_report(&[(&missing, "51"), (&sibling, "52")]);
+        report.orders[0].state = RecoveryOrderState::Unknown;
+        report.orders[0].issue = Some("unavailable".into());
+        let result = native_outcome(&mut f.core, report, 2);
+        assert!(!result.restore_complete && !result.liability_recovered());
+        let details = result.diagnostics.get("liability_recovery").unwrap();
+        assert_eq!(details.get("issues").unwrap().as_array().unwrap().len(), 1);
+        assert!(f.core.order_by_client_id(&missing).unwrap().venue_order_id.is_none());
+        assert_eq!(f.core.order_by_client_id(&sibling).unwrap().venue_order_id.as_deref(), Some("52"));
+    }
+
+    #[test]
+    fn native_open_scopes_collisions_to_the_registered_instrument() {
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        f.core.install_spot_instrument(InstrumentId::new("ETHUSDT").unwrap(), AssetId::new("ETH").unwrap()).unwrap();
+        let a = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+        let b = lost_ack_order(&mut f, 1, "BTCUSDT", true);
+        let c = lost_ack_order(&mut f, 2, "ETHUSDT", true);
+        f.core.drain_events();
+        let conflict = open_report(&[(&a, "71"), (&b, "71"), (&c, "71")]);
+        assert!(!native_outcome(&mut f.core, conflict, 2).liability_recovered());
+        for client in [&a, &b] {
+            assert!(f.core.order_by_client_id(client).unwrap().venue_order_id.is_none());
+        }
+        assert_eq!(f.core.order_by_client_id(&c).unwrap().venue_order_id.as_deref(), Some("71"));
+        assert_eq!(f.core.drain_events().len(), 1);
+        let valid = open_report(&[(&a, "71"), (&b, "72"), (&c, "71")]);
+        assert!(native_outcome(&mut f.core, valid, 3).liability_recovered());
+        assert_eq!(f.core.drain_events().len(), 2);
+    }
+
+    #[test]
+    fn native_open_partial_is_booked_from_the_original_trade_once_and_holds_the_remainder() {
+        use myrmeon_core::oms::OrderState;
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let id = lost_ack_order(&mut f, 0, "BTCUSDT", true);
+        let prior = f.core.order_by_client_id(&id).unwrap().reserved_cash;
+        f.core.drain_events();
+        let batch = || {
+            let mut report = open_report(&[(&id, "101")]);
+            report.orders[0].native_trade_ids.push("11".into());
+            report.evidence.trades.push(open_trade(&id, "101", "11"));
+            report
+        };
+        let outcome = native_outcome(&mut f.core, batch(), 2);
+        assert!(outcome.liability_recovered(), "{:?}", outcome.diagnostics);
+        let partial = f.core.order_by_client_id(&id).unwrap().clone();
+        assert_eq!(partial.state, OrderState::PartiallyFilled);
+        assert_eq!(partial.fills.len(), 1);
+        assert_eq!(partial.filled_qty, Cash::parse("0.25").unwrap());
+        assert!(partial.reserved_cash.is_positive() && partial.reserved_cash < prior);
+        let events = f.core.drain_events();
+        assert_eq!(events.iter().filter(|e| e.event_type == DomainEventType::FillApplied).count(), 1);
+        assert!(native_outcome(&mut f.core, batch(), 3).liability_recovered());
+        assert!(f.core.drain_events().is_empty());
+        let mut wrong = batch();
+        wrong.evidence.trades[0].fee = Cash::ZERO;
+        assert!(!native_outcome(&mut f.core, wrong, 4).liability_recovered());
+        assert!(!native_outcome(&mut f.core, open_report(&[(&id, "101")]), 5).liability_recovered());
+        assert!(f.core.drain_events().is_empty());
+        assert_eq!(f.core.order_by_client_id(&id), Some(&partial));
+    }
+
+    #[test]
+    fn native_open_recovers_an_unknown_booked_partial_and_replays_legacy_acks() {
+        use myrmeon_core::oms::{OrderState, RECOVERED_PARTIAL_OPEN};
+        let mut f = core_fixture_for(Mode::LiveControlled, "binance");
+        let mut replay = f.core.clone();
+        let id = lost_ack_order(&mut f, 0, "BTCUSDT", false);
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        let batch = || {
+            let mut report = open_report(&[(&id, "101")]);
+            report.orders[0].native_trade_ids.push("11".into());
+            report.evidence.trades.push(open_trade(&id, "101", "11"));
+            report
+        };
+        assert!(native_outcome(&mut f.core, batch(), 2).liability_recovered());
+        let partial = f.core.order_by_client_id(&id).unwrap().clone();
+        assert_eq!(partial.state, OrderState::PartiallyFilled);
+        assert_eq!(partial.filled_qty, Cash::parse("0.25").unwrap());
+        assert!(partial.reserved_cash.is_positive());
+        let events = f.core.drain_events();
+        replay.replay_events(&events).unwrap();
+
+        // A later uncertain observation hides the working state, never the
+        // installed fill. The next proof repeats only that original fill.
+        let ack = events.iter().find(|e| e.event_type == DomainEventType::OrderAcknowledged).unwrap();
+        let mut report = VenueReport::from_json(ack.payload.get("report").unwrap()).unwrap();
+        let mut now = ack.logical_time.clone();
+        now.ticks_ns += 1;
+        report.time = now.clone();
+        report.kind = VenueReportKind::Unknown;
+        report.provenance = "synthetic-unknown".into();
+        f.core.apply_report(&report, &now, &f.mono).unwrap();
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert_eq!(replay.order_by_client_id(&id).unwrap().state, OrderState::Unknown);
+        assert_eq!(replay.semantic_snapshot(), f.core.semantic_snapshot());
+
+        // Previously published ACKs after UNKNOWN must still replay as ACKED.
+        // Only new verified evidence may correct that historical state.
+        let mut legacy = replay.clone();
+        now.ticks_ns += 1;
+        report.time = now.clone();
+        report.kind = VenueReportKind::Accepted;
+        report.provenance = "recovery-native-open".into();
+        f.core.apply_report(&report, &now, &f.mono).unwrap();
+        let old = f.core.drain_events();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].payload.str_field("state"), Ok("ACKED"));
+        legacy.replay_events(&old).unwrap();
+        assert_eq!(legacy.order_by_client_id(&id).unwrap().state, OrderState::Acked);
+        assert_eq!(legacy.semantic_snapshot(), f.core.semantic_snapshot());
+
+        for mut restored in [replay, legacy] {
+            let mut verifier = restored.clone();
+            assert!(native_outcome(&mut restored, batch(), 3).liability_recovered());
+            assert_eq!(restored.order_by_client_id(&id), Some(&partial));
+            let correction = restored.drain_events();
+            assert_eq!(correction.len(), 1);
+            let event = &correction[0];
+            assert_eq!(event.event_type, DomainEventType::OrderAcknowledged);
+            assert_eq!(event.payload.str_field("state"), Ok("PARTIALLY_FILLED"));
+            assert_eq!(event.payload.get("report").unwrap().str_field("provenance"), Ok(RECOVERED_PARTIAL_OPEN));
+            let mut wrong = event.clone();
+            wrong.payload = wrong.payload.set("state", Json::str("ACKED"));
+            wrong.payload_digest = Digest::of_json(&wrong.payload);
+            wrong.event_id = wrong.compute_event_id();
+            assert!(verifier.replay_event(&wrong).is_err());
+            verifier.replay_events(&correction).unwrap();
+            assert_eq!(verifier.semantic_snapshot(), restored.semantic_snapshot());
+            assert!(native_outcome(&mut verifier, batch(), 4).liability_recovered());
+            assert!(verifier.drain_events().is_empty());
+            assert_eq!(verifier.order_by_client_id(&id), Some(&partial));
+        }
+    }
+
     fn liability_outcome(orders: Vec<RecoveryOrderObservation>) -> RecoveryOutcome {
         liability_outcome_configured(orders, false, |_| {})
     }
@@ -4592,26 +6425,30 @@ mod tests {
         previously_witnessed_account: bool,
         configure: impl FnOnce(&mut MockKernel),
     ) -> RecoveryOutcome {
+        let report = NativeRecoveryReport {
+            orders,
+            order_coverage_complete: true,
+            ..Default::default()
+        };
+        mock_report_outcome(report, RecoveryAccount::External(None), previously_witnessed_account, configure)
+    }
+
+    fn mock_report_outcome(
+        report: NativeRecoveryReport,
+        account: RecoveryAccount<'_>,
+        previously_witnessed_account: bool,
+        configure: impl FnOnce(&mut MockKernel),
+    ) -> RecoveryOutcome {
         let config = reconciliation_config(1, None, PathBuf::from("unused-liability-boot"));
         let mut kernel = MockKernel::default();
         replay_durable_epochs(&[open_order_prefix(1)], &mut kernel).unwrap();
         kernel.gtc_only = true;
         configure(&mut kernel);
-        let mut observations = load_reconciliation_inputs(
-            &config,
-            RecoveryAccount::External(None),
-            false,
-        );
-        assert!(observations
-            .differences
-            .iter()
-            .any(|row| row.starts_with("EXTERNAL_ACCOUNT_WITNESS_REQUIRED:")));
-        let report = NativeRecoveryReport {
-            evidence: NativeRecoveryEvidence::default(),
-            orders,
-            issues: Vec::new(),
-            order_coverage_complete: true,
-        };
+        let mut observations = load_reconciliation_inputs(&config, account, false);
+        if matches!(account, RecoveryAccount::External(None)) {
+            assert!(observations.differences.iter()
+                .any(|row| row.starts_with("EXTERNAL_ACCOUNT_WITNESS_REQUIRED:")));
+        }
         apply_native_recovery_report(&mut observations, &report);
         let replay = ReplayOutcome {
             last_sequence: kernel.current_sequence(),
@@ -4626,7 +6463,7 @@ mod tests {
             observations,
             RestoredPrefix {
                 replay,
-                prior_horizon: 0,
+                prior_horizon: 0, account_horizon: 0,
                 checkpoint_status: "DISABLED".into(),
                 checkpoint_base: 0,
                 checkpoint_details: Json::Null,
@@ -4635,6 +6472,103 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn account_witness_floor_tracks_execution_and_original_order_without_aging_on_replay() {
+        use DomainEventType::*;
+        let row = |kind, payload| account_event_floor(&issue_event(7, 2, kind, payload, None));
+        assert_eq!(row(OrderInstalled, Json::object()), 7000);
+        assert_eq!(row(TransportInstalled, Json::object()), 7000);
+        let time = Json::object().set("timeline", Json::str(test_timeline().as_str()))
+            .set("ticks_ns", Json::int(4200));
+        let fill = Json::object().set("report", Json::object().set("time", time.clone()));
+        assert_eq!(row(FillApplied, fill.clone()), 4200);
+        assert_eq!(row(OrderTerminal, fill.clone()), 4200);
+        assert_eq!(row(OrderAcknowledged, fill), 4200);
+        let alien = time.set("timeline", Json::str("other"));
+        assert_eq!(row(FillApplied, Json::object().set("report", Json::object().set("time", alien))), 7000);
+        assert_eq!(row(OrderTerminal, Json::Null), 7000);
+        let witness = Json::object().set("cutoff_ns", Json::int(5000));
+        assert_eq!(row(RecoveryObserved, Json::object().set("witness", witness)
+            .set("disposition", Json::str("ACCOUNT_DIFFERENCES"))), 5000);
+        assert_eq!(row(RecoveryObserved, Json::object()), 7000);
+        let mut receipt = issue_event(7, 2, RecoveryObserved, Json::object()
+            .set("source", Json::str("venue-account-trade-tape"))
+            .set("observed_logical_ns", Json::int(7000))
+            .set("occurrence_ns", Json::int(4200)), Some(LogicalOrderId(Digest::of(b"known-order"))));
+        assert_eq!(account_event_floor(&receipt), 7000);
+        receipt.fill_ref = Some(Digest::of(b"known-trade"));
+        assert_eq!(account_event_floor(&receipt), 4200);
+        receipt.payload = receipt.payload.set("observed_logical_ns", Json::int(6999));
+        assert_eq!(account_event_floor(&receipt), 7000);
+    }
+
+    #[test]
+    fn account_witness_pin_formats_never_fall_back_or_override() {
+        let dir = temp_dir("account-pin");
+        let path = dir.join("witness.json");
+        let text = "{\r\n  \"z\": 1, \"a\": 2\r\n}\r\n";
+        let raw = "b4062316856a0a30c5bdc6fabf70ba78efc07ffb2fedac9982c61f6344e69c42";
+        let expected = Json::parse(text).unwrap();
+        let canonical = Digest::of_json(&expected).hex();
+        let config = Json::object().set("account_witness", Json::str(path.to_str().unwrap()));
+        let raw_config = config.clone()
+            .set("account_witness_digest_format", Json::str("RAW_BYTES_V1"))
+            .set("account_witness_sha256", Json::str(raw));
+        let legacy = config.clone().set("account_witness_sha256", Json::str(&canonical));
+        let file = WitnessFile::configured(&raw_config).unwrap().unwrap();
+        let old = WitnessFile::configured(&legacy).unwrap().unwrap();
+        assert!(!file.reserved_only());
+        assert!(file.read().is_err());
+        assert!(WitnessFile::configured(&config).unwrap().unwrap().reserved_only());
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(file.read().unwrap(), expected);
+        assert_eq!(old.read().unwrap(), expected);
+        let wrong = config.clone().set("account_witness_sha256", Json::str(raw));
+        assert!(WitnessFile::configured(&wrong).unwrap().unwrap().read().is_err());
+        let wrong = raw_config.clone().set("account_witness_sha256", Json::str(&canonical));
+        assert!(WitnessFile::configured(&wrong).unwrap().unwrap().read().is_err());
+        let rc = reconciliation_config(1, None, dir.join("unused-boot"));
+        let cut = || load_reconciliation_inputs(&rc, RecoveryAccount::External(Some(file)), false);
+        let native = || NativeRecoveryEvidence { account: Some(Json::object()), ..Default::default() };
+        let mut valid = cut();
+        apply_native_recovery_evidence(&mut valid, native());
+        assert_eq!(valid.account.as_ref(), Some(&expected));
+        assert_eq!(valid.account_source, "EXTERNAL");
+        std::fs::write(&path, expected.canonical_bytes()).unwrap();
+        assert_eq!(old.read().unwrap(), expected);
+        let mut mismatch = cut();
+        apply_native_recovery_evidence(&mut mismatch, native());
+        assert!(mismatch.account.is_none());
+        assert!(mismatch.differences.iter().any(|d| d.contains("witness digest differs")));
+        std::fs::write(&path, b"").unwrap();
+        assert!(file.read().is_err() && old.read().is_err());
+        let mut no_file = load_reconciliation_inputs(&rc, RecoveryAccount::External(None), false);
+        apply_native_recovery_evidence(&mut no_file, native());
+        assert_eq!(no_file.account_source, "NATIVE_READ_ONLY");
+        assert!(no_file.account.is_some());
+    }
+
+    #[test]
+    fn account_witness_configuration_rejects_orphan_and_malformed_pins() {
+        let pin = Json::object().set("account_witness_sha256", Json::str("a".repeat(64)));
+        let file = Json::object().set("account_witness", Json::str("history.json"));
+        for bad in [
+            pin.clone(),
+            pin.clone().set("account_witness", Json::str("")),
+            pin.clone().set("account_witness", Json::str("  ")),
+            pin.clone().set("account_witness", Json::str(" history.json")),
+            pin.set("account_witness", Json::Null),
+            file.clone().set("account_witness_digest_format", Json::str("RAW_BYTES_V1")),
+            file.clone().set("account_witness_digest_format", Json::str("UNKNOWN"))
+                .set("account_witness_sha256", Json::str("0".repeat(64))),
+            file.clone().set("account_witness_sha256", Json::str("xxx")),
+            file.set("account_witness_sha256", Json::str(format!("a{}b", "é".repeat(31)))),
+        ] {
+            assert!(WitnessFile::configured(&bad).is_err(), "{bad:?}");
+        }
+        assert!(WitnessFile::configured(&Json::object()).unwrap().is_none());
     }
 
     #[test]
@@ -4750,6 +6684,82 @@ mod tests {
         assert_eq!(outcome.reconciliation.unknown_open_orders, vec!["ns-open".to_string()]);
     }
 
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    #[test]
+    fn unsent_review_never_discards_a_native_conflict_on_an_empty_local_set() {
+        let check = |report, prior, pending, redemption| {
+            let out = mock_report_outcome(report, RecoveryAccount::External(None), prior, |k| {
+                k.open_orders.clear();
+                k.pending_installs = pending;
+                k.pending_redemptions = redemption;
+            });
+            assert!(!out.restore_complete);
+            out.diagnostics.bool_field("unsent_review_eligible").unwrap()
+        };
+        assert!(check(open_report(&[]), false, 0, false));
+        assert!(!check(open_report(&[]), true, 0, false));
+        assert!(!check(open_report(&[]), false, 1, false));
+        assert!(!check(open_report(&[]), false, 0, true));
+        assert!(!check(NativeRecoveryReport::default(), false, 0, false));
+        assert!(!check(open_report(&[("ns-other", "101")]), false, 0, false));
+        for issue in ["EXTERNAL_WALLET_ORDER_UNRESOLVED", "WALLET_FILL_INDEX_DISAGREEMENT",
+                      "EXTERNAL_WALLET_FILL_UNRESOLVED", "SPOT_HISTORY_IDENTITY_CONFLICT"] {
+            let mut report = open_report(&[]);
+            report.issues.push(issue.into());
+            assert!(!check(report, false, 0, false), "{issue}");
+        }
+        let mut filled = open_report(&[]);
+        filled.evidence.trades.push(open_trade("ns-other", "101", "trade"));
+        assert!(!check(filled, false, 0, false));
+        let mut account = open_report(&[]);
+        account.evidence.account = Some(Json::object());
+        assert!(!check(account, false, 0, false));
+    }
+
+    #[test]
+    fn unsent_review_preserves_initial_export_selection() {
+        let dir = temp_dir("unsent-review");
+        let tape = dir.join("history");
+        let companion = dir.join("history.market-journal");
+        let config = reconciliation_config(1, Some(tape.clone()), dir.join("boot"));
+        let observed = || load_reconciliation_inputs(&config, RecoveryAccount::External(None), false);
+        assert!(observed().venue_exports_absent);
+        for (i, path) in [companion, tape].into_iter().enumerate() {
+            std::fs::write(&path, b"invalid").unwrap();
+            let original = observed();
+            std::fs::rename(&path, dir.join(format!("retained-{i}"))).unwrap();
+            assert!(!original.venue_exports_absent);
+            assert!(observed().venue_exports_absent);
+        }
+    }
+
+    #[test]
+    fn rc4_cold_history_conflict_alone_blocks_recovery() {
+        // Strict completion and narrow personal recovery are mutually exclusive.
+        for (account, strict) in [
+            (RecoveryAccount::TradeTapeOnly, true),
+            (RecoveryAccount::External(None), false),
+        ] {
+            let mut report = open_report(&[("ns-open", "0x01")]);
+            let clean = mock_report_outcome(report.clone(), account, false, |_| {});
+            assert_eq!(clean.restore_complete, strict);
+            assert!(clean.liability_recovered());
+            assert_eq!(clean.narrow_personal_recovery_eligible(), !strict);
+            assert_eq!(clean.diagnostics.bool_field("can_recheck_personal"), Ok(!strict));
+
+            report.issues = vec!["SPOT_HISTORY_IDENTITY_CONFLICT".into()];
+            let blocked = mock_report_outcome(report, account, false, |_| {});
+            assert!(!blocked.restore_complete);
+            assert!(!blocked.liability_recovered());
+            assert!(!blocked.narrow_personal_recovery_eligible());
+            assert_eq!(blocked.diagnostics.bool_field("can_recheck_personal"), Ok(false));
+            let detail = blocked.diagnostics.get("liability_recovery").unwrap();
+            assert_eq!(detail.get("issues"), Some(&Json::array(vec![
+                Json::str("LIABILITY_COLLECTION: SPOT_HISTORY_IDENTITY_CONFLICT"),
+            ])));
+        }
+    }
+
     #[test]
     fn liability_blocks_unknown_conflict_and_any_observation_issue() {
         for state in [RecoveryOrderState::Unknown, RecoveryOrderState::Conflict] {
@@ -4758,6 +6768,8 @@ mod tests {
             observation.issue = Some("independent observation was not resolved".into());
             let outcome = liability_outcome(vec![observation]);
             assert!(!outcome.liability_recovered(), "{state:?}");
+            assert_eq!(outcome.diagnostics.bool_field("can_recheck_personal"),
+                Ok(state == RecoveryOrderState::Unknown));
             let detail = outcome.diagnostics.get("liability_recovery").unwrap();
             assert_eq!(detail.str_field("status"), Ok("BLOCKED"));
             assert_eq!(detail.int_field("open_count"), Ok(0));
@@ -4800,7 +6812,7 @@ mod tests {
             observations,
             RestoredPrefix {
                 replay: ReplayOutcome::default(),
-                prior_horizon: 0,
+                prior_horizon: 0, account_horizon: 0,
                 checkpoint_status: "DISABLED".into(),
                 checkpoint_base: 0,
                 checkpoint_details: Json::Null,

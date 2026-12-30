@@ -76,7 +76,8 @@ function Raw({ value, label }: { value: unknown; label: string }) {
   );
 }
 
-export function FillsChart({ fills }: { fills: Row[] }) {
+export function FillsChart({ fills, language }: { fills: Row[]; language: Language }) {
+  const zh = language === "zh";
   const points = useMemo(() => {
     const ordered = [...fills]
       .map((row) => ({ at: number(row.at_ns), notional: (number(row.price) ?? 0) * (number(row.qty) ?? 0) }))
@@ -104,14 +105,14 @@ export function FillsChart({ fills }: { fills: Row[] }) {
   return (
     <div className="lane-chart">
       <div className="section-head">
-        <h4>累计成交额</h4>
-        <span className="muted small">{points.length} 笔</span>
+        <h4>{zh ? "累计成交额" : "Cumulative traded value"}</h4>
+        <span className="muted small">{points.length}{zh ? " 笔" : " fills"}</span>
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="累计成交额随时间变化">
+      <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={zh ? "累计成交额随时间变化" : "Cumulative traded value over time"}>
         <polyline points={path} fill="none" stroke="var(--accent)" strokeWidth="2" />
         <line x1="10" y1={height - 14} x2={width - 10} y2={height - 14} stroke="var(--border)" strokeWidth="1" />
       </svg>
-      <p className="muted small">{`${stamp(points[0].at)} → ${stamp(points[points.length - 1].at)}`}</p>
+      <p className="muted small">{`${stamp(points[0].at)} – ${stamp(points[points.length - 1].at)} UTC`}</p>
     </div>
   );
 }
@@ -132,7 +133,7 @@ export function LaneReport({
   if (section === "fills" && rows.length) {
     body = (
       <>
-        <FillsChart fills={rows} />
+        <FillsChart fills={rows} language={language} />
         <Table
           columns={[
             [t(language, "laneTime"), (row) => <span className="mono">{stamp(row.at_ns)}</span>],

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 
 from myrmeon_event_study import aligned, trace, NS
+from myrmeon_mcp_ledger import read_native_report
 from myrmeon_mcp_product import Product, SCOPES
 from myrmeon_mcp_policy import WORKBENCH_RESEARCH_READS
 from myrmeon_mcp_rustbridge import BridgeError
@@ -113,6 +114,7 @@ class Replay(unittest.TestCase):
             result_path=str(report),
             config=str(self.config),
             config_sha256=hashlib.sha256(self.config.read_bytes()).hexdigest(),
+            **read_native_report(report).proof(),
         )
         self.args = dict(
             task_id=self.task["task_id"],

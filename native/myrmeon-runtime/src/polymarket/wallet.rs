@@ -174,17 +174,106 @@ impl<'a> Polygon<'a> {
     }
 
     pub(crate) fn request(&self, method: &str, params: Vec<Json>) -> Result<Json> {
+        self.read(method, params, false)
+    }
+
+    pub(super) fn cancel_observation(&self, method: &str, params: Vec<Json>) -> Result<Json> {
+        self.read(method, params, true)
+    }
+
+    fn read(&self, method: &str, params: Vec<Json>, strict: bool) -> Result<Json> {
         // The only POSTs here are bounded read-only JSON-RPC calls.
         if !matches!(method, "eth_chainId" | "eth_getCode" | "eth_call" | "eth_getTransactionReceipt" | "eth_getBlockByNumber") {
             return Err(invalid("read-only Polygon RPC"));
         }
+        self.query(method, params, strict)
+    }
+
+    fn is_controlled_endpoint(&self) -> bool {
+        self.url.strip_prefix("http://").and_then(|s| s.strip_suffix('/'))
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|a| a.ip().is_loopback() && a.port() != 0)
+    }
+
+    // Synthetic peer only. A strict read cannot accept an RPC error beside
+    // a result, a different chain or an ABI value of the wrong width.
+    pub(super) fn controlled_permission(&self, to: Address, data: Vec<u8>) -> Result<U256> {
+        if !self.is_controlled_endpoint()
+            || self.read("eth_chainId", vec![], true)?.as_str() != Some("0x89")
+        {
+            return Err(invalid("controlled permission requires local Polygon peer"));
+        }
+        let call = Json::object().set("to", Json::str(format!("{to:#x}")))
+            .set("data", Json::str(format!("0x{}", alloy_primitives::hex::encode(data))));
+        let word = self.read("eth_call", vec![call, Json::str("latest")], true)?;
+        let bytes = word.as_str().and_then(|s| s.strip_prefix("0x"))
+            .filter(|hex| hex.len() == 64)
+            .and_then(|hex| alloy_primitives::hex::decode(hex).ok())
+            .ok_or_else(|| invalid("invalid local permission result"))?;
+        Ok(U256::from_be_slice(&bytes))
+    }
+
+    /// A separate loopback-only operation. Production and general purpose
+    /// callers retain the existing set of allowed read methods.
+    pub(super) fn controlled_logs(&self, filter: Json) -> Result<Json> {
+        if !self.is_controlled_endpoint() { return Err(invalid("controlled Polygon logs require loopback")); }
+        self.query("eth_getLogs", vec![filter], true)
+    }
+
+    /// Fixed event, indexed maker and bounded range. General RPC callers
+    /// cannot supply an arbitrary production log filter through this path.
+    pub(super) fn production_fill_logs(
+        &self, from: u64, through: u64, exchanges: &std::collections::BTreeSet<Address>, maker: Address,
+    ) -> Result<Json> {
+        use alloy_sol_types::SolEvent;
+        let rpc = Self::production(self.agent, self.url)?;
+        if through < from || through - from >= 512 || maker == Address::ZERO
+            || exchanges.is_empty() || exchanges.len() > 4 || exchanges.contains(&Address::ZERO)
+        {
+            return Err(invalid("invalid production Polygon fill window"));
+        }
+        let filter = Json::object()
+            .set("fromBlock", Json::str(format!("0x{from:x}")))
+            .set("toBlock", Json::str(format!("0x{through:x}")))
+            .set("address", Json::array(exchanges.iter().map(|a| Json::str(format!("{a:#x}"))).collect()))
+            .set("topics", Json::array(vec![
+                Json::str(format!("{:#x}", super::receipt::OrderFilled::SIGNATURE_HASH)),
+                Json::Null,
+                Json::str(format!("{:#x}", maker.into_word())),
+            ]));
+        rpc.query("eth_getLogs", vec![filter], true)
+    }
+
+    fn query(&self, method: &str, params: Vec<Json>, strict: bool) -> Result<Json> {
         let body = Json::object().set("jsonrpc", Json::str("2.0")).set("id", Json::int(1))
             .set("method", Json::str(method)).set("params", Json::array(params));
-        let text = self.agent.post(self.url).header("Content-Type", "application/json")
+        let mut response = self.agent.post(self.url).header("Content-Type", "application/json")
             .send(body.canonical_string().as_bytes())
-            .and_then(|mut response| response.body_mut().with_config().limit(1_048_576).read_to_string())
+            .map_err(|_| invalid("POLYGON_READ_RPC_UNAVAILABLE"))?;
+        if strict && response.status().as_u16() != 200 {
+            return Err(invalid("UNBOUND_POLYGON_RESPONSE"));
+        }
+        let text = response.body_mut().with_config().limit(1_048_576).read_to_string()
             .map_err(|_| invalid("POLYGON_READ_RPC_UNAVAILABLE"))?;
         let reply = Json::parse(&text)?;
+        // Only a bound, error-only log response can describe a provider
+        // capability. Never turn a malformed reply or a timeout into absence.
+        if let Some(error) = reply.get("error").filter(|_| method == "eth_getLogs" && strict) {
+            reply.config_fields("log RPC failure", &["jsonrpc", "id", "error"])?;
+            if reply.int_field("id")? != 1 || reply.str_field("jsonrpc")? != "2.0" {
+                return Err(invalid("UNBOUND_POLYGON_RESPONSE"));
+            }
+            let message = error.str_field("message")?.to_ascii_lowercase();
+            return Err(invalid(match error.int_field("code")? {
+                -32601 | -32004 if !message.trim().is_empty() => "LOG_METHOD_UNAVAILABLE",
+                -32602 | -32005 | -32000 if ["block range", "block limit", "too many blocks", "too many results"]
+                    .iter().any(|word| message.contains(word)) => "LOG_RANGE_LIMIT",
+                _ => "POLYGON_READ_REJECTED",
+            }));
+        }
+        if strict {
+            reply.config_fields("cancel receipt", &["jsonrpc", "id", "result"])?;
+        }
         if reply.int_field("id")? != 1 || reply.str_field("jsonrpc")? != "2.0" {
             return Err(invalid("UNBOUND_POLYGON_RESPONSE"));
         }
@@ -261,7 +350,7 @@ impl<'a> Polygon<'a> {
             (parse_address(asset.version.position_ledger())?,Erc1155::balanceOfCall{account:wallet.funder,id}.abi_encode())
         }else{(parse_address(super::route::COLLATERAL)?,Erc20::balanceOfCall{account:wallet.funder}.abi_encode())};
         let query=Json::object().set("to",Json::str(format!("{to:#x}"))).set("data",Json::str(format!("0x{}",alloy_primitives::hex::encode(data))));
-        let value=self.request("eth_call",vec![query,Json::str(block)])?;
+        let value=self.read("eth_call",vec![query,Json::str(block)],true)?;
         value.as_str().filter(|v|v.len()==66 && v.starts_with("0x")).and_then(|v|v.parse::<U256>().ok()).ok_or_else(||invalid("unverified token balance"))
     }
 

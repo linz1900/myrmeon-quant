@@ -1,6 +1,82 @@
 # Desktop funds and risk
 
+## Cash after termination or revocation
+
+Expiry, a confirmed early contract end and withdrawal of the funding delegation release settled idle cash to the eligible account balance. Pending orders keep their reserves. Later releases automatically increase free cash by the remaining amount. A resumable pause preserves the contract. Dedicated allocations stay private while active. Account settings show available cash, reserves and exchange cash. Balance details explains the ledger total. Contract limits and placement authorization still apply.
+
+## Cash after expiry
+
+The shared order budget automatically includes free settlement cash of retired allocations in the same pool. A formal principal return is a separate accounting action. The strategy cannot resume on the strength of its old funds. See [manual orders](manual-live.md).
+
+## Reading balances during recovery
+
+Exchange available funds, locally reserved amounts and ledger capacity can differ. A missing order keeps its original maximum debit including applicable fees. Already reflected venue holds are not deducted again when their identity is proved. An unverified incoming fill provides no spending credit. The amount available to an instruction is also limited by its contract, inventory and account risk checks.
+
+The first observation after a scoped restart uses the per-asset inventory guard. A pending token recheck can leave unrelated balances usable. A confirmed uncovered shared obligation is different. [Execution protection](execution-protection.md) describes each decision.
+
+## Recovery of transferred positions · 29 December 2026
+
+Private development now checks source and destination shares against each original purchase, transfer receipt and remaining lot when restoring the desk. If quantities, cost or fee basis disagree, preserve the image and original Journal for reconciliation. Do not recreate the transfer from current balances. No change to ordinary approvals.
+
+The private offline command `myrmeon-control verify-spot-transfer ORIGINAL_PIN PURCHASE_PIN TRANSFER_PIN` accepts the retained synthetic desk capture on standard input, up to 1 MiB. Use binary input and pins from the separate pre-loss parent record. Only one controlled Spot purchase with one desk transfer, an unused second preview and subsequent revocation is covered. It prints local strategy amounts, a terminal digest and no send authority. Exit 2 leaves the observation unverified. Keep the output private. See [the exercised example](../../plans/2.5.0/evidence/engine/transfer-observer.md).
+
+## Competing native child orders · 29 December 2026
+
+After an interrupted session, a list leg or triggered order can conflict with another order even if no fill is visible. Keep the affected reserves in place. Compare the original parent, child and market with the account history before retrying. A fresh grant cannot decide which order owns an execution.
+
+## Spot ownership and interrupted control · 29 December 2026
+
+In a Spot contract's details, expand original purchases and transfers to compare the original book with all other books. A transfer does not sell the asset. Cumulative quantities can include repeated trips. Remaining cost and paid entry fee use the quote asset. The fee is already included in recorded charges. Do not add it again. Order reserves are separate. Unsettled amounts cover the entire strategy book. Account charges without a verified link stay outside this contract. Earlier history providers may omit these details.
+
+## Queued orders and account restrictions in 2.5.0 development
+
+A brief account restriction can stop an order that was already queued. Clearing it does not send the old order. If a gateway log shows RISK_RESTRICTED with PROVEN_NOT_SENT, check outstanding orders, reserved funds and the account state. That reason alone does not imply the strategy authorization expired. A different order still needs current funding and authority. A POSSIBLY_SENT attempt requires reconciliation before considering any replacement. See [the order checks](adr/0159-queued-capital-risk.md).
+
+## Finding the owner of an order in 2.5.0 development
+
+In **My orders**, select a strategy name to see the original contract version, instrument and available status. Expand **Contract and order IDs** for the recorded references. If a strategy has been replaced, check the version before using **All contracts** to manage it. Personal orders use the label `manual`. Their reservations stay on the personal book.
+
+Open **Fills** to check individual charges and expand **IDs** for the venue trade ID. **Total fill fees** covers the recorded trades for this contract, grouped by currency. It excludes other charges such as funding. A book debt may remain even when the contract has no unresolved orders. In the post-RC01 development build, open **View original contract** and choose **Orders** for a verified Spot order. On the page containing that order, compare **Net fill movements including fees**, **Original lots remaining in this book** and **Order reserves**. Fees are already included in net movements. A later sale by another contract can reduce the remaining lots without changing the earlier cash movement.
+
+For prediction claims, use the same view to compare posted fills with the remaining shares. A transferred or redeemed share can leave the book without a new sale. Fill movements exclude payouts, redemption fees and anticipated proceeds.
+
+For perpetual contracts, compare **Realized P&L before fees** with **Realized P&L after fees**. **Margin added** and **Margin released** show collateral moved by the fills. Do not add either figure to P&L. Funding, shared position value and unrealized changes are outside these totals.
+
+If history is behind the Service or the product differs, the desktop hides the settlement summary even if the selected order still matches. Select **Refresh history** to check the status and Journal again. This read does not submit an order. Older versions may have no settlement summary. Check account records for transfers, balances and debt. The shared book warning gives no debt amount attributable to an individual contract.
+
+## Checking a fill after contract replacement
+
+Open **My contracts**, find the original contract, expand **Details and original receipts** and choose **Inspect receipt**. Open **Order history**. Check the selected contract and Journal prefix before opening the order. Compare the symbol, order and **Venue trade ID** with your record. A late fill still belongs to its original order, even after a replacement begins. In the development version, select the strategy on a completed order in **My orders** to open **Historical contract · Read only**. The original admission and contract records must still be available. This view has no authority to cancel the order or stop the successor.
+
+The timeline can show a Binance trade ID when the saved fill supplies a verified decimal identifier. Older records and unsupported formats may omit it. A missing label does not mean there was no fill. If the Journal or contract scope changes while paging, refresh and start again at the first page.
+
+## Grant controls in the private 2.5.0 build
+
+The controlled Spot test desk offers **Limit total grant principal** and **Set a grant deadline** on a new authorization. Both start on. Turning either off requires an explicit review. A Task always needs a finite limit. With the total off, available funding still depends on the account ceiling, other commitments, cash and Task limits. An unavailable value does not mean a limit is off. With no Grant deadline, individual contracts still expire and revocation and STOP still apply. Ordinary LIVE and PAPER accounts do not offer these controls.
+
+For an eligible active Grant, choose a custom deadline or add 24 or 48 hours to the confirmed deadline. Check the proposed time and the unchanged terms before confirming. If the preview shows a replacement, return to the overview and inspect the changed terms. The current deadline remains in effect until confirmation. An expired review must be prepared again.
+
 [简体中文](desktop-funding_CN.md)
+
+In 2.5.0 development, search My Contracts by account alias and strategy. Check the contract reference before selecting an action. A receipt with no verifiable match to the current book appears separately. Search for the old contract reference and use Inspect receipt to check its original status. In Trading Records, use the account and market labels to find an entry. Instance numbers only distinguish duplicate names in the displayed list. Use the lane and PAPER installation IDs in details to compare records across sessions.
+
+## Reading orders in 2.5.0 development
+
+In **My Contracts**, open the original receipt and expand **Order history**. The current snapshot covers active and selected orders. Its strategy warning can cover other orders. History shows the current page separately from the totals for the scope in the Journal details. An unknown outcome can also count as an unresolved obligation. A missing summary does not establish that the contract has no orders.
+
+For a replaced strategy, start from the receipt that placed the order. The development history reader follows the original order through later fills even when the successor reuses its strategy ID and version. If the original binding cannot be verified, treat that history as unavailable. An empty strategy page can coexist with a blocked account. The controlled recovery reader keeps outside orders separate, including orders that share a client ID with a strategy order. An order disappearing from the open list does not establish cancellation or available funds.
+
+If the Journal changes between pages, use **Refresh history** to restart from the first page. Even a repeated trade ID can be part of a later snapshot with different totals. A handoff describes transport only. It cannot confirm acceptance or a fill. If cancellation history is incomplete, keep the original order under observation and avoid a duplicate request. A terminal order can still have cash, quantity or fees held for settlement.
+
+The read-only `contract-status` command uses the original receipt. It can report historical rows while current restoration is unknown. Check the scope before comparing totals. A personal request snapshot has no all-page Journal total.
+
+## Position takeover in 2.5 development
+
+The position takeover preview lists which contracts a replacement will retire before the transfer. A transfer failure cannot restore them. Refresh the review if the list changes. The bridge checks the list before sending. [Core checks the same review](adr/0037-position-takeover-review.md) at commit. A stale preflight requires a new review. A rejection after native registration can keep the generation reserved until its proposed expiry. An unknown outcome can remain blocked even later. Keep the original confirmation and verify its status before trying another authorization. Commands issued before this feature retain their original evidence.
+
+A new position transfer following authorization needs verified before and after financial revisions. An old authorization without this evidence cannot start a new transfer under the old review. Check the authorization separately because it may have committed. Preserve the original receipt and attempt files. An already attempted transfer can be checked by its original identity without submitting another command.
+
+The private development build offers [manual deadline extensions](adr/0038-private-grant-extension.md) on eligible active grants. Check the review before confirming. Identical terms send no command. A later deadline alone preserves existing contracts. Replacement retires them. The desktop has no automatic renewal switch. A [controlled operator experiment](adr/0067-controlled-grant-renewal.md) is separate from desktop approval and requires a running watcher.
 
 ## Database and returns
 
@@ -20,7 +96,7 @@ For personal Polymarket accounts, Funds & risk shows the original service’s pU
 
 Paper returns the account view and receipt in one read. Pending operations use their original ID and the same verified request context. Each read obtains capital and runtime status once, without caching across requests. Preview and confirmation retain separate checks. Live APIs are unchanged. An unreadable prior review leaves account data visible with funding actions disabled.
 
-After a strategy stop, the desktop reloads the installation or current version and shows the acknowledgement inline. Stopping a strategy leaves existing orders, positions and the lane intact. Verify the stop acknowledgement and worker exit separately.
+In the private 2.5.0 contract inspector, a confirmed strategy stop displays its receipt before the desktop asks for current status. Check the strategy, target and time received. A tag-only receipt identifies the strategy tag. A bound capital receipt also identifies the reviewed generation. A newer status can disagree with a historical stop. If the status check fails, keep the receipt in view and refresh the original contract before acting. Closing or switching the inspector clears its local copy. Working orders can still fill and positions remain. Verify Worker exit and settlement separately.
 “How to restart” displays guidance only. The running service cannot directly restart the same strategy version after its worker exits. Starting the lane or resubmitting the identical plan does not resume it. Completed one-time contracts are not replayed. See PAPER-01.
 
 ## Open orders, positions and settlement
@@ -50,10 +126,12 @@ In a Binance Spot or Polymarket contract, check the transfer from Manual before 
 
 ## Manage a shared budget or transfer funds separately
 
+When authorizing a group, the optional cumulative turnover limit applies across its strategies. It is separate from contributed principal, the order count and the per-order cap. Leaving it blank adds no turnover limit. Zero bars turnover. Use unsigned decimal amounts with at most eight fractional digits and a value below 999999999999999999.99999999. Review the group terms before confirming. A renewal preserves the turnover term.
+
 1. In Funds & risk, check Manual availability, external holds, the committed budget and currency. A dash indicates missing evidence.
 2. Review the budget, expiry, strategy list, top-up and rotation permissions. Use the default group for a single group. Connecting an account grants no authority.
 3. Choose the strategy and transfer an amount from Manual. Review the program, order limit, risk and expiry separately. A continuous cash strategy uses its funded book without entering principal again.
-4. Use Budget and expiry to change the amount, date or both. Compare the old and proposed values. A new generation retires the previous generation’s trading rights. Confirm a fresh contract to continue. Live revocation is terminal.
+4. Use Budget and expiry to change the amount, date or both. Compare the old and proposed values. For an extension, the original deadline applies until the owner confirms the change. If a reply is lost, check the original operation and the current grant status. A recorded request alone cannot establish the [confirmed deadline](adr/0039-grant-confirmation-replay.md). Check each contract’s own deadline after confirmation. Existing STOP decisions remain in force. A changed budget, an earlier future deadline or renewal after expiry requires replacement. A new generation retires the previous generation’s trading rights. Confirm a fresh contract to continue. Live revocation is terminal.
 5. Check realized net PnL and optionally set an alert as a percentage of deployed principal. To return money to Manual or move it within a group, enter the amount, review the source, breakdown and recipients, then check the receipt. No exchange withdrawal occurs.
 
 [Cash book rules and examples](cash-books.md) explain when to resolve orders and positions first. Live cash funding is for the verified owner of eligible Spot and prediction accounts. USD-M collateral, controlled fixtures and Paper have separate authority scopes.
@@ -99,7 +177,7 @@ Restore verifies per-fill surviving quantity and fee totals across every book. `
 accepts an optional `position_transfer.sources` declaration and MCP `generate_contract` /
 `normalize_contract` preserve it.
 
-The desktop previews grant renewal when needed, transfer and activation together. Available transferred holdings allow activation without new cash. Each step has a receipt. A failed activation does not reverse or repeat a confirmed transfer.
+The desktop previews grant renewal when needed, transfer and activation together. When only the active grant’s term is short, review the extension and the separate transfer. A failed transfer leaves an accepted extension in place. If confirmation times out, check the original operation. Continuing after a verified transfer may start the strategy. A missing receipt cannot authorize a second submission. Available transferred holdings allow activation without new cash. Each step has a receipt. A failed activation does not reverse or repeat a confirmed transfer.
 
 A live renewal can replace an expired rejection for the same account, binding, grant and generation. The reviewed request carries the prior proof. Native control verifies it again. A closed renewal receipt reports that activation and order submission never started. An unverified renewal does not imply rejection by the exchange.
 

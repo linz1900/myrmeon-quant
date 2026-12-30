@@ -1,14 +1,14 @@
 {
  "schema": "myrmeon-third-party-licenses/1",
- "manifest_sha256": "e5fea98be4d4348849142bf00566052799211e67bbd81a1a1ca4db8d51feea77",
+ "manifest_sha256": "cefee75f77e448071ada2eda0ee23362a46c1762997e79062b2a5ed7e17f20af",
  "counts": {
-  "components": 513,
+  "components": 514,
   "rust_native_linked": 293,
-  "rust_tauri_linked": 213,
+  "rust_tauri_linked": 214,
   "javascript_bundled": 6,
   "embedded_binaries": 1,
-  "python_user_installed": 54,
-  "license_files": 1480
+  "python_user_installed": 33,
+  "license_files": 1483
  },
  "special_components": {
   "apache_notice_retention": "rust-native/parquet-60.2.0/NOTICE.txt",
@@ -54,8 +54,8 @@
     },
     {
      "path": "rust-native/ahash-0.8.15/ATTRIBUTION.txt",
-     "sha256": "71a5b2882459ec9d98074cf650467c913601ece46672de1e15079463321c809f",
-     "bytes": 386
+     "sha256": "85854a6b75788b2aca1713f997c5a3ba2251b961c1b64d518994755fbba69ed2",
+     "bytes": 395
     }
    ]
   },
@@ -92,8 +92,8 @@
     },
     {
      "path": "rust-native/aho-corasick-1.1.5/ATTRIBUTION.txt",
-     "sha256": "4157267eda190b21898617fbcd9db457af4b5a133c2c93aef681520771623573",
-     "bytes": 399
+     "sha256": "fb7a5eef260df2c20acd06e5537d089c5ad9bb6376338971c5f8a094670619d6",
+     "bytes": 408
     }
    ]
   },
@@ -126,8 +126,8 @@
     },
     {
      "path": "rust-native/allocator-api2-0.2.22/ATTRIBUTION.txt",
-     "sha256": "024237ca0c6417359828595c0f39de2db0ab5ed63638147301a49e26c7ebc5ec",
-     "bytes": 402
+     "sha256": "267e228dec8e15f0dcc8f49e8f812ae967f0295887beec422e73415002d84982",
+     "bytes": 411
     }
    ]
   },
@@ -160,8 +160,8 @@
     },
     {
      "path": "rust-native/alloy-json-abi-1.7.3/ATTRIBUTION.txt",
-     "sha256": "eb943f772bdd3a6eab22c6e3cbb355e22bfece8df4cb42c18ff67a10b636ec0b",
-     "bytes": 378
+     "sha256": "2eca8362576c2ee44e3935e7e22c5cd27ca823c596e31e1bbbe481ae6dc17607",
+     "bytes": 387
     }
    ]
   },
@@ -194,8 +194,8 @@
     },
     {
      "path": "rust-native/alloy-primitives-1.7.3/ATTRIBUTION.txt",
-     "sha256": "a390d1dd85044ce989dcbfa15a88db3b82520d19d793a0bf8a24ea39ce4ec2bc",
-     "bytes": 382
+     "sha256": "2221857d7ab39ab5fa597ea127ef19aadd026481f0508f7d236340f92ce88bb6",
+     "bytes": 391
     }
    ]
   },
@@ -228,8 +228,8 @@
     },
     {
      "path": "rust-native/alloy-rlp-0.3.17/ATTRIBUTION.txt",
-     "sha256": "227c40cf0c53d8fab4e4ba6704a93622bacc3995890a39145e2222e7e0770b3d",
-     "bytes": 369
+     "sha256": "df910b22e24bd1f00e01fe0174c8b90c77a67723e49687a8f58ead639c9973ae",
+     "bytes": 378
     }
    ]
   },
@@ -262,8 +262,8 @@
     },
     {
      "path": "rust-native/alloy-sol-type-parser-1.7.3/ATTRIBUTION.txt",
-     "sha256": "6498d2b3958faa217c1e359250885f970c8f12651a17097340411e08017298d7",
-     "bytes": 392
+     "sha256": "f188962f2dcde5cb83249ec9a73a7597b41c4a04e7435106eff5d5a97616076d",
+     "bytes": 401
     }
    ]
   },
@@ -296,8 +296,8 @@
     },
     {
      "path": "rust-native/alloy-sol-types-1.7.3/ATTRIBUTION.txt",
-     "sha256": "bdb497b3f070fee85d7f62090637d36c701d11dc096554ee6bc6b36137fd04ac",
-     "bytes": 380
+     "sha256": "d62094c1964ac936787f61be45db571f447d6a391d48cdadee38e4dfce478097",
+     "bytes": 389
     }
    ]
   },
@@ -324,8 +324,8 @@
     },
     {
      "path": "rust-native/ar_archive_writer-0.5.5/ATTRIBUTION.txt",
-     "sha256": "fc42094ad6e361c26f271ce7d319cfaa284728a3ea23b5976c1b0695a133a117",
-     "bytes": 382
+     "sha256": "23f260106a076c305b234c095610eb8ce6bd4a48db9dc6c6f795d3b47572d725",
+     "bytes": 391
     }
    ]
   },
@@ -358,8 +358,8 @@
     },
     {
      "path": "rust-native/ark-ff-0.3.0/ATTRIBUTION.txt",
-     "sha256": "39bfcee54ec3b61cb2f5503a6655a03138d32b8918205d6086ed3b814781bd96",
-     "bytes": 368
+     "sha256": "09de55d59f443c967a044c8d6c3c7a45b7a9d0403984675a8ce4b1d64b725773",
+     "bytes": 377
     }
    ]
   },
@@ -392,8 +392,8 @@
     },
     {
      "path": "rust-native/ark-ff-0.4.2/ATTRIBUTION.txt",
-     "sha256": "537d7ff2b32af15554b6dcde0ace642bae0d377bff4a76e4b6be7f8b6756ada5",
-     "bytes": 368
+     "sha256": "0382ef8496900680979c6b3d479e01a3ac9cbfcb9bb4bde58bee4c7ef682df72",
+     "bytes": 377
     }
    ]
   },
@@ -426,8 +426,8 @@
     },
     {
      "path": "rust-native/ark-ff-0.5.0/ATTRIBUTION.txt",
-     "sha256": "fb6750ecd6b43781047813bd734016611e90c7014173c555e46613798999ceb4",
-     "bytes": 371
+     "sha256": "8693e8a8d0d27cdbdd01987a970ed373b119da778ccfee57dbcd5e43b9aae7ff",
+     "bytes": 380
     }
    ]
   },
@@ -460,8 +460,8 @@
     },
     {
      "path": "rust-native/ark-ff-0.6.0/ATTRIBUTION.txt",
-     "sha256": "52dede575bcb731e22d6b6538300d6a3f88795a80617ac1c795204cc7fbdcb39",
-     "bytes": 371
+     "sha256": "d2d3094bac81b987dfaeec0c4f8b888ae7c288d5d3249d42b685b8eb4424d985",
+     "bytes": 380
     }
    ]
   },
@@ -494,8 +494,8 @@
     },
     {
      "path": "rust-native/ark-serialize-0.3.0/ATTRIBUTION.txt",
-     "sha256": "b9c14979bb797f2e3cdeb7a4ef1572f994931e4dc2c77d8c7a2deb571448f661",
-     "bytes": 382
+     "sha256": "87675906a730a5ce094ed4a16ebf7676ea9a2807b897fba193d75f1ea7c2c9f4",
+     "bytes": 391
     }
    ]
   },
@@ -528,8 +528,8 @@
     },
     {
      "path": "rust-native/ark-serialize-0.4.2/ATTRIBUTION.txt",
-     "sha256": "1a4ecc9e356eed2f2020b21b5ff2fa9752280706e5d0ca34f5975a915e8e7ae8",
-     "bytes": 382
+     "sha256": "235b4a633be562b023467f3e73371993e820674377e5bca0d0476c7bff00d9b2",
+     "bytes": 391
     }
    ]
   },
@@ -562,8 +562,8 @@
     },
     {
      "path": "rust-native/ark-serialize-0.5.0/ATTRIBUTION.txt",
-     "sha256": "d93e452f55eed94d85061db64e7c5f8d06124d3bcff7c76cb7da58f50a61f757",
-     "bytes": 385
+     "sha256": "43a9512a2e7f881d1f7a30e3628cf84ac3a7cfabcf784bf2890554cd52fa91f4",
+     "bytes": 394
     }
    ]
   },
@@ -596,8 +596,8 @@
     },
     {
      "path": "rust-native/ark-serialize-0.6.0/ATTRIBUTION.txt",
-     "sha256": "bc90abedd0b135319a2ad854a72d49916bbfc71b835d30674f4697bbb95bafd0",
-     "bytes": 385
+     "sha256": "b9d1215ffb3b2bd8b71f90ae4a07bb2831fe8299d23b89558d80339da7f92f27",
+     "bytes": 394
     }
    ]
   },
@@ -630,8 +630,8 @@
     },
     {
      "path": "rust-native/ark-std-0.3.0/ATTRIBUTION.txt",
-     "sha256": "01b2810155a486cdeccee360fa13e7ae1910ed7a45eb206436014d850ebaac0c",
-     "bytes": 368
+     "sha256": "26b83903a0b5dfa89baa82c49404d6730d653c3e5259cb28972859c139f2e2dc",
+     "bytes": 377
     }
    ]
   },
@@ -664,8 +664,8 @@
     },
     {
      "path": "rust-native/ark-std-0.4.0/ATTRIBUTION.txt",
-     "sha256": "9cd011c514e673fe6da42bafce16cc63102206b4bd7f416ddda287d67e9cb592",
-     "bytes": 366
+     "sha256": "4d911addab3b1fb24aa75dcc1288d86ab7834f04080a988c21d45139424b3a61",
+     "bytes": 375
     }
    ]
   },
@@ -698,8 +698,8 @@
     },
     {
      "path": "rust-native/ark-std-0.5.0/ATTRIBUTION.txt",
-     "sha256": "eab283745cd65e07864773290b2b3f0d5e400017ac060524dea1240c66a869fd",
-     "bytes": 366
+     "sha256": "4f5d58f36b63324c8273397ad8020963279cc1ec66f84a9e1e011e31ebd73ab5",
+     "bytes": 375
     }
    ]
   },
@@ -732,8 +732,8 @@
     },
     {
      "path": "rust-native/ark-std-0.6.0/ATTRIBUTION.txt",
-     "sha256": "a0c07da06c6ff96b4d23cf87750953845db9b649b92b2f18f3a4bc360b05419d",
-     "bytes": 366
+     "sha256": "67a3b3d7df90421460d1a0510aa969f407fb26e4c487dfe8f7acc43e49f0f5b2",
+     "bytes": 375
     }
    ]
   },
@@ -766,8 +766,8 @@
     },
     {
      "path": "rust-native/arrayvec-0.7.9/ATTRIBUTION.txt",
-     "sha256": "899543e5e08472a39356a32db2567464b1bb3233bc0771dd5b557ea0a2ce3310",
-     "bytes": 354
+     "sha256": "f48c6bbbeadbe367eb2500f6e584f62ac6bb70621c15b8c7894b12ddcb7370dc",
+     "bytes": 363
     }
    ]
   },
@@ -800,8 +800,8 @@
     },
     {
      "path": "rust-native/base16ct-0.2.0/ATTRIBUTION.txt",
-     "sha256": "ac2daa32dbd0145d03064025ebf8b92d43064c4c339f8225f718cfddad3a8732",
-     "bytes": 395
+     "sha256": "b325b6ab5aea27e10a57c267b644fec7ae9bfd241f418a93475f7ef4882c7d03",
+     "bytes": 404
     }
    ]
   },
@@ -834,8 +834,8 @@
     },
     {
      "path": "rust-native/base64-0.13.1/ATTRIBUTION.txt",
-     "sha256": "de8ac71cbb809c7b536bd1f663bc3d43192fdb7c792b5f22fccd3894dd947767",
-     "bytes": 426
+     "sha256": "f4e246b90f8d13380cadde7a51cc19f439bbb057e56f2a04c1f8d66fdf19af95",
+     "bytes": 435
     }
    ]
   },
@@ -868,8 +868,8 @@
     },
     {
      "path": "rust-native/base64-0.22.1/ATTRIBUTION.txt",
-     "sha256": "178532d169097b3a5406066adac8c02da7e6cf9b402eb41be91fb79cfc9a8976",
-     "bytes": 397
+     "sha256": "adaed20a0da05453e4b61c4cd2093c9702c3bbd6397c11dbf1a0ca8eef52c688",
+     "bytes": 406
     }
    ]
   },
@@ -902,8 +902,8 @@
     },
     {
      "path": "rust-native/base64-0.23.1/ATTRIBUTION.txt",
-     "sha256": "177e74224fc5c46151608527cee625e7c03eedcc2effc99fc2a47d54f30ceb50",
-     "bytes": 397
+     "sha256": "d44bff39477efdc678d5f13dc173c76508daf930957e76365e27c2e802e038ed",
+     "bytes": 406
     }
    ]
   },
@@ -936,8 +936,8 @@
     },
     {
      "path": "rust-native/base64ct-1.8.3/ATTRIBUTION.txt",
-     "sha256": "d308db149d46504cb2244aef51cb6b2695224cbb3d19c986ed7d89e73c393019",
-     "bytes": 374
+     "sha256": "4c474a83ddbf1d0bb47324533dce27b885421efa2df998e28646d5843b8e94fe",
+     "bytes": 383
     }
    ]
   },
@@ -970,8 +970,8 @@
     },
     {
      "path": "rust-native/bit-set-0.8.0/ATTRIBUTION.txt",
-     "sha256": "af858dceca968c10ce6fceedf38e68e08cabce566ec8424dc258d83ea0728b00",
-     "bytes": 395
+     "sha256": "1296291ffb580447f40425df4317daa9b3c2fbb6bff1e459d3d93f741b67dc25",
+     "bytes": 404
     }
    ]
   },
@@ -1004,8 +1004,8 @@
     },
     {
      "path": "rust-native/bit-vec-0.8.0/ATTRIBUTION.txt",
-     "sha256": "59da9237038ac16a5240e3f546df70b1871c5eec20311972c64091ca7e7f4ba1",
-     "bytes": 395
+     "sha256": "a1c0c3b93c945f29dd2bb3a408ecd4a2a339c8c76441c14ca12dca42c2344fae",
+     "bytes": 404
     }
    ]
   },
@@ -1031,8 +1031,8 @@
     },
     {
      "path": "rust-native/bitcoin-consensus-encoding-1.3.0/ATTRIBUTION.txt",
-     "sha256": "f8ed20bbbd6366e5fd38908549baccf62d443169b48e1d9a6043f33250961410",
-     "bytes": 493
+     "sha256": "e81a107e2fa5eab984c0c8cede8c13e87e87763bc73058b21126a02176f54dbc",
+     "bytes": 502
     }
    ]
   },
@@ -1058,8 +1058,8 @@
     },
     {
      "path": "rust-native/bitcoin-internals-0.7.0/ATTRIBUTION.txt",
-     "sha256": "442704df1d35ee0425d5b4fe0206dba39acbf356464d20aa38ee0312aed5c724",
-     "bytes": 440
+     "sha256": "3d831dc26a4323cf7b4303b2150ad7a68c8f6066fe3cfbb9e6a141125f9203ea",
+     "bytes": 449
     }
    ]
   },
@@ -1085,8 +1085,8 @@
     },
     {
      "path": "rust-native/bitcoin-io-0.1.101/ATTRIBUTION.txt",
-     "sha256": "51322f26fb0e7bd177d56efd68d1d5b2c0d88a109edb8be8014c9cdfa2cba635",
-     "bytes": 400
+     "sha256": "a942d3f845009571c801dc659ac6c6cffe9213eddf97c6768a00be3f5e7a2bd8",
+     "bytes": 409
     }
    ]
   },
@@ -1112,8 +1112,8 @@
     },
     {
      "path": "rust-native/bitcoin_hashes-0.14.101/ATTRIBUTION.txt",
-     "sha256": "e31172469335cb8a68bfa7df0a22591c5b8f7091c8c9f59a03d4750c5599e549",
-     "bytes": 410
+     "sha256": "b8fc45ecd28d21bea64bce3653de27e87ac365eb99af02edcc302ebe523cebca",
+     "bytes": 419
     }
    ]
   },
@@ -1146,8 +1146,8 @@
     },
     {
      "path": "rust-native/bitflags-2.13.2/ATTRIBUTION.txt",
-     "sha256": "ef1e264845346b37390237356f3ba749e16304549953d1e6f6fd561f4d3b87cd",
-     "bytes": 381
+     "sha256": "03d2547abc01ca4d66a202c3c5c5e11d7d2e65818cdd2c8d3d5f9dda6e63dd3c",
+     "bytes": 390
     }
    ]
   },
@@ -1173,8 +1173,8 @@
     },
     {
      "path": "rust-native/bitvec-1.1.1/ATTRIBUTION.txt",
-     "sha256": "66963cb799e838430a0b43fcb8579cd3b707ffba9549c5a1af699002eeea3635",
-     "bytes": 324
+     "sha256": "0bf10aab4519508f1e5c86d4542ad245b288661503bcea7403451285a049a132",
+     "bytes": 333
     }
    ]
   },
@@ -1207,8 +1207,8 @@
     },
     {
      "path": "rust-native/block-buffer-0.10.4/ATTRIBUTION.txt",
-     "sha256": "9bca8a2c9092b6750ea77cc21bd72090a9a0a5a5ea6e2e85cc95cfb8aaa98acf",
-     "bytes": 382
+     "sha256": "b194d391bd5ac90321b3f1ccc140e3dd328d7d81ade296d95dca078b671f7bca",
+     "bytes": 391
     }
    ]
   },
@@ -1241,8 +1241,8 @@
     },
     {
      "path": "rust-native/block-buffer-0.12.1/ATTRIBUTION.txt",
-     "sha256": "12c0b08f008a327a69fa71351f0472b492ebac209435441afe5bbba212f37e63",
-     "bytes": 382
+     "sha256": "094cb009ef169467efeb464529a0945eed49d59a8afacf9eea4b24c0f1e639a1",
+     "bytes": 391
     }
    ]
   },
@@ -1275,8 +1275,8 @@
     },
     {
      "path": "rust-native/bs58-0.5.1/ATTRIBUTION.txt",
-     "sha256": "df6661987c60c3965a9c3376fb4cc7d0ec8dbcefa03441884a8fa3dfba0259af",
-     "bytes": 330
+     "sha256": "b8167e93f13f696a074b70ee9a94c7a10232b57a083f3d144e49da326c420f9f",
+     "bytes": 339
     }
    ]
   },
@@ -1302,8 +1302,8 @@
     },
     {
      "path": "rust-native/byte-slice-cast-1.2.3/ATTRIBUTION.txt",
-     "sha256": "e753e17314ce4ab22bf7a7f0de6c60164f810c5a135b24d3ce368e416ac7614f",
-     "bytes": 407
+     "sha256": "e6a7422c2404802a55710090ebae5102834e69676c8b4290b9c5e0ff3fe6cd8a",
+     "bytes": 416
     }
    ]
   },
@@ -1342,8 +1342,8 @@
     },
     {
      "path": "rust-native/bytemuck-1.25.2/ATTRIBUTION.txt",
-     "sha256": "38baf5348195bb1d9c0d58448355e196c93643fb64f8ef2b0d3051a29c60e57d",
-     "bytes": 389
+     "sha256": "dbfe5db3a818915c1bb81d46b0d384b61abc95f717d29e0f84f2fc07048c2f95",
+     "bytes": 398
     }
    ]
   },
@@ -1380,8 +1380,8 @@
     },
     {
      "path": "rust-native/byteorder-1.5.0/ATTRIBUTION.txt",
-     "sha256": "f248df657805675c4546edf7df1ff2aa398f82a6eda953cb94768da4ab009dc4",
-     "bytes": 390
+     "sha256": "d3c51629995df0fa29024fab77de5aa87c8fc84bea68380ea19d288d1de66347",
+     "bytes": 399
     }
    ]
   },
@@ -1407,8 +1407,8 @@
     },
     {
      "path": "rust-native/bytes-1.12.2/ATTRIBUTION.txt",
-     "sha256": "bf6afa725e569e4937cb649a3694c57ca6990f12008bfe62e7647a7493a1b89f",
-     "bytes": 400
+     "sha256": "fc235dc137ad5c27f5294413d3b80972529fc59da979d7a797dd2eb72cbafe33",
+     "bytes": 409
     }
    ]
   },
@@ -1436,8 +1436,8 @@
     },
     {
      "path": "rust-native/candle-core-0.11.1/ATTRIBUTION.txt",
-     "sha256": "fa15089b6ff54a5cd5dca18b34b53ff478daae717262b5ce918d52c854b36077",
-     "bytes": 350
+     "sha256": "57bb58c80089d6115a2754f8b07b87d912349aeb727951d329fc2c2d2be4c795",
+     "bytes": 359
     }
    ]
   },
@@ -1470,8 +1470,8 @@
     },
     {
      "path": "rust-native/candle-nn-0.11.1/ATTRIBUTION.txt",
-     "sha256": "f0a41a65e0b3601de4723729617f33426aa4f56412c85811f980ded06a5e7db4",
-     "bytes": 346
+     "sha256": "3d9bb3e21ff3f08a7fcb8b0b9c20237aa17538409bc67ed5a4c4fe33a40c8782",
+     "bytes": 355
     }
    ]
   },
@@ -1497,8 +1497,8 @@
     },
     {
      "path": "rust-native/castaway-0.2.4/ATTRIBUTION.txt",
-     "sha256": "ebef52e7df5532e7538dd2bb35da69d6f4edf97d17d8e5daef5f9e5a58ad7b69",
-     "bytes": 380
+     "sha256": "3eb61e8decf4d60f90dfa0b7e45d5d363e9c6a4172c26387175aa40a78dbc34e",
+     "bytes": 389
     }
    ]
   },
@@ -1531,8 +1531,8 @@
     },
     {
      "path": "rust-native/cfg-if-1.0.5/ATTRIBUTION.txt",
-     "sha256": "e67e7b01063069cd5d5651a3afca9484e2745477e1d3829be66670500636fc61",
-     "bytes": 384
+     "sha256": "c8a3d7ad5cdb53fff3526e6b2910928b3a3db642f9f07a1e850d9296e47586b0",
+     "bytes": 393
     }
    ]
   },
@@ -1565,8 +1565,8 @@
     },
     {
      "path": "rust-native/chacha20-0.10.2/ATTRIBUTION.txt",
-     "sha256": "26096c6244ef6d48729ed6ea408e5cf19011fe142e8acac9ffb64eac8c3752a9",
-     "bytes": 383
+     "sha256": "b64079a227dd8372abe668833de0b6f359de495b795aef3b7b9024cc7d6dc408",
+     "bytes": 392
     }
    ]
   },
@@ -1594,8 +1594,8 @@
     },
     {
      "path": "rust-native/chrono-0.4.45/ATTRIBUTION.txt",
-     "sha256": "d24011eb23bd5fec40f23a12546ad09fefdda3fbfda04050512706d1b66ae8c1",
-     "bytes": 339
+     "sha256": "99815c421d57f0763c972546a0118b0daa60334bf1b586f0d462df9e92af7e38",
+     "bytes": 348
     }
    ]
   },
@@ -1628,8 +1628,8 @@
     },
     {
      "path": "rust-native/cmov-0.5.4/ATTRIBUTION.txt",
-     "sha256": "599a7dfa90e47a0dd423a914fa86f75497b8ba8acd4582b86eeeecba25aa9970",
-     "bytes": 364
+     "sha256": "175a220cc554796578e7652f6dd954f01ede393993188ef96c33a007189128bc",
+     "bytes": 373
     }
    ]
   },
@@ -1655,8 +1655,8 @@
     },
     {
      "path": "rust-native/compact_str-0.9.1/ATTRIBUTION.txt",
-     "sha256": "8f71e43219cc3258ffaaf9fc6c196534feea3768d04bb5bc6da863de58f24f10",
-     "bytes": 393
+     "sha256": "7f834a1c3cba90f22f521101112e2e0256d5063683471444d0ecfe2bd93db2a5",
+     "bytes": 402
     }
    ]
   },
@@ -1689,8 +1689,8 @@
     },
     {
      "path": "rust-native/const-hex-1.20.0/ATTRIBUTION.txt",
-     "sha256": "8cb8687d24f97ad5f45bbcae1c37e8c5834a15edbbede73392cf07d1783eab1b",
-     "bytes": 413
+     "sha256": "5521f9b8b736a8c647cf38f182f9520ceec3831de5bf190d0d73fef538de75d7",
+     "bytes": 422
     }
    ]
   },
@@ -1723,8 +1723,8 @@
     },
     {
      "path": "rust-native/const-oid-0.9.6/ATTRIBUTION.txt",
-     "sha256": "1ee38396384f0434d038f375c27b610de6210c5ec51d88b8f638336a8cc40704",
-     "bytes": 398
+     "sha256": "f68850481538a93c70fce2857b480579817b22aaf54d0dbf3b64ec9108218d85",
+     "bytes": 407
     }
    ]
   },
@@ -1757,8 +1757,8 @@
     },
     {
      "path": "rust-native/const-oid-0.10.3/ATTRIBUTION.txt",
-     "sha256": "a6aef536bb584387d3d129d7c46e9835714d66e48821008f0aed774d83b5357e",
-     "bytes": 378
+     "sha256": "21a6b8afb54f2089cb3f31032db5377ea62aa5d8a51e2b6e07ea0317534daf09",
+     "bytes": 387
     }
    ]
   },
@@ -1791,8 +1791,8 @@
     },
     {
      "path": "rust-native/const-random-0.1.20/ATTRIBUTION.txt",
-     "sha256": "6ae857695e49d3a0a51df2aa2edca7cfe39212ecf00635fe83abd720a86bd196",
-     "bytes": 406
+     "sha256": "dd0eb5adc8cb535604fc6f5e0945ea53dba30b3243cc6dde5a8c7dd77d7c7235",
+     "bytes": 415
     }
    ]
   },
@@ -1818,8 +1818,8 @@
     },
     {
      "path": "rust-native/const_format-0.2.37/ATTRIBUTION.txt",
-     "sha256": "a4ccbdd9b232c2376e54b52d4f9437aeea1fe9fc4b39a64bfe9ac9a1f5374f7b",
-     "bytes": 405
+     "sha256": "0a9b481f8b0dcbf227d2c9e472e5c23ff22e0d885236e84826705c75f1b4e7fc",
+     "bytes": 414
     }
    ]
   },
@@ -1858,8 +1858,8 @@
     },
     {
      "path": "rust-native/constant_time_eq-0.6.2/ATTRIBUTION.txt",
-     "sha256": "b0b976d7cb6f68d4ab6402094523f051ae16e4b02687da707821f57d7884e1fe",
-     "bytes": 432
+     "sha256": "1a0411d841dc6107ed71509dd36b0ebb99b12b9585a01e3f5ca39680a0207d68",
+     "bytes": 441
     }
    ]
   },
@@ -1892,8 +1892,8 @@
     },
     {
      "path": "rust-native/core_detect-1.0.0/ATTRIBUTION.txt",
-     "sha256": "d0dfaf2aa9776b13dde56516ae0c1a4f0813e705131460b71af0c8a7563164f8",
-     "bytes": 395
+     "sha256": "7b007e8c546f8ad7f293c11bd362eb038b6b7110629c52da312a4fbb397bd76f",
+     "bytes": 404
     }
    ]
   },
@@ -1926,8 +1926,8 @@
     },
     {
      "path": "rust-native/cpufeatures-0.2.17/ATTRIBUTION.txt",
-     "sha256": "db4d4e76e5be8f3bf388272b8c58aebfb3c627376987a7acdb1d236987048ffa",
-     "bytes": 380
+     "sha256": "b630db13fd1997ebd4c518bbf763be573019ca0a48ffe537670f1a8cfd93c6ea",
+     "bytes": 389
     }
    ]
   },
@@ -1960,8 +1960,8 @@
     },
     {
      "path": "rust-native/cpufeatures-0.3.1/ATTRIBUTION.txt",
-     "sha256": "4905459afcbd128b2382577956656bd2d9fb33c1a4abad91b108a7851c58c5d6",
-     "bytes": 378
+     "sha256": "a76d9f9eda69ae92a778b2107ea0777dbd9af44cbf0046a8251060fa17edc7dc",
+     "bytes": 387
     }
    ]
   },
@@ -1994,8 +1994,8 @@
     },
     {
      "path": "rust-native/crc32fast-1.5.6/ATTRIBUTION.txt",
-     "sha256": "6d83eb966233c01fa4665ff99280b4d017a5c8cb96bb8833754364f2d30062eb",
-     "bytes": 424
+     "sha256": "9dc38cc1e3467c7c4c690d66515e1e0653749bf36402b3b75653928841c06764",
+     "bytes": 433
     }
    ]
   },
@@ -2028,8 +2028,8 @@
     },
     {
      "path": "rust-native/crossbeam-deque-0.8.8/ATTRIBUTION.txt",
-     "sha256": "b0a11a4663889f9ac4d045b67d6e7ada0c5e9853109cd93077b80bb0400d1b5f",
-     "bytes": 360
+     "sha256": "0c6944958c2be0b982180b4397f9ed677933842e096b2ff6c2cb9896f7449343",
+     "bytes": 369
     }
    ]
   },
@@ -2062,8 +2062,8 @@
     },
     {
      "path": "rust-native/crossbeam-epoch-0.9.21/ATTRIBUTION.txt",
-     "sha256": "359bc63411b7a231d523d42d2ea51f49bda10fa6b3f99fbbab02ffb948641786",
-     "bytes": 362
+     "sha256": "5600d83f1c18b45b0345be406ec0558696c85f5210b238d4e802e6de8ac49299",
+     "bytes": 371
     }
    ]
   },
@@ -2096,8 +2096,8 @@
     },
     {
      "path": "rust-native/crossbeam-utils-0.8.23/ATTRIBUTION.txt",
-     "sha256": "d7bca81d8a08c133d1347583277528888a22fb46a541e3664134ec555a1eb5a1",
-     "bytes": 362
+     "sha256": "5f5eebe18fe6dda79b12c4e4274028c092416df393bb4235dabcc1318f9a52ff",
+     "bytes": 371
     }
    ]
   },
@@ -2123,8 +2123,8 @@
     },
     {
      "path": "rust-native/crunchy-0.2.4/ATTRIBUTION.txt",
-     "sha256": "c0e0691fffef240fd47139e954baf093699e5eb9e831add437a57a0e5b429c7a",
-     "bytes": 379
+     "sha256": "ad0637e183fbfd046cf7b1ef37fac5a233ca8e4002b9a38686689c17d0145995",
+     "bytes": 388
     }
    ]
   },
@@ -2157,8 +2157,8 @@
     },
     {
      "path": "rust-native/crypto-bigint-0.5.5/ATTRIBUTION.txt",
-     "sha256": "defd0c54c82afcd4858ff04ebb3b8659af637dfc6e5a3dbdedf92e22e8bc8884",
-     "bytes": 390
+     "sha256": "1f298e1f11c72beec40d130070353743ba91de1ee31e67dc174996cd966b985a",
+     "bytes": 399
     }
    ]
   },
@@ -2191,8 +2191,8 @@
     },
     {
      "path": "rust-native/crypto-common-0.1.6/ATTRIBUTION.txt",
-     "sha256": "c68be31fba68f9fcd9033b06030b8d27e547cb8ad657834913d5e9d73704d1fb",
-     "bytes": 383
+     "sha256": "79361b8e47d2600fba096421b2d8ccce54af18bf0e6c4104ba46a11683cf40d4",
+     "bytes": 392
     }
    ]
   },
@@ -2225,8 +2225,8 @@
     },
     {
      "path": "rust-native/crypto-common-0.2.2/ATTRIBUTION.txt",
-     "sha256": "bd4f4f8ccb80d8a103785719697da988a69b6ff54d8a64f4a470134373184353",
-     "bytes": 383
+     "sha256": "58739f398727ad0c231267e291be1d1cffbeeb4cd234b21908483f9eadd765e3",
+     "bytes": 392
     }
    ]
   },
@@ -2259,8 +2259,8 @@
     },
     {
      "path": "rust-native/ctutils-0.4.8/ATTRIBUTION.txt",
-     "sha256": "e52cc2c7d98b38281aec3dd76c32353a649d09de0605d9d20cf1791a1be73b87",
-     "bytes": 370
+     "sha256": "7c85575bf2a5fe7267460f0acd9de7c4f94cb67e46908ac385b1e40cd189f0ac",
+     "bytes": 379
     }
    ]
   },
@@ -2293,8 +2293,8 @@
     },
     {
      "path": "rust-native/daachorse-3.0.3/ATTRIBUTION.txt",
-     "sha256": "8567e934d91d9d4725055aaf6b47334f109d6dffa955dfde0bc697792f7a2005",
-     "bytes": 430
+     "sha256": "bef99f942da150e09c028fec1a0f89b17f62474023c7e356a5942e5ab39947cf",
+     "bytes": 439
     }
    ]
   },
@@ -2327,8 +2327,8 @@
     },
     {
      "path": "rust-native/dary_heap-0.3.9/ATTRIBUTION.txt",
-     "sha256": "75339e45fe198aee02c6a6b17b2e9051b05a3d6193dee71b044c8027bdbc4ca9",
-     "bytes": 393
+     "sha256": "251d3648f10cbbee6aa0f35b0a498a4f9e3a23a0e1d55b5b59abd261c0388c8f",
+     "bytes": 402
     }
    ]
   },
@@ -2354,8 +2354,8 @@
     },
     {
      "path": "rust-native/data-encoding-2.11.1/ATTRIBUTION.txt",
-     "sha256": "a1a054ea88ccb38bd0824dd4f42f5c3a4f54905c7df0951a63ba880d0e592202",
-     "bytes": 339
+     "sha256": "1aada09897daab9a7633dc280570c444b77f8e27407f586305c1901edb012add",
+     "bytes": 348
     }
    ]
   },
@@ -2388,8 +2388,8 @@
     },
     {
      "path": "rust-native/der-0.7.10/ATTRIBUTION.txt",
-     "sha256": "db66d4e32d5360bebb97d6ce44e190266658949b0c1c6418b2b6704629d0a9e7",
-     "bytes": 382
+     "sha256": "922d3612a110c46403d101764ecef1d4138477a5c9ee8688a507687050245d1b",
+     "bytes": 391
     }
    ]
   },
@@ -2422,8 +2422,8 @@
     },
     {
      "path": "rust-native/deranged-0.5.9/ATTRIBUTION.txt",
-     "sha256": "2707ddd495dd5b020db9d283050956a6c77ac53a38b7db73751d4081963c99eb",
-     "bytes": 382
+     "sha256": "47eed928335b46e3ce02fa2cfda3a73982f1fd36a000be60258101e5a35306b9",
+     "bytes": 391
     }
    ]
   },
@@ -2456,8 +2456,8 @@
     },
     {
      "path": "rust-native/derive_builder-0.20.2/ATTRIBUTION.txt",
-     "sha256": "c44c77cdb0d646b8f394c8a5763c1b483dd1d2ac376b3b83112512662c8adffa",
-     "bytes": 524
+     "sha256": "0a65e27b95f730ca2718c59241e1337ced081d1dd2457a5d892c216a502b4465",
+     "bytes": 533
     }
    ]
   },
@@ -2483,8 +2483,8 @@
     },
     {
      "path": "rust-native/derive_more-2.1.1/ATTRIBUTION.txt",
-     "sha256": "c12a87cc95665c9a2b6a7b55085e805bfe820ca1ca3b31938d462a64d874fce3",
-     "bytes": 382
+     "sha256": "f426699ac34c8767e74b41a75176eedf6c36daef7799de20dee7ccaed56bcb04",
+     "bytes": 391
     }
    ]
   },
@@ -2517,8 +2517,8 @@
     },
     {
      "path": "rust-native/digest-0.9.0/ATTRIBUTION.txt",
-     "sha256": "ad2a05040060022a81efcb624608e3543b1aa8b691ddf5041b246ef4f084d522",
-     "bytes": 369
+     "sha256": "bad3d20a90e2c0d0fbd4ab31109b0d857497304a66f5700d76b7957cb0bfa304",
+     "bytes": 378
     }
    ]
   },
@@ -2551,8 +2551,8 @@
     },
     {
      "path": "rust-native/digest-0.10.7/ATTRIBUTION.txt",
-     "sha256": "c0b418031f7eb8ae4b8b1fb13edc63ea4094040e3acf8cb340c1b7e8fc1f7d8c",
-     "bytes": 371
+     "sha256": "1c3bf7c7beacd1a2a21fc070375372387b9a0b93ab85e38928244371efed3f01",
+     "bytes": 380
     }
    ]
   },
@@ -2585,8 +2585,8 @@
     },
     {
      "path": "rust-native/digest-0.11.3/ATTRIBUTION.txt",
-     "sha256": "ceae84302ffef24e0df778b906aa648d5261680d0a02340188d16adf493b58cd",
-     "bytes": 371
+     "sha256": "9e2c0c629ec97c22ce5cf186d09134ecbd5f0151c2a0ce472f178e868004c1da",
+     "bytes": 380
     }
    ]
   },
@@ -2619,8 +2619,8 @@
     },
     {
      "path": "rust-native/dyn-clone-1.0.20/ATTRIBUTION.txt",
-     "sha256": "3b5773fb4db16dd6d2b56fccc49a12be021f52c86968b0ac5a3a406169f6edf6",
-     "bytes": 388
+     "sha256": "39b284a0ed2227fa012c00e5016403ed67e1e000d625bc8f0779a0d0f9b21e14",
+     "bytes": 397
     }
    ]
   },
@@ -2646,8 +2646,8 @@
     },
     {
      "path": "rust-native/dyn-stack-0.13.2/ATTRIBUTION.txt",
-     "sha256": "834ae75191c2f1e1c95f842c27c6efcf0af0dc7e862554defa6abdfd1496fa47",
-     "bytes": 359
+     "sha256": "5179dd127ba2bdcd83e5a4268c79e2f35660c0360d86a4a2860ef87f4117d894",
+     "bytes": 368
     }
    ]
   },
@@ -2680,8 +2680,8 @@
     },
     {
      "path": "rust-native/ecdsa-0.16.9/ATTRIBUTION.txt",
-     "sha256": "a790bb0cc9ea9d3eeb32d12437da44d13e0d83bf9b6e91e6c85e323d52293bfc",
-     "bytes": 391
+     "sha256": "6ee2bc829dee9cd34b25852c0ecf20743ef8bd43e0c45d34cb65f51433c41b44",
+     "bytes": 400
     }
    ]
   },
@@ -2714,8 +2714,8 @@
     },
     {
      "path": "rust-native/either-1.19.0/ATTRIBUTION.txt",
-     "sha256": "79599b776438f6d272d74aa6920fbcfa208d0e9d95c430b45853c6794fedecd0",
-     "bytes": 337
+     "sha256": "f76c0ac7d0bbd30fa86d1c91775374f276e80c1f7f6a38e7b5db9e08d961554b",
+     "bytes": 346
     }
    ]
   },
@@ -2748,8 +2748,8 @@
     },
     {
      "path": "rust-native/elliptic-curve-0.13.8/ATTRIBUTION.txt",
-     "sha256": "eea55928d252d05626880b2a1ce36541c43c7adf5e152b34076b863cd0b408e5",
-     "bytes": 414
+     "sha256": "96a46f31f0b8b288643890ae767a9e2855e75c95da0fe9568c39a8124bf452b4",
+     "bytes": 423
     }
    ]
   },
@@ -2782,8 +2782,8 @@
     },
     {
      "path": "rust-native/equivalent-1.0.3/ATTRIBUTION.txt",
-     "sha256": "b7d370b2099816be909ba049dd28e1d63c4135cb873a4cc5200e570d4bc72320",
-     "bytes": 350
+     "sha256": "4ea260018fc8bbcf99552c1a568d4911559b50272b3f239852c3ff6654a8ffe7",
+     "bytes": 359
     }
    ]
   },
@@ -2810,8 +2810,8 @@
     },
     {
      "path": "rust-native/esaxx-rs-0.1.10/ATTRIBUTION.txt",
-     "sha256": "98f7cdac3f363b2c617c46b3bbca2deb3a0d124e7b84f42660400eaacc732c89",
-     "bytes": 389
+     "sha256": "15e2e21ae9c6503d9437d60f517d7c227660c03254b35ec49c9caa6133bebc24",
+     "bytes": 398
     }
    ]
   },
@@ -2844,8 +2844,8 @@
     },
     {
      "path": "rust-native/fallible-iterator-0.2.0/ATTRIBUTION.txt",
-     "sha256": "6d6b28f9343d25463f2a4d4346e19a1248f833336cfe92e3461892d0808d828a",
-     "bytes": 416
+     "sha256": "6fe09c719a38be2d685160d0a6649ad5a97bb89b49211ff98c8504a17d8c623b",
+     "bytes": 425
     }
    ]
   },
@@ -2871,8 +2871,8 @@
     },
     {
      "path": "rust-native/fancy-regex-0.17.0/ATTRIBUTION.txt",
-     "sha256": "3a2d392982636e48835c88ac5ae451ad1ab67132a1b995a6a4ce51a7fec8a3c8",
-     "bytes": 457
+     "sha256": "b91b3ba0e5b167434685dac5d4aece7862cd3b1d4500a99003ad2bf7242ca8a7",
+     "bytes": 466
     }
    ]
   },
@@ -2905,8 +2905,8 @@
     },
     {
      "path": "rust-native/fastrand-2.5.0/ATTRIBUTION.txt",
-     "sha256": "b346f3d137a3ddfc77a05a6da905cefa489490ee50ff5843fd511da7c33bf36e",
-     "bytes": 387
+     "sha256": "c1c5c7d767b45b69d563c90b1ffcff569a2cf1ef6f2de71d35ec5be206bd7ae3",
+     "bytes": 396
     }
    ]
   },
@@ -2934,8 +2934,8 @@
     },
     {
      "path": "rust-native/fastrlp-0.3.1/ATTRIBUTION.txt",
-     "sha256": "e7ea2211c177eb5cedb3fb8624ec5f4dcfe8b0b64b2e62bbdef399c60e319054",
-     "bytes": 327
+     "sha256": "271893d65ac0ebff3841b86c70c3b777faba05c5cda579389ef802895d32e8a6",
+     "bytes": 336
     }
    ]
   },
@@ -2963,8 +2963,8 @@
     },
     {
      "path": "rust-native/fastrlp-0.4.0/ATTRIBUTION.txt",
-     "sha256": "ddc5230f3886c4b263b5c67f9edd9a448274635fadf1677b77544b16070d8385",
-     "bytes": 327
+     "sha256": "60e56a4016314f3b3a97a5265b4cf4d52f1ad9cd92fa514f5a580f73a55ad7d0",
+     "bytes": 336
     }
    ]
   },
@@ -2997,8 +2997,8 @@
     },
     {
      "path": "rust-native/ff-0.13.1/ATTRIBUTION.txt",
-     "sha256": "35b2f4cefbb8e919db0b102d66ec06bac97d36cc83c653338ec7c7018f315b32",
-     "bytes": 399
+     "sha256": "faeda417717b03c02e9669e00de35916ce79ec4b49bf378f0caa466781fcdd5c",
+     "bytes": 408
     }
    ]
   },
@@ -3031,8 +3031,8 @@
     },
     {
      "path": "rust-native/fixed-cache-0.1.11/ATTRIBUTION.txt",
-     "sha256": "7a8b5ead9504abc995d6b7b604c46b70cdc8bad6351bfa1b297193d33b5d5ad4",
-     "bytes": 419
+     "sha256": "53420b3c7b8657e14baa9cba283e4b4ad58354c7b1b38136b149eb99921757c4",
+     "bytes": 428
     }
    ]
   },
@@ -3065,8 +3065,8 @@
     },
     {
      "path": "rust-native/fixed-hash-0.8.0/ATTRIBUTION.txt",
-     "sha256": "4d6ff0d79282f9022b90e1d8e571eaa10b453b983d620cdc3e125cd901bb1b78",
-     "bytes": 400
+     "sha256": "3fb2b2a7897f3fe55a0c20cd248bf4ade622a5c93a72496c9d669b1cb50263fc",
+     "bytes": 409
     }
    ]
   },
@@ -3099,8 +3099,8 @@
     },
     {
      "path": "rust-native/flate2-1.1.11/ATTRIBUTION.txt",
-     "sha256": "4bd9185efd3e3ec0c11413c74a46a044d4dfc7cd7df53ed172e3127b4e9a780c",
-     "bytes": 428
+     "sha256": "0e400f2c7a5d3478e27fa5bc3d1a8b3b92f62d9246380eb17028ad6deb7b93f9",
+     "bytes": 437
     }
    ]
   },
@@ -3126,8 +3126,8 @@
     },
     {
      "path": "rust-native/float8-0.7.0/ATTRIBUTION.txt",
-     "sha256": "30abf2b1301246a7ef64aa9a1d92562355165006a1dd47303df6c6fe4d3c3a6d",
-     "bytes": 325
+     "sha256": "e6cc4fb6984c471f23be6136275c3103bb871f8fc51a850e38421eb85527807a",
+     "bytes": 334
     }
    ]
   },
@@ -3153,8 +3153,8 @@
     },
     {
      "path": "rust-native/foldhash-0.2.0/ATTRIBUTION.txt",
-     "sha256": "d213598f39bda88dffec87091c5db5051ad95f0d6cbabf83d255072fbbc1f166",
-     "bytes": 371
+     "sha256": "c289a89af05b7b8404c427f77a4a771e46bbdd90ce6ba3f8ebc23b9fa4a458fa",
+     "bytes": 380
     }
    ]
   },
@@ -3180,8 +3180,8 @@
     },
     {
      "path": "rust-native/funty-2.0.0/ATTRIBUTION.txt",
-     "sha256": "f5014238723e60c2f96d059a2876d37b770eee916b36d72df83b275ff4c9017d",
-     "bytes": 354
+     "sha256": "50734962ebd89f00d313b7523e2e86cca7b5f5de56d5c494f142cade126e896a",
+     "bytes": 363
     }
    ]
   },
@@ -3214,8 +3214,8 @@
     },
     {
      "path": "rust-native/futures-channel-0.3.34/ATTRIBUTION.txt",
-     "sha256": "2a83428d2f71d038a629cdb9dc589ef7d431f5fffabac588507d7ee9cdd1cb37",
-     "bytes": 360
+     "sha256": "2de9925450698a9f05e0ab3f6bea6cf597951060e742bccdbbdf3c346b789a6d",
+     "bytes": 369
     }
    ]
   },
@@ -3248,8 +3248,8 @@
     },
     {
      "path": "rust-native/futures-core-0.3.34/ATTRIBUTION.txt",
-     "sha256": "7ea124ae8391179a863cf67d0e4d9fb67224a97b312ef2f78755945147edc6ab",
-     "bytes": 354
+     "sha256": "58082ab2a16673f5261b1bd4026b1675b234a6d0ea75e03fbc3614385d464693",
+     "bytes": 363
     }
    ]
   },
@@ -3282,8 +3282,8 @@
     },
     {
      "path": "rust-native/futures-sink-0.3.34/ATTRIBUTION.txt",
-     "sha256": "874ac7a55cea39cd410ae99662f03c4af0c4514ce69978e3b65d8d9217842595",
-     "bytes": 354
+     "sha256": "21f7aec314c0fac781d9573f4c9eaccf317f982e72e3035ddbe28bcdc38b438f",
+     "bytes": 363
     }
    ]
   },
@@ -3316,8 +3316,8 @@
     },
     {
      "path": "rust-native/futures-task-0.3.34/ATTRIBUTION.txt",
-     "sha256": "1940f4f20492983c26d97d387728598ae4872b5bf5c40b11ccf82ba9e9b27d58",
-     "bytes": 354
+     "sha256": "f1492ac48313d2efe00c6ffd213a4a906e4959f46549457400fc5cc8678c224e",
+     "bytes": 363
     }
    ]
   },
@@ -3350,8 +3350,8 @@
     },
     {
      "path": "rust-native/futures-util-0.3.34/ATTRIBUTION.txt",
-     "sha256": "28f42401e5687256dafe949883998cbe922d2f6c4154716da72311040e025947",
-     "bytes": 354
+     "sha256": "52333de1c90c4cf7aff4d044cd10bf23af1ea3ba68877473dce5e168a674cdc1",
+     "bytes": 363
     }
    ]
   },
@@ -3377,8 +3377,8 @@
     },
     {
      "path": "rust-native/gemm-0.19.0/ATTRIBUTION.txt",
-     "sha256": "6dfa213cd02f3201e5738eb54cd02ba481b8fa557c7d1991fb9980bdf54f02b5",
-     "bytes": 337
+     "sha256": "3f0f315ed8455b2c5aa9529585835f08782e47c39910a2d5ed707941b155f5a5",
+     "bytes": 346
     }
    ]
   },
@@ -3404,8 +3404,8 @@
     },
     {
      "path": "rust-native/gemm-c32-0.19.0/ATTRIBUTION.txt",
-     "sha256": "ad1f8dd124299fabaf153fbbad5f388432dcd57618b66e008cd1b91ace9db469",
-     "bytes": 345
+     "sha256": "7d5a5487b0999cac540e13cba55b5dfe091fb9f236f00b283586dbbaf6f9c6f2",
+     "bytes": 354
     }
    ]
   },
@@ -3431,8 +3431,8 @@
     },
     {
      "path": "rust-native/gemm-c64-0.19.0/ATTRIBUTION.txt",
-     "sha256": "d51fa58a87420dabb2e93d5cbee55727dc822fbe1945a6e9e637817946981cb5",
-     "bytes": 345
+     "sha256": "cd2db4fd1e6f8d57c88547b4afcbb49684fb0fa8a62d9c3e010354b9681bedc7",
+     "bytes": 354
     }
    ]
   },
@@ -3458,8 +3458,8 @@
     },
     {
      "path": "rust-native/gemm-common-0.19.0/ATTRIBUTION.txt",
-     "sha256": "a26d920417f54e972a7545e163e837f0106a5112f0b158ce17f3208b190906b0",
-     "bytes": 351
+     "sha256": "92383f024117d80128c5fb8c165d84eeca305658f1ab02d59f0b5b6e9ec6f92d",
+     "bytes": 360
     }
    ]
   },
@@ -3485,8 +3485,8 @@
     },
     {
      "path": "rust-native/gemm-f16-0.19.0/ATTRIBUTION.txt",
-     "sha256": "2037a8b150357a6066f617fb80403ef085b236752cc4bffa2d81b74865c2cbcf",
-     "bytes": 345
+     "sha256": "eb78cb3a9ddfdfc4a0ee6510128c33d2fb8b2273405674421b391d70956b6180",
+     "bytes": 354
     }
    ]
   },
@@ -3512,8 +3512,8 @@
     },
     {
      "path": "rust-native/gemm-f32-0.19.0/ATTRIBUTION.txt",
-     "sha256": "ed44c3d6f880e3e3bf00a5728dfaf4aa8ff0a19169cb44a9dcfa0521749b34e1",
-     "bytes": 345
+     "sha256": "dfc74ca360329dcbfa444575d2117c2f6c83972c14897d010e01b10424accf3b",
+     "bytes": 354
     }
    ]
   },
@@ -3539,8 +3539,8 @@
     },
     {
      "path": "rust-native/gemm-f64-0.19.0/ATTRIBUTION.txt",
-     "sha256": "6dd980e091e1b448818267b35cd4da1f6596d6f26d3f68b80c1426f587ff01bc",
-     "bytes": 345
+     "sha256": "bfc8fff21972e108c14a1e5b7978b38a65e9f316719060099c1db70d5c680ebf",
+     "bytes": 354
     }
    ]
   },
@@ -3566,8 +3566,8 @@
     },
     {
      "path": "rust-native/generic-array-0.14.9/ATTRIBUTION.txt",
-     "sha256": "e0bbd6b097bd9e2c4b102e665be5d1f6bf3a187aeea13f264e2267905970f808",
-     "bytes": 434
+     "sha256": "2be937dbaa882ee78b01aa0dbc2a29cd84e8d5af1c3cbe0d19a388d8cf159b08",
+     "bytes": 443
     }
    ]
   },
@@ -3600,8 +3600,8 @@
     },
     {
      "path": "rust-native/getrandom-0.2.17/ATTRIBUTION.txt",
-     "sha256": "9f5625c29b166a075ee84530992931934fbac8dce71998c3340fd3acb029d1bf",
-     "bytes": 387
+     "sha256": "87b831ea6aca27b59a58b0047c451d20dc54d447750591c78a46e7dcb8074777",
+     "bytes": 396
     }
    ]
   },
@@ -3634,8 +3634,8 @@
     },
     {
      "path": "rust-native/getrandom-0.3.4/ATTRIBUTION.txt",
-     "sha256": "eeae428466c14fd9418d8784e4e087c059de9fd45f003e5469c93545e1cf2a26",
-     "bytes": 385
+     "sha256": "53823ec0526f73fe49a8fbe420aec74d8ac64f942f84b63467ed6caabc77aed4",
+     "bytes": 394
     }
    ]
   },
@@ -3668,8 +3668,8 @@
     },
     {
      "path": "rust-native/getrandom-0.4.3/ATTRIBUTION.txt",
-     "sha256": "160f028537b5d324cf5c169f4ad324391d3c92992912e14ff5246ea3ee3b29c6",
-     "bytes": 385
+     "sha256": "1b6f64a8319a57a6b5192769e86a091c35943e46ce32db10f8b400a545529a1c",
+     "bytes": 394
     }
    ]
   },
@@ -3707,8 +3707,8 @@
     },
     {
      "path": "rust-native/group-0.13.0/ATTRIBUTION.txt",
-     "sha256": "d9370053207526141a5a704848d87894c74e1c23ec5bd4347b660968c4b16744",
-     "bytes": 401
+     "sha256": "e7a5a3f4faa1371d1c7d7cdffb08600dfb55bb4920522523590ac54fe0d7892b",
+     "bytes": 410
     }
    ]
   },
@@ -3741,8 +3741,8 @@
     },
     {
      "path": "rust-native/half-2.7.1/ATTRIBUTION.txt",
-     "sha256": "9e070790d51e142a71594985dd23dca6951ebb7063f737ff90276ac6aca699a5",
-     "bytes": 380
+     "sha256": "4a0550131be88b0f8b8d5780c44f1162f3642f5419615931209df46a3765a76d",
+     "bytes": 389
     }
    ]
   },
@@ -3775,8 +3775,8 @@
     },
     {
      "path": "rust-native/hashbrown-0.12.3/ATTRIBUTION.txt",
-     "sha256": "cae2d57f949d8838598641f41bc418a9a6601ea6693c679d4e92df9fa84e27a0",
-     "bytes": 394
+     "sha256": "3a282003ef9c4686ddaab4cd4547c0b9e9d8f20cf6440cf54fa6fd6604db4e36",
+     "bytes": 403
     }
    ]
   },
@@ -3809,8 +3809,8 @@
     },
     {
      "path": "rust-native/hashbrown-0.16.1/ATTRIBUTION.txt",
-     "sha256": "8d2338b3cf437f8433624d066f467d207b960859b10d8cb8bec0ea3076305171",
-     "bytes": 394
+     "sha256": "f67963cca708736e3ffda278938b184ab05e39566bfb78a1734a9213372ec3c5",
+     "bytes": 403
     }
    ]
   },
@@ -3843,8 +3843,8 @@
     },
     {
      "path": "rust-native/hashbrown-0.17.2/ATTRIBUTION.txt",
-     "sha256": "9814a40f5e9261a2fca82818a6f07cc2bcbaf1dcf1d586d978c8712f565ea3cf",
-     "bytes": 347
+     "sha256": "2cb544330b36a8a67488b58c69f300eccb6de65a93bd06ae2a791f0eaebe3312",
+     "bytes": 356
     }
    ]
   },
@@ -3877,8 +3877,8 @@
     },
     {
      "path": "rust-native/hex-0.4.3/ATTRIBUTION.txt",
-     "sha256": "e7b76516b94ef0c35c6fd1b51f821aca22551e0ee496986ec326d06b5492bf42",
-     "bytes": 374
+     "sha256": "91f89253cf9d64fac71cf598796d345926061f96bcc1e7294772e45a15be2bb7",
+     "bytes": 383
     }
    ]
   },
@@ -3904,8 +3904,8 @@
     },
     {
      "path": "rust-native/hex-conservative-0.2.3/ATTRIBUTION.txt",
-     "sha256": "2ca0213a2f912722102cae6658780a54806f8448be022ad4ce291e45ef0edbd1",
-     "bytes": 462
+     "sha256": "0ee819d0356add0df1bad1dfdbea015829c4ed31cda44277f5cecf42dcdaabae",
+     "bytes": 471
     }
    ]
   },
@@ -3931,8 +3931,8 @@
     },
     {
      "path": "rust-native/hex-conservative-1.3.0/ATTRIBUTION.txt",
-     "sha256": "42f08e8a434c2060a90dd0a23972a21f9aa781af8d8a24e27d17edf4bc70e57e",
-     "bytes": 462
+     "sha256": "3d7e7d7fe097d58eee473af9386d157c7822fdbfa6ee3c512cac02c01720e340",
+     "bytes": 471
     }
    ]
   },
@@ -3965,8 +3965,8 @@
     },
     {
      "path": "rust-native/hmac-0.12.1/ATTRIBUTION.txt",
-     "sha256": "953dfae1c524ef93dbb30ab30ad688bb10a6fb7576fbc8beeb7c148364cdbac4",
-     "bytes": 365
+     "sha256": "35b255e8df08ee8048500f721b8d5a15a100599064b9ca5030f9f2089df1f782",
+     "bytes": 374
     }
    ]
   },
@@ -3999,8 +3999,8 @@
     },
     {
      "path": "rust-native/hmac-0.13.0/ATTRIBUTION.txt",
-     "sha256": "324da9804b0b46571188c286c565a8881063997660ad265370c0ba1a96011084",
-     "bytes": 365
+     "sha256": "cfca66d8561dd85610486146a696e8311ce58ada573a699f78a4f5b19dfe7929",
+     "bytes": 374
     }
    ]
   },
@@ -4033,8 +4033,8 @@
     },
     {
      "path": "rust-native/http-1.5.0/ATTRIBUTION.txt",
-     "sha256": "377f2822c366630e4fbf744090f296b3daca50718345d2fadf4d54d84116e748",
-     "bytes": 448
+     "sha256": "eb2ff2c00ed1ca88da7cc0915f609ed0b870284f98aa01061ac797bb8cd15751",
+     "bytes": 457
     }
    ]
   },
@@ -4067,8 +4067,8 @@
     },
     {
      "path": "rust-native/httparse-1.10.1/ATTRIBUTION.txt",
-     "sha256": "4b2bf4338a2a5778e21b728becfd297f88ff9be9f8d447e71db3d6ab8ce33ac9",
-     "bytes": 393
+     "sha256": "34a3614633baf55c0f67b47c45ae5c3450c49648eb4b623ae6bf90b0cb1e2301",
+     "bytes": 402
     }
    ]
   },
@@ -4101,8 +4101,8 @@
     },
     {
      "path": "rust-native/hybrid-array-0.4.15/ATTRIBUTION.txt",
-     "sha256": "08b6d6acae09d4e7542b3e1c194624d40903ba126fc35f611a336da63eda9209",
-     "bytes": 389
+     "sha256": "651b36fe30e3bd8b4463c8661cc8649942e0e7732f39c1b20235b44146d1cd0f",
+     "bytes": 398
     }
    ]
   },
@@ -4135,8 +4135,8 @@
     },
     {
      "path": "rust-native/impl-codec-0.6.0/ATTRIBUTION.txt",
-     "sha256": "bfb0a6951772083c93821fe771d0ce621cf63a2563570cd8cf7a783eabaad698",
-     "bytes": 347
+     "sha256": "24285b382c699e2bf1770dea1c848e7cd09bb20c9621d113f22f66f21c04893e",
+     "bytes": 356
     }
    ]
   },
@@ -4169,8 +4169,8 @@
     },
     {
      "path": "rust-native/indexmap-1.9.3/ATTRIBUTION.txt",
-     "sha256": "2a77ab4cd5ceedd770dd3afa03959c3351de2b73048e2f187c140e2276d11317",
-     "bytes": 338
+     "sha256": "33ce4a89c8d404122e00cfd3d2b3042591ebec6a7a9d4521343b6c5b0a060214",
+     "bytes": 347
     }
    ]
   },
@@ -4203,8 +4203,8 @@
     },
     {
      "path": "rust-native/indexmap-2.14.2/ATTRIBUTION.txt",
-     "sha256": "21f56ed3cfdec6cd03add83bef36f251dd8c1ad27720ff781c4efa25c2b6d144",
-     "bytes": 346
+     "sha256": "1bd502bfc9698e448865d2148ee3f7d359d7573d65736c1dbdc6335fd47cfffc",
+     "bytes": 355
     }
    ]
   },
@@ -4237,8 +4237,8 @@
     },
     {
      "path": "rust-native/itertools-0.10.5/ATTRIBUTION.txt",
-     "sha256": "4f0c704f3100d2bbb77f5261e2e37dab97aae15be8133b730a617f4c0d271055",
-     "bytes": 365
+     "sha256": "906aff0f9e28e5196e49768614640ab19f35ee2539669312593df3914952aa74",
+     "bytes": 374
     }
    ]
   },
@@ -4271,8 +4271,8 @@
     },
     {
      "path": "rust-native/itertools-0.13.0/ATTRIBUTION.txt",
-     "sha256": "d823dd8a53d0aea842da9ee52d0945c2599650b19995129e94773ebc571f2ece",
-     "bytes": 368
+     "sha256": "c96525fac2951598e0fed5dd996bcb5d59fd56561a198ef6044539985eaf1b88",
+     "bytes": 377
     }
    ]
   },
@@ -4305,8 +4305,8 @@
     },
     {
      "path": "rust-native/itertools-0.14.0/ATTRIBUTION.txt",
-     "sha256": "e3d74b322b42a43ae6355fc8332cece9b774796887992990d9c437480d4155e6",
-     "bytes": 368
+     "sha256": "83553257167f588797a4c36a616da90f3ae13225f46b626c5014c1857f0a0a0c",
+     "bytes": 377
     }
    ]
   },
@@ -4339,8 +4339,8 @@
     },
     {
      "path": "rust-native/itoa-1.0.19/ATTRIBUTION.txt",
-     "sha256": "41b16371dd9c064179555bed3e1e0ea54b0de4474b931fc0431f08b726fb2246",
-     "bytes": 373
+     "sha256": "f6384254716c8f01528ca49e02e5060eddb186473e6dcf84546b01b3d6a838d4",
+     "bytes": 382
     }
    ]
   },
@@ -4377,8 +4377,8 @@
     },
     {
      "path": "rust-native/jiff-0.2.46/ATTRIBUTION.txt",
-     "sha256": "62ac1d788fe65358ed9f43ee35762e72cd89f0c7ada402c56c1f0f646a0dcf46",
-     "bytes": 377
+     "sha256": "551a20dbf8c0993cd20d6871db46af2cf27160859569c34f414fa51a83baedb9",
+     "bytes": 386
     }
    ]
   },
@@ -4415,8 +4415,8 @@
     },
     {
      "path": "rust-native/jiff-1.1.0/ATTRIBUTION.txt",
-     "sha256": "51de7ceefdb9ddb8e779a61649b4cafde1c197ed77979d9036227b645ab4cfb3",
-     "bytes": 375
+     "sha256": "b87a81c8ae445d159d4d5b67d8c1d77fab517b1c1094ea60fdd78dc25e2d0c60",
+     "bytes": 384
     }
    ]
   },
@@ -4453,8 +4453,8 @@
     },
     {
      "path": "rust-native/jiff-core-0.1.8/ATTRIBUTION.txt",
-     "sha256": "2a4b58a18b72da6be87ce9cd183fa4cb98e72ec95992a04ff157fa9f8badd3ab",
-     "bytes": 385
+     "sha256": "bd5fa4a72f7f2262aa2da64ed75422b038a201dfc810f979ccb071e72f3af060",
+     "bytes": 394
     }
    ]
   },
@@ -4491,8 +4491,8 @@
     },
     {
      "path": "rust-native/jiff-core-1.1.0/ATTRIBUTION.txt",
-     "sha256": "86192aa1e03bcde2801b33e70bba7fa16701abbb226d1442e3434e796cf2a2b7",
-     "bytes": 385
+     "sha256": "04192b5ece0fd6caea3c80a61857a090490906c580aaa6a8d2d56b6005011fc1",
+     "bytes": 394
     }
    ]
   },
@@ -4529,8 +4529,8 @@
     },
     {
      "path": "rust-native/jiff-tzdb-0.1.10/ATTRIBUTION.txt",
-     "sha256": "b2115299c75c87f9c5bcce11f9f5dbb563fe93af67f9afe6fbf048591d53d39d",
-     "bytes": 387
+     "sha256": "4b4049ba10969ca6b69d7578dc9bf16233f86fb727c5e22a02c167df18be7caa",
+     "bytes": 396
     }
    ]
   },
@@ -4567,8 +4567,8 @@
     },
     {
      "path": "rust-native/jiff-tzdb-1.0.0/ATTRIBUTION.txt",
-     "sha256": "31be7c48b52342b374f8f22cd87390529bded31e8260194cb00952efdac49b2b",
-     "bytes": 385
+     "sha256": "917d279f9031508ef039574780b5bf299ba965054e3f7820feadac4312569d90",
+     "bytes": 394
     }
    ]
   },
@@ -4605,8 +4605,8 @@
     },
     {
      "path": "rust-native/jiff-tzdb-platform-0.1.3/ATTRIBUTION.txt",
-     "sha256": "eea0957c4990fb19ecd16e56e51857c49c97446fde18456f6e2e91603f77d05e",
-     "bytes": 403
+     "sha256": "9bbad72ad7a70e5307916df97dbda73d1e54520c32dcef962c790bd072e95ce0",
+     "bytes": 412
     }
    ]
   },
@@ -4643,8 +4643,8 @@
     },
     {
      "path": "rust-native/jiff-tzdb-platform-1.0.0/ATTRIBUTION.txt",
-     "sha256": "daae007e335ef63d8bb28ef1b3f5b900886268b088bdb1049db85b807be39b58",
-     "bytes": 403
+     "sha256": "56ef1425b5a927ffd293e0b2db852132f05a2f74ae5088d90fee4783a6123e6a",
+     "bytes": 412
     }
    ]
   },
@@ -4677,8 +4677,8 @@
     },
     {
      "path": "rust-native/k256-0.13.4/ATTRIBUTION.txt",
-     "sha256": "c3d02a63c8bed62a198096677d66ed29b48f1c3b92b3b4b145736018e1baa6ab",
-     "bytes": 393
+     "sha256": "7dc4893e9e50e0775c5c9f7868f180a958b6da31586b74855c5ffb51a6a37c08",
+     "bytes": 402
     }
    ]
   },
@@ -4711,8 +4711,8 @@
     },
     {
      "path": "rust-native/keccak-0.2.2/ATTRIBUTION.txt",
-     "sha256": "8e1d6a68b0e2c1ee28cfc68c36326c0f7c4e0e158939fd614e206d70d304aa9c",
-     "bytes": 370
+     "sha256": "dddefe0bf2e0d659bec386875274b633db309c93ba3725eac8db08a90961583d",
+     "bytes": 379
     }
    ]
   },
@@ -4738,8 +4738,8 @@
     },
     {
      "path": "rust-native/keccak-asm-0.1.9/ATTRIBUTION.txt",
-     "sha256": "2e6f48aedf4b0a5f5e7deb8e7c5efeeca19a1c2fb501e479557f5df758e7158e",
-     "bytes": 409
+     "sha256": "983974f93ca6ff2cf49527b7b1f779791954a0f2cd28f7a289f170cf89075e47",
+     "bytes": 418
     }
    ]
   },
@@ -4765,8 +4765,8 @@
     },
     {
      "path": "rust-native/konst-0.2.20/ATTRIBUTION.txt",
-     "sha256": "c9be82b85095a7023ba911728698fbf55268a059c9652543eed00273feb489e8",
-     "bytes": 377
+     "sha256": "0c60728f9949689d5b409544c54d876916c92d366c791b6ad000bed40c5bdac5",
+     "bytes": 386
     }
    ]
   },
@@ -4792,8 +4792,8 @@
     },
     {
      "path": "rust-native/konst_macro_rules-0.2.19/ATTRIBUTION.txt",
-     "sha256": "70523efe5636ff6ff5766bcc32aa9a36b5d8d1c0c35b7a7d748a3e1609cdf80a",
-     "bytes": 401
+     "sha256": "0bc9f9cc199f0a4628ee29602be6f824c69ecba6082a0035a3436370531dfa47",
+     "bytes": 410
     }
    ]
   },
@@ -4826,8 +4826,8 @@
     },
     {
      "path": "rust-native/libc-0.2.191/ATTRIBUTION.txt",
-     "sha256": "c35ec219dab8ef5257bcf9fceaed4a438aa6e70196560d14300949166fbb910b",
-     "bytes": 334
+     "sha256": "4370e77aaeac8715f8a363e92ab3e41e5879fa24c24993e1c7efe60de8395d90",
+     "bytes": 343
     }
    ]
   },
@@ -4853,8 +4853,8 @@
     },
     {
      "path": "rust-native/libm-0.2.16/ATTRIBUTION.txt",
-     "sha256": "eece85756fb0668b7c8562844c6e4662f32befded663caf27f6f9f2d03093487",
-     "bytes": 492
+     "sha256": "bb1777c2cc51bcc688eb58075e93b38e14c5a0fb6087eaba7ddb439fa25405d2",
+     "bytes": 501
     }
    ]
   },
@@ -4887,8 +4887,8 @@
     },
     {
      "path": "rust-native/lock_api-0.4.14/ATTRIBUTION.txt",
-     "sha256": "c528507dce8f2e75cfca6c5732c7341abca17acd3e64cb54b1f1abce1e74c3f5",
-     "bytes": 392
+     "sha256": "a907869bcccef1ba2850cc21b4c4e65cba7803b2835325b055207096da3e02e5",
+     "bytes": 401
     }
    ]
   },
@@ -4921,8 +4921,8 @@
     },
     {
      "path": "rust-native/log-0.4.35/ATTRIBUTION.txt",
-     "sha256": "43f6bc69b68fe2bb9df14ea1e4c609b80c76e4ff7318b54b64afd282b51c0671",
-     "bytes": 367
+     "sha256": "6de670788bf26b769995de841dd52ea1f97ba031f71171e19d7b7be095fc7e0d",
+     "bytes": 376
     }
    ]
   },
@@ -4961,8 +4961,8 @@
     },
     {
      "path": "rust-native/macro_rules_attribute-0.2.3/ATTRIBUTION.txt",
-     "sha256": "a57fd8713fa26615857f64a82f657902b6f97f58e60f4b57334b9874b782200e",
-     "bytes": 468
+     "sha256": "0fdafe4a77f8b81e388a2475094eb6ef16e2ba6fb6b989e2ddd7fb8fdbc3be19",
+     "bytes": 477
     }
    ]
   },
@@ -4995,8 +4995,8 @@
     },
     {
      "path": "rust-native/md-5-0.11.0/ATTRIBUTION.txt",
-     "sha256": "59ccdf242871df6a284537935d570c6ce24d378b9690cdb09917ee12355c197a",
-     "bytes": 367
+     "sha256": "584752234f5458eb097747d3313884220896b72cae3a5a8694cf5553093bc5da",
+     "bytes": 376
     }
    ]
   },
@@ -5033,8 +5033,8 @@
     },
     {
      "path": "rust-native/memchr-2.8.3/ATTRIBUTION.txt",
-     "sha256": "c222e57a89fc4e37c4c07d5e7bced30b19b6050593fdcfbf78bdddcbd720b03a",
-     "bytes": 388
+     "sha256": "baaf1d5c111a6a93ed76e092df8ff3b62ad5f58069e1ee229a6e1f0523376094",
+     "bytes": 397
     }
    ]
   },
@@ -5067,8 +5067,8 @@
     },
     {
      "path": "rust-native/memmap2-0.9.12/ATTRIBUTION.txt",
-     "sha256": "9d67e4538599febed2b22643dd9a0ea57962faa6203a4f4757e0e0b9168f95f6",
-     "bytes": 447
+     "sha256": "1f29c5b741c328c7ebb056cb06a05e91a06c0ec4760e5ac66ccb0f07691a0ead",
+     "bytes": 456
     }
    ]
   },
@@ -5106,8 +5106,8 @@
     },
     {
      "path": "rust-native/minimal-lexical-0.2.1/ATTRIBUTION.txt",
-     "sha256": "8841c43b98036dc89cfc715afe685c828151794292c8e9e48d748326abe518e6",
-     "bytes": 406
+     "sha256": "c0a943afbbeb9dff3a11ca0c6ea61013aefc67c68d576f7b9cc764b0b5130371",
+     "bytes": 415
     }
    ]
   },
@@ -5133,8 +5133,8 @@
     },
     {
      "path": "rust-native/mio-1.2.5/ATTRIBUTION.txt",
-     "sha256": "bf4012603347a26b274522b93a0fb4d387d183551805c0babe91b3c5ecadd83d",
-     "bytes": 433
+     "sha256": "4157374709bf9053bf80f8d9212ac7010c40eda86505fa9114672aa7cb5e59b0",
+     "bytes": 442
     }
    ]
   },
@@ -5167,8 +5167,8 @@
     },
     {
      "path": "rust-native/monostate-0.1.18/ATTRIBUTION.txt",
-     "sha256": "cdefa2d522a9269338929d8b72b21eb2994e3c91d02eb89a0318c6989a196334",
-     "bytes": 388
+     "sha256": "005037feadbb71a2f2186180986bebc0dda9207a98c348ee3f58a9c8f660fc73",
+     "bytes": 397
     }
    ]
   },
@@ -5194,8 +5194,8 @@
     },
     {
      "path": "rust-native/nom-7.1.3/ATTRIBUTION.txt",
-     "sha256": "957d239c86358a985fac13fdb07974d71ca692ae59dc467f3a91f204b686c96e",
-     "bytes": 346
+     "sha256": "767a3ecc106695bff0188296b67241644766932b634524b87da7e198c350c374",
+     "bytes": 355
     }
    ]
   },
@@ -5228,8 +5228,8 @@
     },
     {
      "path": "rust-native/num-bigint-0.4.8/ATTRIBUTION.txt",
-     "sha256": "26b71f64b20ea87a8d63bd7ec9f055a4c35a09483932e4eb8b53ba26d4a45cd9",
-     "bytes": 385
+     "sha256": "641bd1cf5291c3ee760b09a8e0385d2e8a8aff00c2e845dd384f3ee042357b4f",
+     "bytes": 394
     }
    ]
   },
@@ -5262,8 +5262,8 @@
     },
     {
      "path": "rust-native/num-bigint-0.5.1/ATTRIBUTION.txt",
-     "sha256": "aeac1fc4f1115ca00d5a5c729b50c980203b70dace3842f9863f62cae88476f1",
-     "bytes": 347
+     "sha256": "c62669e730f1e567d92f5d12268c0426068c1a0a37e44cc968c6546465d17444",
+     "bytes": 356
     }
    ]
   },
@@ -5296,8 +5296,8 @@
     },
     {
      "path": "rust-native/num-complex-0.4.6/ATTRIBUTION.txt",
-     "sha256": "62843b3b358acd529f02eaf70e28ad5615f36df827a84b680090a909c06849fa",
-     "bytes": 388
+     "sha256": "570b987e3ba43cde2a94c2ea749ee6e10141c8063deacd7e384b63d6773be676",
+     "bytes": 397
     }
    ]
   },
@@ -5330,8 +5330,8 @@
     },
     {
      "path": "rust-native/num-conv-0.2.2/ATTRIBUTION.txt",
-     "sha256": "15895106c717983607f2c5c4787aacdff64281c203935ca4c410360c418695e9",
-     "bytes": 382
+     "sha256": "4203dd434b5f01d58bf6a57ae841d269abdde851c96a07f65c283114f2c8885e",
+     "bytes": 391
     }
    ]
   },
@@ -5364,8 +5364,8 @@
     },
     {
      "path": "rust-native/num-integer-0.1.47/ATTRIBUTION.txt",
-     "sha256": "8615b82a5a327e9dd0f3da5b02c31311965d2013052a88dc8e714bfe433c99e9",
-     "bytes": 390
+     "sha256": "a3ef51251d43f8d2073a3511f11c2bb87a1c376d9c91f75f733107b50714fe5b",
+     "bytes": 399
     }
    ]
   },
@@ -5398,8 +5398,8 @@
     },
     {
      "path": "rust-native/num-traits-0.2.19/ATTRIBUTION.txt",
-     "sha256": "59a2ae74cc3865bd623bd1aeb12fa1f03e3e5ef481b952028c4d816c6b532720",
-     "bytes": 387
+     "sha256": "f7ec1139908ed1b599f493727b46406f451120cc4edefd0fa7223f35a6fcebc9",
+     "bytes": 396
     }
    ]
   },
@@ -5432,8 +5432,8 @@
     },
     {
      "path": "rust-native/num_cpus-1.17.0/ATTRIBUTION.txt",
-     "sha256": "d60110a104d85241c1901db1e21cecdf809e712fe41d4bf3b696e7be7cdb06f0",
-     "bytes": 393
+     "sha256": "759fa691d43cc3827b3ced260aaeaa49a9b26d845907a9c2de9e4ff1c7275333",
+     "bytes": 402
     }
    ]
   },
@@ -5466,8 +5466,8 @@
     },
     {
      "path": "rust-native/object-0.39.1/ATTRIBUTION.txt",
-     "sha256": "4ea60a274df15e8071666f482df6874d648829e5dd9964334080ac7812ae0b7c",
-     "bytes": 337
+     "sha256": "77a4f30538ae18a875fc72f0008cfc2655a8710c11306c19a6293e6e9c946690",
+     "bytes": 346
     }
    ]
   },
@@ -5500,8 +5500,8 @@
     },
     {
      "path": "rust-native/once_cell-1.21.4/ATTRIBUTION.txt",
-     "sha256": "93a222baacda623d4db87dd6209c82afa384bde0ea95cf63588227449f83ebc8",
-     "bytes": 397
+     "sha256": "2513d6274205c55c49457befdb1b98a092936a568b2d947e532c346b6efc5bd9",
+     "bytes": 406
     }
    ]
   },
@@ -5528,8 +5528,8 @@
     },
     {
      "path": "rust-native/parity-scale-codec-3.7.5/ATTRIBUTION.txt",
-     "sha256": "be2b42c0b65031b6a4ee32ff2a75dd2c35648bde20861f3932cb0f3146347e70",
-     "bytes": 414
+     "sha256": "fe6036ff4618f9cea0ca14c8b4bfef339120d548a0ff2335b20ddfb7e535225d",
+     "bytes": 423
     }
    ]
   },
@@ -5562,8 +5562,8 @@
     },
     {
      "path": "rust-native/parking_lot-0.12.5/ATTRIBUTION.txt",
-     "sha256": "3f14f852ba82d08f2c95822dc36640bbdf7a7989bf44068b5fd6329dd825e32a",
-     "bytes": 398
+     "sha256": "766630edc0e1c581c176ae20dff950be3923c6c1c2abb8c9461e26533d374ad8",
+     "bytes": 407
     }
    ]
   },
@@ -5596,8 +5596,8 @@
     },
     {
      "path": "rust-native/parking_lot_core-0.9.12/ATTRIBUTION.txt",
-     "sha256": "f938675286470e441c41b5ac5b7a50ce0e0dd7a9544331559510f0615bd694a8",
-     "bytes": 408
+     "sha256": "af26efad0f744888dd5310b27b31820655da38982a9d3edf3c2ebdb0b5e4abf6",
+     "bytes": 417
     }
    ]
   },
@@ -5629,8 +5629,8 @@
     },
     {
      "path": "rust-native/parquet-60.2.0/ATTRIBUTION.txt",
-     "sha256": "45ab686a3e732fe0f4bcc5396b1c5b7a03441103f944c67c1b1e2772e3698eb4",
-     "bytes": 378
+     "sha256": "5ff0edecc07a82058c7507a25c0ef079605c306ec0e120b2cd49039be9083159",
+     "bytes": 387
     }
    ]
   },
@@ -5663,8 +5663,8 @@
     },
     {
      "path": "rust-native/pbkdf2-0.13.0/ATTRIBUTION.txt",
-     "sha256": "de5bf0f1ec80a9803d142923a7a6c2450802f16a9a5c650a0c0e364ccac774d3",
-     "bytes": 380
+     "sha256": "bffdce5264810ed83f9fd0f1fc74976d0edaa28b25cf00ff56823ea81fddf60f",
+     "bytes": 389
     }
    ]
   },
@@ -5697,8 +5697,8 @@
     },
     {
      "path": "rust-native/percent-encoding-2.3.2/ATTRIBUTION.txt",
-     "sha256": "08e434e89985296991b5162049c026f72aa2ef9dc30f9bcc8897129aa760cf0f",
-     "bytes": 389
+     "sha256": "420417d2aee374445fc8edc81da6da91e357fdd21b31c9b028e7e816dec08413",
+     "bytes": 398
     }
    ]
   },
@@ -5724,8 +5724,8 @@
     },
     {
      "path": "rust-native/phf-0.13.1/ATTRIBUTION.txt",
-     "sha256": "ad923afdafa49a9e5d31cc4c8a518b4908f2d955684fc2de4e1afb02855c6a44",
-     "bytes": 365
+     "sha256": "62ca71a85e58ceed92ca6442e9bb57b769dd53740a0f6e97e89d66026b397660",
+     "bytes": 374
     }
    ]
   },
@@ -5751,8 +5751,8 @@
     },
     {
      "path": "rust-native/phf_shared-0.13.1/ATTRIBUTION.txt",
-     "sha256": "d7500da6cbb82bf17d44e4a0bc894203e537e235fb9c035b80e69e58d36cbd20",
-     "bytes": 379
+     "sha256": "1f579dea34409c74f11961a06c237aa3d8f5b69a08b82c42bdd9df71f82ceb28",
+     "bytes": 388
     }
    ]
   },
@@ -5785,8 +5785,8 @@
     },
     {
      "path": "rust-native/pin-project-lite-0.2.18/ATTRIBUTION.txt",
-     "sha256": "24ef28e871e98ebb0b0857654fb70a00a4472f4659aaa67e24d7b71f71ee834a",
-     "bytes": 366
+     "sha256": "36ea7426e82548569c46d30b1681a5aeda75d4127b66972c40fbdba5afa23a13",
+     "bytes": 375
     }
    ]
   },
@@ -5819,8 +5819,8 @@
     },
     {
      "path": "rust-native/pkcs8-0.10.2/ATTRIBUTION.txt",
-     "sha256": "a4e49e935f5ec8de2cb03841d256341e7c70dbbd1b58c9e4c7f9a1ce5c6ad25f",
-     "bytes": 388
+     "sha256": "e1e737f30bd9e72a85d86774b604ad63c2ab509253db04a42acc87a8b682a98b",
+     "bytes": 397
     }
    ]
   },
@@ -5853,8 +5853,8 @@
     },
     {
      "path": "rust-native/postgres-0.19.14/ATTRIBUTION.txt",
-     "sha256": "6555c65fda97fb73ccd8e6c184d4d127114ed864480aa5da1aa3cdecf8cd3332",
-     "bytes": 401
+     "sha256": "917cccb941bbc5965196bc208870f390e23108fe13a615c12c283bc077d721c1",
+     "bytes": 410
     }
    ]
   },
@@ -5887,8 +5887,8 @@
     },
     {
      "path": "rust-native/postgres-protocol-0.6.12/ATTRIBUTION.txt",
-     "sha256": "2c48cfa8a08ba27da7a8672022e4d20b96b99ab9abb03be28cfa63c6e517231b",
-     "bytes": 417
+     "sha256": "d381ee12e230fb2929701946b8e32d5885311533b2b849a492f2cc6a03cf2d28",
+     "bytes": 426
     }
    ]
   },
@@ -5921,8 +5921,8 @@
     },
     {
      "path": "rust-native/postgres-types-0.2.14/ATTRIBUTION.txt",
-     "sha256": "3b82dcf86476844623a4c03a392a19e4081cfe586eea65fdbb093fc7da1f535e",
-     "bytes": 411
+     "sha256": "a89d5589079a95a67d77eaf6453e0062408790a1a4a02b969aaa20db76ade09e",
+     "bytes": 420
     }
    ]
   },
@@ -5955,8 +5955,8 @@
     },
     {
      "path": "rust-native/powerfmt-0.2.1/ATTRIBUTION.txt",
-     "sha256": "6bcebb02acaa0b750ee5e9b11c1695d4b8a4f6a3a2d8faaaccca38528f885702",
-     "bytes": 382
+     "sha256": "8bd3cc883a1b831f4062d9781280235a660eddf906cd37b3fe7a52f2eb8bce42",
+     "bytes": 391
     }
    ]
   },
@@ -5989,8 +5989,8 @@
     },
     {
      "path": "rust-native/ppv-lite86-0.2.21/ATTRIBUTION.txt",
-     "sha256": "460ed7fdc2d51371553c94a5e4071330e2abb50bff3aeeac2f0edd4f178f34d3",
-     "bytes": 404
+     "sha256": "b2eec1bcdcd0fb6983b050b33f92107180f372c82b3e600efd8b6e9cfdbeec74",
+     "bytes": 413
     }
    ]
   },
@@ -6023,8 +6023,8 @@
     },
     {
      "path": "rust-native/primitive-types-0.12.2/ATTRIBUTION.txt",
-     "sha256": "9ed1eff9551d145a1eb8a23b3067cc7cfa77dda86444040748ff0484753da292",
-     "bytes": 359
+     "sha256": "f318c4b51ab22928f57655a84121893baf7b5d2fca056320cc93e8430513334f",
+     "bytes": 368
     }
    ]
   },
@@ -6057,8 +6057,8 @@
     },
     {
      "path": "rust-native/proptest-1.12.0/ATTRIBUTION.txt",
-     "sha256": "a0280b69901b8499c24e0fa4282b84ca68fd4c3e022c6ffb559c1c6f3685d587",
-     "bytes": 369
+     "sha256": "4b499acd04a4b6b837427a5a7b12b17790a5202b067c8fafb49423a53074a823",
+     "bytes": 378
     }
    ]
   },
@@ -6091,8 +6091,8 @@
     },
     {
      "path": "rust-native/psm-0.1.32/ATTRIBUTION.txt",
-     "sha256": "75fac670d08ee14237234ec05f40c8ac0fb95ba2aa74f0204c1b381bff03077d",
-     "bytes": 383
+     "sha256": "ee0a927792ee069d3329fa491be0152b5470d08f89bf6d0db36f4535171c4f88",
+     "bytes": 392
     }
    ]
   },
@@ -6118,8 +6118,8 @@
     },
     {
      "path": "rust-native/pulp-0.22.3/ATTRIBUTION.txt",
-     "sha256": "f275091387c731492eef8d27cdb18a169ffaeb26a25902168b2583090b59c542",
-     "bytes": 368
+     "sha256": "1a2ae0f235aa697bdc9c52b7927d8cf149f0bce623195f3af7adde3197522e00",
+     "bytes": 377
     }
    ]
   },
@@ -6145,8 +6145,8 @@
     },
     {
      "path": "rust-native/pulp-wasm-simd-flag-0.1.1/ATTRIBUTION.txt",
-     "sha256": "5cbacaf8b9ee4c541e598463f933213ad03f6035964919319bf072cbee9ff110",
-     "bytes": 396
+     "sha256": "ba2e9a32b8b7da15046f58889c3fe7f2ad0e1499f28c15d297cc8c262f57f469",
+     "bytes": 405
     }
    ]
   },
@@ -6172,8 +6172,8 @@
     },
     {
      "path": "rust-native/radium-0.7.0/ATTRIBUTION.txt",
-     "sha256": "62dc130951e34dd2b88d7ab5872bd39e122d3f06c32b1d2d3f9878352abd837a",
-     "bytes": 398
+     "sha256": "361e1774b27b54cb6879fc78ad0e061bb1417b81f738e366075f6f6ff4b21eb4",
+     "bytes": 407
     }
    ]
   },
@@ -6211,8 +6211,8 @@
     },
     {
      "path": "rust-native/rand-0.8.8/ATTRIBUTION.txt",
-     "sha256": "bf1baa657a39c7e974ff8e8de472386603086e01851e88cfcdecb91967658f8b",
-     "bytes": 399
+     "sha256": "ae45d21c20c615a7ff007355b2e1ff8de2ca5011c88c1f2f69b933ad4866151d",
+     "bytes": 408
     }
    ]
   },
@@ -6250,8 +6250,8 @@
     },
     {
      "path": "rust-native/rand-0.9.5/ATTRIBUTION.txt",
-     "sha256": "d6fb654bccbb83f2c2c14df4c16286429056e9b7f801e4c31ba51e5737d84936",
-     "bytes": 399
+     "sha256": "bd376b0720b8a59e9dd125ed1e209d24a1f145ad70f16a8e6ebdd79fc0a53250",
+     "bytes": 408
     }
    ]
   },
@@ -6289,8 +6289,8 @@
     },
     {
      "path": "rust-native/rand-0.10.4/ATTRIBUTION.txt",
-     "sha256": "1852c2cdafb621a121cd53dbe700815edd4fac484dfb7d9d2e7222ac271ca81f",
-     "bytes": 401
+     "sha256": "4b8a8e08ae4c1780d6655e511eb4f98bccfa3ed297dd64e224d07e5b5f27e11a",
+     "bytes": 410
     }
    ]
   },
@@ -6328,8 +6328,8 @@
     },
     {
      "path": "rust-native/rand_chacha-0.3.1/ATTRIBUTION.txt",
-     "sha256": "5fc7e13e2073cafe43e0e7f695cc9e9247056c6eb816a5786e0e16c69b6ed345",
-     "bytes": 447
+     "sha256": "7b8fe44322d2dea2245dd7ea0a09230168df3132b889e3eefaaf426b107f5222",
+     "bytes": 456
     }
    ]
   },
@@ -6367,8 +6367,8 @@
     },
     {
      "path": "rust-native/rand_chacha-0.9.0/ATTRIBUTION.txt",
-     "sha256": "bc78f308d428f525ac75f1ea0fecb7b187ec869a133a1fbffb697a5da16039fd",
-     "bytes": 447
+     "sha256": "c4dad00583abfd754f191ec3efd2647f353672db76ba4fc91980ad867650925c",
+     "bytes": 456
     }
    ]
   },
@@ -6406,8 +6406,8 @@
     },
     {
      "path": "rust-native/rand_core-0.6.4/ATTRIBUTION.txt",
-     "sha256": "76b1139528671a9c579ef27aef945a0b7d5550587a107c53258e43b535c6ba49",
-     "bytes": 409
+     "sha256": "96474f75609595aab218cf495cc373b9f8ec04887b9d87d341e28ca150cc6946",
+     "bytes": 418
     }
    ]
   },
@@ -6445,8 +6445,8 @@
     },
     {
      "path": "rust-native/rand_core-0.9.5/ATTRIBUTION.txt",
-     "sha256": "a89d0f71cb1d7d3a56afa41ce1b1499c302219d67a8329390267722a9160e4f3",
-     "bytes": 409
+     "sha256": "2a815cb79cae6212122364a5c868270ca343e0255e9ce3f523621382a0c937f5",
+     "bytes": 418
     }
    ]
   },
@@ -6484,8 +6484,8 @@
     },
     {
      "path": "rust-native/rand_core-0.10.1/ATTRIBUTION.txt",
-     "sha256": "848b885890272da507ebf8dc2bfbc878feedf8e0b20ac617183e26b897e026d8",
-     "bytes": 387
+     "sha256": "a7c7524e98a7ad81ddc2d757522406372ed75b148483231625919bf3784efde2",
+     "bytes": 396
     }
    ]
   },
@@ -6523,8 +6523,8 @@
     },
     {
      "path": "rust-native/rand_distr-0.5.1/ATTRIBUTION.txt",
-     "sha256": "ebecd3afd3c9c5adc1fd59689155514d4c45aebf5c7f0ab6db3ff821b102bdda",
-     "bytes": 388
+     "sha256": "a707e4341c3eded08492eaaf3c2ed981861d644fa0086f61095cf52b4d32a9e4",
+     "bytes": 397
     }
    ]
   },
@@ -6562,8 +6562,8 @@
     },
     {
      "path": "rust-native/rand_xorshift-0.5.0/ATTRIBUTION.txt",
-     "sha256": "989335c708499bfcdc35058161bbe3306f7f898effeee54efe70f77479dfc061",
-     "bytes": 417
+     "sha256": "c490b4a0980bc20d3d8e4575887499de3a054482faa7f23f422c116202b82b64",
+     "bytes": 426
     }
    ]
   },
@@ -6596,8 +6596,8 @@
     },
     {
      "path": "rust-native/rapidhash-4.5.1/ATTRIBUTION.txt",
-     "sha256": "4371508aef67aa6c705249672a0e369c8a311312664ba2707f7e4503827bcef2",
-     "bytes": 379
+     "sha256": "236810c6a097cc4bc278ab718f060cd91ae0aeb6652a388bc5dd7986d9a9c162",
+     "bytes": 388
     }
    ]
   },
@@ -6623,8 +6623,8 @@
     },
     {
      "path": "rust-native/raw-cpuid-11.6.0/ATTRIBUTION.txt",
-     "sha256": "1fa7a9c06fa8635b3d0331a2fbe46308eec061ec1babe9d9bbaee84a1fc97245",
-     "bytes": 377
+     "sha256": "75876c1550adebb6fc459432ba1bd8d013b9bc5b60de4446af2dce41df84265b",
+     "bytes": 386
     }
    ]
   },
@@ -6657,8 +6657,8 @@
     },
     {
      "path": "rust-native/rayon-1.12.0/ATTRIBUTION.txt",
-     "sha256": "a4c644f4def23b4b69472b46f0178fca279344a8a215d3605390f36fa819ddec",
-     "bytes": 334
+     "sha256": "dfd8cfdba388d9d8f0037f79c4c84030f01c8d601c7e3591893f40f47626c279",
+     "bytes": 343
     }
    ]
   },
@@ -6691,8 +6691,8 @@
     },
     {
      "path": "rust-native/rayon-cond-0.4.0/ATTRIBUTION.txt",
-     "sha256": "9e7d0439ef30704ae819a44c9bb8bc81d235f5f4b2c4678aeb2503cd962da324",
-     "bytes": 384
+     "sha256": "9dabd0a96ac958fcb86d7a5ef8ba1d662200b9f01ff0b297eb757e262f1d89b6",
+     "bytes": 393
     }
    ]
   },
@@ -6725,8 +6725,8 @@
     },
     {
      "path": "rust-native/rayon-core-1.13.0/ATTRIBUTION.txt",
-     "sha256": "e95da42394dbfc241a8628dcc39fabb65d5aedecd081c4ca7945d210d8d0d3d4",
-     "bytes": 344
+     "sha256": "867c9d6bd15d0d083db4c6d3192fec994e2d7933bdf63415050d4b0396a602ea",
+     "bytes": 353
     }
    ]
   },
@@ -6752,8 +6752,8 @@
     },
     {
      "path": "rust-native/reborrow-0.5.5/ATTRIBUTION.txt",
-     "sha256": "5db961337dc4bbed04eb4c5edc0d458329412a9f2ed0921fa5a9cd81e07e2c7b",
-     "bytes": 347
+     "sha256": "8c8a3e70092b463b9b6d276e24fef77bc574875233ec2cdee7f2c1a9fcfc028e",
+     "bytes": 356
     }
    ]
   },
@@ -6786,8 +6786,8 @@
     },
     {
      "path": "rust-native/ref-cast-1.0.27/ATTRIBUTION.txt",
-     "sha256": "916730a13e867c406ecacbe00a0a6857c71bf49850d5e42d13c51e0f79ea7a53",
-     "bytes": 385
+     "sha256": "d325bc343b928e95860c3c6f16f013dcbfb938fc603ea61763e1059e13dbe958",
+     "bytes": 394
     }
    ]
   },
@@ -6820,8 +6820,8 @@
     },
     {
      "path": "rust-native/regex-1.13.2/ATTRIBUTION.txt",
-     "sha256": "de3a865469ccf93b123e28cbb36b8652031684ed5a5973c203759896c14fcfb8",
-     "bytes": 409
+     "sha256": "0a60d6ddb0eaedbfcecb21d452eac194a42ea7e40f4e9056931d07e85b9b1d49",
+     "bytes": 418
     }
    ]
   },
@@ -6854,8 +6854,8 @@
     },
     {
      "path": "rust-native/regex-automata-0.4.19/ATTRIBUTION.txt",
-     "sha256": "786d43de401c329178091b1fbd8f9187893532d6fa913c6f5876778311b06ba4",
-     "bytes": 427
+     "sha256": "a1e8dd3c851f3731203afe05290c2e5f3a00d3295e7af4a51da5e8b62d18e9ce",
+     "bytes": 436
     }
    ]
   },
@@ -6893,8 +6893,8 @@
     },
     {
      "path": "rust-native/regex-syntax-0.8.12/ATTRIBUTION.txt",
-     "sha256": "d09b4a18aed2de03769f263a73365a0a7b5cf6d5a47fd43ae935daee4c106f1f",
-     "bytes": 423
+     "sha256": "a577434066e3d6a477bb9d9649080be0176a2550f64496dea94a2f07fd7f7007",
+     "bytes": 432
     }
    ]
   },
@@ -6927,8 +6927,8 @@
     },
     {
      "path": "rust-native/rfc6979-0.4.0/ATTRIBUTION.txt",
-     "sha256": "a1e54409f59a87444c9ac6ce5708e6581a6a7c00b3edcb3a02b9dddcabefdc5c",
-     "bytes": 395
+     "sha256": "966121d224ab9408281c06fe00620cb559412e0779d26a96f7fdce87b10bb7bd",
+     "bytes": 404
     }
    ]
   },
@@ -6981,8 +6981,8 @@
     },
     {
      "path": "rust-native/ring-0.17.14/ATTRIBUTION.txt",
-     "sha256": "b8fd1a2b52dd280032ac6cddac5d775d5e4c628091cff10a664fdabb3cf07151",
-     "bytes": 336
+     "sha256": "d0598ccb29d8cf2a68753c31905cd4dd503d353322eabd06de07ab942ca080b7",
+     "bytes": 345
     }
    ]
   },
@@ -7015,8 +7015,8 @@
     },
     {
      "path": "rust-native/rlp-0.5.2/ATTRIBUTION.txt",
-     "sha256": "96aeaad40999801514add94ef5991c8200b7147deb1b991e454df829fd2b768c",
-     "bytes": 386
+     "sha256": "68cdb1abec1b73edd1ffa2a045ca0a7e909a9f8aabde89922b654dda6f6f7774",
+     "bytes": 395
     }
    ]
   },
@@ -7043,8 +7043,8 @@
     },
     {
      "path": "rust-native/rpassword-7.5.5/ATTRIBUTION.txt",
-     "sha256": "3dd4171e38560a04cea2c6e44e10d0b9d62cc863437b6475dbefd3f1564c405d",
-     "bytes": 395
+     "sha256": "855e9702dc7659c9edcd4df2b0834a6311fa2ab02b4772b98af9ed445cd84cfc",
+     "bytes": 404
     }
    ]
   },
@@ -7071,8 +7071,8 @@
     },
     {
      "path": "rust-native/rtoolbox-0.0.6/ATTRIBUTION.txt",
-     "sha256": "d51a25cff6362755efdd88ab4e464843ab1a01c98148441f8947271441303424",
-     "bytes": 392
+     "sha256": "9d52a0a65ca1d48384d7e4911ef75fc27b629aad2bd8e8fec05ec4f738100a80",
+     "bytes": 401
     }
    ]
   },
@@ -7098,8 +7098,8 @@
     },
     {
      "path": "rust-native/ruint-1.21.1/ATTRIBUTION.txt",
-     "sha256": "031554fdb09d7bdd6eb1d5ec9feb22ac352dc0d0ca8d4c60368a2dec6ddb8299",
-     "bytes": 368
+     "sha256": "4d4ce8c85370a3ee476ac02b9f701d6ffe1a4e34c1cfb923cb2328f4d1aeeef9",
+     "bytes": 377
     }
    ]
   },
@@ -7132,8 +7132,8 @@
     },
     {
      "path": "rust-native/rustc-hash-2.1.3/ATTRIBUTION.txt",
-     "sha256": "26d12f36c2da91fde70fd9f56d562c0b2c0aec2c5c46f93b33773ced766eea6c",
-     "bytes": 386
+     "sha256": "14a5fa35fb44f8ff97cca5b1cbdb70e9a38df907fc7e6ca6a05779ce493345c1",
+     "bytes": 395
     }
    ]
   },
@@ -7166,8 +7166,8 @@
     },
     {
      "path": "rust-native/rustc-hex-2.1.0/ATTRIBUTION.txt",
-     "sha256": "1cb1181d70a0514a12928c092e8f2470caad2174a9285a7b2d970b9c4cef6c5d",
-     "bytes": 431
+     "sha256": "9be53d95bda802e4e1144bd54a51f390a57ef580d8ef88b270048d98b16275ca",
+     "bytes": 440
     }
    ]
   },
@@ -7206,8 +7206,8 @@
     },
     {
      "path": "rust-native/rustls-0.23.46/ATTRIBUTION.txt",
-     "sha256": "06fe6aed890582b74847841c5f72b0b39e3538d30cdda8c168a36d6d584b79bc",
-     "bytes": 344
+     "sha256": "c5e34c519d3946615b8283db23994921f728d4031b71aa9ee9266db367c294ba",
+     "bytes": 353
     }
    ]
   },
@@ -7240,8 +7240,8 @@
     },
     {
      "path": "rust-native/rustls-pki-types-1.16.0/ATTRIBUTION.txt",
-     "sha256": "690288da46b3538a6572cc71cde910523ef6f2f57c97eea1639f1a6e0e7886ec",
-     "bytes": 358
+     "sha256": "b3bdc5b8ed651a7237ee54d4d88ee44ce099920ef4ffc43017883a7845879960",
+     "bytes": 367
     }
    ]
   },
@@ -7267,8 +7267,8 @@
     },
     {
      "path": "rust-native/rustls-webpki-0.103.17/ATTRIBUTION.txt",
-     "sha256": "293be4f391b4e7c8c7c547c61b543fd7212c72737e688e322c78c6da01aed13c",
-     "bytes": 339
+     "sha256": "372d0918008d576473af34fdd5cfd0fc8111b1ed2d7cd3b86705102dfa8cc75d",
+     "bytes": 348
     }
    ]
   },
@@ -7301,8 +7301,8 @@
     },
     {
      "path": "rust-native/ryu-1.0.23/ATTRIBUTION.txt",
-     "sha256": "e941e139717ff61c822aea19054a121a7463162d11aab9f92339c6ee9c72308b",
-     "bytes": 374
+     "sha256": "5a66937f6924b4d7ba432e90998ba0eda0780e0c8021d00ce635290d9f1d3735",
+     "bytes": 383
     }
    ]
   },
@@ -7329,8 +7329,8 @@
     },
     {
      "path": "rust-native/safetensors-0.8.0/ATTRIBUTION.txt",
-     "sha256": "59fd696720531932cdfc9c4e805cd93c06cc611eed612f15e10ec727edc02d35",
-     "bytes": 346
+     "sha256": "0566c1deb7720887a44d208e4aeda426830ce0d94beccc265f8ff6703558f7b5",
+     "bytes": 355
     }
    ]
   },
@@ -7356,8 +7356,8 @@
     },
     {
      "path": "rust-native/schemars-0.9.0/ATTRIBUTION.txt",
-     "sha256": "f76d7321831a5df42ab2d9c764b3ca449252dbe49a7da64bcd5fea3b2fccc938",
-     "bytes": 369
+     "sha256": "ae67281cc3edab1b7d74515ca9f6b1e2b38ff7d952b1430da5218bbc69d603df",
+     "bytes": 378
     }
    ]
   },
@@ -7383,8 +7383,8 @@
     },
     {
      "path": "rust-native/schemars-1.2.3/ATTRIBUTION.txt",
-     "sha256": "8e21393088ca94ca3577a064c1eeb33096282d79baeeb4a6c9570102de94a1a0",
-     "bytes": 369
+     "sha256": "851ca1d3395a2baa57d21a2ea4bb022c09549210dbeaf4bf95cd065e8f7a8828",
+     "bytes": 378
     }
    ]
   },
@@ -7417,8 +7417,8 @@
     },
     {
      "path": "rust-native/scopeguard-1.2.0/ATTRIBUTION.txt",
-     "sha256": "19902ef918a6f0883f593e8fe4ef83d1faf27c7993f103b173d38afb5ecb33d5",
-     "bytes": 360
+     "sha256": "0eefbba880a2c64dc2cc43f011a4745738fbc11753f96fdb920582920a56bf77",
+     "bytes": 369
     }
    ]
   },
@@ -7451,8 +7451,8 @@
     },
     {
      "path": "rust-native/sec1-0.7.3/ATTRIBUTION.txt",
-     "sha256": "7fea7d7c08c1552c8abc63e38d59b226d837678d7c5b87483236ed184f79b479",
-     "bytes": 383
+     "sha256": "589c384c5426b0201fd989929e63d1f7d2fb2bb98f4991f96cf0aa4b3d530157",
+     "bytes": 392
     }
    ]
   },
@@ -7478,8 +7478,8 @@
     },
     {
      "path": "rust-native/secp256k1-0.31.1/ATTRIBUTION.txt",
-     "sha256": "ab68b4ebb2c4fc801affd8cf086acc783892cfa92891eb9f8899915c2991d052",
-     "bytes": 439
+     "sha256": "f4d4c8cfd28e57e9fb87b17e767e23df9b0f059814bf4976522c8a322181a983",
+     "bytes": 448
     }
    ]
   },
@@ -7510,8 +7510,8 @@
     },
     {
      "path": "rust-native/secp256k1-sys-0.11.0/ATTRIBUTION.txt",
-     "sha256": "857bfb38632cf4ed29545b661f6df8c4fc7ba0e0acdbcc753359557bec621bff",
-     "bytes": 486
+     "sha256": "29f24ac54dd97e8c9e390d14ae6e757b1954d816905b98975e97c302311bae3b",
+     "bytes": 495
     }
    ]
   },
@@ -7544,8 +7544,8 @@
     },
     {
      "path": "rust-native/serde-1.0.229/ATTRIBUTION.txt",
-     "sha256": "f34fd1b9cd454832aac347db48326b23602a4e3cd2193587be1ff79f66bbab12",
-     "bytes": 424
+     "sha256": "f4fc67c19bc86cd7e5aba5ac97b6453a593ce41beac6942ff01f2dfddc400cee",
+     "bytes": 433
     }
    ]
   },
@@ -7578,8 +7578,8 @@
     },
     {
      "path": "rust-native/serde_core-1.0.229/ATTRIBUTION.txt",
-     "sha256": "fd1f9d398763d33298c3f3dbc2c41467831b6a25534c03e36fd80fd3353d8c1a",
-     "bytes": 434
+     "sha256": "de4e4da376b7eaf3d53d95112075734b206f52db9316a229bde90552ef631aee",
+     "bytes": 443
     }
    ]
   },
@@ -7612,8 +7612,8 @@
     },
     {
      "path": "rust-native/serde_json-1.0.154/ATTRIBUTION.txt",
-     "sha256": "b158261e44ccc48174c2560b173ec4615d3ea770b24eb318adff9b618b420df6",
-     "bytes": 345
+     "sha256": "8df9e8c9963b78bfe50362e26cc7d39457301fe6529fc60f3a68a5d002503f79",
+     "bytes": 354
     }
    ]
   },
@@ -7646,8 +7646,8 @@
     },
     {
      "path": "rust-native/serde_with-3.25.0/ATTRIBUTION.txt",
-     "sha256": "c7dafdb961dd6d41724281d2a086aab8116203251c149586c068e9c68c8e5b3f",
-     "bytes": 394
+     "sha256": "750dc160ca987850f5f39f14d8be35ec28f6abf9289c17ee788e49f500ac6056",
+     "bytes": 403
     }
    ]
   },
@@ -7680,8 +7680,8 @@
     },
     {
      "path": "rust-native/sha1-0.11.0/ATTRIBUTION.txt",
-     "sha256": "b28a1146a30393ed712198578a68c622e213169b22c1a6744425e4dcf544b286",
-     "bytes": 367
+     "sha256": "2185e6164d2bc656c7771366150deee013fceed6f9c4567bf4d026178cc1a406",
+     "bytes": 376
     }
    ]
   },
@@ -7714,8 +7714,8 @@
     },
     {
      "path": "rust-native/sha2-0.10.9/ATTRIBUTION.txt",
-     "sha256": "4ccbac6ee39caa9c7a0102fcc97f51ff57404a3281ad429250a65eef53bdf2f4",
-     "bytes": 367
+     "sha256": "8142dac8814a6c23cf77f59c07179d89536ff203abb2b8b0c6fd5ccaeeb45ed6",
+     "bytes": 376
     }
    ]
   },
@@ -7748,8 +7748,8 @@
     },
     {
      "path": "rust-native/sha2-0.11.3/ATTRIBUTION.txt",
-     "sha256": "760ccf436f7bde8e066d4944a79141e39a2113df2dc2e517d0c0426709a0b5d0",
-     "bytes": 367
+     "sha256": "64092934f08988d36d974329ede0f80a0b21ca1f3385c2f98b6478d136b63aa5",
+     "bytes": 376
     }
    ]
   },
@@ -7782,8 +7782,8 @@
     },
     {
      "path": "rust-native/sha3-0.11.0/ATTRIBUTION.txt",
-     "sha256": "e7c949bec45f305dc8fa2da7106944d3839735b236e3eef069872655dd53e4b1",
-     "bytes": 367
+     "sha256": "c33014091fe3f5f9359aa7b30a4ef2c66090f6a0d729892e10981ca110fba4f1",
+     "bytes": 376
     }
    ]
   },
@@ -7809,8 +7809,8 @@
     },
     {
      "path": "rust-native/sha3-asm-0.1.9/ATTRIBUTION.txt",
-     "sha256": "2fd5bd9304194cea4d075b0551ea23dfd1d45efd6de2f1301c11bd93f25cb6b1",
-     "bytes": 405
+     "sha256": "523a3bd6678859371d1d4c58c0d54bce71023d7fe807b6430fa91c054e8084cf",
+     "bytes": 414
     }
    ]
   },
@@ -7843,8 +7843,8 @@
     },
     {
      "path": "rust-native/signature-2.2.0/ATTRIBUTION.txt",
-     "sha256": "4681d584c0489324c42cfd76c46ef544a0977ed4c8ee51d16e1a533a91ea890e",
-     "bytes": 397
+     "sha256": "c09ed6c0b6f6fbe301cb085b6c624945fa41aa55365e0fc3e8eeea2cf8da5e13",
+     "bytes": 406
     }
    ]
   },
@@ -7882,8 +7882,8 @@
     },
     {
      "path": "rust-native/siphasher-1.0.4/ATTRIBUTION.txt",
-     "sha256": "58cb8e8d3f54ba3e01febe35ddf720d449ac3adc7d2fe318eafdd8c26052941e",
-     "bytes": 391
+     "sha256": "90f63a2118406a025e1202302ddbaa60dc9f7fff2b38ca01db7b00342732d1b2",
+     "bytes": 400
     }
    ]
   },
@@ -7909,8 +7909,8 @@
     },
     {
      "path": "rust-native/slab-0.4.12/ATTRIBUTION.txt",
-     "sha256": "bf2a6c0a4b535edd9b4ef1505d80a7f6cc5309830d410d44361d3bbca363fd35",
-     "bytes": 359
+     "sha256": "f64d292990334628e16c1b2dd4b52ce94bd8c6b9845244c21d45fdc0e421267b",
+     "bytes": 368
     }
    ]
   },
@@ -7943,8 +7943,8 @@
     },
     {
      "path": "rust-native/smallvec-1.16.6/ATTRIBUTION.txt",
-     "sha256": "d21eb3e602a7895d660d8e6aefb699ee5c4843f99cdccc492abdbd4cda141659",
-     "bytes": 382
+     "sha256": "17ed421f12ff985203ec694b84e3fe236f9e66574ba461242da77dc7aa2b459c",
+     "bytes": 391
     }
    ]
   },
@@ -7970,8 +7970,8 @@
     },
     {
      "path": "rust-native/snap-1.1.2/ATTRIBUTION.txt",
-     "sha256": "0cf00ea828941ffa042f96386ed1f40ff15107314fd6dc1c714300d5ea7574cd",
-     "bytes": 378
+     "sha256": "d6297b1ee1f048cc71b73721507e8284254ecce8d4984a89487fef225f2da901",
+     "bytes": 387
     }
    ]
   },
@@ -8004,8 +8004,8 @@
     },
     {
      "path": "rust-native/socket2-0.6.5/ATTRIBUTION.txt",
-     "sha256": "8787ea9c6b7ca0a968610dc32120b3bce315412132ce0dce583597f586e3f3e5",
-     "bytes": 430
+     "sha256": "57161c6add7157bdef8e0bc002bb7226c44f0f65b8b0ac953534779556be74fc",
+     "bytes": 439
     }
    ]
   },
@@ -8038,8 +8038,8 @@
     },
     {
      "path": "rust-native/spki-0.7.3/ATTRIBUTION.txt",
-     "sha256": "ddf504c8b92007af7b15bafcc0924a56e80bcfe83e04265478c8b92a5c8d5570",
-     "bytes": 383
+     "sha256": "463c8aaf5a250d6c108910a9cf098e186b7298c76f86ccaf0e49f5f4c64b8bf7",
+     "bytes": 392
     }
    ]
   },
@@ -8066,8 +8066,8 @@
     },
     {
      "path": "rust-native/spm_precompiled-0.1.4/ATTRIBUTION.txt",
-     "sha256": "d8d3031400358932849c297a69f5acca0c4a34fd5993f07e44a03bb49323cb6f",
-     "bytes": 413
+     "sha256": "184d66e50dbde807a3338a5f40b80cffa6a2fe5ce3a36e030884316b42360219",
+     "bytes": 422
     }
    ]
   },
@@ -8100,8 +8100,8 @@
     },
     {
      "path": "rust-native/stable_deref_trait-1.2.1/ATTRIBUTION.txt",
-     "sha256": "9c74c2285932e72c5dd2992017a00cfb76334f19e8cc9736b8e5a7d77429a36b",
-     "bytes": 424
+     "sha256": "5b649c46a51cc183b8656bb19796fced4a1c45458b7eb3c498b090e488aaa026",
+     "bytes": 433
     }
    ]
   },
@@ -8134,8 +8134,8 @@
     },
     {
      "path": "rust-native/stacker-0.1.25/ATTRIBUTION.txt",
-     "sha256": "c70eecc8cf7cf3d75b5fcb6d91c31e9921d23e2ff26aa582c6f4b665e17265f3",
-     "bytes": 433
+     "sha256": "17bcea176e1f2f4417776dee784ab6e7ec0544a5011c631df047c30b40f689b8",
+     "bytes": 442
     }
    ]
   },
@@ -8168,8 +8168,8 @@
     },
     {
      "path": "rust-native/static_assertions-1.1.0/ATTRIBUTION.txt",
-     "sha256": "60265e134bc760e9a6ff3ee8c2a4e935075a85be336c1e1cf57db6a693d42b96",
-     "bytes": 394
+     "sha256": "e78a57204a80d42bb98f73790615473fe52bb87681ad2ad689d9ed6fb864996a",
+     "bytes": 403
     }
    ]
   },
@@ -8202,8 +8202,8 @@
     },
     {
      "path": "rust-native/stringprep-0.1.5/ATTRIBUTION.txt",
-     "sha256": "7a32a9002d0acb3ef32eb09522172361eef9fa8ef5e451d9589a7a3df6649380",
-     "bytes": 395
+     "sha256": "de99331feaba95846563b2e132b36f04064a18330f62fdc4e9a9bdafee521221",
+     "bytes": 404
     }
    ]
   },
@@ -8229,8 +8229,8 @@
     },
     {
      "path": "rust-native/subtle-2.6.1/ATTRIBUTION.txt",
-     "sha256": "994a35abd4665c0fe514be58de4f8143972e6bf052b9504ef4fbe9992c28657f",
-     "bytes": 439
+     "sha256": "9e237cef43135793b2aa8bff2ee2ef1c5acde7d449d55851f9755eb57f9c7c45",
+     "bytes": 448
     }
    ]
   },
@@ -8256,8 +8256,8 @@
     },
     {
      "path": "rust-native/tap-1.0.1/ATTRIBUTION.txt",
-     "sha256": "36322f8235e00eba58d9380c0f3d9716b9ae7e45d4274071bc316f809799594a",
-     "bytes": 392
+     "sha256": "fcd359553b5d189865517a4d2263e522d42ed239ffd5c61f49b93b1ce03f3b6a",
+     "bytes": 401
     }
    ]
   },
@@ -8290,8 +8290,8 @@
     },
     {
      "path": "rust-native/tempfile-3.27.0/ATTRIBUTION.txt",
-     "sha256": "3920217de89510651bbe75c46aebb9f42697b65684727c135c3632e03353f87f",
-     "bytes": 493
+     "sha256": "c5ceb307cd4385bd39dc546c566d43c752b58d17c7930d1fbe6c55c43b148096",
+     "bytes": 502
     }
    ]
   },
@@ -8324,8 +8324,8 @@
     },
     {
      "path": "rust-native/thiserror-2.0.21/ATTRIBUTION.txt",
-     "sha256": "0fa6d80baf46cc57a986fc1f87f5648f788b41ff2c21529af7575c06ce151e4f",
-     "bytes": 388
+     "sha256": "70c3610c02305f4318f38a200c6ccbaddac5e4a11b8ee3aa305c3a2a3081dde0",
+     "bytes": 397
     }
    ]
   },
@@ -8358,8 +8358,8 @@
     },
     {
      "path": "rust-native/time-0.3.55/ATTRIBUTION.txt",
-     "sha256": "91b07f7e5cdf689a8b534302a6ce0b4189ecd630da91dcf44200b1870d8c2125",
-     "bytes": 397
+     "sha256": "518e89047b88493fd22a7ec989164d85824e413d38a66e66eb7f563ebb885287",
+     "bytes": 406
     }
    ]
   },
@@ -8392,8 +8392,8 @@
     },
     {
      "path": "rust-native/time-core-0.1.9/ATTRIBUTION.txt",
-     "sha256": "ef5770e8397278a1a5400b85f06eef25f739bfb587556c3acb96433548b145df",
-     "bytes": 405
+     "sha256": "94940a7c2c4d009175499013779610785b152eea50ec901d5dd00857542dcdc7",
+     "bytes": 414
     }
    ]
   },
@@ -8432,8 +8432,8 @@
     },
     {
      "path": "rust-native/tinyvec-1.13.3/ATTRIBUTION.txt",
-     "sha256": "e48b26b0db6413dd025b7925bd75a48b10d8693b099efd1c2e5ba0c8bed0b79e",
-     "bytes": 386
+     "sha256": "99b74677c8c0491ac066268bc86aad5db57e5a26acae112c36596d657b7f38db",
+     "bytes": 395
     }
    ]
   },
@@ -8460,8 +8460,8 @@
     },
     {
      "path": "rust-native/tokenizers-0.23.2/ATTRIBUTION.txt",
-     "sha256": "6d76093539af4ced92eef988bbc2ab2b5f073e3feed0b23a692da75b5c7d5330",
-     "bytes": 439
+     "sha256": "4e10c4fc0e9a8d7fc188f60f0700a5028992b303ad3074f1611a52f7cbc5cf34",
+     "bytes": 448
     }
    ]
   },
@@ -8487,8 +8487,8 @@
     },
     {
      "path": "rust-native/tokio-1.54.1/ATTRIBUTION.txt",
-     "sha256": "0c35a10c1284f6dee883ded03bf5c3f3a6a6bef3c56f31b0a9197206585c2cab",
-     "bytes": 365
+     "sha256": "215c51680feee7101de7230a9326fa3a546384f31631e2ef3ee62b7e2c69cade",
+     "bytes": 374
     }
    ]
   },
@@ -8521,8 +8521,8 @@
     },
     {
      "path": "rust-native/tokio-postgres-0.7.18/ATTRIBUTION.txt",
-     "sha256": "e9e6f08f4645d231a1963780ea830293c3c17f17abfe2333d1d2ce23b238e459",
-     "bytes": 411
+     "sha256": "53a26bdd49948bce5f76bdbbb95970bff7aeb146e4edfd6d2c078e031d37b324",
+     "bytes": 420
     }
    ]
   },
@@ -8548,8 +8548,8 @@
     },
     {
      "path": "rust-native/tokio-util-0.7.20/ATTRIBUTION.txt",
-     "sha256": "d9d0a885e8e96e5dc197afddeba2f0cce009de621faf9370666ff99b92d7d0a0",
-     "bytes": 375
+     "sha256": "3b3933e87b099f7241ad1c672bc905aa8d818cc24dabacf75dde9f1268e9c30e",
+     "bytes": 384
     }
    ]
   },
@@ -8582,8 +8582,8 @@
     },
     {
      "path": "rust-native/tungstenite-0.30.0/ATTRIBUTION.txt",
-     "sha256": "7149837051c80de0d3172fd41a349da6351170f8e74e3d1f31fb532769f7028c",
-     "bytes": 397
+     "sha256": "ba7180aeffd6d901e2dfadd8ade3c8ac93962873a1b862c15fc7ccd3d896008a",
+     "bytes": 406
     }
    ]
   },
@@ -8609,8 +8609,8 @@
     },
     {
      "path": "rust-native/twox-hash-2.1.5/ATTRIBUTION.txt",
-     "sha256": "2917f6c7b31810eba60d768a7d32a607e2a41b15abb1d15e81b62d5b20e16396",
-     "bytes": 382
+     "sha256": "38028f98902ead23b2bf83adf7854a3fc9b18cba64f6ac3e13538c2f7ec2c475",
+     "bytes": 391
     }
    ]
   },
@@ -8643,8 +8643,8 @@
     },
     {
      "path": "rust-native/typed-path-0.13.0/ATTRIBUTION.txt",
-     "sha256": "4b8cbf92de189a384ed85ec61ac2009596947bbf946adf5d37cc9cf489e85930",
-     "bytes": 397
+     "sha256": "7e5e83b3c1e05d0f9f59b00e03f50eb1e103a1eff32f5b47ce939d958f57df7a",
+     "bytes": 406
     }
    ]
   },
@@ -8682,8 +8682,8 @@
     },
     {
      "path": "rust-native/typenum-1.20.1/ATTRIBUTION.txt",
-     "sha256": "8c9376bd828ce5744296c7a61f1824afb5fcd380e5a53ad840f8833a647e913e",
-     "bytes": 338
+     "sha256": "73d2ced56f51b61a628f0558db9bcd7d47e66ab92b9f003262c0490987c3cd9c",
+     "bytes": 347
     }
    ]
   },
@@ -8716,8 +8716,8 @@
     },
     {
      "path": "rust-native/uint-0.9.5/ATTRIBUTION.txt",
-     "sha256": "b33c15317abb4cc187687b516435a41ee3f23aae203b478ddecd84303251519e",
-     "bytes": 388
+     "sha256": "4983e4eb3eb49aa5f6fd9c354eacb168eed5cda3a03766328181eb1d84e56b68",
+     "bytes": 397
     }
    ]
   },
@@ -8750,8 +8750,8 @@
     },
     {
      "path": "rust-native/unarray-0.1.4/ATTRIBUTION.txt",
-     "sha256": "5a6c0e8c6a971d1260dccd024f7b988998f36e3733ffb8491b61652f59da82ab",
-     "bytes": 341
+     "sha256": "bafd2be514a53c1c2969c997b7336a0fdd7764012b495c4601d3855435a260a9",
+     "bytes": 350
     }
    ]
   },
@@ -8789,8 +8789,8 @@
     },
     {
      "path": "rust-native/unicode-bidi-0.3.18/ATTRIBUTION.txt",
-     "sha256": "719e4a6de5019cd5a7278cb14610f1ce65de9bc0c33167c3919f62ac6fd1debb",
-     "bytes": 391
+     "sha256": "6a6b9a420bc9ebdaee79457420e7e3947cbdfee6683942ca2e9b8eb5933abc56",
+     "bytes": 400
     }
    ]
   },
@@ -8834,8 +8834,8 @@
     },
     {
      "path": "rust-native/unicode-normalization-0.1.26/ATTRIBUTION.txt",
-     "sha256": "7c8eb23ea7a099fafb8a989887acaa4f9f565a928b5c6124dbd9059097ff5c13",
-     "bytes": 483
+     "sha256": "4a7f7e97de8deb07b57c93b772ca4d362ff0dc5a0c18d085fe54934f84ffd9e1",
+     "bytes": 492
     }
    ]
   },
@@ -8873,8 +8873,8 @@
     },
     {
      "path": "rust-native/unicode-normalization-alignments-0.1.12/ATTRIBUTION.txt",
-     "sha256": "f2f96c192a4cf6886d2154f341bb7a0d4612d3722dc6c87c82c27fbde0f4e087",
-     "bytes": 445
+     "sha256": "15a82f924d2776910fe26af356ca8588eb92b35eb99e614b249c45a38bf76619",
+     "bytes": 454
     }
    ]
   },
@@ -8918,8 +8918,8 @@
     },
     {
      "path": "rust-native/unicode-properties-0.1.5/ATTRIBUTION.txt",
-     "sha256": "27480e14e5f2dc6a9b60754a34f146dfaa97a7c3e1d1b6036296d21b71994736",
-     "bytes": 477
+     "sha256": "3dda63bfe8e8747b782a9e37a2522fb4185b1ff97ec8fc9a0a0fea756ea87fbc",
+     "bytes": 486
     }
    ]
   },
@@ -8957,8 +8957,8 @@
     },
     {
      "path": "rust-native/unicode-segmentation-1.13.3/ATTRIBUTION.txt",
-     "sha256": "cc421c4c3daae969c916205d7117ff76dfb46301fff08248bea499e357b26a14",
-     "bytes": 462
+     "sha256": "0723259fd124be7587c9eb683fea59da92c92c7bedcfe02a1f6f291c7276428e",
+     "bytes": 471
     }
    ]
   },
@@ -8991,8 +8991,8 @@
     },
     {
      "path": "rust-native/unicode_categories-0.1.1/ATTRIBUTION.txt",
-     "sha256": "19695391f7af20c47043398d92d11c32135f6a6783bd4345c2908d1bf4a02a09",
-     "bytes": 421
+     "sha256": "a1f95e2cfdfeac69aef76b0683f3e387fd5240e91be8803075fa2da0c3cc30a3",
+     "bytes": 430
     }
    ]
   },
@@ -9018,8 +9018,8 @@
     },
     {
      "path": "rust-native/untrusted-0.9.0/ATTRIBUTION.txt",
-     "sha256": "5f8220565815606bdd67a6b7e59529ad3aa36495ed77912c89b82172643ccf65",
-     "bytes": 377
+     "sha256": "b9beec1c96ecb31000352e4ccc7149ae75a1d9b19ab5d45c68dc9d2b4647a672",
+     "bytes": 386
     }
    ]
   },
@@ -9052,8 +9052,8 @@
     },
     {
      "path": "rust-native/ureq-3.5.2/ATTRIBUTION.txt",
-     "sha256": "eb5645b9824f6c8bb0ceda46689d8a0091b9d0e685209ddb15ccbdda9a8df180",
-     "bytes": 426
+     "sha256": "471c914f8dd2f18fe4c89cd078e0df651c788d4ae0911d60b0a9930c0e57b61b",
+     "bytes": 435
     }
    ]
   },
@@ -9086,8 +9086,8 @@
     },
     {
      "path": "rust-native/ureq-proto-0.7.1/ATTRIBUTION.txt",
-     "sha256": "08e40f620589a40a4092df68d3e6854710279080e3d4d4883bd00e593d0fb82a",
-     "bytes": 394
+     "sha256": "cbe4daaf9f50e1ee7af9080732bbe1cd0ad5bbaa4b7c1eaa2a900f5369300693",
+     "bytes": 403
     }
    ]
   },
@@ -9120,8 +9120,8 @@
     },
     {
      "path": "rust-native/utf8-zero-0.8.1/ATTRIBUTION.txt",
-     "sha256": "4be40a76638b553cc601ac295f508d0bc88ecb7a990ba82d0d9b54d23d1639e5",
-     "bytes": 427
+     "sha256": "c82f402fe35587c86f65a51481863904b9e3c5354df6d1a87ad2c5b8f100878e",
+     "bytes": 436
     }
    ]
   },
@@ -9147,8 +9147,8 @@
     },
     {
      "path": "rust-native/valuable-0.1.1/ATTRIBUTION.txt",
-     "sha256": "aecffd18c1fdf70be0fe120601f150255f9aa39fcbc8f66540d0e2901fc83aee",
-     "bytes": 327
+     "sha256": "d61a7909f2fcd4afbe11e787d3ba41aefdb1eb89dc37a3c12c12f865e42a8b21",
+     "bytes": 336
     }
    ]
   },
@@ -9176,8 +9176,8 @@
     },
     {
      "path": "rust-native/webpki-roots-0.26.11/ATTRIBUTION.txt",
-     "sha256": "b413ab8b7d5c438318d2f8307ca0427744440d8ef01ce5d71dd2984e46d4252e",
-     "bytes": 357
+     "sha256": "63cc700f246e3eeece9888b68ea75037961fa4817812703cde47bb0c4d8895a4",
+     "bytes": 366
     }
    ]
   },
@@ -9205,8 +9205,8 @@
     },
     {
      "path": "rust-native/webpki-roots-1.0.12/ATTRIBUTION.txt",
-     "sha256": "087bedc166758f40e0dbb9ed1ec7887c2aed9c13300807b06161702a795cf14e",
-     "bytes": 355
+     "sha256": "7d0644a62f29a92ca321ae136486f81043279a75b6b6a550e671cd8cce0894c1",
+     "bytes": 364
     }
    ]
   },
@@ -9245,8 +9245,8 @@
     },
     {
      "path": "rust-native/whoami-2.1.3/ATTRIBUTION.txt",
-     "sha256": "b861dee091fb8b31a3ba5ffbd94544faea30ccf7801412922a4455f00df63fd9",
-     "bytes": 344
+     "sha256": "a075007f7d8e7be94b4edb1b173e17a41500c5af62406be564a7f265fb65b239",
+     "bytes": 353
     }
    ]
   },
@@ -9279,8 +9279,8 @@
     },
     {
      "path": "rust-native/windows-link-0.2.1/ATTRIBUTION.txt",
-     "sha256": "a5644d1078a557855760405c479ca1a0bc79cc1490ebf2164fde83d4f8f81caf",
-     "bytes": 352
+     "sha256": "5816489439a3d280750ac7a315822deca8e4f443e71a9593c9cdfe9b2b5ecd61",
+     "bytes": 361
     }
    ]
   },
@@ -9313,8 +9313,8 @@
     },
     {
      "path": "rust-native/windows-sys-0.61.2/ATTRIBUTION.txt",
-     "sha256": "9df0c839a2c2a1db0485ce2e1f0cc8a7c343db605d95f7ac6a150f733b5a412f",
-     "bytes": 352
+     "sha256": "38ef1ac402947bf91e55ffd3321bd0b8f7b1b1d96a17142d230dfb7b4ea0d51a",
+     "bytes": 361
     }
    ]
   },
@@ -9340,8 +9340,8 @@
     },
     {
      "path": "rust-native/winnow-1.0.5/ATTRIBUTION.txt",
-     "sha256": "90aaaab7bddfdcf1f65c9587821b193a0c28099607555b409a6d5ae8a1ef5956",
-     "bytes": 322
+     "sha256": "883b564307d1c298493addab7805dd85b9ebf66488dff7301162028f69b6807f",
+     "bytes": 331
     }
    ]
   },
@@ -9367,8 +9367,8 @@
     },
     {
      "path": "rust-native/wyz-0.5.1/ATTRIBUTION.txt",
-     "sha256": "736ed46ac6734602bea1bd03a311cdddddf900493f94bcbb6e5fe557b37acb5c",
-     "bytes": 348
+     "sha256": "ccc9e9fcd35510fc7c44ebaaaee49c292328732ecb1d922eb58d91e3202738ea",
+     "bytes": 357
     }
    ]
   },
@@ -9394,8 +9394,8 @@
     },
     {
      "path": "rust-native/yoke-0.8.4/ATTRIBUTION.txt",
-     "sha256": "866e528badc42ada534e8d65979eb5e3db35e923806629a06a7fc0a038c3f367",
-     "bytes": 379
+     "sha256": "603a6d1ef935a07b7f2e7797cc0b95b95a40c0086e594192e7eee3b448e7561b",
+     "bytes": 388
     }
    ]
   },
@@ -9434,8 +9434,8 @@
     },
     {
      "path": "rust-native/zerocopy-0.8.66/ATTRIBUTION.txt",
-     "sha256": "05664884583a30fbb49ed0fc34ad392ea00300d87c60d640560f0bb022393807",
-     "bytes": 357
+     "sha256": "cf1f39685ba525805b7ab5c40bd02b0bd67f45687d28652e1160bf1ee0b5175a",
+     "bytes": 366
     }
    ]
   },
@@ -9461,8 +9461,8 @@
     },
     {
      "path": "rust-native/zerofrom-0.1.8/ATTRIBUTION.txt",
-     "sha256": "41cdf738f3e7b89bb642b7377a3b4b89f30e4515354c18460cf3b7df14355112",
-     "bytes": 374
+     "sha256": "ca338494b86e4eee30b459196bfcfb7c876c5931fa532fb96ef2ba00a9d4ca81",
+     "bytes": 383
     }
    ]
   },
@@ -9495,8 +9495,8 @@
     },
     {
      "path": "rust-native/zeroize-1.9.2/ATTRIBUTION.txt",
-     "sha256": "ee3b9760aa577b07264ca58584dfbb8540d50f025fd9b7c0f4d64eefe0fa44bf",
-     "bytes": 382
+     "sha256": "069a5e0dc563267778cf1dc7480642a81883018856878ff49294803b7eb58d43",
+     "bytes": 391
     }
    ]
   },
@@ -9522,8 +9522,8 @@
     },
     {
      "path": "rust-native/zip-9.9.0/ATTRIBUTION.txt",
-     "sha256": "afc41b892afbd210647a7818ebffd620f5eb126a80a87c448a9bd351c864bec2",
-     "bytes": 469
+     "sha256": "8e2ba017a7ace94c887d939473a150551b52755bee1a4d861a08223c0774d75c",
+     "bytes": 478
     }
    ]
   },
@@ -9549,8 +9549,8 @@
     },
     {
      "path": "rust-native/zlib-rs-0.6.9/ATTRIBUTION.txt",
-     "sha256": "9fb4f95050f1a5fd9ac93ebdbbaca4a0eeee4acf0bce868ef70f8341e1921455",
-     "bytes": 339
+     "sha256": "3248a3e014d14555b35b275a74775383cf033874bca14259bb5e3e1a7f42de5b",
+     "bytes": 348
     }
    ]
   },
@@ -9576,8 +9576,8 @@
     },
     {
      "path": "rust-native/zmij-1.0.23/ATTRIBUTION.txt",
-     "sha256": "76e04f4ff75feb62544ebd3c8b7176f4edd06335c4412ea0eea3bcb8f1575d98",
-     "bytes": 359
+     "sha256": "ca6fe5581da83e6cc8f00539b90a0c0252e341900621f10a84ad9910c217c607",
+     "bytes": 368
     }
    ]
   },
@@ -9603,8 +9603,8 @@
     },
     {
      "path": "rust-native/zstd-0.13.6/ATTRIBUTION.txt",
-     "sha256": "a665488da19285a941b3179ad3b605399e0bef4b97f40d783882e84e6aabe5f1",
-     "bytes": 379
+     "sha256": "5c5969d4b865b234d4a37a1344bb337f41a646c25fcabe7778803d224aa18bb9",
+     "bytes": 388
     }
    ]
   },
@@ -9630,8 +9630,8 @@
     },
     {
      "path": "rust-native/zstd-safe-7.4.2/ATTRIBUTION.txt",
-     "sha256": "50b2b0d88fe957f6092991bdf80a1ff0c04997326fa15fb8723a87be489fdb4c",
-     "bytes": 387
+     "sha256": "2e97d69eb8c8f8a1ff8777a2b743b60af99d9772240e317657753b34111693f5",
+     "bytes": 396
     }
    ]
   },
@@ -9668,8 +9668,8 @@
     },
     {
      "path": "rust-native/zstd-sys-2.2.0+zstd.1.6.0/ATTRIBUTION.txt",
-     "sha256": "9faa15afae619b22a07f0ec32ea550ad507e2583d4aaeb1c3d260e5e65ddd337",
-     "bytes": 424
+     "sha256": "d8672167b03ec27b03b1151c44606557f32d30e6d00b3f4eb8ce1653c450678e",
+     "bytes": 433
     }
    ]
   },
@@ -9708,8 +9708,8 @@
     },
     {
      "path": "rust-tauri/adler2-2.0.1/ATTRIBUTION.txt",
-     "sha256": "65c0bec6729b100b4f2b7be3c30c8bcec620be92b30662c7ca4bba3f0e3b5c40",
-     "bytes": 449
+     "sha256": "0a959d07dffb5a75827a71c51d65a11ab62266806285aab7e65cc7879ae00ed7",
+     "bytes": 458
     }
    ]
   },
@@ -9746,8 +9746,8 @@
     },
     {
      "path": "rust-tauri/aho-corasick-1.1.5/ATTRIBUTION.txt",
-     "sha256": "bcbf93300a3967f831deb9ac54b8ae98d945878eac372a83ff26e042835fbd0e",
-     "bytes": 406
+     "sha256": "e87c82e071c6e8bdb8d483785160c8357b95b8342c91579b8e59599b82f2e0ac",
+     "bytes": 415
     }
    ]
   },
@@ -9773,8 +9773,8 @@
     },
     {
      "path": "rust-tauri/alloc-no-stdlib-3.0.0/ATTRIBUTION.txt",
-     "sha256": "93556413bd69bd990e3824d879058087fd9a93d6e8a5b4b6baf8ebc7d6b996c7",
-     "bytes": 420
+     "sha256": "1af948a3c8c973045c959b04b0efa32267659d63b13017291409232e8f3c9fce",
+     "bytes": 429
     }
    ]
   },
@@ -9800,8 +9800,8 @@
     },
     {
      "path": "rust-tauri/alloc-stdlib-0.3.0/ATTRIBUTION.txt",
-     "sha256": "5b28ed4b50042b78e9344a0ece77978b29e6d571f77a9598f9038eef1741c24f",
-     "bytes": 414
+     "sha256": "29ce581fc17ad87da8965dafb7133d7229cb2e3884f6fc8b573724045dcbf4fb",
+     "bytes": 423
     }
    ]
   },
@@ -9834,8 +9834,8 @@
     },
     {
      "path": "rust-tauri/anyhow-1.0.105/ATTRIBUTION.txt",
-     "sha256": "79e8d671aec7af55213730245730b9125ee84cb0cf36448d0b5e27af408613e4",
-     "bytes": 388
+     "sha256": "b34840ca8f2536d55ac9971c4fe6f306a83c29ebea736743ac3f22d05f1a1f3f",
+     "bytes": 397
     }
    ]
   },
@@ -9868,8 +9868,8 @@
     },
     {
      "path": "rust-tauri/arboard-3.7.0/ATTRIBUTION.txt",
-     "sha256": "c55dc3c5d4a531b7e988265b63b6abc1730d4f45689bc897fdfb2fd760e6d051",
-     "bytes": 346
+     "sha256": "1cd919e88ad34c214de83fb72677d4e35ac2222517fa5ebb726681e3e0dc9574",
+     "bytes": 355
     }
    ]
   },
@@ -9902,8 +9902,8 @@
     },
     {
      "path": "rust-tauri/base64-0.23.1/ATTRIBUTION.txt",
-     "sha256": "6d383288f10722774a6c41489fa91942773318fe77c2ba77646e05f1181be16f",
-     "bytes": 404
+     "sha256": "7a2afd0175ccb904f672f770233c368619c8d091b7e4fbfa875bb726d7881f51",
+     "bytes": 413
     }
    ]
   },
@@ -9936,8 +9936,8 @@
     },
     {
      "path": "rust-tauri/bit-set-0.11.1/ATTRIBUTION.txt",
-     "sha256": "b552d15464bd74d2640dfa82229d23754eeac0499b31ee97f3d6cb79e717cda2",
-     "bytes": 404
+     "sha256": "9f0328708c199813057947048f1776b44a9af51e9c73ab6c55e2cd4a96238926",
+     "bytes": 413
     }
    ]
   },
@@ -9970,8 +9970,8 @@
     },
     {
      "path": "rust-tauri/bit-vec-0.10.2/ATTRIBUTION.txt",
-     "sha256": "c8f193eff3f9ff44a6ccf1480fe4721c0cde0c987f22320bfdb63c751fd7c3d5",
-     "bytes": 404
+     "sha256": "dbb9c812763568faab318a5056a72a65461d62e95ecf067db06090c3bacca719",
+     "bytes": 413
     }
    ]
   },
@@ -10004,8 +10004,8 @@
     },
     {
      "path": "rust-tauri/bitflags-2.13.2/ATTRIBUTION.txt",
-     "sha256": "0c340baa1276f0471c3c77d31f95071e36a68305f533fdbc64f86d8215d8d621",
-     "bytes": 388
+     "sha256": "c2662847e8d33ac308f99bc2ebcd5d1840642984dcbab9b294f3912ee7b3a6fb",
+     "bytes": 397
     }
    ]
   },
@@ -10032,8 +10032,8 @@
     },
     {
      "path": "rust-tauri/brotli-9.1.5/ATTRIBUTION.txt",
-     "sha256": "d79eb0dd2f0bee614141c8b63b9e124208ee2c9aa4b43164d643a1c1e034cb4b",
-     "bytes": 421
+     "sha256": "29af50c05797d51e682a2e54ed651a0ae74410df8b8d3aa0f85382edef262a32",
+     "bytes": 430
     }
    ]
   },
@@ -10060,8 +10060,8 @@
     },
     {
      "path": "rust-tauri/brotli-decompressor-6.4.2/ATTRIBUTION.txt",
-     "sha256": "4d720388d489f23935c09d965ca5d9f17aaa9cdee3473c10260719d3c49037c7",
-     "bytes": 456
+     "sha256": "93cc1a2ea353b23c5fccdee9e08b0776391251868145a8f6aaaee37fecb3d0b5",
+     "bytes": 465
     }
    ]
   },
@@ -10094,8 +10094,8 @@
     },
     {
      "path": "rust-tauri/bs58-0.5.1/ATTRIBUTION.txt",
-     "sha256": "ae1742bdc962a0e70fd7e23fcbaad88fc7c0bacd33bb400698cb7369bec31234",
-     "bytes": 337
+     "sha256": "73f249ff5527e1b317dd26662dc9c0c5571976d8025785440ec572f168e4a33e",
+     "bytes": 346
     }
    ]
   },
@@ -10134,8 +10134,8 @@
     },
     {
      "path": "rust-tauri/bytemuck-1.25.2/ATTRIBUTION.txt",
-     "sha256": "7734ea0497a10f37865600050be9030eea8e9ef0bb3857b45be6f503dd120c19",
-     "bytes": 396
+     "sha256": "8a32f127aa8a026c13c34e39dd9ff1179ee2ce0beaad3a6b83342bc7854d7b2b",
+     "bytes": 405
     }
    ]
   },
@@ -10167,8 +10167,8 @@
     },
     {
      "path": "rust-tauri/byteorder-lite-0.1.0/ATTRIBUTION.txt",
-     "sha256": "741fd183a15d900ad791d84687e0de3a4c139f8958073cbd63655991176aa51f",
-     "bytes": 365
+     "sha256": "71a4a4795e809b95e375b4f4b11f2e4e2a183006b1aabe0d8d4862aad73859f0",
+     "bytes": 374
     }
    ]
   },
@@ -10194,8 +10194,8 @@
     },
     {
      "path": "rust-tauri/bytes-1.12.2/ATTRIBUTION.txt",
-     "sha256": "a851e0f81e84482405e6d34c5f9bc26420ac16662a6f3d3e5e1d78e1fd371600",
-     "bytes": 407
+     "sha256": "ea2620683e5e5e0eae588a4363cc076f05c3c95f1d04ee7278aa0e399dd13007",
+     "bytes": 416
     }
    ]
   },
@@ -10228,8 +10228,8 @@
     },
     {
      "path": "rust-tauri/camino-1.2.6/ATTRIBUTION.txt",
-     "sha256": "82fa10ba7b66811645e49e1401dbaaa5e1cdf889a8861acde4b26f5cde625344",
-     "bytes": 503
+     "sha256": "fa45fd328f80a57311f5ad464e863214593b1caaf43290b91179ea26314a9dd3",
+     "bytes": 512
     }
    ]
   },
@@ -10262,8 +10262,8 @@
     },
     {
      "path": "rust-tauri/cargo-platform-0.3.3/ATTRIBUTION.txt",
-     "sha256": "acb9af23f99039894afc0ee01e2255b741b7dd7a1742a5eb47f8491c3fa76bac",
-     "bytes": 358
+     "sha256": "f0e339da6f762aab96e6b643529ba63114f89d8b9683830967ee08a628fe0ca3",
+     "bytes": 367
     }
    ]
   },
@@ -10289,8 +10289,8 @@
     },
     {
      "path": "rust-tauri/cargo_metadata-0.23.1/ATTRIBUTION.txt",
-     "sha256": "a112f200e3800c966a98284c406c1dce07a623aafea573bd7e7f889317f9d70c",
-     "bytes": 424
+     "sha256": "d85e2e04acf24f0af965e4b983ebdc6aab8bfc71d5acc333729c4caf6423b460",
+     "bytes": 433
     }
    ]
   },
@@ -10316,8 +10316,8 @@
     },
     {
      "path": "rust-tauri/cfb-0.14.0/ATTRIBUTION.txt",
-     "sha256": "aa066c6c5348af70b42ed3607ef2e12fa4d0afb99ec276629f1ad4b0f4867968",
-     "bytes": 378
+     "sha256": "db1e90261101aab89d6e66adcb0926e278683b3264017f58f42f9166c73d0a33",
+     "bytes": 387
     }
    ]
   },
@@ -10350,8 +10350,8 @@
     },
     {
      "path": "rust-tauri/cfg-if-1.0.5/ATTRIBUTION.txt",
-     "sha256": "717b140b6ab5bee0673be2c0578182beb339ca1ec14edd78b9313ede095128e5",
-     "bytes": 391
+     "sha256": "c73f8feaae5cbf46ae3436e6c7c670b1aae818a3514287cc7bf68cb39357cf57",
+     "bytes": 400
     }
    ]
   },
@@ -10379,8 +10379,8 @@
     },
     {
      "path": "rust-tauri/chrono-0.4.45/ATTRIBUTION.txt",
-     "sha256": "b4c2daefbea2f430a35061817dab672d375dc7b020404441e07d722364f902e9",
-     "bytes": 346
+     "sha256": "40f0d20b3eeab0f506c48ca1234837442dbbe78be26ee2b3dd4f6eddacecdf37",
+     "bytes": 355
     }
    ]
   },
@@ -10406,8 +10406,42 @@
     },
     {
      "path": "rust-tauri/clipboard-win-5.5.0/ATTRIBUTION.txt",
-     "sha256": "e8587f2be9da53d69ab0f4f6aa7b2c9f22b3f5a9e314906ad5fbc0207412e2f2",
-     "bytes": 387
+     "sha256": "9be2b4f5604497869016f440c39a5feb313755bc10336aa862134a6da493347a",
+     "bytes": 396
+    }
+   ]
+  },
+  {
+   "name": "concurrent-queue",
+   "version": "2.5.0",
+   "ecosystem": "cargo-tauri-desktop",
+   "license": "Apache-2.0 OR MIT",
+   "license_ids": [
+    "Apache-2.0",
+    "MIT"
+   ],
+   "obligations": [
+    "include-license-text",
+    "reproduce-copyright-notice",
+    "retain-upstream-NOTICE-file-if-present"
+   ],
+   "package_path": "third-party/rust-tauri/concurrent-queue-2.5.0",
+   "license_text_status": "upstream-license-file",
+   "files": [
+    {
+     "path": "rust-tauri/concurrent-queue-2.5.0/LICENSE-APACHE",
+     "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+     "bytes": 10847
+    },
+    {
+     "path": "rust-tauri/concurrent-queue-2.5.0/LICENSE-MIT",
+     "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+     "bytes": 1023
+    },
+    {
+     "path": "rust-tauri/concurrent-queue-2.5.0/ATTRIBUTION.txt",
+     "sha256": "a836bc0e77d9faca31ce74b217e58c30de7e80119a17c7c28ad24a23cb2676fa",
+     "bytes": 491
     }
    ]
   },
@@ -10440,8 +10474,8 @@
     },
     {
      "path": "rust-tauri/cookie-0.18.3/ATTRIBUTION.txt",
-     "sha256": "410b88a24a48b8d226b3dc831c96a03c478b3fb564f603d9b0911576e6f2c0a0",
-     "bytes": 431
+     "sha256": "fa3800e318a483f8e0b7bfe094906600f1cf01d9cc314ec87666fa24d827a2fc",
+     "bytes": 440
     }
    ]
   },
@@ -10474,8 +10508,8 @@
     },
     {
      "path": "rust-tauri/crc32fast-1.5.6/ATTRIBUTION.txt",
-     "sha256": "ae454ef51131d79b106f70fd6430d5d58489eeb2fccce2358113ab229438f998",
-     "bytes": 431
+     "sha256": "dc44e79d34a38f6a21a7b32862feb458f507241d43ff15885707f41061938bc0",
+     "bytes": 440
     }
    ]
   },
@@ -10513,8 +10547,8 @@
     },
     {
      "path": "rust-tauri/crossbeam-channel-0.5.17/ATTRIBUTION.txt",
-     "sha256": "d7934e0fa3aed35d0035f565a27f3e219fc3213a7299d36e4b1ccf0b64a276e6",
-     "bytes": 373
+     "sha256": "148fea8e6a1120b6c20ef617ad7998efb66260cab06da7a6b30969f12bd83e13",
+     "bytes": 382
     }
    ]
   },
@@ -10547,8 +10581,8 @@
     },
     {
      "path": "rust-tauri/crossbeam-utils-0.8.23/ATTRIBUTION.txt",
-     "sha256": "286083ff9d78990953e41d0c54cfb5803826ba9372e136e7aaa2ec6052214c84",
-     "bytes": 369
+     "sha256": "c430b7fbb5e3b5409b4a2b772ecda45bdfb4b7feeb1e60ed622a217f30c723c2",
+     "bytes": 378
     }
    ]
   },
@@ -10576,8 +10610,8 @@
     },
     {
      "path": "rust-tauri/cssparser-0.38.0/ATTRIBUTION.txt",
-     "sha256": "2080794764a8c5b0e3324d754f8057cf390c00283cac21ead20246a70b9e133d",
-     "bytes": 390
+     "sha256": "8e600ceaf553e3be98fd8b90a71d89371f028df9a7af2e3ca93450c5737a1e3b",
+     "bytes": 399
     }
    ]
   },
@@ -10610,8 +10644,8 @@
     },
     {
      "path": "rust-tauri/ctor-1.0.14/ATTRIBUTION.txt",
-     "sha256": "244b01aff69d761bdfdd2cd648ea53984780a3002f7ab9906a5aea36c371cd18",
-     "bytes": 391
+     "sha256": "43a55a7f38c2790a1d6f60994e6984579426de37b018df4f2683907bf88f1f98",
+     "bytes": 400
     }
    ]
   },
@@ -10644,8 +10678,8 @@
     },
     {
      "path": "rust-tauri/deranged-0.5.9/ATTRIBUTION.txt",
-     "sha256": "a2c824b0ab88bdac4b5d63be498b9c4bd2243d34da4b2ef82ab22877ca025ab8",
-     "bytes": 389
+     "sha256": "8b6ff5f95c30e134496efdc66549812ce58d195854e682166872fa626d274e62",
+     "bytes": 398
     }
    ]
   },
@@ -10671,8 +10705,8 @@
     },
     {
      "path": "rust-tauri/derive_more-2.1.1/ATTRIBUTION.txt",
-     "sha256": "11939c86ac86d693b73071179c098a8e5a2a757d1cbe237c23ebfcea3a207e90",
-     "bytes": 389
+     "sha256": "0afc755265d4e52843fa6c9a8078d0ec4ff9acc029489d2761261f7fa1524277",
+     "bytes": 398
     }
    ]
   },
@@ -10705,8 +10739,8 @@
     },
     {
      "path": "rust-tauri/dirs-7.0.0/ATTRIBUTION.txt",
-     "sha256": "3f6723bc86b5d0f0f72980f193c9e5e954d71a4d96261d52982624e760db12f6",
-     "bytes": 392
+     "sha256": "88cc2d4133545a06e615c3460b91247cbd7816c9af6350727ba945fb1c7d5c0a",
+     "bytes": 401
     }
    ]
   },
@@ -10739,8 +10773,8 @@
     },
     {
      "path": "rust-tauri/dirs-sys-0.5.0/ATTRIBUTION.txt",
-     "sha256": "1267fb79a16a75711fcb02fa0df4a6f42196defbae2138a3186e6cfe8e9d68ed",
-     "bytes": 406
+     "sha256": "8555c32403772cc88d884ab40cecd822dfc0b0db10ce72db5fc74b62bd4ff247",
+     "bytes": 415
     }
    ]
   },
@@ -10766,8 +10800,8 @@
     },
     {
      "path": "rust-tauri/dom_query-0.30.0/ATTRIBUTION.txt",
-     "sha256": "22a13514e30b65bef6d338d5483f82cc1de804e9d3bf1bd8a5d3080304601636",
-     "bytes": 412
+     "sha256": "24b8d760aa963b3080c7adacf5483014042c14c73ffc5739a643d5f76b5bb713",
+     "bytes": 421
     }
    ]
   },
@@ -10800,8 +10834,8 @@
     },
     {
      "path": "rust-tauri/dpi-0.1.2/ATTRIBUTION.txt",
-     "sha256": "845fc97acf6f91bed797154f856c42b8240a793814a31104723d4fd9a245432e",
-     "bytes": 342
+     "sha256": "26f29eb403a04a2578942b23cea3970a0c6e435ec46c7d4ef7f0d167d2121c57",
+     "bytes": 351
     }
    ]
   },
@@ -10834,8 +10868,8 @@
     },
     {
      "path": "rust-tauri/dtoa-1.0.11/ATTRIBUTION.txt",
-     "sha256": "034ad8d22d35faadc63e68ac8e2c8c058b63082c5a0ba6b7ccead74d5b63ca41",
-     "bytes": 380
+     "sha256": "421f364f86a52a9c3a3bbbf6ca298d52b2168f65a6574865a2446757fb182f23",
+     "bytes": 389
     }
    ]
   },
@@ -10863,8 +10897,8 @@
     },
     {
      "path": "rust-tauri/dtoa-short-0.3.5/ATTRIBUTION.txt",
-     "sha256": "6b671797db8801d4f5f8a82512ed99b554d55e4a94e0f935cc3c6370cddda1a8",
-     "bytes": 382
+     "sha256": "55a9ed38e4c4b8286299f52344b146efb9b0bc2770e73d2f15ae61f477d61d2b",
+     "bytes": 391
     }
    ]
   },
@@ -10893,8 +10927,8 @@
     },
     {
      "path": "rust-tauri/dunce-1.0.5/ATTRIBUTION.txt",
-     "sha256": "fdd50e73f198bd7e5ab04f27eca8f9e354947cde35748762c3cfcbb180f81354",
-     "bytes": 392
+     "sha256": "79f2c04de923a6fbb7f2da3124756476b74ddd0ec63cf0ccd8b468edd6f65b78",
+     "bytes": 401
     }
    ]
   },
@@ -10927,8 +10961,8 @@
     },
     {
      "path": "rust-tauri/dyn-clone-1.0.20/ATTRIBUTION.txt",
-     "sha256": "6eb361e0cba2708ed3cb0b8a29b70bf990476b747fcccd9702baaade130b9636",
-     "bytes": 395
+     "sha256": "53f0f9e3ee549e6cd1a04a053e7ef56a43abe230d438bf641c6c15a8dd91304e",
+     "bytes": 404
     }
    ]
   },
@@ -10961,8 +10995,8 @@
     },
     {
      "path": "rust-tauri/equivalent-1.0.3/ATTRIBUTION.txt",
-     "sha256": "463ce1049235b82e346f92ce41aacc344b40cb957d9be61d512771e57deab35f",
-     "bytes": 357
+     "sha256": "3326360062e6c413c51a94f395ead993ff4e0d3d08ea05571e511286242e3f1c",
+     "bytes": 366
     }
    ]
   },
@@ -10995,8 +11029,8 @@
     },
     {
      "path": "rust-tauri/erased-serde-0.4.11/ATTRIBUTION.txt",
-     "sha256": "a25d94670931c41e83b2699b4dda51b49540b8f9ac38f28bc5245af9129d7f16",
-     "bytes": 404
+     "sha256": "607db33ad5f50c54d163958bc0a62d519239d972e7546ada6cc8cbbd2bd7fb35",
+     "bytes": 413
     }
    ]
   },
@@ -11022,8 +11056,8 @@
     },
     {
      "path": "rust-tauri/error-code-3.4.0/ATTRIBUTION.txt",
-     "sha256": "5030c43d2f0c0cc44b72cd12cb64613c2c55994f5e8d0aa0943705c323f9e161",
-     "bytes": 378
+     "sha256": "8ab89516a08ad2767dd9ca9096f9714a404aad6e626c4bc18c0f6ed9711a42da",
+     "bytes": 387
     }
    ]
   },
@@ -11049,8 +11083,8 @@
     },
     {
      "path": "rust-tauri/fax-0.2.7/ATTRIBUTION.txt",
-     "sha256": "036afa09ce8d7e9b5ad6232783f189fd27da7df8eac758ef220f350ea977a778",
-     "bytes": 361
+     "sha256": "a81b39191d6aebde94822f67c1b58cbbc027dc019d544612fda14ed3f72b2e36",
+     "bytes": 370
     }
    ]
   },
@@ -11083,8 +11117,8 @@
     },
     {
      "path": "rust-tauri/fdeflate-0.3.7/ATTRIBUTION.txt",
-     "sha256": "225456737437f9941ecb05d1ff8f695b80c389027785f472fcab17768c8593f6",
-     "bytes": 382
+     "sha256": "f0bd68cb1c348e0b2289c603700102765da33e7fbc59be4f22d4f28a4ee3e363",
+     "bytes": 391
     }
    ]
   },
@@ -11110,8 +11144,8 @@
     },
     {
      "path": "rust-tauri/fern-0.7.1/ATTRIBUTION.txt",
-     "sha256": "5c6790c9199883304526dd1a3d36267b76aad57f420fdb02392b0f49d6ae5683",
-     "bytes": 367
+     "sha256": "36883c039479246cbdd3a7f2180a8392c25accf18981f7d5c613bd4b8f7eb8cd",
+     "bytes": 376
     }
    ]
   },
@@ -11144,8 +11178,8 @@
     },
     {
      "path": "rust-tauri/flate2-1.1.11/ATTRIBUTION.txt",
-     "sha256": "95a6ab577d1711f3bc79b30534e53f6c66f37283c266948c816df7d16d413d7c",
-     "bytes": 435
+     "sha256": "90e7573669655f2990378d9e2aa1db2e954b56211b6fd33e2da75c5669bc6110",
+     "bytes": 444
     }
    ]
   },
@@ -11178,8 +11212,8 @@
     },
     {
      "path": "rust-tauri/fnv-1.0.7/ATTRIBUTION.txt",
-     "sha256": "c37c6822dcb566d4954abb4b2c67eeda9d5c91c01ae5e5473d6c66c615f92cdc",
-     "bytes": 382
+     "sha256": "b66ac5880f748604afcb7ee5fc6894b855f974159f8b4fcc9bb077ae83376549",
+     "bytes": 391
     }
    ]
   },
@@ -11205,8 +11239,8 @@
     },
     {
      "path": "rust-tauri/foldhash-0.2.0/ATTRIBUTION.txt",
-     "sha256": "c907060bf6dfc5f7fbcee0da5363738dc9c86b2f9c8c8bf975759d8e53a30bfe",
-     "bytes": 378
+     "sha256": "f9cd2aa9bfded08899fbc7671ad021d5f426a7eab8bb1159f82234eaa771df41",
+     "bytes": 387
     }
    ]
   },
@@ -11239,8 +11273,8 @@
     },
     {
      "path": "rust-tauri/form_urlencoded-1.2.3/ATTRIBUTION.txt",
-     "sha256": "9a02ea72123cc8ac2057211b3e9c0a2b700d519c93422a9417329741572ee8bd",
-     "bytes": 393
+     "sha256": "0d7d41f842a76d0f2b902b4a9517863083bdeee8016df25a78a25daf051e2f04",
+     "bytes": 402
     }
    ]
   },
@@ -11273,8 +11307,8 @@
     },
     {
      "path": "rust-tauri/getrandom-0.3.4/ATTRIBUTION.txt",
-     "sha256": "e39c1f1621fd2c3f3ffdb3f8d1a2d29c77559179849e48846b3f804eb6f7a175",
-     "bytes": 392
+     "sha256": "a960c559734542d83806e675450aa1c70b6cb92c84faecfcb17f8a69a24064de",
+     "bytes": 401
     }
    ]
   },
@@ -11307,8 +11341,8 @@
     },
     {
      "path": "rust-tauri/getrandom-0.4.3/ATTRIBUTION.txt",
-     "sha256": "b7b5dbf4a300d1ccd7ef4bf2361f5a06870c9da0aaa8a8962015dea167647a57",
-     "bytes": 392
+     "sha256": "409a8cd4cb235f5d7561a1fcb2ca13c841d59e0437b00ad42b2360473e21fc69",
+     "bytes": 401
     }
    ]
   },
@@ -11341,8 +11375,8 @@
     },
     {
      "path": "rust-tauri/glob-0.3.4/ATTRIBUTION.txt",
-     "sha256": "8aaef3210c6674d683df08810552a384f70df26482f415df1080b30fd94e8bcb",
-     "bytes": 375
+     "sha256": "f3781d44cfda2e2af1ce5ca64d4a3f59fed54d4d28be6cb812bac4a86ba53b6d",
+     "bytes": 384
     }
    ]
   },
@@ -11375,8 +11409,8 @@
     },
     {
      "path": "rust-tauri/half-2.7.1/ATTRIBUTION.txt",
-     "sha256": "b952da98392f06889be97409a8a9d6aeea46eb207a7e606bffe7152b48ffdee0",
-     "bytes": 387
+     "sha256": "f43bd882711c20aa1fe3f1b08f9279bd384c8228cdade0f9d4b239e2290f3767",
+     "bytes": 396
     }
    ]
   },
@@ -11409,8 +11443,8 @@
     },
     {
      "path": "rust-tauri/hashbrown-0.12.3/ATTRIBUTION.txt",
-     "sha256": "3b591b67441f66258c36b5165a57d051a382bf6759961c0e83452dc24268a8bb",
-     "bytes": 401
+     "sha256": "694dfc6497622349baff547d567409923a385ac5d8b12e7f65f25dca1adc9b3e",
+     "bytes": 410
     }
    ]
   },
@@ -11443,8 +11477,8 @@
     },
     {
      "path": "rust-tauri/hashbrown-0.17.2/ATTRIBUTION.txt",
-     "sha256": "16bc9cc505e1df3d9e6ae65d5a071d09998b9fe9b2e34ac3b38386e1dc5f4789",
-     "bytes": 354
+     "sha256": "5f9226e7104eac76d4c0a4b631fe3677057606274d8fe8d6472010d215fcffd7",
+     "bytes": 363
     }
    ]
   },
@@ -11477,8 +11511,8 @@
     },
     {
      "path": "rust-tauri/hex-0.4.3/ATTRIBUTION.txt",
-     "sha256": "964fe25b340b7e4165a8000c5e3b172e35ba8ec4505187c797396b333c48fc28",
-     "bytes": 381
+     "sha256": "86dec530e392e577b3493d7d20c6416d6b7601fef93546c72746e1cf2e3328fa",
+     "bytes": 390
     }
    ]
   },
@@ -11511,8 +11545,8 @@
     },
     {
      "path": "rust-tauri/html5ever-0.40.1/ATTRIBUTION.txt",
-     "sha256": "85edec1574d53d4be86717ffaaab5ed8115fad001d6bbb58af1cfdee56ae1825",
-     "bytes": 393
+     "sha256": "b0763d559e9e2c51bfdf5a0e6532bbc59cbea11e650a078b994fde4f4fe85378",
+     "bytes": 402
     }
    ]
   },
@@ -11545,8 +11579,8 @@
     },
     {
      "path": "rust-tauri/http-1.6.0/ATTRIBUTION.txt",
-     "sha256": "4e942b4f8c3815b64a67943c143fd940fc6aa73fde4759d796087e7549d436f4",
-     "bytes": 455
+     "sha256": "d93347efe5eb91f44aec1fb9a713ae672974216c605c15e6bf37be5fd255391f",
+     "bytes": 464
     }
    ]
   },
@@ -11572,8 +11606,8 @@
     },
     {
      "path": "rust-tauri/icu_collections-2.4.0/ATTRIBUTION.txt",
-     "sha256": "a282804e3109a11ab150b697d73d7ab1974aee495b326b91d5ae96f0dbd82fe3",
-     "bytes": 395
+     "sha256": "83a2b44949e57d469b168876fa3e9ccecaca5bd828af908e1df89a21cb196697",
+     "bytes": 404
     }
    ]
   },
@@ -11599,8 +11633,8 @@
     },
     {
      "path": "rust-tauri/icu_locale_core-2.4.0/ATTRIBUTION.txt",
-     "sha256": "75d8ee8b72ed3b6440938d671bbdf5f38939fb5a9540baba9cf217cab1736f41",
-     "bytes": 395
+     "sha256": "658c75ca6b84e2ea557046b3d43827223eebe8a01bba7761b84cf4d193673362",
+     "bytes": 404
     }
    ]
   },
@@ -11626,8 +11660,8 @@
     },
     {
      "path": "rust-tauri/icu_normalizer-2.4.0/ATTRIBUTION.txt",
-     "sha256": "b620fd028abc9b53ae9abab875abadaaa62ac3af643bc0b94048edf84308fbc3",
-     "bytes": 393
+     "sha256": "16e23fe917d4335c10cd82f96e1ce2dfdbf2e4bf3f1257dbf479fc42634d0576",
+     "bytes": 402
     }
    ]
   },
@@ -11653,8 +11687,8 @@
     },
     {
      "path": "rust-tauri/icu_normalizer_data-2.4.0/ATTRIBUTION.txt",
-     "sha256": "d90256cdc330da6c1b86788940ebab4cb4a9e4aeec168a411f1240bbf6a849b3",
-     "bytes": 403
+     "sha256": "d4e5ea5d92da8388874eb1993ef4a98adc2f6d07c9ca86d50645d674c2812967",
+     "bytes": 412
     }
    ]
   },
@@ -11680,8 +11714,8 @@
     },
     {
      "path": "rust-tauri/icu_properties-2.4.0/ATTRIBUTION.txt",
-     "sha256": "b926cb0ba8d98f8f69c7d1c7aec236ea3bc81d9bb360094fbecd6c38e5d1147f",
-     "bytes": 393
+     "sha256": "7e88d27c9d57b9d21ad2424e227303699a4fce8b7313b3801decae6179afb17f",
+     "bytes": 402
     }
    ]
   },
@@ -11707,8 +11741,8 @@
     },
     {
      "path": "rust-tauri/icu_properties_data-2.4.0/ATTRIBUTION.txt",
-     "sha256": "3221faf05e19c9179528e7b3f944b778d8bb4846acbc8d385c5be5ac8b71ea96",
-     "bytes": 403
+     "sha256": "40fecd123c7abf147047328373adc91c599537e8d97816d8ed146e610a08e59d",
+     "bytes": 412
     }
    ]
   },
@@ -11734,8 +11768,8 @@
     },
     {
      "path": "rust-tauri/icu_provider-2.4.0/ATTRIBUTION.txt",
-     "sha256": "4359df0cd9448deea82d6ddb3c03edeaa9d71a06b70eb31da74035bdd3965e07",
-     "bytes": 389
+     "sha256": "fa1e6cf2d298e59d1a8697ec2bbce965cfb3e415da24f59009353b54874efb0d",
+     "bytes": 398
     }
    ]
   },
@@ -11768,8 +11802,8 @@
     },
     {
      "path": "rust-tauri/idna-1.1.0/ATTRIBUTION.txt",
-     "sha256": "85fbc9be6189eaa74f54b447c75e19d07c14d1878d93aaf8673058a68e008b5a",
-     "bytes": 372
+     "sha256": "b84119d851b6dd52895a678522672fc4c82f22c4dc1889cff51bce6c3ff417bc",
+     "bytes": 381
     }
    ]
   },
@@ -11802,8 +11836,8 @@
     },
     {
      "path": "rust-tauri/idna_adapter-1.2.2/ATTRIBUTION.txt",
-     "sha256": "d2d4b08c64af691bdea3ce880ac767c78041c15e08b558b2b45fac6875d21311",
-     "bytes": 394
+     "sha256": "3b8c1eda17af0924571ee721d7766dd593eaf6448d0ad7281995a03430779671",
+     "bytes": 403
     }
    ]
   },
@@ -11836,8 +11870,8 @@
     },
     {
      "path": "rust-tauri/image-0.25.10/ATTRIBUTION.txt",
-     "sha256": "77ea893e544951b87172561d81ec34a15630edff5e7cd6e9ed6c51976bde2ce5",
-     "bytes": 377
+     "sha256": "13a9f725d49991f7cb7df9ea5990283457157ecb93ddd2d15f7fefaff5f5d43f",
+     "bytes": 386
     }
    ]
   },
@@ -11870,8 +11904,8 @@
     },
     {
      "path": "rust-tauri/indexmap-1.9.3/ATTRIBUTION.txt",
-     "sha256": "85565528acf15d59dbe712aca0d8294db33bbaf183e5bddcea445650757e4e0b",
-     "bytes": 345
+     "sha256": "fe50808a825e37eade09c2a5dfb7555f7ce228a8c649ef370e80642fd58370de",
+     "bytes": 354
     }
    ]
   },
@@ -11904,8 +11938,8 @@
     },
     {
      "path": "rust-tauri/indexmap-2.14.2/ATTRIBUTION.txt",
-     "sha256": "738e7b09c28bd802e7ac9534db702cc3495fb6b9b89975341e67daaba7b2c4eb",
-     "bytes": 353
+     "sha256": "42a4c1f9ad23f43e9372b4dbd6d7b3ccd71d1ee1a180e53e0c148c1411976e84",
+     "bytes": 362
     }
    ]
   },
@@ -11931,8 +11965,8 @@
     },
     {
      "path": "rust-tauri/infer-0.22.0/ATTRIBUTION.txt",
-     "sha256": "88562a8be6f2f5bae9fe18f7a2432fada30e169795e34782739530ed83e4c408",
-     "bytes": 360
+     "sha256": "2dc29ddc20ae7f64a454b94fc086ba2a9d9ef31ab4ba2ab1cdf931f74e219344",
+     "bytes": 369
     }
    ]
   },
@@ -11965,8 +11999,8 @@
     },
     {
      "path": "rust-tauri/itoa-1.0.19/ATTRIBUTION.txt",
-     "sha256": "720d5bb12e8fd22f6cebd2e765a2e76e3f01257871aaf3b6f8f2106e6afedfbb",
-     "bytes": 380
+     "sha256": "446b4d1a84ad1b722073807e36691282587e10c42d30c28cfecfc864dc4e9d2e",
+     "bytes": 389
     }
    ]
   },
@@ -12003,8 +12037,8 @@
     },
     {
      "path": "rust-tauri/jiff-0.2.46/ATTRIBUTION.txt",
-     "sha256": "67764bc1e51b555df447252b09eb968d3bcdd024ae972b7a5dc619ba6034f2b3",
-     "bytes": 384
+     "sha256": "c97cab2823dd6f625143ffb23e836a4871271f84cc6c28649eb0c77d49693b9e",
+     "bytes": 393
     }
    ]
   },
@@ -12041,8 +12075,8 @@
     },
     {
      "path": "rust-tauri/jiff-1.1.0/ATTRIBUTION.txt",
-     "sha256": "c81259678e0af4f2400bf5c56c49564aefb7b49f5d1e9f9becf6ac179e227b47",
-     "bytes": 382
+     "sha256": "6b527bc171ad1e22290e645c57ff3cac98c0f8e945fec4bd362ebc3347ca7bb1",
+     "bytes": 391
     }
    ]
   },
@@ -12079,8 +12113,8 @@
     },
     {
      "path": "rust-tauri/jiff-core-0.1.8/ATTRIBUTION.txt",
-     "sha256": "09b0dab7d26eb909c347538a8dcdb50b2443f570a2c6c12eac09aed68835b673",
-     "bytes": 392
+     "sha256": "30ab1e946c39f91512849a6ab61ad03ce206f7d7ba2733a7b6fb1004fdfe4966",
+     "bytes": 401
     }
    ]
   },
@@ -12117,8 +12151,8 @@
     },
     {
      "path": "rust-tauri/jiff-core-1.1.0/ATTRIBUTION.txt",
-     "sha256": "2fb409836f877488d2616b5bc93456426e6f2d84c02637a4324cdc803d02fb40",
-     "bytes": 392
+     "sha256": "7424b3290bc83305dbca7cb63dc73065bfa24bfb9782899494ec79c6266b78fa",
+     "bytes": 401
     }
    ]
   },
@@ -12155,8 +12189,8 @@
     },
     {
      "path": "rust-tauri/jiff-tzdb-0.1.10/ATTRIBUTION.txt",
-     "sha256": "f208f40208e721e9b3dd6b9fb4c23857d7fae76b2e19928f14b1e5e360f7aaef",
-     "bytes": 394
+     "sha256": "e36274272acfabefc363f28fc716adb4cca1a81323df04733f609d48a3619832",
+     "bytes": 403
     }
    ]
   },
@@ -12193,8 +12227,8 @@
     },
     {
      "path": "rust-tauri/jiff-tzdb-1.0.0/ATTRIBUTION.txt",
-     "sha256": "b47c507e3a3d7ba9be0740353d8e2868786c435569fe7f151ed019f54ef93c29",
-     "bytes": 392
+     "sha256": "26f178dcf6a0cb7c3494fe88cb28b2a66388600c4e0a705409dfe3cdb26343f0",
+     "bytes": 401
     }
    ]
   },
@@ -12231,8 +12265,8 @@
     },
     {
      "path": "rust-tauri/jiff-tzdb-platform-0.1.3/ATTRIBUTION.txt",
-     "sha256": "d2b7b6a21389f4ea61450996bc6267687faf4248abead080908a95235641b951",
-     "bytes": 410
+     "sha256": "e3bee9189961536ff9989e6c5fb553310c120c1c7de6c570c4cb5fa24cf19266",
+     "bytes": 419
     }
    ]
   },
@@ -12269,8 +12303,8 @@
     },
     {
      "path": "rust-tauri/jiff-tzdb-platform-1.0.0/ATTRIBUTION.txt",
-     "sha256": "7e37a01ffaba5ac6d9bbd16d72f2c06bc87f0e76746dcb59fe94c3ad1b2095b4",
-     "bytes": 410
+     "sha256": "f12afea9ec02d8b1710b14bcd5eef4d9025656fb2c92dc361b208f5c5603c71d",
+     "bytes": 419
     }
    ]
   },
@@ -12303,8 +12337,8 @@
     },
     {
      "path": "rust-tauri/json-patch-5.0.0/ATTRIBUTION.txt",
-     "sha256": "65624cec150189786e9a40f7310fa9788747716e5cca88b52ae98b1548b9b308",
-     "bytes": 396
+     "sha256": "1f04a7aea2de69e800078aed925658179f38afd2284ee5f0523b8fbf58ddfa84",
+     "bytes": 405
     }
    ]
   },
@@ -12337,8 +12371,8 @@
     },
     {
      "path": "rust-tauri/jsonptr-0.8.2/ATTRIBUTION.txt",
-     "sha256": "c668f691cb167ba6536d6f5474c83d64e3500ff1d38c76bd752748c94f0e1877",
-     "bytes": 438
+     "sha256": "06e0c44c46b279a2d8b66c5234b1060501d6c8971cb60fd1c1bc38843aaa7c44",
+     "bytes": 447
     }
    ]
   },
@@ -12371,8 +12405,8 @@
     },
     {
      "path": "rust-tauri/keyboard-types-0.8.3/ATTRIBUTION.txt",
-     "sha256": "b064ba56f3b192d09801abb95c5a2151c86ef67f75c46e8a242762cd8d0bce83",
-     "bytes": 411
+     "sha256": "5d8c0b657aec8666bfbdc749c25db478b285cb496625be078bdf0ff484111f88",
+     "bytes": 420
     }
    ]
   },
@@ -12405,8 +12439,8 @@
     },
     {
      "path": "rust-tauri/libc-0.2.191/ATTRIBUTION.txt",
-     "sha256": "cc8ef433ba8e08638acaa7fdd745cd57dadaf107185e3559a35d2644b4d90f6b",
-     "bytes": 341
+     "sha256": "059202b4bb36a863edf7f34dcf4077878b39312ad63b010a82e337c864c633c4",
+     "bytes": 350
     }
    ]
   },
@@ -12432,8 +12466,8 @@
     },
     {
      "path": "rust-tauri/litemap-0.8.3/ATTRIBUTION.txt",
-     "sha256": "07a1fe0cfd077bbe71b1297a575413e8f71c9df3d43b399f41d4025e23b95f7d",
-     "bytes": 379
+     "sha256": "9d101ec0383ddb89a9a3ee78a6a54e22f5ddf64d725f584870a1a696a5d6d54a",
+     "bytes": 388
     }
    ]
   },
@@ -12466,8 +12500,8 @@
     },
     {
      "path": "rust-tauri/lock_api-0.4.14/ATTRIBUTION.txt",
-     "sha256": "2f10c7610c363810b5e195a197230c0988a0f63262a3fc2f8c6218bfa610f0e3",
-     "bytes": 399
+     "sha256": "03df834612a7cf074d33f5c83d6490baf3b71e67a5d0e45442c8f621564f072e",
+     "bytes": 408
     }
    ]
   },
@@ -12500,8 +12534,8 @@
     },
     {
      "path": "rust-tauri/log-0.4.35/ATTRIBUTION.txt",
-     "sha256": "505c7e3602f0b9652f647027907c89e30949f426f144373c3950b37a5fa29433",
-     "bytes": 374
+     "sha256": "a07e3f5a8e27bdad8eab74802ae1703323377d578891bced51794a6da5bf98ea",
+     "bytes": 383
     }
    ]
   },
@@ -12534,8 +12568,8 @@
     },
     {
      "path": "rust-tauri/markup5ever-0.40.0/ATTRIBUTION.txt",
-     "sha256": "76ef4aeebb83dd6bac0a1a3ee12ad6dc3ffc3b62d1bfd917766dc5a69bdecae5",
-     "bytes": 397
+     "sha256": "e0e95471152dba74d90f4f68f53fdb5db620eb083c2deb71bb24cc044f42ac39",
+     "bytes": 406
     }
    ]
   },
@@ -12572,8 +12606,8 @@
     },
     {
      "path": "rust-tauri/memchr-2.8.3/ATTRIBUTION.txt",
-     "sha256": "be9cdef9ea12dd2c468961e9904815f4c86abb41a804a5505b3b59835f8f2d4f",
-     "bytes": 395
+     "sha256": "351fc35bbc5476665e9a67be25dc50f3444d73de9ad84e0947d10329818812ba",
+     "bytes": 404
     }
    ]
   },
@@ -12606,8 +12640,8 @@
     },
     {
      "path": "rust-tauri/mime-0.3.18/ATTRIBUTION.txt",
-     "sha256": "601c2b84d24ea207a2cd7400a88c6dcf122709ccc9e060edf756322880f59205",
-     "bytes": 385
+     "sha256": "937da390753bcb5daf477dcc27669ef31ddb1da4f3e4bad480d8dd113e5ad380",
+     "bytes": 394
     }
    ]
   },
@@ -12651,8 +12685,8 @@
     },
     {
      "path": "rust-tauri/miniz_oxide-0.8.9/ATTRIBUTION.txt",
-     "sha256": "d476fc8fdf07f1e83f80f7b23886d3f2ce41060282a2cdfbb869e0e1ed3d3174",
-     "bytes": 515
+     "sha256": "6b85d80fb75d74adb992bcd1b8dad83822804063c6043b26ca95e71bc64de82b",
+     "bytes": 524
     }
    ]
   },
@@ -12696,8 +12730,8 @@
     },
     {
      "path": "rust-tauri/miniz_oxide-0.9.1/ATTRIBUTION.txt",
-     "sha256": "340720c21471a75b49d356b8d0b720bd5125d041f444d937cb2fe476fbac83b2",
-     "bytes": 515
+     "sha256": "0413cd9eaae074cad19202a61d629634194332a5c94506ff3afded5aaefe1b85",
+     "bytes": 524
     }
    ]
   },
@@ -12723,8 +12757,8 @@
     },
     {
      "path": "rust-tauri/mio-1.2.5/ATTRIBUTION.txt",
-     "sha256": "b6ddc9ad1dd1c35f1b382d9afd6bd21e85527ad7e735a38009106eea6a5bef64",
-     "bytes": 440
+     "sha256": "20949fbab53288017d33410820e1e9d3684caa9b3945b1c466f48f3eac7d2f63",
+     "bytes": 449
     }
    ]
   },
@@ -12757,8 +12791,8 @@
     },
     {
      "path": "rust-tauri/moxcms-0.8.1/ATTRIBUTION.txt",
-     "sha256": "88bf693324bb6c3c9519db7bea25f0105355abfdb64cc44aff571b362146d111",
-     "bytes": 382
+     "sha256": "b1a5e00a363c60d0a652f390c5dd42b2faff7735cfb5ac997a996db2bbc0837a",
+     "bytes": 391
     }
    ]
   },
@@ -12796,8 +12830,8 @@
     },
     {
      "path": "rust-tauri/muda-0.22.2/ATTRIBUTION.txt",
-     "sha256": "cde1b29e6fca25098c44cbbcf44d7e9c80eef90dc50192bfaaa9cd39988dcfd9",
-     "bytes": 340
+     "sha256": "54fd2beb48fc77336852f98bc7424e49b43031d9e793c036081a7db3ec83da65",
+     "bytes": 349
     }
    ]
   },
@@ -12823,8 +12857,8 @@
     },
     {
      "path": "rust-tauri/new_debug_unreachable-1.0.6/ATTRIBUTION.txt",
-     "sha256": "4bea7a74d7fb9e8d714a77c10499e799ff503755be2677a3566d61dc394b06e8",
-     "bytes": 460
+     "sha256": "7ddf5c4aaf0d3176b61879be23831704fa96f6f1fedbafe97af1161d00991e7d",
+     "bytes": 469
     }
    ]
   },
@@ -12857,8 +12891,8 @@
     },
     {
      "path": "rust-tauri/num-conv-0.2.2/ATTRIBUTION.txt",
-     "sha256": "54ef391af463b9d0cf9ac521fa8870a6da693250f872b9b1e864bc6e63e52f4b",
-     "bytes": 389
+     "sha256": "57eee450ef9648f9d957c4e7a06d4f5b3250b0aa1cbdc1d1e1e36f34984947c0",
+     "bytes": 398
     }
    ]
   },
@@ -12891,8 +12925,8 @@
     },
     {
      "path": "rust-tauri/num-traits-0.2.19/ATTRIBUTION.txt",
-     "sha256": "0aa3a5f2d00bf660b904bdb95c7f7a485175290075da4ebe55ee9c29123a3621",
-     "bytes": 394
+     "sha256": "0fdf792c656c04a1611d34bf1fd699f220eb22287aa066a12afe02ba3ffbeb1e",
+     "bytes": 403
     }
    ]
   },
@@ -12925,8 +12959,8 @@
     },
     {
      "path": "rust-tauri/once_cell-1.21.4/ATTRIBUTION.txt",
-     "sha256": "3e1ecaea3ed40f4b321631a25e1f25ab4d18fd99aa8049939028785c0e8a6ddf",
-     "bytes": 404
+     "sha256": "cb1f957600c1809e09f609d1141478e7c82029cc141ab3739aa0c954ec862828",
+     "bytes": 413
     }
    ]
   },
@@ -12952,8 +12986,8 @@
     },
     {
      "path": "rust-tauri/open-5.4.5/ATTRIBUTION.txt",
-     "sha256": "088895c8f06183d97838cc8c50934e903a8caa00d8bc7bf6e1abdbe1d099e341",
-     "bytes": 369
+     "sha256": "184a1c5a98232645a22614d959baf7abc98d79e3c712f5e06484885c43e47187",
+     "bytes": 378
     }
    ]
   },
@@ -12981,8 +13015,8 @@
     },
     {
      "path": "rust-tauri/option-ext-0.2.0/ATTRIBUTION.txt",
-     "sha256": "75a72a0fedeb083638d89648d642ca26a704f423243ac05c6650d5401499b0de",
-     "bytes": 398
+     "sha256": "29ae21d0d6f82ed82b2cd5591059e9aed3b199a92ec4ccfc24688e1f247830ce",
+     "bytes": 407
     }
    ]
   },
@@ -13015,8 +13049,8 @@
     },
     {
      "path": "rust-tauri/parking_lot-0.12.5/ATTRIBUTION.txt",
-     "sha256": "9e94d299f87de4d0850bc8d4a366b2587177cbb0ee2ababf0bec0f4b378088e9",
-     "bytes": 405
+     "sha256": "4cf9f59e8d710ce8563025225d61784481c8fc6b9ce198fb7767f61ae7b643d8",
+     "bytes": 414
     }
    ]
   },
@@ -13049,8 +13083,8 @@
     },
     {
      "path": "rust-tauri/parking_lot_core-0.9.12/ATTRIBUTION.txt",
-     "sha256": "42262c364a90b375ecf8c4ab285b8303510bb617e6f09f2bfe89958f3ba829be",
-     "bytes": 415
+     "sha256": "7611a4aef89da233b238a7f78ad248d5084ef7f638704b2c094f7eaff7ac8f9f",
+     "bytes": 424
     }
    ]
   },
@@ -13083,8 +13117,8 @@
     },
     {
      "path": "rust-tauri/percent-encoding-2.3.2/ATTRIBUTION.txt",
-     "sha256": "3268d99ce26b7bfabbf7525b148e2f24d783d35a8ac4cb9e7b477af2487bde1a",
-     "bytes": 396
+     "sha256": "5e0d4a2f4c8e0b9a94043767ae98ca4043d7b53e7ad22c164c919abf9b21bf34",
+     "bytes": 405
     }
    ]
   },
@@ -13110,8 +13144,8 @@
     },
     {
      "path": "rust-tauri/phf-0.14.0/ATTRIBUTION.txt",
-     "sha256": "5eddac522f6c45bcf6942371d338e5749435406fb1a3ce1509855f439f3ee1dc",
-     "bytes": 372
+     "sha256": "346a532d76b55a8443476bc8132d8113a956d9561c435fd47c04684aa7533569",
+     "bytes": 381
     }
    ]
   },
@@ -13137,8 +13171,8 @@
     },
     {
      "path": "rust-tauri/phf_shared-0.14.0/ATTRIBUTION.txt",
-     "sha256": "75fdbea0e3789ff95503e8cbbd49f80c94885636a28436ef0f12ed8cb2b53b56",
-     "bytes": 386
+     "sha256": "a6006f9e2ef7b988f4d46baa590cf24ee2bd1505ba1388d58bd369cf358c7181",
+     "bytes": 395
     }
    ]
   },
@@ -13171,8 +13205,8 @@
     },
     {
      "path": "rust-tauri/pin-project-lite-0.2.19/ATTRIBUTION.txt",
-     "sha256": "ee613d6243bd79f91e3b7e7a2cd44a66f90183c203c3a885f9f7885144c0c71b",
-     "bytes": 373
+     "sha256": "1dfe326c54f6608efcd1d87e0fecc7d9a94d332ae3e0d6e0e25f5931ba954f09",
+     "bytes": 382
     }
    ]
   },
@@ -13198,8 +13232,8 @@
     },
     {
      "path": "rust-tauri/plist-1.10.5/ATTRIBUTION.txt",
-     "sha256": "ca6946d04484cb2f43ed60de962c5e6dc693a0c1874c12aeaff58fea9a43ad43",
-     "bytes": 376
+     "sha256": "828aeea84d8ebec22dbc4c53401b9fa2c26768d9d2fec66fd4dc19533f1f0fc3",
+     "bytes": 385
     }
    ]
   },
@@ -13232,8 +13266,8 @@
     },
     {
      "path": "rust-tauri/png-0.18.1/ATTRIBUTION.txt",
-     "sha256": "74e08ecbedb557e734775b3c553e68d09934ee4bcd2c7b89b2159237e688c797",
-     "bytes": 375
+     "sha256": "fbc9e7e41a94b6f27482dd52764222ea5ad2ac7923cf2058883e00e7b776c9e1",
+     "bytes": 384
     }
    ]
   },
@@ -13259,8 +13293,8 @@
     },
     {
      "path": "rust-tauri/potential_utf-0.1.6/ATTRIBUTION.txt",
-     "sha256": "b2c3be54fcfba9b6bfde1d0d957123481c3df340f44ac4d40eb217471bc4b561",
-     "bytes": 391
+     "sha256": "33768d6c57f79f2453f712623f1538b08c2a9a17b3bc0f993a96b605794c26bd",
+     "bytes": 400
     }
    ]
   },
@@ -13293,8 +13327,8 @@
     },
     {
      "path": "rust-tauri/powerfmt-0.2.1/ATTRIBUTION.txt",
-     "sha256": "f4bcaa3aab8fcc0b870dbbb408df359eebe9a730742f326bfe660f78163c365b",
-     "bytes": 389
+     "sha256": "de37b4c9dcb93b30ac636747952e831677cdbb9443239f7df21523f985d6dca6",
+     "bytes": 398
     }
    ]
   },
@@ -13320,8 +13354,8 @@
     },
     {
      "path": "rust-tauri/precomputed-hash-0.1.1/ATTRIBUTION.txt",
-     "sha256": "6ee31e2157b3f0dfc432e77df838edb05ba15f50d058d7c340f06bde2648484d",
-     "bytes": 407
+     "sha256": "cc9263a3e9bef62815122d6b9f76d9b65b24f99bf88fdec750fa8becbd369c4b",
+     "bytes": 416
     }
    ]
   },
@@ -13354,8 +13388,8 @@
     },
     {
      "path": "rust-tauri/proc-macro2-1.0.107/ATTRIBUTION.txt",
-     "sha256": "9dedd9ad0c7168fb36617fc493e97e3229d30b5848206eef5bc1f5d76de0e4dc",
-     "bytes": 442
+     "sha256": "d0856fdd506671a6dc9be623e21a15e024a6f2a50e5fb8bacbc2a72124ec117b",
+     "bytes": 451
     }
    ]
   },
@@ -13388,8 +13422,8 @@
     },
     {
      "path": "rust-tauri/pxfm-0.1.30/ATTRIBUTION.txt",
-     "sha256": "26fb38b92b216f72ccabd51e57c99f291c8e3489caebbb672d3446d825db6dfe",
-     "bytes": 374
+     "sha256": "91714bd14ec0904028a28cc0a3b21054feee8e64bb9e7735754ab57314901b4a",
+     "bytes": 383
     }
    ]
   },
@@ -13422,8 +13456,8 @@
     },
     {
      "path": "rust-tauri/quick-error-2.0.1/ATTRIBUTION.txt",
-     "sha256": "8761113c7fd7ae5afff2f4f106832fbc39ebdbca60846f9f7dda869dda9cdfa5",
-     "bytes": 430
+     "sha256": "c7950bd4dfc6635fd0c129342945928e1f9bca28953e31d0f38d09f35ad063b5",
+     "bytes": 439
     }
    ]
   },
@@ -13449,8 +13483,8 @@
     },
     {
      "path": "rust-tauri/quick-xml-0.42.0/ATTRIBUTION.txt",
-     "sha256": "e425c7638113e2ca9d4ecfe0bbdc0184c15f26c4893ea847274fed05d85eb84e",
-     "bytes": 336
+     "sha256": "dc4845d9c9096c4a7581b924e203ce24fa2be457cad4ec626dff704555a2ca45",
+     "bytes": 345
     }
    ]
   },
@@ -13483,8 +13517,8 @@
     },
     {
      "path": "rust-tauri/quote-1.0.47/ATTRIBUTION.txt",
-     "sha256": "f85868b057e6b970ae3d3d541b8180825d9702aff663a4cea31b0f6d7e1264a3",
-     "bytes": 383
+     "sha256": "d1a221b5a37331a913d200a1bde9ae523493a34c57a4bc6bf6773331844ab3ff",
+     "bytes": 392
     }
    ]
   },
@@ -13523,8 +13557,8 @@
     },
     {
      "path": "rust-tauri/raw-window-handle-0.6.2/ATTRIBUTION.txt",
-     "sha256": "ca4f6d9e43a3934fe1d1c8a0ed63495d7b243f86b088e9d4c416aa15a37992a9",
-     "bytes": 427
+     "sha256": "101d88171bf419b6a43fe380d5f72be542a0cc399a75f07f2e0852537a5cdca6",
+     "bytes": 436
     }
    ]
   },
@@ -13557,8 +13591,8 @@
     },
     {
      "path": "rust-tauri/ref-cast-1.0.27/ATTRIBUTION.txt",
-     "sha256": "2e3b791ec3388ff401f51bf944f6357204ceaa388c06d0e10d3e7ee0a66689eb",
-     "bytes": 392
+     "sha256": "236ad1d04eb0c1c647a30aa9976041197eaf2d1db41195296035db8fe0ab4676",
+     "bytes": 401
     }
    ]
   },
@@ -13591,8 +13625,8 @@
     },
     {
      "path": "rust-tauri/regex-1.13.2/ATTRIBUTION.txt",
-     "sha256": "34122876d276671817907f8b09eab21e19c04cb8970aca41a70bff27c78c7d51",
-     "bytes": 416
+     "sha256": "da1313db97384091bc7cd3b4522734a5ddc29ce2442c49aad1407a130478c976",
+     "bytes": 425
     }
    ]
   },
@@ -13625,8 +13659,8 @@
     },
     {
      "path": "rust-tauri/regex-automata-0.4.19/ATTRIBUTION.txt",
-     "sha256": "c6c999d11dda983dacc43a01697d4f8e2311e279dfd77fe1c3f5bae7a7d0a1e4",
-     "bytes": 434
+     "sha256": "d08c3bf32424c616352594d42dd6b2a9c82e0052cdedf2eb579ac02a18b89549",
+     "bytes": 443
     }
    ]
   },
@@ -13664,8 +13698,8 @@
     },
     {
      "path": "rust-tauri/regex-syntax-0.8.12/ATTRIBUTION.txt",
-     "sha256": "cd63c564c70430ca1629942090062241622f18f2bf648e27ed5a2fce2efa7d2d",
-     "bytes": 430
+     "sha256": "716650a6209e5eb353253f8b0a70276cc6dcf6ff646dd344c3af98c90887c095",
+     "bytes": 439
     }
    ]
   },
@@ -13696,8 +13730,8 @@
     },
     {
      "path": "rust-tauri/rfd-0.18.0/ATTRIBUTION.txt",
-     "sha256": "020fc7dff3c7d92ea08595935b6626de0872b54099fc8cd93234e1ea47649cbb",
-     "bytes": 371
+     "sha256": "25594928ca1702ac7266a9eb1a844181e350dec8fb877f704ff11de54a77adf4",
+     "bytes": 380
     }
    ]
   },
@@ -13730,8 +13764,8 @@
     },
     {
      "path": "rust-tauri/rustc-hash-2.1.4/ATTRIBUTION.txt",
-     "sha256": "b5e8e433eb84593a5112d73d4ec71c76f8c3769a61abfb6b5eb5577d79d53e9b",
-     "bytes": 393
+     "sha256": "db708cb883c9c69e75573011974716e8c459a47e62ae4ea7fae349e4193635cc",
+     "bytes": 402
     }
    ]
   },
@@ -13768,8 +13802,8 @@
     },
     {
      "path": "rust-tauri/same-file-1.0.6/ATTRIBUTION.txt",
-     "sha256": "d25d19e4d1f3de1132fe4b55dc2cb014b9d8cb573b67e4b2923739afb5e5e781",
-     "bytes": 394
+     "sha256": "b3a61457cc52c43273566e6ea7e54e10efcb1450b4d2c93781546a9063cbc43b",
+     "bytes": 403
     }
    ]
   },
@@ -13795,8 +13829,8 @@
     },
     {
      "path": "rust-tauri/schemars-0.8.22/ATTRIBUTION.txt",
-     "sha256": "fc035e13dcb7310f9291524eda1dcc40c33cbabe99f32713e0330211bfc6e586",
-     "bytes": 378
+     "sha256": "ab16a396eecb578d72ef56e42c1d75960f685e3f566e613797be8f1823318b2d",
+     "bytes": 387
     }
    ]
   },
@@ -13822,8 +13856,8 @@
     },
     {
      "path": "rust-tauri/schemars-0.9.0/ATTRIBUTION.txt",
-     "sha256": "035f83f5738c1ceadbb160f30227fb4024d07bbbd076dc8a471fc1404394a2c3",
-     "bytes": 376
+     "sha256": "303eedee063912e52ceac00f51835669d23c49b8bc561d6b0b3cdd46701d89b5",
+     "bytes": 385
     }
    ]
   },
@@ -13849,8 +13883,8 @@
     },
     {
      "path": "rust-tauri/schemars-1.2.3/ATTRIBUTION.txt",
-     "sha256": "95ae6bfcacd60eb80568efc085563b0e04814ceb0f6262cd73520e8c31b93097",
-     "bytes": 376
+     "sha256": "066035d67b8e744723844ea52a33cec43c0ccdb085c9602e8cff7930d69a4f3d",
+     "bytes": 385
     }
    ]
   },
@@ -13883,8 +13917,8 @@
     },
     {
      "path": "rust-tauri/scopeguard-1.2.0/ATTRIBUTION.txt",
-     "sha256": "34552bbc3a88bd7efecd736d739d42aac929d097c3f1746630afa40aa807900b",
-     "bytes": 367
+     "sha256": "83aafc47e0c0e24be63e9b5551ddaab957e33bf6d83b58220b41bca62b0a5137",
+     "bytes": 376
     }
    ]
   },
@@ -13912,8 +13946,8 @@
     },
     {
      "path": "rust-tauri/selectors-0.41.0/ATTRIBUTION.txt",
-     "sha256": "53b6b86089b371b528bb6fe28ef90a8ba66a03cbf75660d656cf9dfd28cf0e41",
-     "bytes": 375
+     "sha256": "dd32f30f2c10b37f840b7d09bb2fea3f8001557679f43d82056a13387a9f4834",
+     "bytes": 384
     }
    ]
   },
@@ -13946,8 +13980,8 @@
     },
     {
      "path": "rust-tauri/semver-1.0.28/ATTRIBUTION.txt",
-     "sha256": "39eed6bcfdd4931c7f689618f354eefd775dbe704df074b6f32fc50feb37e9fc",
-     "bytes": 386
+     "sha256": "f2dd7ab152e1a659d05b7aa1cfdfc1a3c84708710722625d8b69d68ad1070a3a",
+     "bytes": 395
     }
    ]
   },
@@ -13980,8 +14014,8 @@
     },
     {
      "path": "rust-tauri/serde-1.0.229/ATTRIBUTION.txt",
-     "sha256": "b22030317107ba1246a2831d7830f8f414614f70b17acb4d72c04568e0c1966b",
-     "bytes": 431
+     "sha256": "151bbb1e74c58709df083da2c64dfe62755972f786b69475aa5fae46714427a7",
+     "bytes": 440
     }
    ]
   },
@@ -14014,8 +14048,8 @@
     },
     {
      "path": "rust-tauri/serde-untagged-0.1.9/ATTRIBUTION.txt",
-     "sha256": "7685e69bded888b8d6c7237a5d0f5bc22f1f0920d5a4e477d98593e73841ff14",
-     "bytes": 408
+     "sha256": "3c7eb5a5055a3c204d4819a56ca88941c4dc00f570b05f1dda26e862e52d7c4d",
+     "bytes": 417
     }
    ]
   },
@@ -14048,8 +14082,8 @@
     },
     {
      "path": "rust-tauri/serde_core-1.0.229/ATTRIBUTION.txt",
-     "sha256": "1d8c9ded51c27907e1ae9e0f07ab8482207cd59e78b9f0c393df65b2c04555ad",
-     "bytes": 441
+     "sha256": "d9a4f7a80f844d7d92f4a946d79fd005ac2ca4c75bf4d9eeef1365917534da4d",
+     "bytes": 450
     }
    ]
   },
@@ -14082,8 +14116,8 @@
     },
     {
      "path": "rust-tauri/serde_json-1.0.154/ATTRIBUTION.txt",
-     "sha256": "3a5e20503266796d92e2176fbaffa7763fc5f719fa5d5e9b6dfbd6648983f782",
-     "bytes": 352
+     "sha256": "5d238026fa9ba73b04289ca812a93c0682293d0a72ef8727ad426fc4cc95f244",
+     "bytes": 361
     }
    ]
   },
@@ -14116,8 +14150,8 @@
     },
     {
      "path": "rust-tauri/serde_spanned-1.1.3/ATTRIBUTION.txt",
-     "sha256": "b2f33c49edb18564bd7461967044c505e4ca86b53517ac6a2ad403fa67862cc0",
-     "bytes": 353
+     "sha256": "1e5cf402b539653e910fbde6d15bc74634af75e68f4d68852a506136d0fe4f8f",
+     "bytes": 362
     }
    ]
   },
@@ -14150,8 +14184,8 @@
     },
     {
      "path": "rust-tauri/serde_with-3.25.0/ATTRIBUTION.txt",
-     "sha256": "5318bf0b0a360d4179bc4157eddede23fa0039c307dd4be8fcc840e0d77f893e",
-     "bytes": 401
+     "sha256": "8695ccd05f10571276864a8a61b4ed1a2ce8cc8b8a3e240089e1dce017806c6e",
+     "bytes": 410
     }
    ]
   },
@@ -14184,8 +14218,8 @@
     },
     {
      "path": "rust-tauri/serialize-to-javascript-0.1.2/ATTRIBUTION.txt",
-     "sha256": "bc18580e46c3c927bdbf50af092e85bce52997a00adb9cd3f6560681bbd59fe2",
-     "bytes": 428
+     "sha256": "de3ad3c99630a462e481d346b57c864d8686ed14f44777810a49915b76f092c0",
+     "bytes": 437
     }
    ]
   },
@@ -14218,8 +14252,8 @@
     },
     {
      "path": "rust-tauri/servo_arc-0.5.0/ATTRIBUTION.txt",
-     "sha256": "e6f8a38071d8c89513c0965f711f7c8471c1e75d7062095d6ae85eca3647a602",
-     "bytes": 383
+     "sha256": "98aabdcdd4b3c3e6d6fbf2addae63f98cef19472764d3e8b1aca851e15558b5e",
+     "bytes": 392
     }
    ]
   },
@@ -14245,8 +14279,8 @@
     },
     {
      "path": "rust-tauri/simd-adler32-0.3.10/ATTRIBUTION.txt",
-     "sha256": "303941859237769f59794fdae9d9746632da949b4bc73bb0f0897e3f2b0f1415",
-     "bytes": 393
+     "sha256": "eb6278e3e3a43af8bff0aeeb659d3dd3ebac229e7633a6d1d2fcda844f30ec55",
+     "bytes": 402
     }
    ]
   },
@@ -14284,8 +14318,8 @@
     },
     {
      "path": "rust-tauri/siphasher-1.0.4/ATTRIBUTION.txt",
-     "sha256": "d49c47edfab610e1532d8115aaed9c4b7caadac0f5e720688708a953781c2520",
-     "bytes": 398
+     "sha256": "5dc765a05a7b4a053d5eecb677360033b8c07eafa443de8791c9175dfd6b5530",
+     "bytes": 407
     }
    ]
   },
@@ -14318,8 +14352,8 @@
     },
     {
      "path": "rust-tauri/smallvec-1.16.6/ATTRIBUTION.txt",
-     "sha256": "fda50b164a2335db1816e7b6a46966ce43b40f39ee01d804896751fdc63b3936",
-     "bytes": 389
+     "sha256": "55718c763eac2e4f6a7812ef5f2b6c276613378fb4834be7655adab9556c51ed",
+     "bytes": 398
     }
    ]
   },
@@ -14352,8 +14386,8 @@
     },
     {
      "path": "rust-tauri/socket2-0.6.5/ATTRIBUTION.txt",
-     "sha256": "05e0d3a5c8eed6ed8d7c18a9994d4e0c3a641e51db3254cde44a12ec684cd7f5",
-     "bytes": 437
+     "sha256": "f41bd05c356281a90c1c99b2ea42518ab6bd718fd76a9e4481d88548fbcc97c6",
+     "bytes": 446
     }
    ]
   },
@@ -14386,8 +14420,8 @@
     },
     {
      "path": "rust-tauri/softbuffer-0.4.8/ATTRIBUTION.txt",
-     "sha256": "ef6634fbe25a5920114c4bc15afce1117a9eb7d25c44b9fbde32eca8d71f98a9",
-     "bytes": 360
+     "sha256": "e363bb40e5b84dd57bd8ecb0950da54a6d92531d5540d80da86db02f897fae12",
+     "bytes": 369
     }
    ]
   },
@@ -14420,8 +14454,8 @@
     },
     {
      "path": "rust-tauri/stable_deref_trait-1.2.1/ATTRIBUTION.txt",
-     "sha256": "81fa4efb097c003c61609da2f84811450407fc0684c6c1b377a46854efe15cfd",
-     "bytes": 431
+     "sha256": "f2784e6a4bd8c6fe67e3eda93415d5fba33100011219759601414f1934e976a2",
+     "bytes": 440
     }
    ]
   },
@@ -14454,8 +14488,8 @@
     },
     {
      "path": "rust-tauri/string_cache-0.11.0/ATTRIBUTION.txt",
-     "sha256": "65a2b4abb8376fa8b93b4ca7cf3e6daf1d3300e635dc2022ef8e3ed43f71be80",
-     "bytes": 398
+     "sha256": "948843b5c78413a1301fffda0cd6c5c85aa0f4f26439d2328ece36dfa88a8258",
+     "bytes": 407
     }
    ]
   },
@@ -14487,8 +14521,8 @@
     },
     {
      "path": "rust-tauri/tao-0.38.0/ATTRIBUTION.txt",
-     "sha256": "f24675eb4ece23d76c5b21d9b8b70662a558f52f7710828410a9454742e1ba20",
-     "bytes": 411
+     "sha256": "6cd06aee2d79aec6a2e27fc3ddc418d794095b387be725904ee734242dced139",
+     "bytes": 420
     }
    ]
   },
@@ -14521,8 +14555,8 @@
     },
     {
      "path": "rust-tauri/tauri-2.13.0/ATTRIBUTION.txt",
-     "sha256": "26f7579c352d55135fcd4bb12a0fcba55631a002598169d5578c929f026d09bd",
-     "bytes": 400
+     "sha256": "0623508d7ef086c9c99d3a3422b91122f0c518f887c23f285ebea3e1961c1652",
+     "bytes": 409
     }
    ]
   },
@@ -14550,8 +14584,8 @@
     },
     {
      "path": "rust-tauri/tauri-plugin-clipboard-manager-2.5.0/ATTRIBUTION.txt",
-     "sha256": "9380f9b0224a40d2e1e34eddf788f1e0c12684aa067ff56267f1b4d2cc2fd0f8",
-     "bytes": 460
+     "sha256": "3ebd333b3f710ff2441fe64bb0ab2d200b3e05d72becf587c8bf5f2ba7e7fc5e",
+     "bytes": 469
     }
    ]
   },
@@ -14579,8 +14613,8 @@
     },
     {
      "path": "rust-tauri/tauri-plugin-dialog-2.9.0/ATTRIBUTION.txt",
-     "sha256": "c1b8f40e339d85c7e246ee0f948320eea9acfd12514819df236b422bf4fa8c78",
-     "bytes": 438
+     "sha256": "01346770038b528febf323eeed8d2de1bf2dd2e87e94250c37a19a905e34e4bb",
+     "bytes": 447
     }
    ]
   },
@@ -14608,8 +14642,8 @@
     },
     {
      "path": "rust-tauri/tauri-plugin-fs-2.8.0/ATTRIBUTION.txt",
-     "sha256": "6b1442463bb7ee5112f780403aa5595b517be86eb66990a819d492852d19165f",
-     "bytes": 430
+     "sha256": "7f49aa30a8ff85b88e404f92181d1dc8408fc4e441c2731f362f0f5cc4854c40",
+     "bytes": 439
     }
    ]
   },
@@ -14637,8 +14671,8 @@
     },
     {
      "path": "rust-tauri/tauri-plugin-log-2.10.2/ATTRIBUTION.txt",
-     "sha256": "f46d16cac7d5e68dce93f97efba8f3b788680b38c8e7bda7acddd5f867131472",
-     "bytes": 434
+     "sha256": "9e0b4456018b7edd95408fbf03e8fb403fe918021d0ea2b821a7402c2980732e",
+     "bytes": 443
     }
    ]
   },
@@ -14666,8 +14700,8 @@
     },
     {
      "path": "rust-tauri/tauri-plugin-opener-2.7.3/ATTRIBUTION.txt",
-     "sha256": "42afc2a088faffd2bc07733aa48b7126850553bafc0692a5506384cf57af872a",
-     "bytes": 438
+     "sha256": "260cb1dde5ff9c0cb82320fc813ce89d5820d2cc172f180376d911ef9aa2b43c",
+     "bytes": 447
     }
    ]
   },
@@ -14695,8 +14729,8 @@
     },
     {
      "path": "rust-tauri/tauri-plugin-single-instance-2.5.5/ATTRIBUTION.txt",
-     "sha256": "c04dd94d9a99b035dbfcbc7c26629bb98bf217ecb283f9dca557050be262ddc8",
-     "bytes": 456
+     "sha256": "31a00e1fe53c95161c83856fd001b6a7c29cf74df1d1e6065c3841bdbfd3a319",
+     "bytes": 465
     }
    ]
   },
@@ -14729,8 +14763,8 @@
     },
     {
      "path": "rust-tauri/tauri-runtime-2.13.0/ATTRIBUTION.txt",
-     "sha256": "e5943f7b118b937119788e4f74124a0b531347223bb366d5ad8673f563942236",
-     "bytes": 416
+     "sha256": "afa3e76b2f744d3c61f98f5dc0e7f4da7729ca8537c764fa5f2e5820b9e6c9cb",
+     "bytes": 425
     }
    ]
   },
@@ -14763,8 +14797,8 @@
     },
     {
      "path": "rust-tauri/tauri-runtime-wry-2.13.0/ATTRIBUTION.txt",
-     "sha256": "1d81027310e242d79c27f5660a7832d7f8858fc1732e6344a4c1910e09f7369f",
-     "bytes": 424
+     "sha256": "3c501168bd8115a118263a3a0763dd3a077af32d1ba2b50ae822337505419db1",
+     "bytes": 433
     }
    ]
   },
@@ -14797,8 +14831,8 @@
     },
     {
      "path": "rust-tauri/tauri-utils-2.11.0/ATTRIBUTION.txt",
-     "sha256": "00f0123b645cce53f4bd2afbb4ae58be2fd2d5ba0ec0f77de4be7a30d09165e7",
-     "bytes": 412
+     "sha256": "11dda1403e1f4ff6d1af9c5f3092c881f3a8b35457844a89f8d676b0b5baf9eb",
+     "bytes": 421
     }
    ]
   },
@@ -14831,8 +14865,8 @@
     },
     {
      "path": "rust-tauri/tendril-0.5.1/ATTRIBUTION.txt",
-     "sha256": "31de40d1477cdc0ffe3feb6db1944685fc30d91241063f70725f1936ddca4704",
-     "bytes": 474
+     "sha256": "082b8ae445624cf72472bcdfdddec3c0ca49ab854948844e9a055495d01980ca",
+     "bytes": 483
     }
    ]
   },
@@ -14865,8 +14899,8 @@
     },
     {
      "path": "rust-tauri/thiserror-2.0.21/ATTRIBUTION.txt",
-     "sha256": "355ca78403c8ee6e1b950552f3739762e4abc04ce96601a1a81cb27edc815431",
-     "bytes": 395
+     "sha256": "449183b19ce151bbfb6191bd10897a9a1fc7354b25675469abd33f5f628f98c0",
+     "bytes": 404
     }
    ]
   },
@@ -14897,8 +14931,8 @@
     },
     {
      "path": "rust-tauri/tiff-0.11.3/ATTRIBUTION.txt",
-     "sha256": "36452c6cb70014b66ddd7fd39ce42d7caeae4487e3d85971dc109f7d5d1d2f53",
-     "bytes": 364
+     "sha256": "6fa6f1744fd0e89092aee43d1430de24bdbe1500324ed830666bbacf69e327a3",
+     "bytes": 373
     }
    ]
   },
@@ -14931,8 +14965,8 @@
     },
     {
      "path": "rust-tauri/time-0.3.55/ATTRIBUTION.txt",
-     "sha256": "59aaa694deb399274fbaefc5620ef672ad91ced4717862927982f38274424d10",
-     "bytes": 404
+     "sha256": "c6dcfdf40e2bbb7d5feede99ba26e643fef76aff8ef927646c2f61c9da4fea96",
+     "bytes": 413
     }
    ]
   },
@@ -14965,8 +14999,8 @@
     },
     {
      "path": "rust-tauri/time-core-0.1.9/ATTRIBUTION.txt",
-     "sha256": "29a8fc811298fb4186892202732f7a43b3aa5bfa672ee2119c3295bc1d81e41c",
-     "bytes": 412
+     "sha256": "03c128eec8c525a38818943d412cffc991544c3a711974ec0bc09fa10775b1f1",
+     "bytes": 421
     }
    ]
   },
@@ -14992,8 +15026,8 @@
     },
     {
      "path": "rust-tauri/tinystr-0.8.5/ATTRIBUTION.txt",
-     "sha256": "62ae072c6d76f8878b2d64d0d36b8fbca935972f3b635fc0fbe35f86ae62d940",
-     "bytes": 379
+     "sha256": "350989bb58e57565808f2cfb69ac9c99e806b89ba369f10953ded9f9cce6fb74",
+     "bytes": 388
     }
    ]
   },
@@ -15032,8 +15066,8 @@
     },
     {
      "path": "rust-tauri/tinyvec-1.13.3/ATTRIBUTION.txt",
-     "sha256": "4d984a113f44f6dc34699f756d4f545c16c42f49a6a937b597f79d59ca3b38aa",
-     "bytes": 393
+     "sha256": "242106988cc28850c39c5d9c1a8af189bf0f11ed55e65b2c1b08c8d5a29870b7",
+     "bytes": 402
     }
    ]
   },
@@ -15059,8 +15093,8 @@
     },
     {
      "path": "rust-tauri/tokio-1.54.1/ATTRIBUTION.txt",
-     "sha256": "38c2a205652693988c0fc64c4b638e86f8faa7bee2d3166a289587a48bad621d",
-     "bytes": 372
+     "sha256": "bc252d2158200b00c3092ec27423a56d6c7b7bbe5918015c3964c49a0cb59127",
+     "bytes": 381
     }
    ]
   },
@@ -15093,8 +15127,8 @@
     },
     {
      "path": "rust-tauri/toml-1.2.3+spec-1.1.0/ATTRIBUTION.txt",
-     "sha256": "252737f39177ce3f855f54d594097d2294b7b18dd665be368c2b14d6f96c37dc",
-     "bytes": 357
+     "sha256": "bde578ac3dab37d7668e3f65fe806c6731be9e801f548f1d75a84fc5520fa72a",
+     "bytes": 366
     }
    ]
   },
@@ -15127,8 +15161,8 @@
     },
     {
      "path": "rust-tauri/toml_datetime-1.1.3+spec-1.1.0/ATTRIBUTION.txt",
-     "sha256": "2386cc2a029aeb90d08fee1e1eed7df62c49f070cae4d32f0172261f5a24200f",
-     "bytes": 375
+     "sha256": "bb85758a8fcc8f39a4e2797ed54fead1f2c0dd8497778749399c102c660faef0",
+     "bytes": 384
     }
    ]
   },
@@ -15161,8 +15195,8 @@
     },
     {
      "path": "rust-tauri/toml_parser-1.1.7+spec-1.1.0/ATTRIBUTION.txt",
-     "sha256": "1c0dee22c9ea3e0e6a51994f5d5f5ede66cb54bb0e98b7c58cb3802842ac8784",
-     "bytes": 371
+     "sha256": "eb6f3724eef40239b8c9d85e4ae34015a7f6681dfe945f41a23bb61e077cdc4f",
+     "bytes": 380
     }
    ]
   },
@@ -15195,8 +15229,8 @@
     },
     {
      "path": "rust-tauri/toml_writer-1.2.0+spec-1.1.0/ATTRIBUTION.txt",
-     "sha256": "a0ff0536b8352e4ac7f86473e30b26dc909cc59a8cd91f07fbce357c00a23634",
-     "bytes": 371
+     "sha256": "0bdd3f5ad93a5cca87f62cca36fe66c4116b06b5f882e7c301dc8d8a9fc2486a",
+     "bytes": 380
     }
    ]
   },
@@ -15222,8 +15256,8 @@
     },
     {
      "path": "rust-tauri/tracing-0.1.44/ATTRIBUTION.txt",
-     "sha256": "c832d8df8882f3ac8efc864be9ffbc3f3d510ac17f6d5ff8887dac2cb3fb7d78",
-     "bytes": 412
+     "sha256": "51944f847242322a4c618ca72e2946515174d5e5d6a65fca7e1098e1b7d442e3",
+     "bytes": 421
     }
    ]
   },
@@ -15254,8 +15288,8 @@
     },
     {
      "path": "rust-tauri/tracing-core-0.1.36/ATTRIBUTION.txt",
-     "sha256": "339c5bf21890c072cf62bc88377bae749f61eb2ea59b0fdbc250b68e097c3c9c",
-     "bytes": 388
+     "sha256": "e8c9e2178c32b7f1e6712b2af75ce8f63defb1c757215d53fbb658b6170ba45c",
+     "bytes": 397
     }
    ]
   },
@@ -15293,8 +15327,8 @@
     },
     {
      "path": "rust-tauri/tray-icon-0.27.0/ATTRIBUTION.txt",
-     "sha256": "867d723d52c1e8858edb014b0c230e6e188c2f6571bef4f1d06c4aed772778f7",
-     "bytes": 355
+     "sha256": "0b37fcc2a37d74f32697ce5887a152addaff2c56e11fea12d6786e19b0fb5807",
+     "bytes": 364
     }
    ]
   },
@@ -15327,8 +15361,8 @@
     },
     {
      "path": "rust-tauri/typeid-1.0.3/ATTRIBUTION.txt",
-     "sha256": "6288df42ba7a6b469de2819902a0c647c3cfa21f6e6fbb58c71cc778631ef877",
-     "bytes": 384
+     "sha256": "b475f4f9320d9e276ff0e27349f6655d484ad092be7f4f0c41d90927e6cfeb12",
+     "bytes": 393
     }
    ]
   },
@@ -15367,8 +15401,8 @@
     },
     {
      "path": "rust-tauri/unicode-ident-1.0.27/ATTRIBUTION.txt",
-     "sha256": "1a2baa4efc3a723b1c7e87b437c653e5a1c3763f79cdb64612f38a1e4a5c5491",
-     "bytes": 425
+     "sha256": "08aa5f6d535ee6821f7762b5e1b6e1fa0224f0020987f3520eb40c1c2615aff4",
+     "bytes": 434
     }
    ]
   },
@@ -15406,8 +15440,8 @@
     },
     {
      "path": "rust-tauri/unicode-segmentation-1.13.3/ATTRIBUTION.txt",
-     "sha256": "93485b9b5f369b7d8795b9f4854fcae8b1f9d30e56f726de5618028228909691",
-     "bytes": 469
+     "sha256": "f7e23f5df1117f4ff7f167354145820f74eedd2efa0c47d8d876be6e14ee80c4",
+     "bytes": 478
     }
    ]
   },
@@ -15440,8 +15474,8 @@
     },
     {
      "path": "rust-tauri/url-2.5.9/ATTRIBUTION.txt",
-     "sha256": "bc7d0f131e502099b38cb52babcb29f686916f4f2fbab00d66aea8beb7f8c67e",
-     "bytes": 369
+     "sha256": "9c6b8bccbe140b4a4d25afac1a11b5747ad518d235acdf8c24d21955bcd67850",
+     "bytes": 378
     }
    ]
   },
@@ -15467,8 +15501,8 @@
     },
     {
      "path": "rust-tauri/urlpattern-0.6.0/ATTRIBUTION.txt",
-     "sha256": "40a97ea45f0bb359a499e3721df1ae7b7959f706832a605c4451329e2b1910fb",
-     "bytes": 405
+     "sha256": "68a0c2ad3923913748cbf5b69f214994d769f6312a32a7b4387818ffa974ae08",
+     "bytes": 414
     }
    ]
   },
@@ -15506,8 +15540,8 @@
     },
     {
      "path": "rust-tauri/utf8_iter-1.1.0/ATTRIBUTION.txt",
-     "sha256": "b848b0555fcdffde48844a840918ebe95d0a91024ad3f42bfe3a12251e4a45e7",
-     "bytes": 398
+     "sha256": "ced6410fa6a4aa0297c7e80748ba6e5c9e013607066d258b34042d944df59762",
+     "bytes": 407
     }
    ]
   },
@@ -15545,8 +15579,8 @@
     },
     {
      "path": "rust-tauri/utf_types-1.0.0/ATTRIBUTION.txt",
-     "sha256": "337234484d984d95e84d6d58535903b2762c70f9269f9eff6c02a8cdcbf6f16a",
-     "bytes": 398
+     "sha256": "108a2c7883cd9010d4e81ec57eaea761a19674ff305214749c0208ac7a57e2fc",
+     "bytes": 407
     }
    ]
   },
@@ -15579,8 +15613,8 @@
     },
     {
      "path": "rust-tauri/uuid-1.29.3/ATTRIBUTION.txt",
-     "sha256": "8a5d61a3411298b4b66032469762ba9956d193b550802cdd1d04fbc5188be8ff",
-     "bytes": 337
+     "sha256": "0030cff71ceb37581b19ad99ee7aa83ffa7dea06b1c36d4af078f49d744b389c",
+     "bytes": 346
     }
    ]
   },
@@ -15617,8 +15651,8 @@
     },
     {
      "path": "rust-tauri/walkdir-2.5.1/ATTRIBUTION.txt",
-     "sha256": "100a618d5115c32187b2cd06bd0a24de1a37ec9a0bf196ff2b331b123043ccfd",
-     "bytes": 388
+     "sha256": "724c026167985d8421bb97a0a5ede0f744aaf2abfa652a2d13bdd2791a6b3fdf",
+     "bytes": 397
     }
    ]
   },
@@ -15651,8 +15685,8 @@
     },
     {
      "path": "rust-tauri/web-time-1.1.0/ATTRIBUTION.txt",
-     "sha256": "34860b70966aaa30b29ac3d2b935d17384426b12b838ad693c8b4a18a841b0f3",
-     "bytes": 348
+     "sha256": "acda474537f10923fd907e50e58561288fd8a71e861decf04d741b7a7c113997",
+     "bytes": 357
     }
    ]
   },
@@ -15685,8 +15719,8 @@
     },
     {
      "path": "rust-tauri/web_atoms-0.3.0/ATTRIBUTION.txt",
-     "sha256": "9784359bcb5024a80718a9713bd1493a5aa889ad249b6006c1c5b714787df4d0",
-     "bytes": 391
+     "sha256": "247b5bfaffb2fa786281dc9f049a8386b756779e3146b6e157b9e75daab81399",
+     "bytes": 400
     }
    ]
   },
@@ -15712,8 +15746,8 @@
     },
     {
      "path": "rust-tauri/webview2-com-0.39.1/ATTRIBUTION.txt",
-     "sha256": "e21e0ed27a569a7920a5ccaf98e4d3628b0fb33faa96e6eb5aa6f0a4cc7a64d5",
-     "bytes": 346
+     "sha256": "b51a740a0ede31ed32d735e805c017a056926c4e1ce85e1dbe512708df40a089",
+     "bytes": 355
     }
    ]
   },
@@ -15739,8 +15773,8 @@
     },
     {
      "path": "rust-tauri/webview2-com-sys-0.39.1/ATTRIBUTION.txt",
-     "sha256": "5c5b7f8f26bab0c74d1894c90dfdf86782213a3d36c059b1ea92df55975dc97b",
-     "bytes": 354
+     "sha256": "8f14190ec4cb90c64efc1b9645b724f0dc0fd0768a30e7259f1b253cfb4aa7bf",
+     "bytes": 363
     }
    ]
   },
@@ -15773,8 +15807,8 @@
     },
     {
      "path": "rust-tauri/weezl-0.1.12/ATTRIBUTION.txt",
-     "sha256": "83090ce54c82c7c20468eff94cefd392e3fd0e718f414fcc955ff9bf03943636",
-     "bytes": 375
+     "sha256": "a6a6e6b33c97baa162bc629eb92bde68f8142a8b95fe24676822a2dd5cdee0a5",
+     "bytes": 384
     }
    ]
   },
@@ -15811,8 +15845,8 @@
     },
     {
      "path": "rust-tauri/winapi-util-0.1.11/ATTRIBUTION.txt",
-     "sha256": "dc7083265dbabf1f5cbf6d7082075fcc0a38c1957cef09a5bc08ac5906a549ff",
-     "bytes": 405
+     "sha256": "96de0719330de3a2a6b3eb56a335dfbbe8e4d7ad3469a7e10be44e182e5e7907",
+     "bytes": 414
     }
    ]
   },
@@ -15850,8 +15884,8 @@
     },
     {
      "path": "rust-tauri/window-vibrancy-0.8.1/ATTRIBUTION.txt",
-     "sha256": "4ec267ba0a85bbd4cbab6ad6c8457fd85a774eb4c1acf269a2f80e576a51f665",
-     "bytes": 434
+     "sha256": "5bab1f3215a5a8f59ceace2939a6c70dc5bc29d6e085149c8b2af7d6d4be4d3c",
+     "bytes": 443
     }
    ]
   },
@@ -15884,8 +15918,8 @@
     },
     {
      "path": "rust-tauri/windows-0.62.2/ATTRIBUTION.txt",
-     "sha256": "8e7daf7f751a326173cdc355db9b4f316a43d6741685e92a2ed84f6dd26a012d",
-     "bytes": 351
+     "sha256": "ea765c26d57017c8133934343ce81bd3579e3fded6c95c491553fcb31bda5ee6",
+     "bytes": 360
     }
    ]
   },
@@ -15918,8 +15952,8 @@
     },
     {
      "path": "rust-tauri/windows-collections-0.3.2/ATTRIBUTION.txt",
-     "sha256": "9ae53f2426667d5df914867f8eb34cf0e3845f94bce197aa6254fc27ac499e45",
-     "bytes": 373
+     "sha256": "f7a4daf04ef2ed7cc72504a7c39429eb421c81be9d8dd39b8d318a8edb0c88a3",
+     "bytes": 382
     }
    ]
   },
@@ -15952,8 +15986,8 @@
     },
     {
      "path": "rust-tauri/windows-core-0.62.2/ATTRIBUTION.txt",
-     "sha256": "7dc4afc2d6f3f3801dd1d5d301833056d560347c3ffae76e38cb3581c72382d6",
-     "bytes": 361
+     "sha256": "00a5308874c88654e45d050e04ae9fdd86b22ee8b2c0c395eed85350a4e1dcb5",
+     "bytes": 370
     }
    ]
   },
@@ -15986,8 +16020,8 @@
     },
     {
      "path": "rust-tauri/windows-future-0.3.2/ATTRIBUTION.txt",
-     "sha256": "2eb15529f02e5f6f0b72c9ed99a99c093888bc98ec926efd51b74964699dabc2",
-     "bytes": 363
+     "sha256": "69a32a17e8096e796a0d3a06bc11d7ac1ea7b577a87c989f1fc525c6497d0ee6",
+     "bytes": 372
     }
    ]
   },
@@ -16020,8 +16054,8 @@
     },
     {
      "path": "rust-tauri/windows-link-0.2.1/ATTRIBUTION.txt",
-     "sha256": "918da97589178197cf39aef859663130a2d5e07aa371018eb0fac482502a56e2",
-     "bytes": 359
+     "sha256": "02fbcc52639341fe0ef8d46ee5784c6dc8ae4b989282d99c0dc00a38007afb4f",
+     "bytes": 368
     }
    ]
   },
@@ -16054,8 +16088,8 @@
     },
     {
      "path": "rust-tauri/windows-link-0.101.0/ATTRIBUTION.txt",
-     "sha256": "854a29d9fb9b3ff18d76507964e5ba5e6fd88db0b7d56e024530cba98126871f",
-     "bytes": 363
+     "sha256": "62bc6c0952dcbc77a30ff82c6c298375ebe2bd0fee7874b7cbf478fe7dabc2c1",
+     "bytes": 372
     }
    ]
   },
@@ -16088,8 +16122,8 @@
     },
     {
      "path": "rust-tauri/windows-numerics-0.3.1/ATTRIBUTION.txt",
-     "sha256": "0e1bf8c0cc74e9b3d1484a537095d3d982efdce594a8e154e3240afc37d703cb",
-     "bytes": 367
+     "sha256": "1510ad22cc52302f5077dd0e9ec580848e4772dd8b5ba648d34cd3abef326f07",
+     "bytes": 376
     }
    ]
   },
@@ -16122,8 +16156,8 @@
     },
     {
      "path": "rust-tauri/windows-result-0.4.1/ATTRIBUTION.txt",
-     "sha256": "74a20594bdaa6f2c69b2e662b978d209b71621f25e2ccd787e4288ef08ab8f5d",
-     "bytes": 363
+     "sha256": "aa55d0b9a93447cf3cdfae0974f98684c814247b7c8fc5fffbaa0008bd5b00cc",
+     "bytes": 372
     }
    ]
   },
@@ -16156,8 +16190,8 @@
     },
     {
      "path": "rust-tauri/windows-strings-0.5.1/ATTRIBUTION.txt",
-     "sha256": "1185b761fa164bfa42cda3d323671cb84b5d6aae0869bfd3f470a736a73c498c",
-     "bytes": 365
+     "sha256": "81543057f51195e05119ff332bb1cda03eefd82cfd67fa66508e8f6d69c5b1e3",
+     "bytes": 374
     }
    ]
   },
@@ -16190,8 +16224,8 @@
     },
     {
      "path": "rust-tauri/windows-sys-0.61.2/ATTRIBUTION.txt",
-     "sha256": "0a59617e4f2c5e18499670116f40b1e1a1f4867adf086d80a36b9532c1d7c0a8",
-     "bytes": 359
+     "sha256": "b981ced429e12955d46cd5482014222f9e01cc1618699fdaeace66ff1a6bf58e",
+     "bytes": 368
     }
    ]
   },
@@ -16224,8 +16258,8 @@
     },
     {
      "path": "rust-tauri/windows-sys-0.101.0/ATTRIBUTION.txt",
-     "sha256": "2f7b73a1a77ebebec8de9a718df84de0d0399b65341eccc21ce51b6d364b7e17",
-     "bytes": 361
+     "sha256": "5f3a991de99ed4abf268d47b9fc9295265741f56c5f24667d4e56455e1da6035",
+     "bytes": 370
     }
    ]
   },
@@ -16258,8 +16292,8 @@
     },
     {
      "path": "rust-tauri/windows-threading-0.2.1/ATTRIBUTION.txt",
-     "sha256": "881cc7f55ea7d4d9069bc44d3f20e2452ed6d7a9d0987d7ed0a986a83f0dba8c",
-     "bytes": 369
+     "sha256": "17ae1c4abb6ba2044a93ea5553e6f2e328886d3f3000c68b2436c360477930b5",
+     "bytes": 378
     }
    ]
   },
@@ -16292,8 +16326,8 @@
     },
     {
      "path": "rust-tauri/windows-version-0.1.7/ATTRIBUTION.txt",
-     "sha256": "212cac4a03c5327fb67ef8e772e65d4a7ac89db4f465f9266681d3f6cc5b6d01",
-     "bytes": 365
+     "sha256": "e1ff99d08c04e8ac559038e9fc31a2e80cecffaec7758a1a29a2c423f168f1d9",
+     "bytes": 374
     }
    ]
   },
@@ -16319,8 +16353,8 @@
     },
     {
      "path": "rust-tauri/winnow-1.0.5/ATTRIBUTION.txt",
-     "sha256": "f851c9bfc7ed5803c1216c1b41eaa275a4b41246406740a0d6e046602db8d69e",
-     "bytes": 329
+     "sha256": "f9ad03c9bd6d7b36e1539d74aa045fa66d218d2e9437b28ae4b32a0a10154766",
+     "bytes": 338
     }
    ]
   },
@@ -16346,8 +16380,8 @@
     },
     {
      "path": "rust-tauri/writeable-0.6.4/ATTRIBUTION.txt",
-     "sha256": "4d6693e6e91ebfeb783d1b15c3d546cf1f7e8a915313540b4ec26ee098715cab",
-     "bytes": 383
+     "sha256": "1fbf6053a19f06e464f5f0b1d5f21ab22dfc184cd55d60f4b328c3b8f094d288",
+     "bytes": 392
     }
    ]
   },
@@ -16385,8 +16419,8 @@
     },
     {
      "path": "rust-tauri/wry-0.58.2/ATTRIBUTION.txt",
-     "sha256": "f97a8af1896d34660b74ab586f9129fee0b1ac0b263bfaaea2a05087391b1900",
-     "bytes": 394
+     "sha256": "2adfbb43a8713739401b05221eed95c4c8d3c9c00a7cb045b363d0540d456a1a",
+     "bytes": 403
     }
    ]
   },
@@ -16412,8 +16446,8 @@
     },
     {
      "path": "rust-tauri/yoke-0.8.4/ATTRIBUTION.txt",
-     "sha256": "6248577430324f69138572de12b6141af0bc3c8a7537f3eff66d0855b884628a",
-     "bytes": 386
+     "sha256": "637b0efa6b80208190b052cd2d0086b3370a459a5bea4b1b158d795de2bb91e0",
+     "bytes": 395
     }
    ]
   },
@@ -16452,8 +16486,8 @@
     },
     {
      "path": "rust-tauri/zerocopy-0.8.66/ATTRIBUTION.txt",
-     "sha256": "c98c51f5b77afdd44c582990f49c4727410e4ad35e40dc54b9e964d02c25411c",
-     "bytes": 364
+     "sha256": "581ae3fd5b4d69ca398307a5e611c5680be4a8e59f9b339bdad4bacd5611a28d",
+     "bytes": 373
     }
    ]
   },
@@ -16479,8 +16513,8 @@
     },
     {
      "path": "rust-tauri/zerofrom-0.1.8/ATTRIBUTION.txt",
-     "sha256": "64c65deac2ac66a0eefa570928db51bdc9df0782ad8ca570fbba64623bed0a29",
-     "bytes": 381
+     "sha256": "0fe3f9b62f765559cd4fe0123ae1c15f46deee82bc892ed08f1b1e01b2f798aa",
+     "bytes": 390
     }
    ]
   },
@@ -16506,8 +16540,8 @@
     },
     {
      "path": "rust-tauri/zerotrie-0.2.5/ATTRIBUTION.txt",
-     "sha256": "17030074856ca7156359bb093fe51f240de37a32dcc2283ab3a5d8a2c06d5f08",
-     "bytes": 381
+     "sha256": "e5b2b38d7c2bda8a3e60b3d6dbbe7b821602dd66e85724339edc58e01c2567e6",
+     "bytes": 390
     }
    ]
   },
@@ -16533,8 +16567,8 @@
     },
     {
      "path": "rust-tauri/zerovec-0.11.9/ATTRIBUTION.txt",
-     "sha256": "ca9306854dab9230ba0bd7cb00e90f27e49d35a4a2e5559dde2a9c8f5f5c7431",
-     "bytes": 381
+     "sha256": "359c3f5989fb02f7b0a15837a2b554826381c744650b39a8d4f48a24a3e8bfbe",
+     "bytes": 390
     }
    ]
   },
@@ -16560,8 +16594,8 @@
     },
     {
      "path": "rust-tauri/zlib-rs-0.6.9/ATTRIBUTION.txt",
-     "sha256": "b2f7cdb8bfb393aeabc62589ab217fcfe4edf28a2eb2c4b1abfab1ef2c47041c",
-     "bytes": 346
+     "sha256": "64af603030369e19694f560bf11139e320a25c479c161f0279742e6ee12d36c0",
+     "bytes": 355
     }
    ]
   },
@@ -16587,8 +16621,8 @@
     },
     {
      "path": "rust-tauri/zmij-1.0.23/ATTRIBUTION.txt",
-     "sha256": "03d281767e44404eb2caa53e23d2cf7967a6c6b7ab825548a6cbfc849851c644",
-     "bytes": 366
+     "sha256": "885e17bc3230f0b8be7f65500218c62b2c999db33b22957fc8a0d15a194997ba",
+     "bytes": 375
     }
    ]
   },
@@ -16627,8 +16661,8 @@
     },
     {
      "path": "rust-tauri/zune-core-0.5.4/ATTRIBUTION.txt",
-     "sha256": "234900eb46b4bbb3c6352d59b37f34c93f7f84a05526d0ec5190b42ca072f688",
-     "bytes": 362
+     "sha256": "5fc9fdc89c4ecf92802275dc1b9a71cae21dadbac85c3e4aea6f018e811f9e9a",
+     "bytes": 371
     }
    ]
   },
@@ -16667,8 +16701,8 @@
     },
     {
      "path": "rust-tauri/zune-jpeg-0.5.15/ATTRIBUTION.txt",
-     "sha256": "e792669a73c0455677261cbb26e91984b06dc5ea14f050ba1e6fc2d4bff88742",
-     "bytes": 431
+     "sha256": "183cdca54b0eb77096c2ae15e7ea021c91d537eb48cb4350d75622f247e7efe1",
+     "bytes": 440
     }
    ]
   },
@@ -16694,8 +16728,8 @@
     },
     {
      "path": "javascript/@tanstack/query-core-5.108.5/ATTRIBUTION.txt",
-     "sha256": "06eb27c96eff68b7a49b5355996d0a2080b7a1de9187c9d3c37353b8cbdcdf92",
-     "bytes": 316
+     "sha256": "26ac0cb0947568ffbe8a1daba7ed3cf8f03e61c9e991a5fbf6c3ddc63a0ffb24",
+     "bytes": 325
     }
    ]
   },
@@ -16721,8 +16755,8 @@
     },
     {
      "path": "javascript/@tanstack/react-query-5.108.5/ATTRIBUTION.txt",
-     "sha256": "eaada2bb36884ca748db21b80075361b12c4c1c7362c02f308f436f93bf211cb",
-     "bytes": 318
+     "sha256": "557a0b80d13a0f3a635ab157f7aeea42f27aed9dd59e31c19acc707b0837fb35",
+     "bytes": 327
     }
    ]
   },
@@ -16755,8 +16789,8 @@
     },
     {
      "path": "javascript/@tauri-apps/api-2.13.0/ATTRIBUTION.txt",
-     "sha256": "3441ba7dd69631da25d52984541fe50276556f82dd7a81414c8b441890aca364",
-     "bytes": 318
+     "sha256": "1ff0a1d30e667c19deac1bd659b859c57ea4cb0bd6427930005927f4863cc396",
+     "bytes": 327
     }
    ]
   },
@@ -16782,8 +16816,8 @@
     },
     {
      "path": "javascript/react-dom-19.3.1/ATTRIBUTION.txt",
-     "sha256": "586699d5bd00f04f18f388463f7847579e3717d1fd334f61772b870e5409cd45",
-     "bytes": 292
+     "sha256": "9ead6628026cd2c0ebe01c44895ebcd59766d0142d04e6f978a90efeb08b017f",
+     "bytes": 301
     }
    ]
   },
@@ -16809,8 +16843,8 @@
     },
     {
      "path": "javascript/react-19.3.1/ATTRIBUTION.txt",
-     "sha256": "9ad469a53ea8a55b8d61eaddc38cb5c343e9daa07d5a6dd4f5becee0c94e0dd0",
-     "bytes": 284
+     "sha256": "b0684f18d63e56564473c2966ed4734d8b8b8bc03156c915036d35e4edb433b7",
+     "bytes": 293
     }
    ]
   },
@@ -16836,8 +16870,8 @@
     },
     {
      "path": "javascript/scheduler-0.28.0/ATTRIBUTION.txt",
-     "sha256": "494192f80e5f848db37c32caa213fcdc25ee8a44559a25486a7b025713bfbda7",
-     "bytes": 292
+     "sha256": "b00f9a95ba63a1eb746cab83d7935caf417ac86adf3c673572f7713e3dcee208",
+     "bytes": 301
     }
    ]
   },
@@ -16863,8 +16897,8 @@
     },
     {
      "path": "microsoft-webview2/ATTRIBUTION.txt",
-     "sha256": "da7586c4a099c5e96795880a63df94389f3e65e210041c1cd77e40a851d51b90",
-     "bytes": 511
+     "sha256": "f6fbe920a17bfe3285dbeed7aeea7793a9024ece65be688e12d1b55f3837028a",
+     "bytes": 520
     }
    ]
   }
@@ -16907,8 +16941,8 @@
   },
   {
    "path": "python/PYTHON-DEPENDENCIES.md",
-   "sha256": "93457d7bfd770b677ed49f2230302cdc8da369c94f4923869bdfb70db5a3b8d0",
-   "bytes": 3925
+   "sha256": "30bfd5d88cce39e43791ac2dc11269daef28a9c4988eabd90444221c42b838a5",
+   "bytes": 2493
   }
  ]
 }

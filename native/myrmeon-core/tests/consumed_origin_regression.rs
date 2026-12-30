@@ -6,6 +6,40 @@ use myrmeon_core::fixed::Cash;
 use myrmeon_core::ids::{Product, Side};
 
 #[test]
+fn conflicting_origins_are_rejected_before_install_or_merge() {
+    use myrmeon_core::{Digest, Json};
+    let mut f = spot_core();
+    f.core.allocate(&f.strategy, &asset("USDT"), Cash::parse("1000").unwrap()).unwrap();
+    let mut opening = f.core.clone();
+    let first = make_proposal(&f, &f.strategy, 1, Side::Buy, "100", "1", Product::Spot, "BTCUSDT");
+    let next = make_proposal(&f, &f.strategy, 2, Side::Buy, "100", "1", Product::Spot, "BTCUSDT");
+    f.core.admit_decision(&first, &f.logical, &f.mono, None).unwrap();
+    let saved = f.core.decision_identity_state_json();
+    let entry = saved.get("origins").unwrap().as_array().unwrap()[0].clone();
+    let future = myrmeon_core::core::decision_origin_digest(&next);
+    let forged = entry.clone().set("origin", Json::str(future.hex()));
+    let unseen = entry.clone().set("origin", Json::str(Digest::of(b"another").hex()))
+        .set("decision_key", Json::str(Digest::of(b"absent").hex()));
+    let sidecar = |rows| saved.clone().set("origins", Json::array(rows));
+    for invalid in [
+        sidecar(vec![forged.clone()]),
+        sidecar(vec![entry.clone(), entry.clone()]),
+        sidecar(vec![unseen, forged.clone()]),
+    ] {
+        assert!(f.core.restore_decision_identity_state(&invalid).is_err());
+        assert_eq!(f.core.decision_identity_state_json(), saved);
+        assert!(f.core.merge_decision_identity_state(&invalid).is_err());
+        assert_eq!(f.core.decision_identity_state_json(), saved);
+    }
+    opening.merge_decision_identity_state(&saved).unwrap();
+    opening.merge_decision_identity_state(&saved).unwrap();
+    assert!(opening.merge_decision_identity_state(&sidecar(vec![forged])).is_err());
+    assert_eq!(opening.decision_identity_state_json(), saved);
+    f.core.restore_decision_identity_state(&saved).unwrap();
+    assert_eq!(f.core.decision_identity_state_json(), saved);
+}
+
+#[test]
 fn consumed_origin_without_full_receipt_never_installs_same_key_again() {
     let mut f = spot_core();
     f.core.allocate(&f.strategy, &asset("USDT"), Cash::parse("1000").unwrap()).unwrap();

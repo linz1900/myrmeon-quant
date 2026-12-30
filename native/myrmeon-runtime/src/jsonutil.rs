@@ -4,6 +4,52 @@ use myrmeon_core::error::{EconError, Result};
 use myrmeon_core::json::Json;
 use std::path::Path;
 
+/// Scope one synthetic write failure to the dispatching test thread.
+/// Unrelated saves, including concurrent checkpoints, always use real I/O.
+#[cfg(test)]
+pub(crate) mod durable_fault {
+    use std::{cell::RefCell, io, path::{Path, PathBuf}};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step { Sync, Rename, Readback }
+
+    thread_local! {
+        static ARMED: RefCell<Option<(PathBuf, Step)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn during<T>(path: &Path, step: Step, f: impl FnOnce() -> T) -> T {
+        let dir = path.parent().unwrap();
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        let fixture = dir.file_name().unwrap().to_str().unwrap();
+        let spot = fixture.starts_with("myrmeon-operator-")
+            && matches!(path.file_name().and_then(|n| n.to_str()),
+                Some("status.spot-orders.json" | "stop.spot-orders-head" | "status.epoch"));
+        let pm = fixture.starts_with("myrmeon-pm5-")
+            && path.file_stem().and_then(|n| n.to_str()).is_some_and(|s|
+                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(pm || spot);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { ARMED.with(|slot| slot.take()); }
+        }
+        assert!(ARMED.with(|slot| slot.replace(Some((path.to_owned(), step)))).is_none());
+        let _reset = Reset;
+        f()
+    }
+
+    pub(super) fn check(path: &Path, step: Step) -> io::Result<()> {
+        if ARMED.with(|slot| slot.borrow().as_ref().is_some_and(|(p, s)| p == path && *s == step)) {
+            return Err(io::Error::other(format!("synthetic identity {step:?} failure")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn readback(path: &Path) -> io::Result<Vec<u8>> {
+        check(path, Step::Readback)?;
+        std::fs::read(path)
+    }
+}
+
 #[cfg(test)]
 fn checkpoint_process_boundary(path: &Path, when: &str) {
     let Ok(stage) = std::env::var("MYRMEON_R9_CHECKPOINT_INTERRUPT") else { return; };
@@ -101,10 +147,14 @@ pub(crate) fn save_bytes_durable(path: &Path, bytes: &[u8]) -> Result<()> {
             .open(&temp)?;
         file.write_all(bytes)?;
         file.flush()?;
+        #[cfg(test)]
+        durable_fault::check(path, durable_fault::Step::Sync)?;
         file.sync_all()?;
         drop(file);
         #[cfg(test)]
         checkpoint_process_boundary(path, "before");
+        #[cfg(test)]
+        durable_fault::check(path, durable_fault::Step::Rename)?;
         std::fs::rename(&temp, path)?;
         #[cfg(test)]
         checkpoint_process_boundary(path, "after");
@@ -117,7 +167,11 @@ pub(crate) fn save_bytes_durable(path: &Path, bytes: &[u8]) -> Result<()> {
             path.display()
         )));
     }
-    let readback = std::fs::read(path).map_err(|e| {
+    #[cfg(test)]
+    use durable_fault::readback;
+    #[cfg(not(test))]
+    use std::fs::read as readback;
+    let readback = readback(path).map_err(|e| {
         EconError::InvalidInput(format!(
             "durable write {} could not be re-read: {e}",
             path.display()

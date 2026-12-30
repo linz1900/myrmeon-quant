@@ -87,12 +87,14 @@ pub(super) fn query(rt: &Runtime, req: &Json) -> Result<Json> {
             return Err(EconError::InvalidInput("RUN_LEDGER_SHARED".into()));
         }
     }
-    if req.str_field("section")? == "decisions" {
-        return lifecycle::trace_source(
-            rt,
-            id.as_str(),
-            req.get("strategy_version").and_then(Json::as_str),
-        );
+    if section == "decisions" {
+        let version = req.get("strategy_version").map(|_| req.str_field("strategy_version")).transpose()?;
+        if let (Some(row), Some(version)) = (run_row, version) {
+            if row.str_field("strategy_version")? != version {
+                return Err(EconError::InvalidInput("RUN_IDENTITY_MISMATCH".into()));
+            }
+        }
+        return lifecycle::trace_source(rt, id.as_str(), version);
     }
     let book = rt
         .core()

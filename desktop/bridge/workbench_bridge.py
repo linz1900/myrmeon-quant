@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 import traceback
@@ -27,6 +28,8 @@ MCP = ROOT / "mcp"
 for entry in (str(UI), str(MCP), str(HERE.parent)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
+
+from installed_selection import SelectionError, selected_dispatch
 
 SCHEMA = "workbench-api/1"
 
@@ -126,7 +129,7 @@ def _install_diagnostics() -> None:
 
 _install_diagnostics()
 
-from myrmeon_mcp_ledger import canonical_json, sha256_text  # noqa: E402  (needs sys.path)
+from myrmeon_mcp_ledger import atomic_write_text, backtest_presentation, canonical_json, file_lock, sha256_text  # noqa: E402  (needs sys.path)
 
 
 def safe(value):
@@ -149,6 +152,11 @@ def dataclass_tree(value):
     return asdict(value) if is_dataclass(value) else value
 
 
+def capture_roots():
+    from market_capture import configured_roots
+    return configured_roots()
+
+
 def capture_index():
     from market_capture import discover
     captures, warnings = discover()
@@ -166,6 +174,10 @@ def capture_summary(capture):
         "phase": data.get("phase"),
         "status": capture.status(),
         "verified": bool(capture.verified),
+        "data_ready": data.get("data_ready"),
+        "counter_source": data.get("counter_source"),
+        "execution_ok": data.get("execution_ok"),
+        "dataset_quality": data.get("dataset_quality"),
         "started_at_ns": data.get("started_at_ns"),
         "ended_at_ns": data.get("ended_at_ns"),
         "last_market_at_ns": data.get("last_market_at_ns"),
@@ -210,6 +222,7 @@ def captures_history(params):
         "content_sha256": history["content_sha256"],
         "records": history["records"],
         "channels": history["channels"],
+        "chart_channel": history["chart_channel"],
         "preview_rows": len(history["rows"]),
         "rows": history["rows"][:200],
         "chart_error": history.get("chart_error"),
@@ -228,8 +241,7 @@ def researcher():
 # The bridge owns command ids. A renderer cannot mint, reuse or retry one, and
 # an uncertain effect is never resubmitted automatically.
 
-UNCERTAIN = ("RESEARCH_TIMEOUT", "RESEARCH_UNAVAILABLE", "MCP_REPLY_INVALID",
-             "UNSAFE_RETRY_REFUSED", "BACKTEST_SERVICE_UNAVAILABLE")
+UNRESOLVED = ("PENDING", "UNKNOWN")
 TASK_ID = re.compile(r"task-[0-9a-f]{24}\Z")
 COMMAND_ID = re.compile(r"desk-[0-9a-f]{32}\Z")
 
@@ -247,39 +259,41 @@ def outbox_root():
     return base / "outbox"
 
 
-def outbox_write(record):
+def outbox_lock():
     root = outbox_root()
     root.mkdir(parents=True, exist_ok=True)
-    target = root / f"{record['command_id']}.json"
-    temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, target)
+    return file_lock(root / ".receipts.lock")
+
+
+def outbox_write(record):
+    path = outbox_root() / f"{record['command_id']}.json"
+    atomic_write_text(path, canonical_json(record))
     return record
 
 
-def outbox_read(command_id):
-    path = outbox_root() / f"{command_id}.json"
-    if not path.is_file():
-        return None
+def outbox_read(command):
+    if not isinstance(command, str) or not COMMAND_ID.fullmatch(command):
+        raise BridgeFault("COMMAND_ID_INVALID")
+    path = outbox_root() / f"{command}.json"
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise BridgeFault("COMMAND_NOT_FOUND") from error
+    except ValueError as error:
+        raise BridgeFault("COMMAND_RECORD_INVALID") from error
+    if not isinstance(record, dict) or record.get("command_id") != command:
+        raise BridgeFault("COMMAND_RECORD_INVALID")
+    return record
 
 
-def outbox_pending():
-    root = outbox_root()
-    rows = []
-    if root.is_dir():
-        for path in sorted(root.glob("desk-*.json"))[:200]:
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(value, dict) and value.get("state") in ("PENDING", "UNKNOWN"):
-                rows.append(value)
-    return rows
+def outbox_finish(command, state, *, task_id=None, error=None, detail=None):
+    # A parallel lookup can already have proved the outcome while submit waited.
+    with outbox_lock():
+        record = outbox_read(command)
+        if record.get("state") in UNRESOLVED:
+            record.update(state=state, task_id=task_id, error=error, detail=detail)
+            outbox_write(record)
+        return record
 
 
 def submission_shape(value):
@@ -313,8 +327,8 @@ def submission_shape(value):
 
     start_ns = nanoseconds(window.get("start_ns"), "start_ns")
     end_ns = nanoseconds(window.get("end_ns"), "end_ns")
-    if start_ns >= end_ns:
-        raise BridgeFault("SUBMIT_INVALID", "window start must precede end")
+    if start_ns > end_ns:
+        raise BridgeFault("SUBMIT_INVALID", "window start must precede or equal end")
     datasets = value.get("datasets")
     if not isinstance(datasets, list) or not 1 <= len(datasets) <= 16:
         raise BridgeFault("SUBMIT_INVALID", f"datasets {type(datasets).__name__}")
@@ -344,35 +358,50 @@ def research_prepare_example(_params):
             "submit": submission_shape(prepared.get("submit"))}
 
 
-def research_submit(params):
+def research_reserve(params):
+    if set(params) != {"submit"}:
+        raise BridgeFault("SUBMIT_INVALID")
     submit = submission_shape(params.get("submit"))
     command = "desk-" + uuid4().hex
-    digest = sha256_text(canonical_json(submit))
     record = {"schema": "myrmeon-desktop-outbox/1", "command_id": command,
-              "created_at_ns": time.time_ns(), "payload_sha256": digest,
-              "state": "PENDING", "task_id": None, "error": None, "detail": None}
-    outbox_write(record)
-    client = researcher()
+              "created_at_ns": time.time_ns(), "payload_sha256": sha256_text(canonical_json(submit)),
+              "state": "RESERVED", "task_id": None, "error": None, "detail": None}
+    with outbox_lock():
+        if (outbox_root() / f"{command}.json").exists():
+            raise BridgeFault("COMMAND_ID_CONFLICT")
+        return outbox_write(record)
+
+
+def _matching_task(task, command):
+    return (isinstance(task, dict) and task.get("task_type") == "BACKTEST"
+            and task.get("command_id") == command
+            and isinstance(task.get("task_id"), str) and TASK_ID.fullmatch(task["task_id"]))
+
+
+def research_submit(params):
+    if set(params) != {"submit", "command_id"}:
+        raise BridgeFault("SUBMIT_INVALID")
+    submit = submission_shape(params["submit"])
+    command = params["command_id"]
+    with outbox_lock():
+        record = outbox_read(command)
+        if record.get("payload_sha256") != sha256_text(canonical_json(submit)):
+            raise BridgeFault("COMMAND_PAYLOAD_MISMATCH")
+        if record.get("state") != "RESERVED":
+            return record
+        record["state"] = "PENDING"
+        outbox_write(record)
+    # Never hold a receipt lock over MCP. Once claimed, only lookup is safe.
     try:
-        reply = client.submit({**submit, "command_id": command})
-    except client.BacktestError as error:
-        uncertain = error.code in UNCERTAIN
-        record.update(state="UNKNOWN" if uncertain else "REJECTED",
-                      error=error.code, detail=(error.detail or "")[:300])
-        outbox_write(record)
-        return record
-    except Exception as error:  # transport failure: the effect may already exist
-        record.update(state="UNKNOWN", error=type(error).__name__.upper()[:64], detail=str(error)[:300])
-        outbox_write(record)
-        return record
-    task = (reply or {}).get("task") or {}
-    identity = task.get("task_id")
-    if isinstance(identity, str) and TASK_ID.fullmatch(identity):
-        record.update(state="ACCEPTED", task_id=identity)
-    else:
-        record.update(state="UNKNOWN", error="MCP_REPLY_INVALID", detail="reply lacked a task id")
-    outbox_write(record)
-    return record
+        reply = researcher().submit({**submit, "command_id": command})
+    except Exception as error:
+        # The client strips receipt identity from errors, including validation errors.
+        return outbox_finish(command, "UNKNOWN", error=str(getattr(error, "code", type(error).__name__))[:64],
+                             detail=str(getattr(error, "detail", error))[:300])
+    if (isinstance(reply, dict) and reply.get("ok") is True and reply.get("command_id") == command
+            and _matching_task(reply.get("task"), command)):
+        return outbox_finish(command, "ACCEPTED", task_id=reply["task"]["task_id"])
+    return outbox_finish(command, "UNKNOWN", error="MCP_REPLY_INVALID")
 
 
 def research_cancel(params):
@@ -399,30 +428,38 @@ def research_cancel(params):
 
 def research_activity(params):
     command = params.get("command_id")
-    if not isinstance(command, str) or not COMMAND_ID.fullmatch(command):
-        raise BridgeFault("COMMAND_ID_INVALID")
-    record = outbox_read(command)
-    if record is None:
-        raise BridgeFault("COMMAND_NOT_FOUND")
-    if record.get("state") == "ACCEPTED":
-        return record
+    with outbox_lock():
+        record = outbox_read(command)
+        if record.get("state") == "RESERVED":
+            # Lookup after a lost dispatch closes the unused handle atomically.
+            # A delayed IPC call can no longer send after we report UNSENT.
+            record["state"] = "UNSENT"
+            return outbox_write(record)
+        if record.get("state") not in UNRESOLVED:
+            return record
     client = researcher()
     try:
         result = client.request("get_local_activity", {"command_id": command}, timeout=12)
+        receipt = result.get("backtest_receipt") or {}
+        if receipt.get("tool") == "submit_backtest" and receipt.get("command_id") == command:
+            task_id = receipt.get("task_id")
+            if receipt.get("ok") is True and isinstance(task_id, str) and TASK_ID.fullmatch(task_id):
+                return outbox_finish(command, "ACCEPTED", task_id=task_id)
+            if receipt.get("ok") is False and not task_id and receipt.get("rejected_before_task") is True:
+                return outbox_finish(command, "REJECTED",
+                                     error=str(receipt.get("error") or receipt.get("effect_state") or "REJECTED"),
+                                     detail=str(receipt.get("detail") or "")[:300])
+        # A task can survive an interrupted receipt commit. Activity summaries
+        # omit command_id, so verify the full task before accepting a candidate.
+        for row in result.get("tasks", []):
+            task_id = row.get("task_id")
+            if (row.get("task_type") == "BACKTEST" and isinstance(task_id, str)
+                    and TASK_ID.fullmatch(task_id)):
+                task = client.get_task(task_id)
+                if _matching_task(task, command) and task["task_id"] == task_id:
+                    return outbox_finish(command, "ACCEPTED", task_id=task_id)
     except client.BacktestError as error:
         record.update(error=error.code, detail=(error.detail or "")[:300])
-        return record
-    task = next((row for row in result.get("tasks", []) if row.get("task_type") == "BACKTEST"), None)
-    if task and TASK_ID.fullmatch(str(task.get("task_id", ""))):
-        record.update(state="ACCEPTED", task_id=task["task_id"], error=None, detail=None)
-        outbox_write(record)
-        return record
-    receipt = (result.get("backtest_receipt") or {})
-    if (receipt.get("command_id") == command and receipt.get("ok") is False
-            and not receipt.get("task_id") and receipt.get("rejected_before_task") is True):
-        record.update(state="REJECTED", error=str(receipt.get("error") or receipt.get("effect_state") or "REJECTED"),
-                      detail=str(receipt.get("detail") or "")[:300])
-        outbox_write(record)
     return record
 
 
@@ -438,6 +475,7 @@ def research_datasets(_params):
             "format": row.get("format"),
             "provenance": row.get("provenance"),
             "availability": row.get("availability"),
+            "sha256": row.get("sha256"),
             "channel": binding.get("channel"),
             "venue": binding.get("venue"),
             "product": binding.get("product"),
@@ -486,16 +524,25 @@ def research_dataset_register(params):
     registered = client.request("register_backtest_dataset", {
         "dataset_id": dataset_id, "label": label, "binding": binding, "format": format_name,
         "provenance": provenance, "rules_version": rules, "content_base64": content}, timeout=120)
-    return {"dataset_id": registered.get("dataset_id"), "sha256": registered.get("sha256")}
+    if registered.get("dataset_id") != dataset_id or registered.get("sha256") != hashlib.sha256(raw).hexdigest():
+        raise BridgeFault("DATASET_IDENTITY_MISMATCH")
+    return {"dataset_id": dataset_id, "sha256": registered["sha256"]}
 
 
 def research_strategies(_params):
     client = researcher()
     catalog = client.request("list_backtest_versions", {})
     rows = []
-    for row in catalog.get("versions", [])[:200]:
-        rows.append({key: row.get(key) for key in
-                     ("strategy_id", "strategy_version", "manifest_digest", "validation_digest", "creator", "created_at_ns")})
+    # Preserve exact references and complete groups. Desktop pages strategies after grouping.
+    for row in catalog.get("versions", []):
+        bindings = row.get("source_bindings") or []
+        entry = {key: row.get(key) for key in
+                 ("strategy_id", "strategy_version", "strategy_ref", "manifest_digest",
+                  "validation_digest", "creator", "created_at_ns", "origin",
+                  "registered_at_ns", "latest_registration")}
+        entry["product"] = (row.get("execution_scope") or {}).get("product")
+        entry["source_alias"] = bindings[0].get("alias") if len(bindings) == 1 else None
+        rows.append(entry)
     return {"strategies": rows}
 
 
@@ -565,8 +612,34 @@ def research_target_register(params):
     return {"target_id": registered.get("target_id")}
 
 
-def research_pending(_params):
-    return {"pending": outbox_pending()[:20]}
+def research_pending(params):
+    after = params.get("after")
+    if after is not None and (not isinstance(after, str) or not COMMAND_ID.fullmatch(after)):
+        raise BridgeFault("CURSOR_INVALID")
+    from concurrent.futures import ThreadPoolExecutor
+
+    def read(command):
+        try:
+            return outbox_read(command)
+        except (BridgeFault, OSError):
+            return None
+
+    rows = []
+    invalid = 0
+    commands = sorted(path.stem for path in outbox_root().glob("desk-*.json")
+                      if not after or path.stem > after)
+    # Legacy receipts have random names. Bound outstanding file reads and
+    # preserve key order, even on Windows hosts with slow per-file opens.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for start in range(0, len(commands), 128):
+            for record in pool.map(read, commands[start:start + 128]):
+                if record is None:
+                    invalid += 1
+                elif record.get("state") in UNRESOLVED:
+                    if len(rows) == 20:
+                        return {"pending": rows, "after": rows[-1]["command_id"], "invalid": invalid}
+                    rows.append(record)
+    return {"pending": rows, "after": None, "invalid": invalid}
 
 
 def research_experiments(params):
@@ -586,6 +659,308 @@ def research_experiments(params):
                 raise BridgeFault("INVALID_WINDOW", key)
             args[key] = int(args[key])
     return safe(researcher().request(tool, args, timeout=120))
+
+
+def _research_spec(name, package=""):
+    import importlib.util
+
+    # Do not search the working directory, user packages or the data root.
+    path = ROOT / "tools" / "research" / (name + ".py")
+    if path.resolve(strict=True) != path:
+        raise ImportError
+    spec = importlib.util.spec_from_file_location(f"{package}.{name}" if package else name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError
+    return spec
+
+
+def _local_market_sdk():
+    import importlib.util
+
+    # The MCP state directory belongs to the config tree, not market data.
+    data = Path(os.environ.get("MYRMEON_DATA_ROOT", ""))
+    if not data.is_absolute():
+        raise BridgeFault("LOCAL_MARKETS_NOT_CONFIGURED")
+
+    try:
+        spec = _research_spec("myrmeon_markets")
+        markets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(markets)
+    except (OSError, RuntimeError, ImportError, SyntaxError):
+        raise BridgeFault("LOCAL_MARKETS_UNAVAILABLE") from None
+    return markets, data
+
+
+def _imports_valid(params):
+    action = params.get("action")
+    receipt = params.get("receipt_sha256")
+    if action in ("fields", "trash", "restore") and (
+        type(receipt) is not str or not re.fullmatch("[0-9a-f]{64}", receipt)
+    ):
+        return False
+    if action in ("trash", "restore"):
+        revision = params.get("expected_revision")
+        return (set(params) == {"action", "receipt_sha256", "expected_revision"}
+                and type(revision) is int and 1 <= revision <= 9_007_199_254_740_991)
+    offset, limit = params.get("offset"), params.get("limit")
+    if not (type(offset) is int and 0 <= offset <= 100_000 and type(limit) is int and 1 <= limit <= 50):
+        return False
+    if action == "fields":
+        return set(params) == {"action", "receipt_sha256", "offset", "limit"}
+    query = params.get("query")
+    return (action == "list" and set(params) == {"action", "query", "trashed", "offset", "limit"}
+            and type(params["trashed"]) is bool and type(query) is str and len(query) <= 128)
+
+
+def market_imports(params):
+    """Use only the selected program's import register and its archive dependency."""
+    import importlib.util
+    from types import ModuleType
+
+    if not _imports_valid(params):
+        raise BridgeFault("PARAMS_INVALID")
+    # A private package with no search path allows just the pinned sibling import.
+    package = ModuleType("_market_imports_" + uuid4().hex)
+    package.__path__ = []
+    loaded = [package.__name__]
+    sys.modules[package.__name__] = package
+    changed = ()
+    try:
+        root = Path(os.environ.get("MYRMEON_DATA_ROOT", "")) / "markets" / "imports"
+        if not root.is_absolute() or root.resolve() != root:
+            raise ValueError
+        for name in ("myrmeon_source_archive", "myrmeon_data_catalog"):
+            spec = _research_spec(name, package.__name__)
+            module = importlib.util.module_from_spec(spec)
+            loaded.append(spec.name)
+            sys.modules[spec.name] = module
+            setattr(package, name, module)
+            spec.loader.exec_module(module)
+        sdk = package.myrmeon_data_catalog
+        changed = sdk.ImportChanged
+        result = sdk.manage_imports(root, params)
+        if params["action"] == "list" and not params["trashed"]:
+            markets, data = _local_market_sdk()
+            markets.enrich_imports(sdk, data, result["items"], program=ROOT)
+        return result
+    except changed:
+        raise BridgeFault("IMPORT_CHANGED") from None
+    except Exception:
+        raise BridgeFault("IMPORTS_UNAVAILABLE") from None
+    finally:
+        for name in reversed(loaded):
+            sys.modules.pop(name, None)
+
+
+def market_overview(params):
+    """Market discovery never refreshes credentials, drives a recovery or writes a grant."""
+    markets, data = _local_market_sdk()
+    try:
+        markets.market_selection(params)
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+    rows = None
+    try:
+        result = personal_accounts({})
+        if result.get("schema") == "myrmeon-personal-accounts/1" and isinstance(result.get("accounts"), list):
+            rows = result["accounts"]
+    except Exception:
+        # Private account diagnostics are not public market metadata.
+        pass
+    try:
+        return markets.market_overview(program_root=ROOT, data_root=data, paper=True, account_rows=rows, selection=params,
+                                       accounts_error="ACCOUNTS_UNAVAILABLE" if rows is None else None)
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+
+
+def market_subscription(params):
+    """Public operator action only. No account lookup, trading Service or grant."""
+    markets, data = _local_market_sdk()
+    try:
+        return markets.market_subscription(program_root=ROOT, data_root=data, request=params)
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+
+
+def research_local_markets(params):
+    """Read the selected program's synthetic catalog without any account client."""
+    expected = params.get("expected_sha256")
+    if set(params) - {"expected_sha256"} or (
+        "expected_sha256" in params and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected))
+    ):
+        raise BridgeFault("PARAMS_INVALID")
+    markets, data = _local_market_sdk()
+    try:
+        return markets.local_market_capabilities(
+            program_root=ROOT, data_root=data, paper=True, expected_sha256=expected,
+        )
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+
+
+def _local_study_summary(market, operation, report, opening_quote=None):
+    """Project only validated scalar values. Native reports contain private strategy state."""
+    from decimal import Decimal, localcontext
+
+    def require(valid):
+        if not valid:
+            raise BridgeFault("LOCAL_MARKETS_UNAVAILABLE")
+
+    def number(value):
+        # Native fixed-point values have eight decimal places and a signed 128-bit bound.
+        require(isinstance(value, str) and re.fullmatch(r"-?(?:0|[1-9][0-9]{0,30})(?:\.[0-9]{1,8})?", value))
+        return value
+
+    def timestamp(value):
+        require(type(value) is int and 0 <= value <= 2**63 - 1)
+        return value
+
+    cash = market["model"] == "cash-spot/1"
+    require(cash or market["model"] in ("cash-security/1", "cash-fx/1"))
+    require(cash == (market["native"] is not None))
+    base, quote = market["base"], market["quote"]
+    require(base != quote and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", quote))
+    at = timestamp(int(market["as_of_ns"]))
+    require(str(at) == market["as_of_ns"] and re.fullmatch("[0-9a-f]{64}", market["terms_sha256"]))
+    observe = operation == "OBSERVE"
+    digest = report["input_sha256" if observe or cash else "input"]
+    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest))
+    if observe or not cash:
+        require(timestamp(report["as_of_ns"]) == at)
+    if observe or cash:
+        require(report["rules_digest" if cash and observe else "terms_sha256"] == market["terms_sha256"])
+    summary = dict(market_id=market["id"], operation=operation, status="FRESH", quote=quote,
+                   samples=None, spread=None, ema_fast=None, ema_slow=None, trades=None,
+                   fees=None, equity=None, pnl=None, pending=None)
+    if observe:
+        require(report["effective_operations"] == ["OBSERVE"])
+        rows = report["observations"]
+        require(isinstance(rows, list) and rows)
+        last = rows[-1]
+        summary["samples"] = len(rows)
+        if cash:
+            require(report["schema"] == "local-depth-observation/1")
+            terms = report["terms"]
+            require(all(terms[k] == market[k] for k in ("venue", "listing", "native", "model", "base", "quote")))
+            require(report["binding"]["instrument"] == market["listing"]
+                    and report["binding"]["venue"] == market["venue"])
+            require(timestamp(last["available_at_ns"]) <= at)
+            summary["spread"] = number(last["spread"])
+        else:
+            require(report["schema"] == "local-session-observation/1" and report["status"] == "FRESH")
+            require(timestamp(last["visible_ns"]) <= at and last["samples"] == len(rows))
+            summary.update(ema_fast=number(last["ema_fast"]), ema_slow=number(last["ema_slow"]))
+        return summary
+
+    book = report["portfolio"]
+    summary["status"] = report["status"]
+    if cash:
+        require(report["schema"] == "local-cash-result/3" and report["mode"] == "BACKTEST"
+                and report["model"] == "local-spot-quote-ioc/1" and report["status"] == "COMPLETE")
+        descriptor = report["checkpoint"]["state"]["config"]["descriptor"]
+        require(descriptor["mode"] == "BACKTEST" and descriptor["instrument"] == market["listing"]
+                and descriptor["venue"] == market["venue"])
+        require((book["base_asset"], book["quote_asset"]) == (base, quote))
+        require(type(report["trades"]) is int and 0 <= report["trades"] < 2**53)
+        if report["journal"]:
+            require(timestamp(report["journal"][-1]["logical_time"]["ticks_ns"]) <= at)
+        summary.update(trades=report["trades"], fees=number(book["fees"]),
+                       equity=number(book["equity"]), pnl=number(book["pnl"]))
+    else:
+        require(report["schema"] == "local-covered-program-result/2" and report["status"] in ("COMPLETE", "PENDING"))
+        require(book["currency"] == quote and type(book["omitted"]) is int and book["omitted"] >= 0)
+        require(isinstance(book["lines"], list))
+        missing = sum(line["value"] is None for line in book["lines"])
+        require(missing == book["omitted"] and (book["total"] is None) == bool(missing))
+        require(report["workers"] and all(w["listing"] == market["listing"] for w in report["workers"]))
+        require(all(line["asset"] in (base, quote) for line in book["lines"]))
+        fills, pending = report["fills"], report["pending"]
+        require(isinstance(fills, list) and isinstance(pending, list))
+        orders = report["orders"]
+        require(isinstance(orders, list))
+        queued = 0
+        seen = set()
+        for order in orders:
+            require(isinstance(order["id"], str) and order["id"] and order["id"] not in seen)
+            seen.add(order["id"])
+            require(order["listing"] == market["listing"] and timestamp(order["submitted_ns"]) <= at)
+            require(order["status"] in ("QUEUED", "INSUFFICIENT", "FROZEN", "INELIGIBLE",
+                                         "CANCELLED", "ZERO", "PARTIAL", "FILLED"))
+            if order["status"] == "QUEUED":
+                require(timestamp(order["arrival_ns"]) > at)
+                queued += 1
+        require(bool(pending or queued) == (report["status"] == "PENDING"))
+        if queued:
+            summary["queued"] = queued
+        if missing:
+            summary["omitted"] = missing
+        require(all({entry["pay"], entry["receive"]} == {base, quote} for entry in pending))
+        with localcontext() as context:
+            context.prec = 64
+            fees = Decimal(0)
+            for fill in fills:
+                require(fill["venue"] == market["venue"] and fill["listing"] == market["listing"]
+                        and timestamp(fill["traded_ns"]) <= at)
+                fees += Decimal(number(fill["fee"]))
+            summary.update(trades=len(fills), pending=len(pending),
+                           fees=format(fees.normalize(), "f") if fees else "0")
+            if not missing:
+                equity = Decimal(number(book["total"]))
+                require(sum((Decimal(number(line["value"])) for line in book["lines"]), Decimal(0)) == equity)
+                summary["equity"] = book["total"]
+                if opening_quote is not None:
+                    opening = Decimal(number(opening_quote))
+                    require(opening > 0)
+                    # The closed portfolio already includes both pending legs
+                    # and all paid charges. Do not subtract fees a second time.
+                    pnl = equity - opening
+                    summary["pnl"] = number(format(pnl.normalize(), "f")) if pnl else "0"
+    return summary
+
+
+def research_local_study(params):
+    """Recheck a pinned selection before a single, nonpersistent Replay invocation."""
+    if set(params) != {"market_id", "operation", "expected_sha256"}:
+        raise BridgeFault("PARAMS_INVALID")
+    mid, operation, pin = params["market_id"], params["operation"], params["expected_sha256"]
+    if (not isinstance(mid, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", mid)
+            or ":/" in mid or any(part in ("", ".", "..") for part in mid.split("/"))
+            or operation not in ("OBSERVE", "BACKTEST")
+            or not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin)):
+        raise BridgeFault("PARAMS_INVALID")
+    markets, data = _local_market_sdk()
+    options = dict(program_root=ROOT, data_root=data, paper=True, expected_sha256=pin)
+    try:
+        catalog = markets.local_market_capabilities(**options)
+        if catalog["capabilities_sha256"] != pin:
+            raise BridgeFault("LOCAL_MARKETS_STALE")
+        matches = [m for m in catalog["markets"] if m["id"] == mid]
+        if (len(matches) != 1 or matches[0]["status"] != "FRESH"
+                or matches[0]["operations"][operation]["ready"] is not True):
+            raise BridgeFault("LOCAL_MARKETS_INVALID")
+        result = markets.run_local_market(**options, market_id=mid, operation=operation)
+        opening = None
+        if operation == "BACKTEST" and matches[0]["model"] in ("cash-security/1", "cash-fx/1"):
+            opening = markets.local_opening_quote(data_root=data, catalog_sha256=catalog["catalog_sha256"],
+                                                  market_id=mid, quote=matches[0]["quote"])
+        summary = _local_study_summary(matches[0], operation, result, opening)
+        if operation == "BACKTEST" and matches[0]["model"] in ("cash-security/1", "cash-fx/1"):
+            security = matches[0]["model"] == "cash-security/1"
+            reconcile = markets.local_security_performance if security else markets.local_fx_performance
+            totals = reconcile(
+                data_root=data, catalog_sha256=catalog["catalog_sha256"], market_id=mid,
+                operation=operation, report=result)["total"]
+            if any(totals[k] != summary[k] for k in ("equity", "pnl", "fees")):
+                raise BridgeFault("LOCAL_MARKETS_UNAVAILABLE")
+            if security:
+                for key in ("realized", "pending_sale_pnl", "unrealized", "open_cost", "posted_fees"):
+                    summary[key] = totals[key]
+        return summary
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+    except (KeyError, TypeError, ValueError, IndexError, ArithmeticError):
+        raise BridgeFault("LOCAL_MARKETS_UNAVAILABLE") from None
 
 
 def research_runs(_params):
@@ -608,7 +983,7 @@ def research_runs(_params):
             "strategy_id": row.get("strategy_id"),
             "strategy_version": row.get("strategy_version"),
             "created_at_ns": row.get("created_at_ns"),
-            "outcome_status": row.get("outcome_status"),
+            **backtest_presentation(row),
         } for row in catalog.get("runs", [])],
     }
 
@@ -626,6 +1001,8 @@ def study_outcome(task, report):
         return "REJECTED"
     if task.get("state") != "SUCCEEDED":
         return "UNKNOWN"
+    if type(task.get("result_may_be_presented_as_complete")) is not bool:
+        return "COVERAGE_UNKNOWN"
     if task.get("result_may_be_presented_as_complete") is not True:
         return "MISSING_DATA" if report.get("fills") == 0 else "INCOMPLETE_COVERAGE"
     if report.get("orders") == 0 and report.get("no_order") and report["no_order"] == report.get("decisions"):
@@ -676,6 +1053,7 @@ def research_report(params):
     task = client.get_task(task_id)
     if task.get("task_type") != "BACKTEST":
         raise BridgeFault("BACKTEST_TASK_REQUIRED")
+    task = {**task, **backtest_presentation(task)}
     if task.get("cancel_request") and task.get("state") == "RUNNING":
         try:
             activity = client.request("get_local_activity", {"command_id": task["command_id"]}, timeout=8)
@@ -717,6 +1095,32 @@ def research_report(params):
 
 
 
+def research_result_summary(params):
+    """Generate a native summary only for the exact report and verdict on screen."""
+    task_id, digest = params.get("task_id"), params.get("sha256")
+    if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+        raise BridgeFault("TASK_ID_REQUIRED")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise BridgeFault("REPORT_HASH_INVALID")
+    client = researcher()
+    task = client.get_task(task_id)
+    if task.get("task_type") != "BACKTEST" or task.get("task_id") != task_id:
+        raise BridgeFault("BACKTEST_TASK_REQUIRED")
+    presentation = backtest_presentation(task)
+    if (task.get("report_sha256") != digest or not presentation["result_verdict"]
+            or presentation["result_verdict"] != params.get("verdict")):
+        raise BridgeFault("REPORT_REVISION_CHANGED")
+    report = client.result(task_id)
+    if report.get("report_sha256") != digest:
+        raise BridgeFault("REPORT_HASH_MISMATCH")
+    summary = {"task_id": task_id, "report_sha256": digest, "state": task.get("state"),
+               **presentation, "study_outcome": study_outcome(task, report),
+               "orders": report.get("orders"), "fills": report.get("fills")}
+    body = json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False)
+    markdown = "# Native backtest summary\n\n" + "\n".join("    " + line for line in body.split("\n")) + "\n"
+    return {"id": task_id, "sha256": digest, "markdown": markdown}
+
+
 # --- Research analysis reports (authored by the Agent, read-only here) --------
 
 REPORTS_DIR_NAME = "research-reports"
@@ -732,115 +1136,165 @@ def _data_root():
     return Path.home() / ".local" / "share" / "myrmeon"
 
 
+REPORT_MAX_BYTES = 262_144
+_REPORT_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.ASCII | re.I)
+_FRONT_MATTER = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.M | re.S)
+
+
 def _reports_root():
-    return (_data_root() / REPORTS_DIR_NAME).resolve()
+    return _data_root().resolve() / REPORTS_DIR_NAME
 
 
-def _report_meta(path):
+def _report_id_valid(name):
+    # Match the desktop host: 300 Unicode scalars total, 255 UTF-16 units per Windows component.
+    if not isinstance(name, str) or len(name) > 300 or not name.lower().endswith(".md"):
+        return False
+    for part in name.split("/"):
+        if (not part or part.endswith((".", " "))
+                or re.search(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff<>:"\\|?*]', part)
+                or len(part.encode("utf-16-le")) > 510
+                or _REPORT_DEVICE.fullmatch(part.partition(".")[0].rstrip(" "))):
+            return False
+    return name.rsplit("/", 1)[-1].lower() != ".md"
+
+
+def _check_report_entry(path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise BridgeFault("REPORT_PATH_INVALID")
+    return info
+
+
+def _read_report(root, report_id, expected=None):
+    """Resolve one regular file and bind its metadata, body and digest to one bounded read."""
+    if not _report_id_valid(report_id):
+        raise BridgeFault("REPORT_ID_INVALID")
+    if expected is not None and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected)):
+        raise BridgeFault("REPORT_HASH_INVALID")
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}, ""
-    meta, body = {}, text
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) == 3:
-            body = parts[2]
-            for line in parts[1].splitlines():
-                if ":" not in line:
-                    continue
-                key, value = line.split(":", 1)
-                key = key.strip().lower()
-                value = value.strip().strip('"').strip("'")
-                if key in {"title", "strategy_id", "strategy_version", "market", "task_ids",
-                           "created_at", "author", "topic", "hypothesis"} and value:
-                    meta[key] = value[:400]
-    raw_ids = meta.get("task_ids", "")
-    if text.startswith("---") and len(parts) == 3:
-        match = re.search(r"(?mi)^task_ids:[ \t]*(.*(?:\n[ \t]*-[ \t]+[^\n]+)*)", parts[1])
-        if match:
-            raw_ids = match.group(1)
+        target = root
+        _check_report_entry(root)
+        for part in report_id.split("/"):
+            target = target / part
+            info = _check_report_entry(target)
+        if not stat.S_ISREG(info.st_mode) or not target.resolve(strict=True).is_relative_to(root):
+            raise BridgeFault("REPORT_PATH_INVALID")
+        with target.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not os.path.samestat(info, opened):
+                raise BridgeFault("REPORT_PATH_INVALID")
+            raw = stream.read(REPORT_MAX_BYTES + 1)
+        if len(raw) > REPORT_MAX_BYTES:
+            raise BridgeFault("REPORT_TOO_LARGE")
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected is not None and digest != expected:
+            raise BridgeFault("REPORT_HASH_MISMATCH")
+        document = raw.decode("utf-8")
+        if "\0" in document:  # Windows text clipboard terminates at NUL.
+            raise BridgeFault("REPORT_UNREADABLE")
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise BridgeFault("REPORT_NOT_FOUND") from error
+    except (OSError, UnicodeError) as error:
+        raise BridgeFault("REPORT_UNREADABLE") from error
+    return {"id": report_id, "sha256": digest, "markdown": document, "bytes": len(raw)}, opened.st_mtime_ns
+
+
+def _report_meta(text):
+    header = _FRONT_MATTER.match(text)
+    body = text[header.end():].lstrip("\r\n") if header else text
+    fields = header.group(1).replace("\r\n", "\n") if header else ""
+    meta = {}
+    for line in fields.splitlines():
+        key, _, value = line.partition(":")
+        key = key.strip().lower()
+        value = value.strip().strip('"').strip("'")
+        if key in {"title", "strategy_id", "strategy_version", "market", "created_at"} and value:
+            meta[key] = value[:400]
+    match = re.search(r"(?mi)^[ \t]*task_ids[ \t]*:[ \t]*(.*(?:\n[ \t]*-[ \t]+[^\n]+)*)", fields)
+    raw_ids = match.group(1) if match else ""
     meta["task_ids"] = list(dict.fromkeys(
         item for value in re.split(r"[,\n]", raw_ids.strip().strip("[]"))
         if TASK_ID.fullmatch(item := value.strip().removeprefix("- ").strip().strip("\"'"))
     ))
-    excerpt = ""
-    for line in body.splitlines():
-        stripped = line.strip().lstrip("#").strip()
-        if stripped and not stripped.startswith(("```", "|")):
-            excerpt = stripped
-            break
-    return meta, excerpt[:240]
+    return meta, body
 
 
-def research_reports(_params):
-    root = _reports_root()
-    if not root.is_dir():
-        return {"root": root.as_posix(), "reports": []}
-    rows = []
-    for path in sorted(root.rglob("*.md")):
+def _report_ids(root, diagnostics):
+    pending = [root]
+    while pending:
+        directory = pending.pop()
         try:
-            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+            _check_report_entry(directory)
+            entries = sorted(directory.iterdir())
+        except FileNotFoundError:
+            if directory == root:
                 continue
-            relative = path.relative_to(root).as_posix()
-            if len(relative) > 300 or ".." in relative.split("/"):
-                continue
-            size = path.stat().st_size
-            if size > 262_144:
-                continue
-            meta, excerpt = _report_meta(path)
-            rows.append({
-                "id": relative,
-                "title": meta.get("title") or Path(relative).stem,
-                "strategy_id": meta.get("strategy_id"),
-                "strategy_version": meta.get("strategy_version"),
-                "market": meta.get("market"),
-                "task_ids": meta.get("task_ids"),
-                "created_at": meta.get("created_at"),
-                "bytes": size,
-                "modified_at_ns": int(path.stat().st_mtime_ns),
-                "excerpt": excerpt,
-            })
-        except OSError:
+            diagnostics[directory.relative_to(root).as_posix()] = {"code": "REPORT_NOT_FOUND"}
             continue
-    rows.sort(key=lambda row: row.get("modified_at_ns") or 0, reverse=True)
-    return {"root": root.as_posix(), "reports": rows[:400]}
+        except (OSError, BridgeFault) as error:
+            if directory == root:
+                raise BridgeFault("REPORT_ROOT_UNREADABLE") from error
+            diagnostics[directory.relative_to(root).as_posix()] = {"code": getattr(error, "code", "REPORT_UNREADABLE")}
+            continue
+        for path in entries:
+            relative = path.relative_to(root).as_posix()
+            try:
+                if stat.S_ISDIR(_check_report_entry(path).st_mode):
+                    pending.append(path)
+                elif path.name.lower().endswith(".md"):
+                    yield relative
+            except (OSError, BridgeFault) as error:
+                diagnostics[relative] = {"code": getattr(error, "code", "REPORT_UNREADABLE")}
+
+
+def research_reports(params):
+    offset, limit = params.get("offset", 0), params.get("limit", 400)
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 400:
+        raise BridgeFault("REPORT_PAGE_INVALID")
+    strategy, tasks = params.get("strategy_id"), params.get("task_ids", [])
+    if ((strategy is not None and (not isinstance(strategy, str) or not strategy))
+            or not isinstance(tasks, list) or not all(isinstance(task, str) and TASK_ID.fullmatch(task) for task in tasks)):
+        raise BridgeFault("REPORT_FILTER_INVALID")
+    task_ids = set(tasks)
+    root = _reports_root()
+    diagnostics, rows = {}, []
+    for relative in _report_ids(root, diagnostics):
+        try:
+            report, modified = _read_report(root, relative)
+        except BridgeFault as error:
+            diagnostics[relative] = {"code": error.code}
+            continue
+        meta, body = _report_meta(report.pop("markdown"))
+        if strategy is not None or task_ids:
+            if not (strategy and meta.get("strategy_id") == strategy) and task_ids.isdisjoint(meta["task_ids"]):
+                continue
+        excerpt = ""
+        for line in body.splitlines():
+            stripped = line.strip().lstrip("#").strip()
+            if stripped and not stripped.startswith(("```", "|")):
+                excerpt = stripped
+                break
+        rows.append({
+            **report, "title": meta.get("title") or Path(relative).stem,
+            "strategy_id": meta.get("strategy_id"), "strategy_version": meta.get("strategy_version"),
+            "market": meta.get("market"), "task_ids": meta["task_ids"], "created_at": meta.get("created_at"),
+            "modified_at_ns": modified, "excerpt": excerpt[:240],
+        })
+    rows.sort(key=lambda row: (-row["modified_at_ns"], row["id"]))
+    return {"root": root.as_posix(), "reports": rows[offset:offset + limit], "diagnostics": diagnostics,
+            "total": len(rows), "offset": offset, "limit": limit}
 
 
 def research_report_document(params):
     """Read the full UTF-8 source without text-mode newline translation."""
-    report_id = params.get("id")
-    if not isinstance(report_id, str) or not report_id.endswith(".md") or len(report_id) > 300:
-        raise BridgeFault("REPORT_ID_INVALID")
-    if ".." in report_id.split("/") or report_id.startswith("/") or "\\" in report_id or ":" in report_id:
-        raise BridgeFault("REPORT_PATH_INVALID")
-    root = _reports_root()
-    target = (root / report_id).resolve()
-    if target != root and root not in target.parents:
-        raise BridgeFault("REPORT_PATH_INVALID")
-    if target.is_symlink() or not target.is_file():
-        raise BridgeFault("REPORT_NOT_FOUND")
-    if target.stat().st_size > 262_144:
-        raise BridgeFault("REPORT_TOO_LARGE")
-    try:
-        raw = target.read_bytes()
-        document = raw.decode("utf-8")
-    except (OSError, UnicodeError) as error:
-        raise BridgeFault("REPORT_UNREADABLE", str(error)) from error
-    expected = params.get("sha256")
-    if expected and hashlib.sha256(raw).hexdigest() != expected:
-        raise BridgeFault("REPORT_HASH_MISMATCH")
-    return {"id": report_id, "markdown": document, "bytes": len(raw)}
+    return _read_report(_reports_root(), params.get("id"), params.get("sha256"))[0]
 
 
 def research_report_md(params):
     result = research_report_document(params)
-    document = result["markdown"]
-    # Front matter is excluded only from the preview and clipboard.
-    if document.startswith("---"):
-        parts = document.split("---", 2)
-        if len(parts) == 3:
-            result["markdown"] = parts[2].lstrip("\r\n")
+    meta, result["markdown"] = _report_meta(result["markdown"])
+    result["task_ids"] = meta["task_ids"]
     return result
 
 
@@ -1110,7 +1564,7 @@ def _require_lane_reader():
     return principal
 
 
-def _saved_installations(directory):
+def _installation_registry(directory):
     """Read the registry written by the service, retaining the existing installation IDs."""
     try:
         service = json.loads((directory / "service.json").read_text(encoding="utf-8-sig"))
@@ -1126,22 +1580,71 @@ def _saved_installations(directory):
                 or not isinstance(doc.get("history", {}), dict)):
             raise BridgeFault("HISTORY_REGISTRY_INVALID")
     except FileNotFoundError:
-        return []
+        return {"entries": {}}
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise BridgeFault("HISTORY_REGISTRY_UNAVAILABLE") from error
+    recovery = service.get("recovery")
+    return dict(entries=doc["entries"], history=doc.get("history", {}),
+                ordinary_restart=isinstance(recovery, dict) and recovery.get("ordinary_paper_restart") is True)
+
+
+def _paper_run(row):
+    run = {key: row.get(key) for key in (
+        "strategy_version", "install_id", "manifest_digest", "order_timeline", "execution_scope")}
+    if (all(isinstance(run[k], str) and run[k] for k in ("strategy_version", "install_id", "manifest_digest"))
+            and all(isinstance(run[k], dict) and run[k] for k in ("order_timeline", "execution_scope"))):
+        return run
+    return None
+
+
+def _paper_current_row(control, row):
+    # The persisted candidate stays fenced on restart. Only the current
+    # authenticated Service can confirm its release and new run identity.
+    if (not isinstance(row, dict) or row.get("stage") != "RESUMING_PAUSE"
+            or not isinstance(row.get("resume_verified"), dict)):
+        return row
+    strategy = row["strategy_id"]
+    try:
+        live = _control("--config", str(control), "--action", "strategy-status", "--strategy", strategy)
+        current, = live["strategies"]
+        request = row["resume_attempt"]["request"]
+        expected = _paper_run(row)
+        expected["order_timeline"] = dict(expected["order_timeline"], resume_epoch=request["service_epoch"],
+                                          resume_writer=request["writer_instance_id"])
+        if (live.get("status") == "OK" and current.get("strategy_id") == strategy
+                and current.get("stage") == "ACTIVE" and current.get("active") is True
+                and current.get("generation") == request["target_auth_generation"]
+                and current.get("resume_verified") == row["resume_verified"] and _paper_run(current) == expected):
+            return current
+    except (BridgeFault, KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return row
+
+
+def _saved_installations(directory, control=None):
+    doc = _installation_registry(directory)
     rows = []
     for group in ("entries", "history"):
-        for row in doc.get(group, {}).values():
+        for key, row in doc.get(group, {}).items():
             if not isinstance(row, dict) or not isinstance(row.get("install_id"), str):
                 raise BridgeFault("HISTORY_REGISTRY_INVALID")
-            rows.append({key: row.get(key) for key in ("install_id", "strategy_id", "strategy_version", "stage")})
+            if control and group == "entries" and key == row.get("strategy_id"):
+                row = _paper_current_row(control, row)
+            item = {k: row.get(k) for k in ("install_id", "strategy_id", "strategy_version", "stage")}
+            item["current"] = group == "entries" and key == row.get("strategy_id")
+            run = _paper_run(row) if item["current"] else None
+            if run:
+                item["run_digest"] = sha256_text(canonical_json(run))
+                if not doc["ordinary_restart"] or run["execution_scope"].get("product") not in (None, "SPOT"):
+                    item["transition_blocked"] = "PAUSE_LANE_UNAVAILABLE"
+            rows.append(item)
     return rows
 
 
 def lanes_installations(params):
     try:
-        directory, _, summary = _authorized_lane(params.get("lane_id"))
-        return {"available": True, "installations": _saved_installations(directory) if summary["mode"] == "PAPER" else []}
+        directory, control, summary = _authorized_lane(params.get("lane_id"))
+        return {"available": True, "installations": _saved_installations(directory, control) if summary["mode"] == "PAPER" else []}
     except BridgeFault as error:
         return {"available": False, "error": error.code, "detail": error.detail}
 
@@ -1412,6 +1915,119 @@ def paper_shutdown(params):
         return {"available": False, "error": error.code, "detail": error.detail}
 
 
+def _paper_command(control, action, strategy, command, request, approval, generation=None):
+    """Only native review and the two PAPER operations use this private request."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="myrmeon-paper-") as folder:
+        path = Path(folder) / "request.json"
+        path.write_text(canonical_json(request), encoding="utf-8")
+        args = ["--config", str(control), "--action", action, "--strategy", strategy,
+                "--command-id", command, "--request", str(path)]
+        if generation is not None:
+            args.extend(("--expected-generation", str(generation)))
+        if approval:
+            args.extend(("--approval", approval))
+        return _control(*args, timeout=60)
+
+
+def _review_transition(control, operation, run, strategy, command, approval, gateway):
+    intent = dict(operation=operation, run=run)
+    if gateway:
+        intent["gateway_approval_ref"] = gateway
+    review = _paper_command(control, "strategy-review", strategy, command, intent, approval)
+    if not isinstance(review, dict) or review.get("command_id") != command:
+        raise BridgeFault("PAPER_REVIEW_MISMATCH")
+    if review.get("status") == "REJECTED":
+        raise BridgeFault(str(review.get("reason") or "PAPER_REVIEW_REJECTED"))
+    request = review.get("request")
+    if (review.get("status") != "REVIEWED" or type(review.get("approved")) is not bool
+            or not isinstance(request, dict) or review.get("digest") != sha256_text(canonical_json(request))
+            or request.get("lifecycle_command_id") != command or request.get("strategy_id") != strategy
+            or request.get("install_id") != run["install_id"] or request.get("manifest_digest") != run["manifest_digest"]
+            or type(request.get("expected_auth_generation")) is not int or type(request.get("service_epoch")) is not int
+            or request.get("gateway_approval_ref") != gateway):
+        raise BridgeFault("PAPER_REVIEW_MISMATCH")
+    return review
+
+
+def _resume_approval_command(directory, strategy, command, digest, gateway):
+    """Display an operator command, without executing it or writing an approval."""
+    cli = ROOT / "scripts/Myrmeon.py"
+    if not cli.is_file():
+        cli = ROOT / "release/runtime/Myrmeon.py"
+    if not cli.is_file():
+        return None
+    parts = [sys.executable, "-X", "utf8", "-B", str(cli), "approve-paper", "--lane", str(directory),
+             "--resume-paused-strategy", "--strategy", strategy, "--command-id", command, "--digest", digest]
+    if gateway:
+        parts.extend(("--gateway-approval-ref", gateway))
+    if any(re.search(r"[\r\n\u2018-\u201b]", item) for item in parts):
+        return None
+    return "& " + " ".join("'" + part.replace("'", "''") + "'" for part in parts)
+
+
+def paper_transition(params):
+    """Resolve the exact current installation and repeat native review on explicit confirmation."""
+    command = params.get("command_id")
+    dispatched = False
+    try:
+        directory, control, _, _ = _paper_lane(params)
+        operation = params.get("operation")
+        strategy = params.get("strategy_id")
+        approval = params.get("approval_ref")
+        gateway = params.get("gateway_approval_ref")
+        confirmation = params.get("confirmed_digest")
+        resume = operation == "resume-paused-strategy"
+        if (operation not in ("pause-strategy", "resume-paused-strategy")
+                or not isinstance(strategy, str) or not re.fullmatch(APPROVAL_REF_PATTERN, strategy)
+                or not isinstance(command, str) or not re.fullmatch(APPROVAL_REF_PATTERN, command)
+                or any(ref is not None and (not resume or not isinstance(ref, str)
+                    or not re.fullmatch(APPROVAL_REF_PATTERN, ref)) for ref in (approval, gateway))):
+            raise BridgeFault("PAPER_REQUEST_INVALID")
+        row = _paper_current_row(control, _installation_registry(directory)["entries"].get(strategy))
+        run = _paper_run(row) if isinstance(row, dict) and row.get("strategy_id") == strategy else None
+        if (not run or params.get("run_digest") != sha256_text(canonical_json(run))
+                or row.get("stage") != ("PAUSED" if resume else "ACTIVE")):
+            raise BridgeFault("PAPER_INSTANCE_CHANGED")
+        review = _review_transition(control, operation, run, strategy, command, approval, gateway)
+        if (confirmation is None and resume and not approval and not gateway and review.get("gateway_required") is True
+                and review["approved"] is False):
+            # Reserve a name for a later human approval. No approval is written here.
+            gateway = "gateway-" + uuid4().hex
+            review = _review_transition(control, operation, run, strategy, command, approval, gateway)
+        request = review["request"]
+        approved = (review["approved"] and review.get("reason") == "READY"
+                    and (not resume or bool(approval) and (not review.get("gateway_required") or bool(gateway))))
+        if confirmation is None:
+            instruction = (_resume_approval_command(directory, strategy, command, review["digest"], gateway)
+                           if resume and review.get("reason") == "RESUME_APPROVAL_REQUIRED" else None)
+            return safe(dict(available=True, state="REVIEWED", command_id=command, approved=approved,
+                             approval_command=instruction,
+                             reason=review.get("reason"), digest=review["digest"], gateway_approval_ref=gateway,
+                             generation=request["expected_auth_generation"], service_epoch=request["service_epoch"]))
+        if confirmation != review["digest"]:
+            raise BridgeFault("PAPER_REVIEW_CHANGED")
+        if not approved:
+            raise BridgeFault(str(review.get("reason") or "PAPER_APPROVAL_REQUIRED"))
+        dispatched = True
+        result = _paper_command(control, operation, strategy, command, request, approval,
+                                request["expected_auth_generation"])
+        if not isinstance(result, dict) or result.get("command_id") != command:
+            raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
+        if result.get("status") == "REJECTED":
+            return dict(available=False, error=result.get("reason") or "PAPER_REFUSED", command_id=command)
+        if (result.get("strategy") != strategy
+                or result.get("status") != ("RESUME_LAUNCHED" if resume else "PAUSE_PENDING")
+                or (resume and result.get("service_epoch") != request["service_epoch"])
+                or (not resume and result.get("durable_ack") is not True)):
+            raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
+        return dict(available=True, state=result["status"], command_id=command, reason=result.get("reason"))
+    except (BridgeFault, OSError) as exc:
+        code = exc.code if isinstance(exc, BridgeFault) else "PAPER_REQUEST_UNAVAILABLE"
+        return dict(available=False, error="PAPER_OUTCOME_UNCONFIRMED" if dispatched else code, command_id=command)
+
+
 def paper_strategy_stop(params):
     """Stop one installed strategy through the existing MCP control-scope tool."""
     try:
@@ -1479,11 +2095,12 @@ def paper_activate(params):
         return {"available": False, "error": error.code, "detail": error.detail}
 
 
-def _saved_live_lane_history(directory, section, offset, limit):
+def _read_live_history(directory, section, offset, limit, *, grouped):
     import subprocess
 
+    command = "history-live-view" if grouped else "history-live"
     try:
-        reply = subprocess.run([_control_bin(), "history-live", str(directory), section,
+        reply = subprocess.run([_control_bin(), command, str(directory), section,
                                 str(offset), str(limit)], capture_output=True, text=True,
                                encoding="utf-8", timeout=100, creationflags=_no_window())
     except subprocess.TimeoutExpired as error:
@@ -1496,18 +2113,82 @@ def _saved_live_lane_history(directory, section, offset, limit):
             raise BridgeFault(code)
         raise BridgeFault("HISTORY_VERIFICATION_FAILED")
     try:
-        data = json.loads(reply.stdout)
+        return json.loads(reply.stdout)
     except ValueError as error:
         raise BridgeFault("HISTORY_REPLY_INVALID") from error
+
+
+def _check_live_history(data, section, identity):
+    # This query has no contract selector. A narrower contract page cannot
+    # stand in for the original strategy or manual book, even on the same lane.
     if (not isinstance(data, dict) or data.get("section") != section
-            or data.get("mode") not in ("LIVE", "LIVE_CONTROLLED")
-            or data.get("source") != "journal"):
+            or data.get("source") != "journal" or data.get("status") != "HISTORICAL"
+            or any(data.get(key) != value for key, value in identity.items())
+            or data.get("contract_id") is not None or "contract_economics" in data
+            or data.get("order_scope") not in (None, "LIVE_STRATEGY", "LIVE_MANUAL_BOOK")):
         raise BridgeFault("HISTORY_REPLY_IDENTITY_MISMATCH")
-    return data
+
+
+def _live_records_view(reply, section, offset, limit, identity, service):
+    # Each request owns its snapshot. A repeated first page shares the same view.
+    expected = list(dict.fromkeys([("performance", 0), ("assets", 0), ("fills", 0), (section, offset)]))
+    if (not isinstance(reply, dict) or reply.get("schema") != "myrmeon-live-history-view/1"
+            or not isinstance(reply.get("pages"), list) or len(reply["pages"]) != len(expected)):
+        raise BridgeFault("HISTORY_REPLY_INVALID")
+    grants = service.get("execution_authorizations") or []
+    allocations = service.get("allocations") or []
+    if not isinstance(grants, list) or not isinstance(allocations, list):
+        raise BridgeFault("LIVE_LANE_CONFIG_INVALID")
+    manual = (not grants and len(allocations) == 1 and isinstance(allocations[0], dict)
+              and allocations[0].get("strategy") == "desk-tickets")
+    scope = "LIVE_MANUAL_BOOK" if manual else "LIVE_STRATEGY"
+    views = {}
+    for (name, start), page in zip(expected, reply["pages"]):
+        if (not isinstance(page, dict) or type(page.get("offset")) is not int or page["offset"] != start
+                or type(page.get("limit")) is not int or page["limit"] != limit):
+            raise BridgeFault("HISTORY_REPLY_INVALID")
+        record = page.get("record")
+        _check_live_history(record, name, identity)
+        owner, version = record.get("strategy_id"), record.get("strategy_version")
+        if (not isinstance(owner, str) or not owner or "strategy_version" not in record
+                or (manual and (owner != "desk-tickets" or version is not None))
+                or (not manual and (not isinstance(version, str) or not version))
+                or (grants and not any(isinstance(row, dict) and row.get("strategy_id") == owner
+                                       and row.get("strategy_version") == version for row in grants))
+                or (not grants and allocations and not any(isinstance(row, dict) and row.get("strategy") == owner
+                                                          for row in allocations))
+                or record.get("order_scope") != (scope if name in ("orders", "fills") else None)):
+            raise BridgeFault("HISTORY_REPLY_IDENTITY_MISMATCH")
+        rows = name in ("positions", "orders", "fills", "decisions")
+        next_offset = record.get("next_offset")
+        if (type(record.get("durable_prefix")) is not int or record["durable_prefix"] <= 0
+                or type(record.get("financial_revision")) is not int or record["financial_revision"] < 0
+                or not isinstance(record.get("durable_digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["durable_digest"])
+                or not isinstance(record.get("data"), list if rows else dict)
+                or (rows and len(record["data"]) > limit)
+                or (next_offset is not None and (type(next_offset) is not int or next_offset != start + limit))):
+            raise BridgeFault("HISTORY_REPLY_INVALID")
+        if not views:
+            identity = dict(identity, strategy_id=owner, strategy_version=version,
+                            durable_prefix=record["durable_prefix"], durable_digest=record["durable_digest"],
+                            financial_revision=record["financial_revision"])
+        views[name, start] = _record_view(record, name)
+    return dict(available=True, performance=views["performance", 0], assets=views["assets", 0],
+                fills=views["fills", 0], selected=views[section, offset])
 
 
 def lanes_live_history(params):
     """Read a verified Live lane's own Journal stream; no Paper registry/install ID."""
+    return _live_history(params, grouped=False)
+
+
+def lanes_live_records(params):
+    """Read the Trading Records screen from one verified Journal snapshot."""
+    return _live_history(params, grouped=True)
+
+
+def _live_history(params, *, grouped):
     section, offset, limit = _record_page(params)
     try:
         directory, _, summary = _authorized_lane(params.get("lane_id"))
@@ -1519,7 +2200,25 @@ def lanes_live_history(params):
             raise BridgeFault("LIVE_LANE_CONFIG_INVALID") from error
         if not isinstance(service, dict) or service.get("mode") not in ("LIVE", "LIVE_CONTROLLED"):
             raise BridgeFault("LANE_MODE_NOT_LIVE")
-        return _record_view(_saved_live_lane_history(directory, section, offset, limit), section)
+        # The UI groups LIVE_CONTROLLED and LIVE together. Bind the reply to
+        # the exact Service selected before the native read, including its run.
+        domain = service.get("domain")
+        if not isinstance(domain, dict):
+            raise BridgeFault("LIVE_LANE_CONFIG_INVALID")
+        identity = dict(lane_id=directory.name, mode=service["mode"], logical_run=service.get("logical_run"),
+                        account=domain.get("account"), risk_domain=domain.get("risk_domain"))
+        if not all(isinstance(value, str) and value for value in identity.values()):
+            raise BridgeFault("LIVE_LANE_CONFIG_INVALID")
+        if summary.get("account") != identity["account"] or params["lane_id"] != identity["lane_id"]:
+            raise BridgeFault("HISTORY_REPLY_IDENTITY_MISMATCH")
+        identity["journal_stream"] = "domain:" + identity["risk_domain"]
+        if grouped and section not in ("performance", "assets", "positions", "fees", "orders", "fills", "decisions"):
+            raise BridgeFault("HISTORY_SECTION_UNAVAILABLE")
+        reply = _read_live_history(directory, section, offset, limit, grouped=grouped)
+        if grouped:
+            return _live_records_view(reply, section, offset, limit, identity, service)
+        _check_live_history(reply, section, identity)
+        return _record_view(reply, section)
     except BridgeFault as error:
         return {"available": False, "error": error.code, "detail": error.detail}
 
@@ -1535,6 +2234,44 @@ def lanes_versions(params):
                                                            {"strategy_id": strategy}, control, timeout=20))}
     except BridgeFault as error:
         return {"available": False, "error": error.code, "detail": error.detail}
+
+
+def lanes_faults(params):
+    """Read diagnostic tails only for the authorized, currently prepared lane."""
+    from fault_observations import read_observations
+
+    if set(params) != {"lane_id"}:
+        raise BridgeFault("LANE_REQUEST_INVALID")
+    directory, _, summary = _authorized_lane(params["lane_id"])
+    if summary["source"] != "runtime-control" or summary["mode"] not in LANE_MODES:
+        raise BridgeFault("LANE_DIAGNOSTICS_UNAVAILABLE")
+    try:
+        config = directory / "service.json"
+        if config.resolve() != config or config.stat().st_size > 2_000_000:
+            raise ValueError
+        before = config.read_bytes()
+        service = json.loads(before.decode("utf-8-sig"))
+        status = Path(service["status_file"])
+        domain = service["domain"]
+        venue, instrument = domain["venue"], domain["instrument"]
+        if (not all(isinstance(x, str) and x for x in (venue, instrument))
+                or service["mode"] != summary["mode"] or venue != summary["venue"]
+                or instrument != summary["instrument"] or status.parent != directory
+                or status.resolve() != status or status.name != "service-status.json"):
+            raise ValueError
+        selected = {"mode": service["mode"], "scope": f"{venue}-{instrument}",
+                    "logical_run": service["logical_run"]}
+        paths = [directory / (base + ".faults.jsonl") for base in
+                 ("service-status", "reader-ready", "journal-ready", "supervisor")]
+        if any(path.resolve() != path for path in paths):
+            raise ValueError
+        data = read_observations(paths, **selected)
+        # Do not return records from a replaced lane or a changed principal.
+        if config.read_bytes() != before or _authorized_lane(params["lane_id"])[0] != directory:
+            raise ValueError
+        return {**selected, **data}
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError) as error:
+        raise BridgeFault("LANE_DIAGNOSTICS_UNAVAILABLE") from error
 
 
 def lanes_strategy(params):
@@ -1644,11 +2381,11 @@ def settings_snapshot(_params):
         "proxy": {"value": proxy, "source": source},
         "data_root": str(_install_data_root()) if _install_data_root() else None,
         "config_root": str(_install_config_root()) if _install_config_root() else None,
-        "capture_roots": [str(Path(item)) for item in (_env("MYRMEON_UI_CAPTURE_ROOTS") or "").split(os.pathsep) if item],
+        "capture_roots": list(map(str, capture_roots())),
         "principal": _env("MYRMEON_MCP_PRINCIPAL"),
         "grants": grants,
         "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
-        "version": {"mcp": "2.4.0", "api": "workbench-api/1"},
+        "version": {"mcp": "2.5.0", "api": "workbench-api/1"},
     }
 
 
@@ -1687,7 +2424,7 @@ def settings_resources(_params):
         probe = probe.parent
     disk = shutil.disk_usage(probe)
     capture_probe = None
-    roots = [Path(item) for item in (_env("MYRMEON_UI_CAPTURE_ROOTS") or "").split(os.pathsep) if item]
+    roots = capture_roots()
     if roots:
         capture_probe = roots[0]
         while not capture_probe.exists() and capture_probe.parent != capture_probe:
@@ -1796,6 +2533,7 @@ def _storage_categories(document, usage=None):
         categories.append({
             "kind": kind,
             "root": configured.get(kind),
+            "roots": row.get("roots"),
             "bytes": row.get("bytes"),
             "files": row.get("files"),
             "free_bytes": row.get("free_bytes"),
@@ -2178,6 +2916,22 @@ def accounts_refresh(params):
     account = params.get("account")
     if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", account):
         raise BridgeFault("ACCOUNT_ID_INVALID")
+    if not (os.environ.get("MYRMEON_DESKTOP_CONFIG_ROOT") or os.environ.get("MYRMEON_OPERATOR_ROOT")):
+        return _observe_exchange(account)
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    from operator_live import handle
+    with ThreadPoolExecutor(max_workers=1) as observer:
+        queued = observer.submit(handle, ROOT, "account_refresh", {"account": account})
+        result = _observe_exchange(account)
+        try:
+            result["local"] = queued.result()
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+            result["local"] = {"state": "unavailable"}
+        return result
+
+
+def _observe_exchange(account):
     try:
         receipt = _control("credentials", "observe", account, timeout=90)
     except BridgeFault as fault:
@@ -2187,7 +2941,11 @@ def accounts_refresh(params):
         return {"ok": False, "account": account, "error": "ACCOUNT_IDENTITY_UNVERIFIED"}
     if receipt.get("identity_comparison") != "MATCH":
         code = receipt.get("last_error")
-        if code not in ("ACCOUNT_NETWORK_UNAVAILABLE", "ACCOUNT_IDENTITY_MISMATCH"):
+        if code not in ("BINANCE_ACCESS_DENIED_2015", "ACCOUNT_NETWORK_UNAVAILABLE", "ACCOUNT_IDENTITY_MISMATCH",
+                        "CLOB_SIGNER_API_KEY_ASSOCIATION_UNVERIFIED", "CLOB_AUTH_REJECTED",
+                        "CLOB_AUTH_ACCESS_DENIED", "CLOB_AUTH_RATE_LIMITED", "CLOB_SIGNER_KEY_NOT_LISTED",
+                        "CLOB_AUTH_RESPONSE_UNAVAILABLE", "POLYMARKET_SIGNER_KEY_MISMATCH",
+                        "POLYMARKET_WALLET_AUTHORITY_UNVERIFIED"):
             code = "ACCOUNT_IDENTITY_UNVERIFIED"
         return {"ok": False, "account": account, "error": code}
     return {"ok": True, "account": account, "receipt": safe(receipt)}
@@ -2261,6 +3019,11 @@ def personal_accounts(_params):
     return handle(ROOT, "accounts", {})
 
 
+def personal_account_stop(params):
+    from operator_live import handle
+    return handle(ROOT, "account_stop", params)
+
+
 def personal_activity(params):
     from operator_live import handle
     return handle(ROOT, "activity", params)
@@ -2277,6 +3040,7 @@ METHODS = {
     "funding_confirm": lambda params: _funding("funding_confirm", params),
     "funding_status": lambda params: _funding("funding_status", params),
     "personal.accounts": personal_accounts,
+    "personal.account_stop": personal_account_stop,
     "personal.activity": personal_activity,
     "manual_live.import": manual_strategy_import,
     "manual_live.inbox": contract_inbox,
@@ -2286,26 +3050,36 @@ METHODS = {
     "manual_live.confirm": manual_live_confirm,
     "captures.list": captures_list,
     "captures.history": captures_history,
+    "market.overview": market_overview,
+    "market.subscription": market_subscription,
+    "research.local_markets": research_local_markets,
+    "research.local_study": research_local_study,
+    "market.imports": market_imports,
     "research.runs": research_runs,
     "research.experiments": research_experiments,
     "research.report": research_report,
+    "research.result_summary": research_result_summary,
     "research.reports": research_reports,
     "research.report_md": research_report_md,
     "research.report_document": research_report_document,
     "lanes.list": lanes_list,
+    "lanes.faults": lanes_faults,
     "lanes.strategy": lanes_strategy,
     "lanes.live_history": lanes_live_history,
+    "lanes.live_records": lanes_live_records,
     "lanes.versions": lanes_versions,
     "paper.approvals": paper_approvals,
     "paper.start": paper_start,
     "paper.stop": paper_stop,
     "paper.shutdown": paper_shutdown,
     "paper.strategy_stop": paper_strategy_stop,
+    "paper.transition": paper_transition,
     "paper.install": paper_install,
     "paper.activate": paper_activate,
     "lanes.installations": lanes_installations,
     "lanes.history": lanes_history,
     "research.prepare_example": research_prepare_example,
+    "research.reserve": research_reserve,
     "research.submit": research_submit,
     "research.cancel": research_cancel,
     "research.activity": research_activity,
@@ -2334,12 +3108,12 @@ METHODS = {
 
 
 def hello(_params):
-    roots = os.environ.get("MYRMEON_UI_CAPTURE_ROOTS", "")
     return {
         "schema": SCHEMA,
         "stage": "D3-custom-setup",
+        "pid": os.getpid(),
         "methods": sorted(METHODS),
-        "capture_roots": [str(Path(item)) for item in roots.split(os.pathsep) if item],
+        "capture_roots": list(map(str, capture_roots())),
         "research_configured": research_configured(),
     }
 
@@ -2357,11 +3131,19 @@ def handle(line):
             raise BridgeFault("PARAMS_INVALID")
         if method == "hello":
             payload = hello(params)
-        elif method in METHODS:
+        elif method in ("personal.accounts", "personal.account_stop"):
+            # An interrupted upgrade must not strand the operator. These
+            # handlers preserve account discovery and exact-target STOP only.
             payload = METHODS[method](params)
+        elif method in METHODS:
+            with selected_dispatch(ROOT, HERE):
+                payload = METHODS[method](params)
         else:
             raise BridgeFault("METHOD_NOT_FOUND", str(method)[:80])
         return {"id": request_id, "ok": True, "result": safe(payload)}
+    except SelectionError as fault:
+        return {"id": request_id, "ok": False,
+                "error": {"code": "INSTALL_IDENTITY_UNVERIFIED", "detail": str(fault)}}
     except BridgeFault as fault:
         return {"id": request_id if isinstance(request, dict) else None, "ok": False,
                 "error": {"code": fault.code, "detail": fault.detail}}

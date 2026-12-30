@@ -11,6 +11,16 @@ mod poly_recovery;
 mod contract;
 #[path = "desk/position_transfer.rs"]
 mod position_transfer;
+#[path = "desk/grant_extension.rs"]
+mod grant_extension;
+#[path = "desk/grant_switches.rs"]
+mod grant_switches;
+#[path = "desk/grant_replacement.rs"]
+mod grant_replacement;
+#[path = "desk/task_expansion.rs"]
+mod task_expansion;
+#[path = "desk/revoked_exit.rs"]
+mod revoked_exit;
 
 fn desk_fixture() -> Fixture {
     desk_mode(Mode::Paper)
@@ -101,7 +111,7 @@ fn check_desk(f: &Fixture, manual: &str, managed: &str, loss: &str, remaining: &
     assert_eq!(free(f, "desk-tickets"), cash(manual));
     assert_eq!(principal, cash(managed));
     assert_eq!(charged, cash(loss));
-    assert_eq!(capital.remaining_principal(), cash(remaining));
+    assert_eq!(capital.remaining_principal(), Some(cash(remaining)));
     assert_eq!(
         capital.remaining_task_principal("main-task"),
         Some(cash(remaining))
@@ -164,12 +174,76 @@ fn grant_and_source_are_explicit_and_immutable() {
     assert_eq!(free(&f, "desk-tickets"), cash("9200"));
     assert_eq!(free(&f, "A"), cash("800"));
     assert_eq!(f.core.ledger().unallocated(&asset("USDT")), cash("5000"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("2200"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("2200")));
     assert_eq!(
         f.core.capital().remaining_task_principal("main-task"),
         Some(cash("1200"))
     );
     replay(&mut f, &opening);
+}
+
+#[test]
+fn l5_revoking_a_grant_does_not_restore_personal_wallet_authority() {
+    let mut f = poly_recovery::wallet(Mode::Live);
+    assert!(f.core.manual_cash_owner_is_unique());
+    let opening = f.core.to_state_json();
+    committed(&mut f, poly_recovery::authority(Mode::Live));
+    committed(&mut f, command("revoke", "REVOKE"));
+    let mut replayed = EconomicCore::from_state_json(&opening).unwrap();
+    replayed.replay_events(&f.core.drain_events()).unwrap();
+    let compact = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+    for mut core in [replayed, compact, f.core] {
+        assert!(!core.manual_cash_owner_is_unique());
+        let before = core.to_state_json();
+        assert!(core.observe_personal_cash(cash("1100"), "synthetic", 137, 42,
+            &format!("0x{:064x}", 42), &f.logical, &f.mono).is_err());
+        assert_eq!(core.to_state_json(), before);
+    }
+}
+
+#[test]
+fn expired_grant_manual_draw_uses_only_settled_quote_and_replays() {
+    for revoke in [true, false] {
+        manual_draw_after_close(revoke);
+    }
+}
+
+fn manual_draw_after_close(revoke: bool) {
+    let mut f = poly_recovery::wallet(Mode::Live);
+    let opening = f.core.to_state_json();
+    committed(&mut f, poly_recovery::authority(Mode::Live));
+    committed(&mut f, allocate("first", "A", "300", "main-task"));
+    committed(&mut f, live_activation("30"));
+    assert_eq!(f.core.spendable_cash(&f.strategy).unwrap(), cash("700"));
+    if revoke {
+        committed(&mut f, command("revoke", "REVOKE"));
+    } else {
+        assert!(f.core.observe_grant_expiry(1000, &f.logical, &f.mono).unwrap());
+    }
+    let (t, m) = (&f.logical, &f.mono);
+    assert!(!f.core.observe_grant_expiry(1001, t, m).unwrap());
+    assert!(f.core.capital().confirmed_contract(&strategy("A")).is_none());
+    assert_eq!(f.core.spendable_cash(&f.strategy).unwrap(), cash("1000"));
+    let mut log = f.core.drain_events();
+    f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+    let terms = Json::parse(r#"{"schema":"myrmeon-order-request/2","account_scope":"acct-sim",
+        "book":"personal","origin":"PERSONAL","authorization_generation":1,"policy_version":1,
+        "request_id":"manual","deadline_ns":"60000000000","wait_policy":"NO_WAIT",
+        "order":{"venue":"polymarket","product":"PREDICTION_CLAIM","instrument":"PM.YES","side":"BUY",
+        "order_type":"GTC","quantity_kind":"SHARES","quantity":"1500","price":"0.5","fee_upper_bps":1000}}"#).unwrap();
+    let confirm = Json::object().set("request_id", Json::str("manual"))
+        .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+    f.core.submit_personal_request(&terms, &confirm, t, m).unwrap();
+    let order = f.core.admit_personal_request("manual", &f.strategy, 1, Price::parse("0.5").unwrap(),
+        &Default::default(), t, m).unwrap().unwrap();
+    assert!(order.reserved_cash > cash("700"));
+    let expected = cash("1000").checked_sub(order.reserved_cash).unwrap();
+    assert_eq!(f.core.spendable_cash(&f.strategy).unwrap(), expected);
+    assert_eq!(free(&f, "A"), expected);
+    assert_eq!(free(&f, "desk-tickets"), Cash::ZERO);
+    assert_eq!(f.core.ledger().total(&asset("pUSD")).unwrap(), cash("1000"));
+    log.extend(f.core.drain_events());
+    replay_history(&f, &opening, &log);
 }
 
 #[test]
@@ -196,30 +270,87 @@ fn prediction_manual_partial_cancel_and_late_fill_preserve_allocated_principal()
     f.core.install_transport_fact(&transport_start(&f, &order, "writer", 1), t, m).unwrap();
     let mut fill = fill_report(&f, &order, VenueReportKind::PartiallyFilled, "4", "0.5", "0.001", "one", "PM.YES");
     fill.venue = order.venue.clone();
+    fill.venue_order_id = format!("0x{:064x}", 0x9101u64);
     fill.fee_asset = asset("pUSD");
     fill.gross_quote = Some(cash("2"));
+    fill.native_trade_id = Some(format!("137:0x{:064x}:1", 101));
+    fill.claim_position = Some(myrmeon_core::event::ClaimPosition {
+        height: 100, log_index: 1, block_hash: Digest::of(b"first block"),
+    });
     f.core.apply_report(&fill, t, m).unwrap();
     let mut cancel = fill.clone();
+    cancel.claim_position = None;
     cancel.kind = VenueReportKind::Canceled;
     cancel.native_trade_id = None;
     cancel.gross_quote = None;
     cancel.fee = Cash::ZERO;
+    for unbound in [String::new(), format!("0x{:064x}", 0u64), format!("0x{:064x}", 0x9102u64)] {
+        let mut wrong = cancel.clone();
+        wrong.venue_order_id = unbound;
+        let prior = f.core.semantic_digest();
+        assert!(f.core.observe_terminal_dispute(&wrong, t, m).is_err());
+        assert!(f.core.apply_report(&wrong, t, m).is_err());
+        assert_eq!(prior, f.core.semantic_digest());
+        assert!(!f.core.terminal_disputed(&order.logical_order_id));
+    }
     f.core.apply_report(&cancel, t, m).unwrap();
+    let mut control = f.core.clone();
+    let mut witness = cancel.clone();
+    witness.kind = VenueReportKind::FilledCumulative;
+    witness.qty = Qty::parse("10").unwrap();
+    assert!(control.observe_terminal_dispute(&witness, t, m).unwrap());
+    assert_eq!(control.order(&order.logical_order_id).unwrap().state, OrderState::Canceled);
     assert_eq!(f.core.ledger().total(&asset("pUSD")).unwrap(), cash("997.999"));
     let mut log = f.core.drain_events();
     f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
     f.core.apply_report(&fill, t, m).unwrap();
-    fill.native_trade_id = Some("late".into());
+    fill.native_trade_id = Some(format!("137:0x{:064x}:2", 102));
+    fill.claim_position = Some(myrmeon_core::event::ClaimPosition {
+        height: 101, log_index: 2, block_hash: Digest::of(b"second block"),
+    });
     for _ in 0..2 {
         f.core.apply_report(&fill, t, m).unwrap();
     }
+    assert!(f.core.terminal_disputed(&order.logical_order_id));
+    assert!(f.core.has_unresolved_settlement());
+    assert_eq!(f.core.order(&order.logical_order_id).unwrap().reserved_cash, Cash::ZERO);
     let desk = f.core.ledger().strategy(&f.strategy).unwrap();
     assert_eq!(desk.assets.balance(&asset("pUSD")).free, cash("695.998"));
     assert_eq!(desk.assets.balance(&asset("PM.YES")).free, cash("8"));
     assert_eq!(f.core.ledger().strategy(&strategy("A")).unwrap().assets.balance(&asset("pUSD")).free, cash("300"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("200"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("200")));
     log.extend(f.core.drain_events());
     replay_history(&f, &opening, &log);
+}
+
+#[test]
+fn shared_cash_prediction_fees_and_recovery() {
+    let mut f = poly_recovery::wallet(Mode::Paper);
+    let opening = f.core.to_state_json();
+    committed(&mut f, poly_recovery::authority(Mode::Paper));
+    shared_cash::share(&mut f, "A", "1", "main-task");
+    for (slot, side, price, fee) in [
+        (1, Side::Buy, "0.5", "0.02"), (2, Side::Sell, "0.6", "0.03"),
+    ] {
+        let mut proposal = make_proposal(&f, &strategy("A"), slot, side, price, "10", Product::PredictionClaim, "PM.YES");
+        if let myrmeon_core::event::Action::PlaceIoc { venue, .. } = &mut proposal.actions[0] {
+            *venue = VenueId::new("polymarket").unwrap();
+        }
+        let receipt = f.core.admit(&proposal, &f.logical, &f.mono, None).unwrap();
+        assert_eq!(receipt.disposition, Disposition::Accepted);
+        let order = &receipt.order_refs[0];
+        let mut fill = fill_report(&f, order, VenueReportKind::Filled, "10", price, fee, side.as_str(), "PM.YES");
+        fill.venue = order.venue.clone();
+        fill.fee_asset = asset("pUSD");
+        for _ in 0..2 {
+            f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        }
+        EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    }
+    assert_eq!(free(&f, "desk-tickets"), cash("999"));
+    assert_eq!(free(&f, "A"), cash("1.95"));
+    assert_eq!(f.core.spendable_cash(&strategy("A")).unwrap(), cash("1000.95"));
+    replay(&mut f, &opening);
 }
 
 #[test]
@@ -249,7 +380,7 @@ fn prediction_revolving_buy_and_sale_fees_reduce_principal_once() {
         assert_eq!(f.core.capital().trading_limit(a).unwrap(), cash(expected));
         assert_eq!(free(&f, "A"), cash(if side == Side::Buy { "294.98" } else { "298.95" }));
         assert_eq!(a.revolving.as_ref().unwrap().net, cash(if side == Side::Buy { "0" } else { "-1.05" }));
-        assert_eq!(f.core.capital().remaining_principal(), cash("200"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("200")));
     }
     assert_eq!(f.core.ledger().total(&asset("pUSD")).unwrap(), cash("998.95"));
     replay(&mut f, &opening);
@@ -334,7 +465,7 @@ fn reservations_and_returns_are_held_through_matching_ack() {
         f.core.ledger().total(&asset("USDT")).unwrap(),
         cash("15000")
     );
-    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
     assert_eq!(
         f.core.capital().remaining_task_principal("main-task"),
         Some(Cash::ZERO)
@@ -347,15 +478,15 @@ fn reservations_and_returns_are_held_through_matching_ack() {
     assert_eq!(pending(&mut f, cmd.clone()), returned);
     assert!(submit(&mut f, give_back("give", "A", "1")).is_err());
     let mut restart = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
-    assert_eq!(restart.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(restart.capital().remaining_principal(), Some(Cash::ZERO));
     restart
         .ack_capital_command(returned.epoch, returned.sequence, returned.event_id)
         .unwrap();
-    assert_eq!(restart.capital().remaining_principal(), cash("2500"));
+    assert_eq!(restart.capital().remaining_principal(), Some(cash("2500")));
     assert!(manual(&mut f, "manual-during-return", "8000").is_none());
     ack(&mut f, &returned);
     assert_eq!(free(&f, "desk-tickets"), cash("9500"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("2500"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("2500")));
     assert_eq!(
         submit(&mut f, cmd).unwrap(),
         CapitalSubmission::Durable(returned)
@@ -406,7 +537,7 @@ fn last_task_capacity_can_only_be_reserved_once_across_restart() {
         assert_eq!(free(&f, winner), cash("1500"));
         assert_eq!(free(&f, "desk-tickets"), cash("6000"));
         assert!(f.core.capital().allocation(loser).is_none());
-        assert_eq!(f.core.capital().remaining_principal(), cash("1000"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("1000")));
         assert_eq!(
             f.core.capital().remaining_task_principal("main-task"),
             Some(Cash::ZERO)
@@ -426,7 +557,7 @@ fn task_history_and_book_permissions_survive_zero_and_renewal() {
                 .set("allow_additional_principal", Json::Bool(book)),
         );
         committed(&mut f, give_back("partial", "A", "1000"));
-        assert_eq!(f.core.capital().remaining_principal(), cash("2500"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("2500")));
         assert_eq!(
             f.core.capital().remaining_task_principal("main-task"),
             Some(cash("1500"))
@@ -473,7 +604,7 @@ fn hundred_rotations_reuse_only_durable_principal_and_the_original_books() {
             committed(&mut f, draw);
             check_desk(&f, "7000", "3000", "0", "0");
             assert_eq!(free(&f, owner), cash("3000"));
-            assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+            assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
             assert!(submit(
                 &mut f,
                 transfer("excess", "ADD_PRINCIPAL", owner, "0.00000001")
@@ -598,7 +729,7 @@ fn loss_stays_charged_after_a_returns_and_b_profits() {
     assert_eq!(admit_spot(&mut f, "B", 6, Side::Buy, "1000.01").disposition.code(),
         Some("INSUFFICIENT_FUNDS"));
     assert_eq!(admit_spot(&mut f, "B", 7, Side::Buy, "1000").disposition, Disposition::Accepted);
-    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
     assert_eq!(
         f.core.ledger().total(&asset("USDT")).unwrap(),
         cash("15000")
@@ -715,7 +846,7 @@ fn split_keeps_loss_and_proves_exit_before_reentry() {
         f.core.capital().allocation("A").unwrap().principal,
         cash("500")
     );
-    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
     committed(&mut f, activate("run-B", "B", 1, None));
     spot_trade(&mut f, "B", 3, Side::Buy, "100", "0");
     let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
@@ -755,7 +886,7 @@ fn buy_and_sell_fees_reduce_available_profits_then_principal_exactly_once() {
     assert_eq!(a.managed_principal().unwrap(), cash("99"));
     assert_eq!(a.surplus().unwrap(), Cash::ZERO);
     exit(&mut f, give_back("exit", "A", "99"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("99"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("99")));
     replay(&mut f, &opening);
 }
 
@@ -885,7 +1016,7 @@ fn full_loss_survives_deposit_replacement_attempt_and_renewal() {
     assert_eq!(view.str_field("managed_principal").unwrap(), "0");
     assert_eq!(view.str_field("net_inflow").unwrap(), "100");
     assert_eq!(view.str_field("net_realized_profit").unwrap(), "-100");
-    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
     assert!(submit(&mut f, give_back("none", "A", "0.00000001")).is_err());
     committed(&mut f, command("revoke", "REVOKE"));
     assert!(submit(
@@ -905,7 +1036,7 @@ fn full_loss_survives_deposit_replacement_attempt_and_renewal() {
     f.core
         .allocate(&f.strategy, &asset("USDT"), cash("500"))
         .unwrap();
-    assert_eq!(f.core.capital().remaining_principal(), Cash::ZERO);
+    assert_eq!(f.core.capital().remaining_principal(), Some(Cash::ZERO));
     assert!(submit(
         &mut f,
         allocate("full", "B", "1", "main-task").set("grant_generation", Json::int(2))
@@ -1086,7 +1217,7 @@ fn profit_is_other_cash_on_exit_and_cannot_be_reused() {
     assert_eq!(f.core.capital().trading_limit(a).unwrap(), Cash::ZERO);
     assert_eq!(a.surplus().unwrap(), Cash::ZERO);
     assert_eq!(a.revolving.as_ref().unwrap().other_returned, cash("10"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("100"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("100")));
     assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
     replay(&mut f, &opening);
 }
@@ -1276,7 +1407,7 @@ fn live_desk_only_moves_reviewed_principal_without_strategy_or_profit_authority(
     committed(&mut f, split(&[("B", "300"), ("C", "100")]));
     committed(&mut f, give_back("part", "B", "300"));
     assert_eq!(free(&f, "desk-tickets"), cash("9200.95"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("2300"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("2300")));
     assert_eq!(f.core.capital().remaining_task_principal("main-task"), Some(cash("1300")));
     let renew = approval.set("command_id", Json::str("renew")).set("grant_generation", Json::int(2));
     assert!(submit(&mut f, renew.clone().set("max_reinvest_bps", Json::int(1))).is_err());
@@ -1590,7 +1721,7 @@ fn inactive_desk_grant_preserves_receipts_and_cash_without_exit_authority() {
                 CapitalSubmission::Pending(receipt.clone())
             );
             assert_eq!(free(&f, "desk-tickets"), cash("8500"));
-            assert_eq!(f.core.capital().remaining_principal(), cash("1500"));
+            assert_eq!(f.core.capital().remaining_principal(), Some(cash("1500")));
             assert_eq!(
                 f.core.capital().remaining_task_principal("main-task"),
                 Some(cash("500"))
@@ -1614,7 +1745,7 @@ fn inactive_desk_grant_preserves_receipts_and_cash_without_exit_authority() {
         assert_eq!(free(&f, "desk-tickets"), cash("9000"));
         assert_eq!(free(&f, "A"), cash("1000"));
         // Unused principal remains visible after spending authority ends.
-        assert_eq!(f.core.capital().remaining_principal(), cash("2000"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("2000")));
         assert_eq!(
             f.core.capital().remaining_task_principal("main-task"),
             Some(cash("1000"))
@@ -1755,7 +1886,12 @@ fn cancel_personal_gtc(f: &mut Fixture, retry: bool, report_first: bool) {
     assert!(f.core.desk_evidence_clear());
     let mut corrected = f.core.clone();
     report.qty = Qty::parse("0.5").unwrap();
-    corrected.apply_report(&report, t, m).unwrap();
+    assert!(matches!(
+        corrected.apply_report(&report, t, m),
+        Err(myrmeon_core::EconError::Conflict { what: "TERMINAL_CUMULATIVE" })
+    ));
+    assert!(corrected.terminal_disputed(&target));
+    assert_eq!(corrected.order(&target).unwrap().terminal_cumulative_qty, Some(Cash::ZERO));
     assert!(corrected.has_unresolved_settlement());
     assert!(!corrected.desk_evidence_clear());
 }
@@ -1874,6 +2010,102 @@ fn desk_cancel_requires_bound_receipt_and_no_other_risk() {
 #[test]
 fn managed_placement_after_personal_cancel_requires_bound_receipt_and_no_other_risk() {
     check_cancel_evidence(true);
+}
+
+#[test]
+fn managed_approval_cursor_follows_the_open_original_across_handoff() {
+    // Only a separately funded pool permits this active contract handoff.
+    let mut f = spot_core();
+    let mut config = config(Product::Spot, "BTCUSDT");
+    config.descriptor.mode = Mode::LiveControlled;
+    config.descriptor.venue = VenueId::new("binance").unwrap();
+    f.core = EconomicCore::new(config, f.timeline.clone()).unwrap();
+    f.core.install_balance(&asset("USDT"), cash("5000")).unwrap();
+    let opening = f.core.to_state_json();
+    committed(&mut f, grant("3000", true, None));
+    committed(&mut f, allocate("initial", "A", "800", "main-task"));
+    committed(&mut f, activate("run-A", "A", 1, None));
+    let mut p = make_proposal(
+        &f,
+        &strategy("A"),
+        1,
+        Side::Buy,
+        "100",
+        "1",
+        Product::Spot,
+        "BTCUSDT",
+    );
+    p.trigger_key.mode = Mode::LiveControlled;
+    p.decision_key.trigger_digest = p.trigger_key.digest();
+    let price = Price::parse("100").unwrap();
+    p.actions = vec![myrmeon_core::event::Action::PlaceNative {
+        venue: VenueId::new("binance").unwrap(),
+        instrument: InstrumentId::new("BTCUSDT").unwrap(),
+        product: Product::Spot,
+        side: Side::Buy,
+        price,
+        qty: Qty::parse("1").unwrap(),
+        total_pusd: None,
+        reduce_only: false,
+        native_order: myrmeon_core::native_order::NativeOrder {
+            order_type: "LIMIT".into(),
+            time_in_force: Some("GTC".into()),
+            ..Default::default()
+        },
+    }];
+    let admitted = f.core.admit(&p, &f.logical, &f.mono, Some(price)).unwrap();
+    assert_eq!(admitted.disposition, Disposition::Accepted);
+    let order = &admitted.order_refs[0];
+    let id = order.logical_order_id;
+    let cursor = Some(admitted.accepted_cursor);
+    let fact = transport_start(&f, order, "writer", 1);
+    f.core.install_transport_fact(&fact, &f.logical, &f.mono).unwrap();
+    assert_eq!(f.core.confirmed_order_approval(&id), None);
+    let mut report = fill_report(&f, order, VenueReportKind::Accepted, "0", "0", "0", "", "BTCUSDT");
+    report.venue = order.venue.clone();
+    report.venue_order_id = "124".into();
+    report.native_trade_id = None;
+    f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+    assert_eq!(f.core.confirmed_order_approval(&id), cursor);
+    // The same historical approval is still visible after a missing writer
+    // suffix, but cannot qualify the reservation for a new contract.
+    let mut interrupted = f.core.clone();
+    interrupted.set_stream_epoch(interrupted.stream_epoch() + 1);
+    assert!(interrupted.cancel_tail_uncertain(&id));
+    assert_eq!(interrupted.confirmed_order_approval(&id), cursor);
+    let successor = prepared_command(&f, activate("run-B", "A", 2, None)).unwrap();
+    f.core.preflight_capital_command(&successor, 100).unwrap();
+    let before = interrupted.semantic_digest();
+    let refusal = myrmeon_core::EconError::Conflict {
+        what: "capital book has open or unknown orders, positions, or settlement responsibility",
+    };
+    assert_eq!(interrupted.preflight_capital_command(&successor, 100), Err(refusal.clone()));
+    assert_eq!(
+        interrupted.propose_capital_command(&successor, 100, &f.logical, &f.mono),
+        Err(refusal)
+    );
+    assert_eq!(interrupted.semantic_digest(), before);
+    assert_eq!(interrupted.capital().order_owner(&id).unwrap().generation, 1);
+    assert_eq!(interrupted.capital_command_receipt(&successor).unwrap(), None);
+    committed(&mut f, activate("run-B", "A", 2, None));
+    assert_eq!(f.core.capital().order_owner(&id).unwrap().generation, 1);
+    assert_eq!(f.core.confirmed_order_approval(&id), cursor);
+    let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+    replay.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(replay.confirmed_order_approval(&id), cursor);
+    for image in [
+        f.core.recovery_image().unwrap(),
+        f.core.compact_recovery_image().unwrap(),
+    ] {
+        let restored = EconomicCore::from_recovery_image(image).unwrap();
+        assert_eq!(restored.semantic_digest(), f.core.semantic_digest());
+        assert_eq!(restored.confirmed_order_approval(&id), cursor);
+    }
+    report.kind = VenueReportKind::Canceled;
+    f.core.apply_report(&report, &f.logical, &f.mono).unwrap();
+    assert_eq!(f.core.confirmed_order_approval(&id), None);
+    replay.replay_events(&f.core.drain_events()).unwrap();
+    assert_eq!(replay.confirmed_order_approval(&id), None);
 }
 
 fn check_cancel_evidence(active: bool) {
@@ -2072,7 +2304,7 @@ fn operator_exit_consumes_one_review_after_expiry_or_revocation_without_reauthor
         assert_eq!(receipt.effect.str_field("other_cash"), Ok("0"));
         assert_eq!(free(&f, "desk-tickets"), cash("8500"));
         assert_eq!(free(&f, "A"), cash("1000"));
-        assert_eq!(f.core.capital().remaining_principal(), cash("1500"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("1500")));
         assert_eq!(
             f.core
                 .propose_capital_command(&request, 1100, &f.logical, &f.mono)
@@ -2086,7 +2318,7 @@ fn operator_exit_consumes_one_review_after_expiry_or_revocation_without_reauthor
         ack(&mut f, &receipt);
         assert_eq!(restart.semantic_digest(), f.core.semantic_digest());
         assert_eq!(free(&f, "desk-tickets"), cash("9000"));
-        assert_eq!(f.core.capital().remaining_principal(), cash("2000"));
+        assert_eq!(f.core.capital().remaining_principal(), Some(cash("2000")));
         assert_eq!(
             f.core.capital().remaining_task_principal("main-task"),
             Some(cash("1000"))
@@ -2136,7 +2368,7 @@ fn operator_exit_preserves_fees_and_charged_loss_after_contract_deadline() {
     assert_eq!(a.principal, cash("501.5"));
     assert_eq!(a.managed_principal().unwrap(), Cash::ZERO);
     assert_eq!(a.net_inflow().unwrap(), cash("501.5"));
-    assert_eq!(f.core.capital().remaining_principal(), cash("2498.5"));
+    assert_eq!(f.core.capital().remaining_principal(), Some(cash("2498.5")));
     assert_eq!(free(&f, "desk-tickets"), cash("9498.5"));
     assert!(f.core.verified_revolving_exit(&strategy("A")).unwrap());
     assert!(f.core.capital().grant().unwrap().revoked);

@@ -1,5 +1,5 @@
-//! Verified TLS. No redirects, 0-RTT or automatic replay. All optimizations
-//! default off. A slot belongs to a single client, credential revision and
+//! Verified TLS. No redirects, 0-RTT or automatic replay. Polymarket overlaps
+//! setup by default. A slot belongs to a single client, credential revision and
 //! purpose. Only fully consumed, explicitly framed successes can return.
 //! Each new request is signed after checkout and crosses its own send gate.
 use crate::gateway::FirstWrite;
@@ -17,6 +17,9 @@ use ureq_proto::BodyMode;
 use zeroize::Zeroizing;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
+
+#[cfg(all(test, feature = "polymarket-native", feature = "client-range-fixtures"))]
+mod latency_fixture;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -166,7 +169,8 @@ fn options(target: Target) -> Options {
 /// account, credential or application data enters the handshake worker.
 pub(crate) struct Standby {
     eager: bool,
-    refill: std::sync::mpsc::SyncSender<()>,
+    refill: std::sync::mpsc::SyncSender<Instant>,
+    last_order: std::sync::Mutex<Option<Instant>>,
     ready: Arc<std::sync::Mutex<Option<Session>>>,
 }
 impl Standby {
@@ -178,30 +182,43 @@ impl Standby {
             _ => false,
         };
         if !eager && !demand { return None; }
-        let (refill, rx) = std::sync::mpsc::sync_channel(1);
+        let (refill, rx) = std::sync::mpsc::sync_channel::<Instant>(1);
         let ready = Arc::new(std::sync::Mutex::new(None));
         let slot = ready.clone();
         let (target, tls, timeout) = (http.target, http.tls.clone(), http.timeout);
         std::thread::Builder::new().name("execution-preconnect".into()).spawn(move || {
-            while rx.recv().is_ok() {
+            while let Ok(mut due) = rx.recv() {
+                // One speculative setup at most. A preflight or changed
+                // cadence supersedes the timer. Disconnect cancels the wait.
+                while let Some(left) = due.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(left) {
+                        Ok(next) => due = next,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
                 if slot.lock().unwrap().is_some() { continue; }
                 if let Ok(session) = Http::handshake(target, tls.clone(), timeout) {
                     *slot.lock().unwrap() = Some(session);
                 }
             }
         }).ok()?;
-        if eager { let _ = refill.try_send(()); }
-        Some(Self { eager, refill, ready })
+        if eager { let _ = refill.try_send(Instant::now()); }
+        Some(Self { eager, refill, ready, last_order: Default::default() })
     }
-    fn take(&self, timeout: Duration) -> Option<Session> {
+    fn next_setup(&self, now: Instant) -> Instant {
+        // Measure every placement, including reuse hits. A gap between
+        // standby checkouts alone would mistake frequent reuse for idle time.
+        let previous = self.last_order.lock().ok().and_then(|mut last| last.replace(now));
+        match previous.map(|t| now.saturating_duration_since(t)) {
+            Some(gap) if (25..=120).contains(&gap.as_secs()) => now + gap - Duration::from_secs(5),
+            _ => now,
+        }
+    }
+    fn take(&self, timeout: Duration, due: Instant) -> Option<Session> {
         let session = self.ready.lock().ok()?.take();
-        // Do not schedule a second handshake when a stale standby must be replaced.
-        let candidate = match session {
-            Some(s) => Some(s.checkout(timeout)?),
-            None => None,
-        };
-        if self.eager { let _ = self.refill.try_send(()); }
-        candidate
+        if self.eager { let _ = self.refill.try_send(due); }
+        session.and_then(|s| s.checkout(timeout))
     }
 }
 
@@ -255,6 +272,7 @@ impl Write for TimedSocket {
 
 pub(crate) struct Session {
     born: Instant,
+    checked_out: bool,
     requests: u16,
     tls: ClientConnection,
     socket: TimedSocket,
@@ -293,10 +311,18 @@ impl Session {
         if self.requests >= 64 || self.born.elapsed() >= Duration::from_secs(30)
             || self.tls.wants_write() { return None; }
         self.socket.stream.set_nonblocking(true).ok()?;
+        self.quiet(self.requests==0)?;
+        self.socket.stream.set_nonblocking(false).ok()?;
+        self.checked_out = true;
+        self.socket.deadline = Instant::now().checked_add(timeout)?;
+        Some(self)
+    }
+
+    fn quiet(&mut self, unused: bool) -> Option<()> {
         // New TLS 1.3 sessions can receive post-handshake tickets while the
         // independent allowance read runs. Consume only complete control records.
         // Never drain a reused socket or accept unsolicited application data.
-        if self.requests==0 && self.tls.protocol_version()==Some(rustls::ProtocolVersion::TLSv1_3) {
+        if unused && self.tls.protocol_version()==Some(rustls::ProtocolVersion::TLSv1_3) {
             for _ in 0..4 {
                 let mut header=[0u8;5];
                 match self.socket.stream.peek(&mut header) {
@@ -318,14 +344,13 @@ impl Session {
         }
         if !matches!(self.socket.stream.peek(&mut [0; 1]), Err(ref e)
             if e.kind() == io::ErrorKind::WouldBlock) { return None; }
-        self.socket.stream.set_nonblocking(false).ok()?;
-        self.socket.deadline = Instant::now().checked_add(timeout)?;
-        Some(self)
+        Some(())
     }
 }
 
 pub(crate) struct Pending {
     return_slot: Option<ReadSlot>,
+    pooled_placement: bool,
     session: Session,
     call: Call<RecvResponse>,
 }
@@ -378,7 +403,7 @@ impl Http {
         while tls.is_handshaking() || tls.wants_write() {
             tls.complete_io(&mut socket)?;
         }
-        Ok(Session { born: Instant::now(), requests: 0, tls, socket })
+        Ok(Session { born: Instant::now(), checked_out: false, requests: 0, tls, socket })
     }
 
     pub fn connect(&self) -> io::Result<Session> {
@@ -399,16 +424,17 @@ impl Http {
         if let Some(w) = self.standby.get_or_init(|| Standby::start(self)) {
             if let Ok(mut slot) = w.ready.try_lock() {
                 if slot.as_ref().is_some_and(|s|s.born.elapsed() >= Duration::from_secs(25)) { slot.take(); }
-                if slot.is_none() { let _ = w.refill.try_send(()); }
+                if slot.is_none() { let _ = w.refill.try_send(Instant::now()); }
             }
         }
     }
     pub(crate) fn connect_order(&self) -> io::Result<Session> {
         let begin = Instant::now();
+        let standby = self.standby.get_or_init(|| Standby::start(self)).as_ref();
+        let due = standby.filter(|w| w.eager).map_or(begin, |w| w.next_setup(begin));
         let (session, path) = if let Some(s) = self.writes().and_then(|slot| checkout(slot, self.timeout)) {
             (s, "REUSED")
-        } else if let Some(s) = self.standby.get_or_init(|| Standby::start(self))
-            .as_ref().and_then(|standby| standby.take(self.timeout)) {
+        } else if let Some(s) = standby.and_then(|w| w.take(self.timeout, due)) {
             (s, "STANDBY")
         } else {
             (self.connect()?, "FRESH")
@@ -463,10 +489,11 @@ impl Http {
         if !target.starts_with('/') { return Err(invalid("invalid request target")); }
         let read_slot = match (&method, first.is_some()) {
             (&Method::GET, false) if !target.starts_with("/auth/") => self.reads().cloned(),
-            (&Method::POST | &Method::DELETE, true) => self.writes().cloned(),
+            (&Method::POST, true) => self.writes().cloned(),
             _ => None,
         };
         session.requests += 1;
+        let pooled_placement = method == Method::POST && read_slot.is_some();
         let mut builder = Request::builder().method(method)
             .uri(format!("https://{}{target}", self.target.authority()))
             .header("Connection", if read_slot.is_some() { "keep-alive" } else { "close" }).header("Accept","application/json")
@@ -536,10 +563,10 @@ impl Http {
                 gate(&mut || {
                     // A response before this request is unsolicited. Nothing
                     // may leave this socket and the order is never replayed.
-                    if offset == 0 && session.requests > 1 && !matches!(
-                        session.socket.stream.peek(&mut [0; 1]),
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
-                    ) { return Err(invalid("reused connection was not quiet")); }
+                    if offset == 0 && session.checked_out
+                        && (session.born.elapsed() >= Duration::from_secs(30)
+                            || session.quiet(session.requests == 1).is_none())
+                    { return Err(invalid("checked-out connection expired or was not quiet")); }
                     io.try_write(&ciphertext[offset..end])
                 })
             } else {
@@ -571,14 +598,54 @@ impl Http {
         session.socket.deadline = Instant::now() + self.timeout;
         Ok(Pending {
             return_slot: read_slot,
+            pooled_placement,
             session,
             call: response,
         })
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderReader {
+    Exchange,
+    Polymarket,
+    Binance,
+    #[cfg(feature = "client-range-fixtures")]
+    ControlledSpotPlacement,
+    ControlledSpotHistory,
+    NativeSpotHistory,
+}
+
 impl Pending {
-    pub fn read(mut self) -> io::Result<Response> {
+    pub fn read(self) -> io::Result<Response> {
+        self.read_response(OrderReader::Exchange)
+    }
+
+    pub(crate) fn read_binance_order(self) -> io::Result<Response> {
+        self.read_response(OrderReader::Binance)
+    }
+
+    #[cfg(feature = "client-range-fixtures")]
+    pub(crate) fn read_controlled_spot_placement(self) -> io::Result<Response> {
+        self.read_response(OrderReader::ControlledSpotPlacement)
+    }
+
+    pub(crate) fn read_native_spot_history(self) -> io::Result<Response> {
+        self.read_response(OrderReader::NativeSpotHistory)
+    }
+
+    pub(crate) fn read_controlled_spot_history(self) -> io::Result<Response> {
+        self.read_response(OrderReader::ControlledSpotHistory)
+    }
+
+    /// Single Polymarket placements always need the strict JSON envelope.
+    /// The exchange metadata reader otherwise collapses duplicate fields.
+    #[cfg(feature = "polymarket-native")]
+    pub(crate) fn read_placement(self) -> io::Result<Response> {
+        self.read_response(OrderReader::Polymarket)
+    }
+
+    fn read_response(mut self, reader: OrderReader) -> io::Result<Response> {
         let mut stream = rustls::Stream::new(&mut self.session.tls, &mut self.session.socket);
         let mut input = Zeroizing::new(Vec::new());
         let mut buffer = Zeroizing::new([0u8; 8192]);
@@ -637,8 +704,59 @@ impl Pending {
             }
             input.extend_from_slice(&buffer[..n]);
         }
-        let json =
-            exchange_document(std::str::from_utf8(&result).map_err(http_error)?)?;
+        let text = std::str::from_utf8(&result).map_err(http_error)?;
+        #[cfg(feature = "client-range-fixtures")]
+        let placement = reader == OrderReader::ControlledSpotPlacement;
+        #[cfg(not(feature = "client-range-fixtures"))]
+        let placement = false;
+        let strict_spot = placement && (200..300).contains(&status);
+        let native_history = reader == OrderReader::NativeSpotHistory;
+        let strict_spot = strict_spot || reader == OrderReader::ControlledSpotHistory || native_history;
+        let mut json = match reader {
+            _ if strict_spot => {
+                let h = response.headers();
+                // The native GET reader also accepts a fully consumed single
+                // chunked body. The legacy counted and placement contracts
+                // still require exactly one matching Content-Length.
+                let sized = !h.contains_key("transfer-encoding")
+                    && h.get_all("content-length").iter().count() == 1
+                    && h.get("content-length").and_then(|v| v.to_str().ok()?.parse::<usize>().ok()) == Some(result.len());
+                let chunked = native_history && !h.contains_key("content-length")
+                    && h.get_all("transfer-encoding").iter().count() == 1
+                    && h.get("transfer-encoding").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"chunked"));
+                if (!native_history && status != 200) || close_delimited || h.contains_key("content-range")
+                    || h.contains_key("content-encoding") || h.contains_key("trailer") || h.contains_key("upgrade")
+                    || !(sized || chunked) {
+                    return Err(invalid("incomplete controlled Spot response"));
+                }
+                Json::parse(text).map_err(|_| invalid("invalid controlled Spot response"))?
+            }
+            OrderReader::Polymarket => Json::parse(text).map_err(|_| invalid("invalid CLOB placement JSON"))?,
+            _ => exchange_document(text)?,
+        };
+        // A map can hide a duplicate carrying a child ID or nonzero fills.
+        // Recheck only Binance denial candidates. Ordinary exchange responses
+        // retain the decimal-preserving decoder and metadata conventions.
+        let denial = (reader == OrderReader::Binance || placement) && (json.get("code").is_some()
+            || json.get("status").and_then(Json::as_str) == Some("REJECTED")
+            || json.get("algoStatus").and_then(Json::as_str) == Some("REJECTED"));
+        if denial {
+            json = Json::parse(text).map_err(|_| invalid("invalid Binance order response"))?;
+        }
+        // No pipelining. A second buffered reply cannot be attributed to this order.
+        // List placements use the exchange reader. The outbound method
+        // and selected placement cache determine the receipt obligation.
+        let reusable_order = self.pooled_placement
+            && matches!(reader, OrderReader::Binance | OrderReader::Exchange);
+        if reusable_order && !denial {
+            json = Json::parse(text).map_err(|_| invalid("ambiguous pooled Binance response"))?;
+        }
+        let strict = denial || strict_spot || reader == OrderReader::Polymarket || reusable_order;
+        if strict
+            && (!input.is_empty() || matches!(self.session.tls.reader().read(&mut [0u8; 1]), Ok(1)))
+        {
+            return Err(invalid("unexpected bytes after native order response"));
+        }
         // Explicitly framed, successful, single responses only. Never pool
         // EOF-delimited, ambiguous, unsolicited, or partially consumed data.
         let reused = self.session.requests > 1;

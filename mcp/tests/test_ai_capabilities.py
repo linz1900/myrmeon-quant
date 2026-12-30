@@ -245,6 +245,72 @@ class ServerCapabilityAuthorizationTests(TestCase):
             with self.assertRaises(PolicyError):
                 self.facade._authorize(tool)
 
+    def test_one_snapshot_even_if_file_is_replaced_during_decision(self):
+        rows = [dict(grant_id=key, source="desktop-ai-access", expires_at_ns=expiry, scopes=[scope])
+                for key, expiry, scope in (("test-r", 99, "research"), ("test-p", 125, "paper"))]
+        store = self.facade.grants
+        for ordered in (rows, rows[::-1]):
+            self.path.write_text(json.dumps(dict(schema=policy.GRANT_SCHEMA, principal="local-research",
+                                                 grants=ordered)), encoding="utf-8")
+            load = store._load
+
+            def replace():
+                document = load()
+                self.write(["live_proposal"])
+                return document
+
+            with patch.object(store, "_load", side_effect=replace) as reader, patch.object(
+                    policy.time, "time_ns", side_effect=[100]) as clock:
+                result = store.require_capabilities(("paper",))
+            reader.assert_called_once_with()
+            clock.assert_called_once_with()
+            self.assertEqual((result["grant_id"], result["expires_at_ns"]), ("test-p", 125))
+            self.assertEqual(result["granted_scopes"], ["paper"])
+            with self.assertRaises(PolicyError):
+                store.require_capabilities(("paper",))
+
+    def test_split_grants_overlap_revocation_and_activity_visibility(self):
+        rows = [dict(grant_id=key, source="desktop-ai-access", expires_at_ns=expiry, scopes=[scope])
+                for key, expiry, scope in (("r", 120, "research"), ("p1", 110, "paper"), ("p2", 125, "paper"),
+                                           ("expired", 100, "live_proposal"), ("revoked", 140, "paper"))]
+        rows[-1]["revoked"] = True
+        self.path.write_text(json.dumps(dict(schema=policy.GRANT_SCHEMA, principal="local-research",
+                                             grants=rows)), encoding="utf-8")
+        store = self.facade.grants = GrantStore(self.path, "local-research", now_ns=100)
+        with self.assertRaises(PolicyError):
+            store.require_capabilities(("live_proposal",))
+        decision = store.require_capabilities(("paper", "research"))
+        self.assertIsNone(decision["grant_id"])
+        self.assertEqual(decision["expires_at_ns"], 120)
+        self.assertEqual([g["grant_id"] for g in decision["capability_grants"]["paper"]], ["p2", "p1"])
+        self.facade.ledger = type("Fixture", (), {
+            "iter_tasks": lambda self: [dict(task_id="proof", principal=server.PRINCIPAL, task_type="STRATEGY_PLAN")],
+            "backtest_service_online": lambda self: False,
+        })()
+        with patch.object(store, "_load", wraps=store._load) as reader:
+            activity = server._dispatch(self.facade, "get_local_activity", {}).structured_content
+        reader.assert_called_once_with()
+        self.assertEqual(activity["authorization_expires_at_ns"], 120)
+        self.assertEqual(activity["capability_grants"], decision["capability_grants"])
+        self.assertEqual([row["task_id"] for row in activity["tasks"]], ["proof"])
+        self.assertTrue(activity["backtest_permitted"])
+        self.write([])
+        empty = server._dispatch(self.facade, "get_local_activity", {}).structured_content
+        self.assertFalse(empty["backtest_permitted"])
+        self.assertEqual((empty["tasks"], empty["capability_grants"]), ([], {}))
+        self.assertIsNone(empty["authorization_expires_at_ns"])
+
+    def test_revision_and_permissions_use_same_bytes(self):
+        self.write(["paper"])
+        saved = self.path.read_bytes()
+        self.write(["live_proposal"])
+        with patch.object(Path, "read_bytes", return_value=saved) as reader:
+            result = read_capability_state(self.path, "local-research")
+        reader.assert_called_once_with()
+        self.assertEqual(result["revision"], hashlib.sha256(saved).hexdigest())
+        self.assertTrue(result["paper"])
+        self.assertFalse(result["live_proposal"])
+
     def test_legacy_old_scopes_do_not_authorize_any_capability_tool(self):
         self.write(["deploy", "control", "capital_use", "capital_manage", "risk_select", "execute_once"], managed=False)
         for tool in ("compose_strategy", "submit_strategy_plan", "propose_contract"):

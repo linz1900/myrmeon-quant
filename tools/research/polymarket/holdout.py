@@ -406,6 +406,70 @@ def day(t):
     return datetime.fromtimestamp(int(t), timezone.utc).date().isoformat()
 
 
+def proxy_groups(trades, stats):
+    """Group purchases on their visible clock. Only an explicit source order breaks a tie."""
+    if len(trades) > 100000:
+        raise ValueError("use a shorter trade window")
+    unique = {}
+    by_time = defaultdict(list)
+    for item in trades:
+        if isinstance(item, dict):
+            t, side, price, size = (item[k] for k in ("visible", "side", "price", "size"))
+            identity, sequence = item.get("trade_id"), item.get("trusted_sequence")
+        else:
+            t, side, price, size = item
+            identity = sequence = None
+        t, price, size = dec(t), dec(price), dec(size)
+        if t < 0 or type(side) is not int or side not in (0, 1) or size < 0:
+            raise ValueError("invalid trade observation")
+        if sequence is not None and (type(sequence) is not int or sequence < 0):
+            raise ValueError("invalid trusted sequence")
+        if identity is None:
+            by_time[side, t].append((price, size, sequence))
+            continue
+        if type(identity) not in (str, int) or not str(identity).strip() or len(str(identity)) > 256:
+            raise ValueError("invalid trade identity")
+        identity = str(identity)
+        if identity in unique:
+            first, *prior = unique[identity]
+            if prior != [side, price, size, sequence]:
+                raise ValueError("conflicting trade identity")
+            stats["repeated_trade"] += 1
+            t = min(first, t)
+        unique[identity] = t, side, price, size, sequence
+    for t, side, price, size, sequence in unique.values():
+        by_time[side, t].append((price, size, sequence))
+
+    groups = {0: [], 1: []}
+    for (side, t), items in sorted(by_time.items()):
+        stats["trades"] += len(items)
+        sequences = {s for _, _, s in items}
+        ambiguous = False
+        if len(items) > 1:
+            if None not in sequences and len(sequences) == len(items):
+                items.sort(key=lambda item: item[2])
+            elif len({(p, q) for p, q, _ in items}) > 1:
+                ambiguous = True
+                stats["ambiguous_trade_groups"] += 1
+            else:
+                # Equivalent economics, no authoritative first identity.
+                items = [(p, q, None) for p, q, _ in items]
+        groups[side].append((t, items, ambiguous))
+    return groups
+
+
+def quote_cutoff(r, rules):
+    """First excluded epoch and reason, independent of account admission."""
+    cutoffs = [
+        (dec(r[field]), reason)
+        for field, reason in (("close", "CLOSED"), ("expiry", "EXPIRED"))
+        if r.get(field) is not None
+    ]
+    if rules["split"]:
+        cutoffs.append((dec(rules["split"][-1]), "OUTSIDE_HOLDOUT"))
+    return min(cutoffs, default=(None, None))
+
+
 def normalize(row, rules, stats):
     r = dict(row)
     for name, source in rules["columns"].items():
@@ -457,6 +521,8 @@ def normalize(row, rules, stats):
             stats["repeated_frame"] += 1
         frames[t] = v
     r["frames"] = sorted((t, *v) for t, v in frames.items())
+    if rules["evidence"] == "TRADE_PROXY":
+        r["proxy_groups"] = proxy_groups(r.get("trades", []), stats)
     r["gaps"] = [(dec(a), dec(b)) for a, b in r.get("gaps", [])]
     if any(a > b for a, b in r["gaps"]):
         raise ValueError("invalid gap")
@@ -566,55 +632,67 @@ def quote(r, sig, end, delay, extra, curve, rules):
         target=t0 + target,
         rate=rate,
         exponent=exp,
-        checks=check,
+        quote_checks=check,
         forecast=None if predicted is None else predicted < end + dec(rules["early"]),
     )
     if mode == "TRADE_PROXY":
-        trades = sorted(
-            (dec(x[0]), dec(x[2]), dec(x[3]))
-            for x in r.get("trades", [])
-            if x[1] == side and target <= dec(x[0]) < limit
-        )
-        z = None
-        if trades:
-            t, p, q = trades[0]
-            z = (t, None, p, q, None, p, q, None, None)
+        z = next((x for x in r["proxy_groups"][side] if target <= x[0] < limit), None)
     else:
         z = next((x for x in r["frames"] if target <= x[0] < limit), None)
+    # Retain raw coverage even for excluded samples. The account releases its
+    # single waiting slot at the cutoff, before any later sample is visible.
+    at = t0 + (limit if z is None else z[0])
+    cutoff, reason = quote_cutoff(r, rules)
+    if cutoff is not None and cutoff <= at:
+        check.append(reason)
+        at = max(out["signal_at"], cutoff)
+    out["resolution_at"] = at
     if z is None:
-        check.append("NO_BOOK" if mode != "TRADE_PROXY" else "NO_TRADE")
+        if not check:
+            check.append("NO_BOOK" if mode != "TRADE_PROXY" else "NO_TRADE")
         return out
     t = z[0]
-    bid, ask, size = z[1:4] if side else z[4:7]
-    if mode != "TRADE_PROXY":
-        if not bid or not ask:
-            check.append("NO_BOOK")
-        elif not 0 < bid < ask < 1:
-            check.append("CROSSED")
-        if mode == "ARCHIVE_MID":
-            ask = (bid + ask) / 2
-    if rules["split"] and t0 + t >= rules["split"][-1]:
-        check.append("OUTSIDE_HOLDOUT")
-    if any(x <= t and y >= end for x, y in r["gaps"]):
-        check.append("GAP")
-    if t - target > dec(rules["max_age"]):
-        check.append("STALE")
-    if z[7] is not None and t - dec(z[7]) > dec(rules["max_age"]):
-        check.append("STALE_SOURCE")
-    px = ask + extra
-    if not 0 < px < 1:
-        check.append("INVALID_PRICE")
-    if size < dec(rules["min_qty"]) or size * px < dec(rules["min_notional"]):
-        check.append("DEPTH")
     out.update(
         sample=t0 + t,
         wait=t - target,
         signal_to_quote=t - observed,
         signal_age=end - observed,
         early=t < end + dec(rules["early"]),
-        exchange=None if z[7] is None else t0 + dec(z[7]),
-        received=None if z[8] is None else t0 + dec(z[8]),
-        quote_age=None if z[7] is None else t - dec(z[7]),
+    )
+    if mode == "TRADE_PROXY":
+        _, trades, ambiguous = z
+        out["trade_count"] = len(trades)
+        if ambiguous:
+            check.append("AMBIGUOUS_TRADE")
+            return out
+        ask, size, sequence = trades[0]
+        if sequence is not None:
+            out["trusted_sequence"] = sequence
+        bid = exchange = received = None
+    else:
+        bid, ask, size = z[1:4] if side else z[4:7]
+        exchange, received = z[7:9]
+        if not bid or not ask:
+            check.append("NO_BOOK")
+        elif not 0 < bid < ask < 1:
+            check.append("CROSSED")
+        if mode == "ARCHIVE_MID":
+            ask = (bid + ask) / 2
+    if any(x <= t and y >= end for x, y in r["gaps"]):
+        check.append("GAP")
+    if t - target > dec(rules["max_age"]):
+        check.append("STALE")
+    if exchange is not None and t - dec(exchange) > dec(rules["max_age"]):
+        check.append("STALE_SOURCE")
+    px = ask + extra
+    if not 0 < px < 1 or (mode == "TRADE_PROXY" and not 0 < ask < 1):
+        check.append("INVALID_PRICE")
+    if size < dec(rules["min_qty"]) or size * px < dec(rules["min_notional"]):
+        check.append("DEPTH")
+    out.update(
+        exchange=None if exchange is None else t0 + dec(exchange),
+        received=None if received is None else t0 + dec(received),
+        quote_age=None if exchange is None else t - dec(exchange),
         bid=bid,
         price=px,
         size=size,
@@ -627,12 +705,17 @@ def quote(r, sig, end, delay, extra, curve, rules):
 
 
 def capital(entries, rules):
+    """One waiting order or unsettled purchase at a time. Cash carries purchases at cost."""
     cash = peak = free_peak = dec(rules["initial"])
     locked = dd = free_dd = fees = ZERO
-    open_trade = None
+    waiting = open_trade = None
     reasons = Counter()
     settled = []
     halted = False
+
+    def record(x, at, event):
+        occupied = open_trade[1]["spent"] if open_trade else ZERO
+        x["funding"].append(dict(at=at, event=event, cash=cash - occupied, occupied=occupied, locked=locked))
 
     def settle(until):
         nonlocal cash, locked, peak, free_peak, dd, free_dd, open_trade, halted
@@ -640,7 +723,9 @@ def capital(entries, rules):
             return
         m, x = open_trade
         at = m.get("close")
-        if at is None or dec(at) > until or m.get("up") not in (0, 1):
+        if at is None or (until is not None and dec(at) > until):
+            return
+        if (rules["split"] and dec(at) >= dec(rules["split"][-1])) or m.get("up") not in (0, 1):
             return
         win = int(x["side"] == m["up"])
         net = x["qty"] * win - x["paid"] - x["fee"]
@@ -663,34 +748,20 @@ def capital(entries, rules):
         )
         settled.append(x)
         open_trade = None
+        record(x, dec(at), "SETTLED")
         halted = 0 < dec(rules["stop"]) <= cash + locked
 
     def floor6(n):
         return n.quantize(MICRO, ROUND_DOWN)
 
-    for m, x in entries:
-        settle(x["signal_at"])
-        checks = list(x["checks"])
-        occupied = open_trade[1]["spent"] if open_trade else ZERO
-        free = cash - occupied
-        budget = floor6(free * dec(rules["fraction"]))
-        principal = floor6(budget / (1 + x["rate"]))
-        x.update(
-            cash_before=free,
-            occupied=occupied,
-            budget=budget,
-            principal_cap=principal,
-            locked=locked,
-            total=cash + locked,
-            cash=free,
-            drawdown=1 - (cash + locked) / peak,
-            free_drawdown=1 - cash / free_peak,
-        )
-        if halted:
-            checks.insert(0, "STOP_TARGET")
-        elif open_trade:
-            checks.insert(0, "PENDING_SETTLEMENT")
-        if "price" in x and 0 < x["price"] < 1:
+    def resolve(m, x):
+        nonlocal fees, open_trade
+        at = x["resolution_at"]
+        # A cutoff may arrive before the sampled price or depth. Only its own
+        # reason is then observable. Keep later checks on the descriptive row.
+        checks = x["quote_checks"][:1] if at != x.get("sample") else list(x["quote_checks"])
+        if not checks:
+            principal = x["principal_cap"]
             p = x["price"]
             if principal < dec(rules["min_notional"]):
                 checks.append("NOTIONAL")
@@ -699,14 +770,10 @@ def capital(entries, rules):
             qty = floor6(min(x["size"], principal / p))
             paid = p * qty
             fee = (qty * x["rate"] * (p * (1 - p)) ** x["exponent"]).quantize(D(".00001"), ROUND_HALF_UP)
-            if paid + fee > budget:
+            if paid + fee > x["budget"]:
                 checks.append("FEE_CAP")
             if qty < dec(rules["min_qty"]) or paid < dec(rules["min_notional"]):
                 checks.append("BELOW_MINIMUM")
-            if m.get("expiry") is not None and dec(m["expiry"]) <= x["sample"]:
-                checks.insert(0, "EXPIRED")
-            if m.get("close") is not None and dec(m["close"]) <= x["sample"]:
-                checks.insert(0, "CLOSED")
         x["checks"] = checks
         x["reason"] = checks[0] if checks else "ESTIMATED"
         reasons[x["reason"]] += 1
@@ -721,14 +788,51 @@ def capital(entries, rules):
             )
             fees += fee
             open_trade = m, x
-    settle(dec(rules["split"][-1]) - D(".000000001") if rules["split"] else D("1e20"))
+        record(x, at, x["reason"])
+
+    def advance(until):
+        nonlocal waiting
+        if waiting and (until is None or waiting[1]["resolution_at"] <= until):
+            resolve(*waiting)
+            waiting = None
+        settle(until)
+
+    # Cohort order is signal time, then the frozen asset/market policy.
+    for m, x in entries:
+        at = x["signal_at"]
+        advance(at)
+        occupied = open_trade[1]["spent"] if open_trade else ZERO
+        free = cash - occupied
+        budget = floor6(free * dec(rules["fraction"]))
+        x.update(
+            funding=[],
+            cash_before=free,
+            occupied=occupied,
+            budget=budget,
+            principal_cap=floor6(budget / (1 + x["rate"])),
+            locked=locked,
+            total=cash + locked,
+            cash=free,
+            drawdown=1 - (cash + locked) / peak,
+            free_drawdown=1 - cash / free_peak,
+        )
+        if halted or waiting or open_trade:
+            reason = "STOP_TARGET" if halted else "PENDING_QUOTE" if waiting else "PENDING_SETTLEMENT"
+            x.update(checks=[reason], reason=reason)
+            reasons[reason] += 1
+            record(x, at, reason)
+        else:
+            waiting = m, x
+            record(x, at, "WAITING_FOR_QUOTE")
+    advance(None)
     if open_trade:
         m, x = open_trade
         reason = "UNKNOWN" if m.get("close") is None or m.get("up") not in (0, 1) else "UNSETTLED"
         x["settlement"] = reason
         x["checks"].append(reason)
     missing = sum(
-        reasons[k] for k in ("NO_BOOK", "GAP", "STALE", "STALE_SOURCE", "NO_TRADE", "OUTSIDE_HOLDOUT")
+        reasons[k]
+        for k in ("NO_BOOK", "GAP", "STALE", "STALE_SOURCE", "NO_TRADE", "AMBIGUOUS_TRADE", "OUTSIDE_HOLDOUT")
     )
     return dict(
         signals=len(entries),
@@ -838,8 +942,7 @@ def evaluate_study(lock, rows, source_sha):
                 [quote(m, s, dec(b), dec(d), dec(slip), curve, rules) for m, s in chosen.values()]
                 for d in rules["delays"]
             ]
-            common = [i for i, col in enumerate(zip(*grid)) if all(not q["checks"] for q in col)]
-            paired_indices = set(common)
+            common = [i for i, col in enumerate(zip(*grid)) if all(not q["quote_checks"] for q in col)]
             for delay, quotes in zip(rules["delays"], grid):
                 # Paired set never enters account selection.
                 sid = len(summaries)
@@ -848,7 +951,7 @@ def evaluate_study(lock, rows, source_sha):
                     [(day(quotes[i]["slot"]), quotes[i]["unit_cost"] - base[i]["unit_cost"]) for i in common],
                     rules,
                 )
-                valid = sum(not x["checks"] for x in quotes)
+                valid = sum(not x["quote_checks"] for x in quotes)
                 tested = [x for x in quotes if "early" in x and x["forecast"] is not None]
                 hits = sum(x["forecast"] == x["early"] for x in tested)
                 entries = list(zip([m for m, s in chosen.values()], quotes))
@@ -862,9 +965,8 @@ def evaluate_study(lock, rows, source_sha):
                     x.update(scenario=sid, evidence=rules["evidence"])
                     groups[m["asset"]].append(x)
                 details.extend(quotes)
-                for i, x in enumerate(quotes):
-                    if "unit_cost" in x and "unit_cost" in base[i] and i in paired_indices:
-                        x["saving_vs_first"] = x["unit_cost"] - base[i]["unit_cost"]
+                for i in common:
+                    quotes[i]["saving_vs_first"] = quotes[i]["unit_cost"] - base[i]["unit_cost"]
                 timing = {
                     label: sum(x.get("early") is expected for x in quotes)
                     for label, expected in (("early", True), ("late", False))
@@ -903,6 +1005,7 @@ def evaluate_study(lock, rows, source_sha):
                         curve=curve,
                         excluded=dict(exclusions),
                         timing=timing,
+                        raw_samples=sum("sample" in x for x in quotes),
                         available=valid,
                         paired=compare,
                         forecast_hits=hits,

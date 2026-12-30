@@ -43,6 +43,16 @@ impl HistoricalOrderReader for Reader {
 #[test]
 #[ignore = "requires an explicitly configured disposable PostgreSQL database"]
 fn round9_final_pg_order_archive_lookup_rehydrates_only_with_durable_evidence() {
+    archive_publication(false);
+}
+
+#[test]
+#[ignore = "requires an explicitly configured disposable PostgreSQL database"]
+fn round9_final_pg_order_archive_rejects_pointer_rollback_during_catchup() {
+    archive_publication(true);
+}
+
+fn archive_publication(rollback: bool) {
     let get = |name| std::env::var(name).expect("configure isolated MYRMEON_TEST_PG database");
     let config = PgConfig {
         host: get("MYRMEON_TEST_PG_HOST"),
@@ -409,11 +419,33 @@ fn round9_final_pg_order_archive_lookup_rehydrates_only_with_durable_evidence() 
     let pointer_path=witness.join("service.economic-checkpoint.current.json");
     let current = || crate::jsonutil::load(&pointer_path).unwrap().get("current").unwrap().clone();
     assert_eq!(current().int_field("generation"),Ok(1), "private partial replay cannot install a generation");
+    let original = std::fs::read(&pointer_path).unwrap();
+    if rollback {
+        // Replace with a correctly sealed, same-scope generation-zero pointer.
+        let mut empty = crate::jsonutil::load(&pointer_path).unwrap();
+        let Json::Object(fields) = &mut empty else { unreachable!() };
+        fields.remove("seal");
+        empty = empty.set("current", Json::Null);
+        let digest = Digest::of_json(&empty);
+        let replacement = empty.set("seal", Json::str(digest.hex()));
+        crate::jsonutil::save_durable(&pointer_path, &replacement).unwrap();
+        wait("FAILED");
+        assert_eq!(std::fs::read(&pointer_path).unwrap(), replacement.canonical_bytes());
+        assert_eq!(std::fs::read(witness.join("service.economic-checkpoint.0.json")).unwrap(), installed);
+        assert!(!witness.join("service.economic-checkpoint.1.json").exists());
+        assert!(publisher.take_retirement_batch().is_none());
+        eprintln!("rollback refused before slot write, staged=5 target=6");
+        return;
+    }
     let published=wait("PUBLISHED");
     assert_eq!(current().int_field("generation"),Ok(2));
     assert_eq!(published.int_field("events"),Ok(2));
     assert_eq!(current().get("anchor"),confirmed.get("journal_prefix_anchor"));
     assert!(publisher.take_retirement_batch().is_none(), "a positively rehydrated order cannot be retired twice");
+    crate::jsonutil::save_bytes_durable(&pointer_path, &original).unwrap();
+    wait("FAILED");
+    assert_eq!(std::fs::read(&pointer_path).unwrap(), original);
+    eprintln!("published pointer rollback rejected on next wake");
     eprintln!("publisher cycle_events=1 private_staged=5 installed_generation_during_stage=1 verified_goal=6 published_generation=2");
     eprintln!(
         "archive_stream={stream} journal_rows=6 archived_at={} rehydrated_at={} retained_orders=1",

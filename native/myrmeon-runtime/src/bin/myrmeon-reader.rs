@@ -3,13 +3,26 @@
 use std::path::PathBuf;
 
 fn main() {
-    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE | --market-catalog | --custom-binding | --polymarket-claims | --polymarket-receipt | --polymarket-resolution | --polymarket-redemption-receipt") {
+    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE | --public-stream | --market-catalog | --stream-local-market HEADER_SHA256 | --custom-binding | --polymarket-claims | --polymarket-receipt | --polymarket-resolution | --polymarket-redemption-receipt") {
         return;
     }
     let mut args = std::env::args().skip(1);
     let mut config: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--stream-local-market" => {
+                let Some(pin) = args.next().filter(|_| config.is_none() && args.next().is_none()) else {
+                    eprintln!("usage: myrmeon-reader --stream-local-market HEADER_SHA256");
+                    std::process::exit(2);
+                };
+                if let Err(error) = myrmeon_runtime::local_depth::market_table::observe(
+                    std::io::stdin().lock(), std::io::stdout().lock(), &pin,
+                ) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--custom-binding" => {
                 use myrmeon_core::{error::EconError, json::Json};
                 use myrmeon_runtime::custom_source::MAX_LINE;
@@ -68,6 +81,13 @@ fn main() {
                 }
                 return;
             }
+            "--public-stream" if config.is_none() && args.next().is_none() => {
+                if myrmeon_runtime::reader::public_stream().is_err() {
+                    eprintln!("PUBLIC_STREAM_UNAVAILABLE");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--market-catalog" => {
                 let wire =
                     myrmeon_core::wire_capabilities::wire_catalog().expect("registered adapters");
@@ -91,6 +111,7 @@ fn main() {
         eprintln!("usage: myrmeon-reader --config <json>");
         std::process::exit(2);
     };
+    myrmeon_runtime::installed_selection::require_writer();
     let run = myrmeon_runtime::cpu_affinity::child_startup(
         myrmeon_runtime::cpu_affinity::Role::Backend, &config,
     ).and_then(|()| myrmeon_runtime::reader::run(&config));

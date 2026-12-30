@@ -56,6 +56,139 @@ fn fixture() -> (EconomicCore, LogicalTime, MonoTime) {
     )
 }
 
+mod c4 {
+    use super::*;
+    use myrmeon_core::{
+        event::{Action, ApprovedOrderRef, Disposition, TransportKind, VenueReportKind},
+        ids::{InstrumentId, Side},
+        native_order::NativeOrder,
+        Bps, Cash, Mode, Price, Qty,
+    };
+
+    fn cash(s: &str) -> Cash {
+        Cash::parse(s).unwrap()
+    }
+
+    fn claims(default: i64, owner: &str) -> common::Fixture {
+        let (core, logical, mono) = fixture();
+        let timeline = logical.timeline_id.clone();
+        let mut cfg = core.config().clone();
+        cfg.risk_contract_version = "myrmeon-risk/2".into();
+        cfg.limits.max_position_notional = cash("102");
+        cfg.limits.max_account_position_notional = cash("102");
+        cfg.fee_bps = Bps(default);
+        let mut core = EconomicCore::new(cfg, timeline.clone()).unwrap();
+        let strategy = common::strategy(owner);
+        core.install_balance(&asset("pUSD"), cash("1000")).unwrap();
+        core.allocate(&strategy, &asset("pUSD"), cash("1000")).unwrap();
+        for (symbol, rate) in [("pm.high", 500), ("pm.low", 100)] {
+            let spec = Json::object()
+                .set("market", Json::object())
+                .set("asset_id", Json::str(rate.to_string()))
+                .set("tick_size", Json::str("0.001"))
+                .set("fee_upper_bps", Json::int(rate));
+            core.register_personal_market(&InstrumentId::new(symbol).unwrap(), &spec, &logical, &mono).unwrap();
+        }
+        common::Fixture { core, strategy, logical, mono, timeline }
+    }
+
+    fn ticket(f: &mut common::Fixture, id: &str, symbol: &str, qty: &str, fee: i64, budget: bool)
+        -> Option<ApprovedOrderRef>
+    {
+        let market = &f.core.personal_markets()[&InstrumentId::new(symbol).unwrap()];
+        let mut order = request().get("order").unwrap().clone()
+            .set("instrument", Json::str(symbol))
+            .set("market_spec", market.clone())
+            .set("quantity", Json::str(qty))
+            .set("fee_upper_bps", Json::int(fee));
+        if budget {
+            order = order.set("order_type", Json::str("FAK")).set("quantity_kind", Json::str("TOTAL_PUSD"));
+        }
+        let r = request().set("request_id", Json::str(id)).set("order", order);
+        f.core.submit_personal_request(&r, &confirmation(&r), &f.logical, &f.mono).unwrap();
+        f.core.admit_personal_request(id, &f.strategy, 1, Price::parse("0.5").unwrap(),
+            &Default::default(), &f.logical, &f.mono).unwrap()
+    }
+
+    #[test]
+    fn c4_registered_quantity_ceiling_and_inclusive_budget() {
+        for default in [100, 500] {
+            let mut f = claims(default, "desk-tickets");
+            assert!(ticket(&mut f, "low-fee", "pm.high", "10", 499, false).is_none());
+            assert_eq!(f.core.personal_request("low-fee").unwrap().str_field("reason"), Ok("FEE_LIMIT"));
+            assert!(ticket(&mut f, "high", "pm.high", "200", 500, false).is_none());
+            let rejection = f.core.personal_request("high").unwrap();
+            assert_eq!(rejection.str_field("reason"), Ok("POSITION_LIMIT"));
+            assert!(rejection.str_field("detail").unwrap().contains("increment=105 "));
+            let low = ticket(&mut f, "low", "pm.low", "200", 700, false).unwrap();
+            assert_eq!(low.reserved_cash, cash("101"));
+            let budget = ticket(&mut f, "budget", "pm.high", "102", 500, true).unwrap();
+            assert_eq!(budget.reserved_cash, cash("102"));
+            assert_eq!(budget.buy_budget.unwrap().max_principal, cash("97.142857"));
+        }
+    }
+
+    #[test]
+    fn c4_batch_includes_registered_fee_before_install() {
+        for (default, symbol, expected) in [
+            (100, "pm.high", Disposition::Rejected { code: "POSITION_LIMIT".into() }),
+            (500, "pm.low", Disposition::Accepted),
+        ] {
+            let mut f = claims(default, "s1");
+            let mut p = common::make_proposal(&f, &f.strategy, 1, Side::Buy, "0.5", "197", Product::PredictionClaim, symbol);
+            p.trigger_key.mode = Mode::LiveControlled;
+            p.decision_key.trigger_digest = p.trigger_key.digest();
+            // The larger order is provisional when the second one is checked.
+            p.actions = ["197", "3"].into_iter().map(|qty| Action::PlaceNative {
+                venue: VenueId::new("polymarket").unwrap(),
+                instrument: InstrumentId::new(symbol).unwrap(),
+                product: Product::PredictionClaim,
+                side: Side::Buy,
+                price: Price::parse("0.5").unwrap(),
+                qty: Qty::parse(qty).unwrap(),
+                total_pusd: None,
+                reduce_only: false,
+                native_order: NativeOrder { order_type: "GTC".into(), ..Default::default() },
+            }).collect();
+            let receipt = f.core.admit(&p, &f.logical, &f.mono, Some(Price::parse("0.5").unwrap())).unwrap();
+            assert_eq!(receipt.disposition, expected);
+            assert_eq!(f.core.orders().count(), if expected == Disposition::Accepted { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn c4_partial_pending_and_restored_exposure() {
+        let mut f = claims(100, "desk-tickets");
+        let order = ticket(&mut f, "first", "pm.high", "170", 500, false).unwrap();
+        assert_eq!(order.reserved_cash, cash("89.25"));
+        let mut start = common::transport_start(&f, &order, "writer", 1);
+        f.core.install_transport_fact(&start, &f.logical, &f.mono).unwrap();
+        start.kind = TransportKind::PossiblySent;
+        start.writer_sequence = 2;
+        f.core.install_transport_fact(&start, &f.logical, &f.mono).unwrap();
+        let mut fill = common::fill_report(&f, &order, VenueReportKind::PartiallyFilled,
+            "30", "0.5", "0.75", "trade", "pm.high");
+        fill.account = AccountId::new("fixture-wallet").unwrap();
+        fill.venue = order.venue.clone();
+        fill.venue_order_id = format!("0x{:064x}", 0x9101u64);
+        fill.fee_asset = asset("pUSD");
+        fill.gross_quote = Some(cash("15"));
+        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        let state = f.core.to_state_json();
+        for restore in [false, true] {
+            if restore {
+                f.core = EconomicCore::from_state_json(&state).unwrap();
+            }
+            // 140 unfilled shares at 0.50 plus 500 bps still consume 73.50.
+            assert!(ticket(&mut f, "over", "pm.high", "26", 500, false).is_none());
+            let rejection = f.core.personal_request("over").unwrap();
+            assert_eq!(rejection.str_field("reason"), Ok("POSITION_LIMIT"));
+            assert!(rejection.str_field("detail").unwrap().contains("pending=73.5 "));
+            assert!(ticket(&mut f, "under", "pm.high", "24", 500, false).is_some());
+        }
+    }
+}
+
 #[test]
 fn registered_claim_fee_survives_recovery_and_respects_ticket_ceiling() {
     use myrmeon_core::{Cash, Price, ids::InstrumentId};
@@ -285,6 +418,7 @@ fn personal_admission_is_once_and_partial_cancel_replays_after_unknown() {
     );
     report.account = AccountId::new("fixture-wallet").unwrap();
     report.venue = approved.venue.clone();
+    report.venue_order_id = format!("0x{:064x}", 0x9101u64);
     report.fee_asset = quote.clone();
     report.gross_quote = Some(cash("2"));
     f.core.apply_report(&report, &t, &m).unwrap();
@@ -323,6 +457,10 @@ fn spot_ticket(funds: &str) -> (common::Fixture, Json) {
 }
 
 fn spot_ticket_with_limits(funds: &str, band: bool, position_cap: &str) -> (common::Fixture, Json) {
+    spot_ticket_caps(funds, band, position_cap, "0")
+}
+
+fn spot_ticket_caps(funds: &str, band: bool, position_cap: &str, account: &str) -> (common::Fixture, Json) {
     use myrmeon_core::Cash;
     let mut cfg = config(Product::Spot, "ETHUSDT");
     cfg.descriptor.mode = myrmeon_core::Mode::Live;
@@ -334,6 +472,8 @@ fn spot_ticket_with_limits(funds: &str, band: bool, position_cap: &str) -> (comm
         cfg.limits.price_band_bps = None;
     }
     cfg.limits.max_position_notional = Cash::parse(position_cap).unwrap();
+    cfg.limits.max_account_position_notional = Cash::parse(account).unwrap();
+    cfg.risk_contract_version = "myrmeon-risk/2".into();
     let timeline = TimelineId::new("spot-test").unwrap();
     let mut core = EconomicCore::new(cfg, timeline.clone()).unwrap();
     let strategy = common::strategy("desk-tickets");
@@ -444,6 +584,51 @@ fn binance_fixed_limit_only_needs_a_quote_for_market_based_rules() {
             assert_eq!(order.reserved_cash, Cash::parse("100.1").unwrap());
         } else {
             assert_eq!(f.core.personal_request(id).unwrap().str_field("reason"), Ok("MARKET_REFERENCE_REQUIRED"));
+        }
+    }
+}
+
+#[test]
+fn l2_l3_explicit_position_limits_need_a_mark_without_creating_ticket_caps() {
+    use myrmeon_core::{Cash, Price};
+    let exact = "999999999999999999.99999999";
+    for (band, strategy, account, independent) in [
+        (false, "0", "0", true),
+        (true, "0", "0", false),
+        (false, exact, "0", false),
+        (false, "0", exact, false),
+    ] {
+        for quoted in [false, true] {
+            let (mut f, template) = spot_ticket_caps("100", band, strategy, account);
+            let mut replay = f.core.clone();
+            let order = Json::parse(r#"{
+                "venue":"binance","product":"SPOT","instrument":"ETHUSDT","side":"BUY",
+                "order_type":"LIMIT","time_in_force":"GTC","quantity_kind":"BASE",
+                "quantity":"1","price":"10","fee_upper_bps":10
+            }"#).unwrap();
+            assert_eq!(f.core.personal_limit_independent(&order).unwrap(), independent);
+            let terms = template.set("order", order);
+            let id = terms.str_field("request_id").unwrap();
+            f.core.submit_personal_request(&terms, &confirmation(&terms), &f.logical, &f.mono).unwrap();
+            let px = if quoted { Price::parse("10").unwrap() } else { Price::ZERO };
+            if quoted {
+                f.core.set_spot_position_mark(&myrmeon_core::ids::InstrumentId::new("ETHUSDT").unwrap(), px);
+            }
+            let admitted = f.core.admit_personal_request(id, &f.strategy, 1, px,
+                &Default::default(), &f.logical, &f.mono).unwrap();
+            assert_eq!(admitted.is_some(), independent || quoted,
+                "band={band}, strategy={strategy}, account={account}, quoted={quoted}, state={:?}",
+                f.core.personal_request(id));
+            if let Some(order) = admitted {
+                assert_eq!(order.reserved_cash, Cash::parse("10.01").unwrap());
+            } else {
+                assert_eq!(f.core.personal_request(id).unwrap().str_field("reason"), Ok("MARKET_REFERENCE_REQUIRED"));
+            }
+            assert_eq!(f.core.personal_terms(id), Some(&terms));
+            replay.replay_events(&f.core.drain_events()).unwrap();
+            assert_eq!(replay.personal_terms(id), Some(&terms));
+            let restored = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+            assert_eq!(restored.personal_terms(id), Some(&terms));
         }
     }
 }

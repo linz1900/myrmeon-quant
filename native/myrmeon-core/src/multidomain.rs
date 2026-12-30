@@ -1495,6 +1495,16 @@ impl MultiDomain {
             .ok_or_else(|| EconError::InvalidJson("missing lane economic state".into()))?;
         let mut core = EconomicCore::from_state_json(state)?;
         let risk_domain = core.config().descriptor.risk_domain.clone();
+        // Older lane envelopes may omit redundant routing fields. A present
+        // field must agree with the embedded economic image before installation.
+        if snapshot.get("risk_domain").is_some_and(|id| id.as_str() != Some(risk_domain.as_str())) {
+            return Err(EconError::Conflict { what: "restored lane risk domain mismatch" });
+        }
+        if let Some(route) = snapshot.get("route") {
+            if route != &DomainRoute::of(core.config()).to_json() {
+                return Err(EconError::Conflict { what: "restored lane account route mismatch" });
+            }
+        }
         if let Some(stream) = snapshot.get("journal_stream") {
             let recorded = stream
                 .as_str()
@@ -2227,9 +2237,43 @@ impl MultiDomain {
         logical: &LogicalTime,
         mono: &MonoTime,
     ) -> Result<()> {
+        self.install_report(domain, report, |core| core.apply_report(report, logical, mono))
+    }
+
+    pub fn apply_split_paper_buy(
+        &mut self,
+        domain: &RiskDomainId,
+        report: &VenueReport,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<()> {
+        self.install_report(domain, report, |core| {
+            core.stage_split_paper_buy(report, logical, mono).map(|_| ())
+        })
+    }
+
+    #[cfg(feature = "paper-fee-fixtures")]
+    pub fn apply_paper_buy_awaiting_fee(
+        &mut self,
+        domain: &RiskDomainId,
+        report: &VenueReport,
+        logical: &LogicalTime,
+        mono: &MonoTime,
+    ) -> Result<()> {
+        self.install_report(domain, report, |core| {
+            core.apply_paper_buy_awaiting_fee(report, logical, mono).map(|_| ())
+        })
+    }
+
+    fn install_report(
+        &mut self,
+        domain: &RiskDomainId,
+        report: &VenueReport,
+        apply: impl FnOnce(&mut EconomicCore) -> Result<()>,
+    ) -> Result<()> {
         let lane = self.lanes.get_mut(domain).ok_or(EconError::NotFound { what: "risk domain" })?;
         let start = lane.core().pending_event_count();
-        let result = lane.core_mut().apply_report(report, logical, mono);
+        let result = apply(lane.core_mut());
         if self.shared.is_empty() {
             return result;
         }

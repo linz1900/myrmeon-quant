@@ -120,7 +120,8 @@ pub fn limits_to_json(limits: &RiskLimits) -> Json {
         )
         .set(
             "max_open_orders",
-            Json::int(limits.max_open_orders as i64),
+            // An unrepresentable programmatic limit must never encode as a wrapped count.
+            i64::try_from(limits.max_open_orders).map_or(Json::Null, Json::int),
         )
         .set(
             "max_position_notional",
@@ -138,12 +139,35 @@ fn limits_from_json(value: &Json) -> Result<RiskLimits> {
         max_order_notional: cash_from_json(value, "max_order_notional")?,
         min_order_notional: cash_from_json(value, "min_order_notional")?,
         max_in_flight_notional: cash_from_json(value, "max_in_flight_notional")?,
-        max_open_orders: value.int_field("max_open_orders")? as usize,
+        max_open_orders: value.uint_field("max_open_orders")?,
         max_position_notional: cash_from_json(value, "max_position_notional")?,
         max_account_position_notional: value.get("max_account_position_notional")
             .map(|_| cash_from_json(value, "max_account_position_notional")).transpose()?.unwrap_or_default(),
         price_band_bps,
     })
+}
+
+#[test]
+fn account_count_limits_parser_is_exact_and_rejects_invalid_counts() {
+    let limits = limits_to_json(&RiskLimits::default());
+    for raw in [Json::int(-1), Json::Null, Json::Bool(false), Json::str("2")] {
+        assert!(limits_from_json(&limits.clone().set("max_open_orders", raw)).is_err());
+    }
+    for count in [0, 2, 9_007_199_254_740_993, i64::MAX] {
+        let source = limits.clone().set("max_open_orders", Json::int(count));
+        let parsed = limits_from_json(&source);
+        if let Ok(expected) = usize::try_from(count) {
+            let parsed = parsed.unwrap();
+            assert_eq!(parsed.max_open_orders, expected);
+            assert_eq!(limits_to_json(&parsed), source);
+        } else {
+            assert!(parsed.is_err());
+        }
+    }
+    if i64::try_from(usize::MAX).is_err() {
+        let invalid = RiskLimits { max_open_orders: usize::MAX, ..RiskLimits::default() };
+        assert_eq!(limits_to_json(&invalid).get("max_open_orders"), Some(&Json::Null));
+    }
 }
 
 pub fn capital_to_json(capital: &CapitalAuthorization) -> Json {
@@ -226,7 +250,7 @@ impl EconomicCoreConfig {
             )?,
             client_namespace: value.str_field("client_namespace")?.to_string(),
             logical_run: LogicalRunId::new(value.str_field("logical_run")?)?,
-            next_client_ordinal: value.int_field("next_client_ordinal")? as u64,
+            next_client_ordinal: value.uint_field("next_client_ordinal")?,
             order_deadline_ns: value.int_field("order_deadline_ns")?,
             risk_contract_version: value.str_field("risk_contract_version")?.to_string(),
         };

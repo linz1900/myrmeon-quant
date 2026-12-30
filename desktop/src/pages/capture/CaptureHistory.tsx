@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { captureHistory, type CaptureSummary } from "../../api";
+import { captureHistory, type CaptureSummary, type TradeChannel } from "../../api";
 import { useAutoQuery } from "../../refresh";
 import { CandleChart } from "../../CandleChart";
 import { EmptyState, StatusBadge } from "../../components/Primitives";
@@ -21,7 +22,6 @@ export function CaptureHistory({
   view,
   onStep,
   onView,
-  onBack,
 }: {
   language: Language;
   capture: CaptureSummary;
@@ -29,28 +29,25 @@ export function CaptureHistory({
   view: "candles" | "records";
   onStep: (value: number | null) => void;
   onView: (value: "candles" | "records") => void;
-  onBack: () => void;
 }) {
   // Mounted only while a capture is selected, so it joins the current view automatically.
   const auto = useAutoQuery(true);
+  const [channel, setChannel] = useState<TradeChannel | null>(null);
   const history = useQuery({
-    queryKey: ["capture-history", capture.key, stepMs],
-    queryFn: () => captureHistory(capture.key, stepMs),
+    queryKey: ["capture-history", capture.key, stepMs, channel],
+    queryFn: () => captureHistory(capture.key, stepMs, channel),
     retry: false,
     ...auto,
   });
+  const quality = history.data?.market_series?.quality.status;
+  const chartVisible = view === "candles" && history.data?.market_series?.series?.candles.length;
   return (
-    <article className="panel" aria-labelledby="capture-history-title">
-      <div className="page-head">
-        <h2 id="capture-history-title">{t(language, "history")}</h2>
-        <button className="ghost" onClick={onBack}>
-          {t(language, "back")}
-        </button>
-      </div>
-      <div className="toolbar">
-        <div className="segmented" role="radiogroup" aria-label={t(language, "candles")}>
+    <section id="capture-history" aria-labelledby="capture-history-title">
+      <h2 id="capture-history-title" className="visually-hidden">{t(language, "history")}</h2>
+      <div className="capture-tools">
+        <div className="segmented" role="group" aria-label={t(language, "history")}>
           {(["candles", "records"] as const).map((name) => (
-            <button key={name} role="radio" aria-checked={view === name} className={view === name ? "on" : ""} onClick={() => onView(name)}>
+            <button key={name} aria-pressed={view === name} className={view === name ? "on" : ""} onClick={() => onView(name)}>
               {t(language, name)}
             </button>
           ))}
@@ -68,9 +65,27 @@ export function CaptureHistory({
             ))}
           </select>
         </label>
-        <StatusBadge tone={history.data?.market_series?.quality.status === "COMPLETE" ? "ok" : "warn"}>
-          {t(language, "quality")}: {history.data?.market_series?.quality.status ?? "UNKNOWN"}
-        </StatusBadge>
+        {view === "candles" && <label className="inline">
+          {t(language, "chartChannel")}
+          <select value={channel ?? "auto"}
+            onChange={(event) => setChannel(event.target.value === "auto" ? null : event.target.value as TradeChannel)}>
+            <option value="auto">{t(language, "auto")}</option>
+            <option value="INDIVIDUAL_TRADE">{t(language, "individualTrades")}</option>
+            <option value="TRADE">{t(language, "captureAggregated")}</option>
+          </select>
+        </label>}
+        {view === "candles" && history.data && (
+          <dl className="capture-channel">
+            <dt>{t(language, "chartSource")}</dt>
+            <dd>{history.data.chart_channel && history.data.channels[history.data.chart_channel]
+              ? history.data.chart_channel : "—"}</dd>
+          </dl>
+        )}
+        {history.data && !chartVisible && (
+          <StatusBadge tone={quality === "COMPLETE" ? "ok" : "warn"}>
+            {t(language, "quality")} · {quality ?? "UNKNOWN"}
+          </StatusBadge>
+        )}
       </div>
       {history.isPending ? (
         <p role="status" className="muted">
@@ -80,28 +95,10 @@ export function CaptureHistory({
       {history.error ? <p className="error">{String(history.error)}</p> : null}
       {history.data ? (
         <>
-          <p className="ok-text" role="status">
-            {t(language, "verifiedArchive")}
-          </p>
-          <p className="muted small">{t(language, "previewNote")}</p>
-          <dl className="facts">
-            <div>
-              <dt>sha256</dt>
-              <dd className="mono">{history.data.content_sha256}</dd>
-            </div>
-            <div>
-              <dt>session</dt>
-              <dd className="mono">{history.data.raw_session}</dd>
-            </div>
-            <div>
-              <dt>records</dt>
-              <dd>{history.data.records}</dd>
-            </div>
-            <div>
-              <dt>channels</dt>
-              <dd>{Object.entries(history.data.channels).map(([key, value]) => `${key} ${value}`).join(" · ")}</dd>
-            </div>
-          </dl>
+          <div className="capture-notes small">
+            <span className="ok-text" role="status">{t(language, "verifiedArchive")}</span>
+            <span className="muted">{t(language, "previewNote")}</span>
+          </div>
           {history.data.chart_error ? <p className="error">{history.data.chart_error}</p> : null}
           {view === "candles" ? (
             <CandleChart
@@ -119,12 +116,12 @@ export function CaptureHistory({
                 <caption className="visually-hidden">{t(language, "records")}</caption>
                 <thead>
                   <tr>
-                    <th scope="col">raw_seq</th>
-                    <th scope="col">channel</th>
-                    <th scope="col">occurred (UTC)</th>
-                    <th scope="col">occurrence</th>
-                    <th scope="col">price</th>
-                    <th scope="col">qty</th>
+                    <th scope="col">{t(language, "captureSequence")}</th>
+                    <th scope="col">{t(language, "captureChannel")}</th>
+                    <th scope="col">{t(language, "captureTime")}</th>
+                    <th scope="col">{t(language, "captureOccurrence")}</th>
+                    <th scope="col">{t(language, "capturePrice")}</th>
+                    <th scope="col">{t(language, "captureSize")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -145,8 +142,29 @@ export function CaptureHistory({
               </table>
             </div>
           )}
+          <details className="capture-provenance">
+            <summary>{t(language, "captureArchive")}</summary>
+            <dl className="facts">
+              <div>
+                <dt>SHA-256</dt>
+                <dd className="mono">{history.data.content_sha256}</dd>
+              </div>
+              <div>
+                <dt>{t(language, "captureSession")}</dt>
+                <dd className="mono">{history.data.raw_session}</dd>
+              </div>
+              <div>
+                <dt>{t(language, "records")}</dt>
+                <dd>{history.data.records}</dd>
+              </div>
+              <div>
+                <dt>{t(language, "captureChannels")}</dt>
+                <dd>{Object.entries(history.data.channels).map(([key, value]) => `${key} ${value}`).join(" · ")}</dd>
+              </div>
+            </dl>
+          </details>
         </>
       ) : null}
-    </article>
+    </section>
   );
 }

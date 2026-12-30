@@ -1,5 +1,11 @@
 # Install and operate Myrmeon on Windows x64
 
+## Before switching a local build
+
+Close the previous desktop normally. An active installation writer can prevent switching even when its order gateway is stopped. Check the original supervisor and durable shutdown result. Preserve the existing configuration, PostgreSQL data, original order identities and outstanding reservations. Never treat a missing process as proof of a completed drain.
+
+After switching, compare the selected slot, package digest, desktop shortcut and running executable. Check the current Service separately. Opening the desktop is not a request to resume trading. See [account handoff](docs/live-account-upgrades.md) and [troubleshooting](TROUBLESHOOTING.md).
+
 ## Install and connect from an Agent
 
 Before a first installation or upgrade, read this guide from the target package. Confirm the intended workflow, workspace and existing installation. For upgrades, check [migration](docs/MIGRATION.md) before changing files. Preserve the original Journal and account history.
@@ -193,7 +199,7 @@ Start the Tauri workbench with the same Python interpreter and external roots us
 & "$myrProgram/scripts/Start-Myrmeon-Desktop.ps1" -Python $myrPython -ConfigRoot $myrConfig -DataRoot $myrData -Principal local-research
 ```
 
-A fresh workspace can show empty strategy, account and run lists. Run the SDK handshake from the PowerShell session where you set the installation paths, then inspect the reported principal. Tool discovery is available before a grant is active.
+A fresh workspace can show empty strategy, account and run lists. In the session where you set the installation paths, run the checks below. The diagnostic requires the desktop executable and a private bridge that replies to ready and hello over stdio. It closes that bridge without opening a window, checks the control executable and discovers MCP tools. Inspect the reported principal. Tool discovery is available before a grant is active.
 
 ```powershell
 . "$myrProgram/scripts/Use-Myrmeon.ps1" -ConfigRoot $myrConfig -DataRoot $myrData -Principal local-research -Python $myrPython
@@ -209,6 +215,8 @@ Use [Operate a Myrmeon lane](docs/lane-operations.md) to run the provided resear
 Connected lanes persist outside the UI and MCP client. Run the lane start command in its dedicated terminal. Complete authenticated STOP and settlement before requesting managed shutdown. For daily research, start only the Backtest service and the interfaces in use. Closing the desktop leaves independently running native lanes and background backtests in place.
 
 Install an update into a new sibling directory. Verify exact hashes, stop and reconcile the existing scope, back up external configuration and data, and switch launch paths. Keep the previous version available. The package's `scripts/install_release.ps1` can install an extracted directory or ZIP into versioned folders and report its selection via `-Status`. [Upgrade, rollback and uninstall](docs/MIGRATION.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Capabilities](CAPABILITIES.md)
+
+With the development helper, keep the previously selected program and its installation manifest. Rollback uses that selection when recorded. Extra or modified files may remain after uninstall. Read [the Windows recovery instructions](docs/MIGRATION.md#stop-roll-back-or-uninstall) before changing a prefix.
 
 ## Enable the Parent Agent
 

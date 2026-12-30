@@ -77,11 +77,15 @@ def load_json_store(path: Path, schema: str, what: str) -> dict[str, Any]:
         raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError as exc:
         raise PolicyError(f"{what.upper()}_STORE_MISSING", f"{path}") from exc
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise PolicyError(f"{what.upper()}_STORE_UNREADABLE", f"{path}: {exc}") from exc
+    return _parse_store(raw, path, schema, what)
+
+
+def _parse_store(raw: bytes | str, path: Path, schema: str, what: str) -> dict[str, Any]:
     try:
-        document = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        document = json.loads(raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PolicyError(f"{what.upper()}_STORE_INVALID", f"{path}: {exc}") from exc
     if not isinstance(document, dict):
         raise PolicyError(f"{what.upper()}_STORE_INVALID", f"{path}: not a JSON object")
@@ -103,9 +107,10 @@ class GrantStore:
         self._document: dict[str, Any] | None = None
         self._error: PolicyError | None = None
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self, raw: bytes | None = None) -> dict[str, Any]:
         try:
-            document = load_json_store(self.path, GRANT_SCHEMA, "grants")
+            document = (load_json_store(self.path, GRANT_SCHEMA, "grants") if raw is None
+                        else _parse_store(raw, self.path, GRANT_SCHEMA, "grants"))
             store_principal = document.get("principal")
             if not isinstance(store_principal, str) or not store_principal:
                 raise PolicyError("GRANTS_STORE_INVALID", "missing principal")
@@ -131,6 +136,8 @@ class GrantStore:
                         "GRANTS_STORE_INVALID",
                         f"grant {grant_id} declares an unknown scope",
                     )
+                if type(grant.get("revoked", False)) is not bool:
+                    raise PolicyError("GRANTS_STORE_INVALID", "revoked must be boolean")
                 if type(grant.get("expires_at_ns")) is not int:
                     raise PolicyError(
                         "GRANTS_STORE_INVALID",
@@ -148,33 +155,32 @@ class GrantStore:
             self._error = error
             raise
 
+    def _snapshot(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        grants = self._load()["grants"]
+        now = self._now_ns if self._now_ns is not None else time.time_ns()
+        return grants, self._active(grants, now), now
+
+    @staticmethod
+    def _active(grants, now):
+        return [g for g in grants if not g.get("revoked") and g["expires_at_ns"] > now]
+
     def granted_scopes(self) -> list[str]:
         """Union of scopes from unexpired grants of the fixed principal."""
-        document = self._load()
-        now = self._now_ns if self._now_ns is not None else time.time_ns()
-        scopes: set[str] = set()
-        for grant in document["grants"]:
-            if int(grant["expires_at_ns"]) <= now:
-                continue
-            scopes.update(grant["scopes"])
-        return [scope for scope in SCOPES if scope in scopes]
+        _, active, _ = self._snapshot()
+        return [scope for scope in SCOPES if any(scope in grant["scopes"] for grant in active)]
 
     def capital_grants(self) -> list[dict[str, Any]]:
-        document = self._load()
-        now = self._now_ns if self._now_ns is not None else time.time_ns()
+        _, active, _ = self._snapshot()
         return [{**grant["capital_grant"], "scopes": sorted(CAPITAL_SCOPES.intersection(grant["scopes"])),
                  "expires_at_ns": grant["expires_at_ns"]}
-                for grant in document["grants"] if grant["expires_at_ns"] > now and CAPITAL_SCOPES.intersection(grant["scopes"])]
+                for grant in active if CAPITAL_SCOPES.intersection(grant["scopes"])]
 
     def authorize(self, required_scopes: tuple[str, ...], *, execution: dict[str, str] | None = None,
                   capital_grant: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return the authorizing grant, or raise a named PERMISSION_DENIED."""
-        document = self._load()
-        now = self._now_ns if self._now_ns is not None else time.time_ns()
-        granted = sorted(set(self.granted_scopes()))
-        for grant in document["grants"]:
-            if int(grant["expires_at_ns"]) <= now:
-                continue
+        _, active, _ = self._snapshot()
+        granted = sorted({scope for grant in active for scope in grant["scopes"]})
+        for grant in active:
             if "execute_once" in required_scopes and (execution is None or grant.get("single_contract") != execution):
                 continue
             if CAPITAL_SCOPES.intersection(required_scopes) and (capital_grant is None or grant.get("capital_grant") != capital_grant):
@@ -194,69 +200,71 @@ class GrantStore:
             detail = f"principal {self.principal!r} lacks required scopes {list(required_scopes)!r}; granted {granted!r}"
         raise PolicyError("PERMISSION_DENIED", detail)
 
-    def capability_state(self) -> dict[str, Any]:
-        """Read the three user capabilities from the current file, without caching.
+    @staticmethod
+    def _capabilities(grants, active):
+        """Resolve policy and its witnesses together. Even an expired managed row blocks fallback."""
+        def managed(row):
+            return row["grant_id"] == CAPABILITY_GRANT_ID or row.get("source") == CAPABILITY_SOURCE
 
-        A managed ``ai-access`` grant is authoritative when present; this keeps an
-        explicit all-off selection off even if a legacy grant remains in the file.
-        Before migration, legacy research/data maps to research only.  Other legacy
-        scopes (deploy/control/capital/etc.) grant nothing.  A valid but empty grant
-        document is a fresh install and has the documented defaults; a missing,
-        malformed or expired document fails closed.
-        """
-        document = self._load()
-        now = self._now_ns if self._now_ns is not None else time.time_ns()
-        grants = document["grants"]
-        managed = [grant for grant in grants
-                   if grant.get("grant_id") == CAPABILITY_GRANT_ID or grant.get("source") == CAPABILITY_SOURCE]
-        active = [grant for grant in grants if int(grant["expires_at_ns"]) > now]
-        if managed:
-            active_managed = [grant for grant in managed if int(grant["expires_at_ns"]) > now]
-            enabled = {capability: any(capability in grant["scopes"] for grant in active_managed)
-                       for capability in CAPABILITIES}
-            other_active = [grant for grant in active if grant not in managed]
-            migration = any(set(grant["scopes"]) & (LEGACY_SCOPES | {"research"}) for grant in other_active)
-            return {**enabled, "configured": True, "migration_required": migration}
-        if active:
-            scopes = set().union(*(set(grant["scopes"]) for grant in active))
-            # The normal pre-capability grant was exactly research+data.  Migrate
-            # that ordinary profile to the fresh-install defaults (research and
-            # Paper on, live proposals off).  A grant carrying any additional
-            # legacy operator scope is not silently upgraded.
-            if scopes <= {"research", "data"}:
-                return {**DEFAULT_CAPABILITIES, "configured": False, "migration_required": True}
-            return {
-                "research": bool(scopes & {"research", "data"}),
-                "paper": False,
-                "live_proposal": False,
-                "configured": False,
-                "migration_required": True,
-            }
+        configured = any(map(managed, grants))
+        migration = bool(grants) if not configured else any(
+            not managed(g) and set(g["scopes"]) & (LEGACY_SCOPES | {"research"}) for g in active)
+        matches = {key: [] for key in CAPABILITIES}
         if not grants:
-            return {**DEFAULT_CAPABILITIES, "configured": False, "migration_required": False}
-        # Expired or otherwise unusable legacy entries never revive defaults.
-        return {**{capability: False for capability in CAPABILITIES}, "configured": False, "migration_required": bool(grants)}
+            for key, enabled in DEFAULT_CAPABILITIES.items():
+                if enabled:
+                    matches[key].append(dict(grant_id="ai-default", expires_at_ns=MAX_GRANT_EXPIRES_AT_NS,
+                                             source="DEFAULT"))
+        else:
+            scopes = {scope for g in active for scope in g["scopes"]}
+            for grant in active:
+                if configured:
+                    if not managed(grant):
+                        continue
+                    keys = set(grant["scopes"]).intersection(CAPABILITIES)
+                elif set(grant["scopes"]) & {"research", "data"}:
+                    # Preserve the documented legacy research/data migration.
+                    keys = {"research", "paper"} if scopes <= {"research", "data"} else {"research"}
+                else:
+                    continue
+                for key in keys:
+                    matches[key].append(dict(grant_id=grant["grant_id"], expires_at_ns=grant["expires_at_ns"],
+                                             source="MANAGED" if configured else "MIGRATION"))
+        for rows in matches.values():
+            rows.sort(key=lambda row: (-row["expires_at_ns"], row["grant_id"]))
+        state = {key: bool(rows) for key, rows in matches.items()}
+        state.update(configured=configured, migration_required=migration)
+        return state, matches
+
+    def capability_state(self, raw: bytes | None = None) -> dict[str, Any]:
+        """Use the exact bytes of the optimistic revision when supplied."""
+        if raw is None:
+            grants, active, _ = self._snapshot()
+        else:
+            grants = self._load(raw)["grants"]
+            now = self._now_ns if self._now_ns is not None else time.time_ns()
+            active = self._active(grants, now)
+        return self._capabilities(grants, active)[0]
 
     def require_capabilities(self, required: tuple[str, ...] | list[str] = ()) -> dict[str, Any]:
-        """Authorize high-level AI capabilities for this call (current file every time)."""
+        """Read once per call, including base tools that display the current rights."""
         for capability in required:
             if capability not in CAPABILITIES:
                 raise PolicyError("INVALID_CAPABILITY", f"unknown AI capability {capability!r}")
-        state = self.capability_state()
-        missing = [capability for capability in required if state[capability] is not True]
+        grants, active, now = self._snapshot()
+        state, matches = self._capabilities(grants, active)
+        missing = [key for key in required if not state[key]]
         if missing:
             raise PolicyError("PERMISSION_DENIED", "AI capability is off: " + ", ".join(missing))
-        document = self._load()
-        granted = [capability for capability in CAPABILITIES if state[capability]]
-        managed = [grant for grant in document["grants"]
-                   if grant.get("grant_id") == CAPABILITY_GRANT_ID or grant.get("source") == CAPABILITY_SOURCE]
-        chosen = managed[0] if managed else (document["grants"][0] if document["grants"] else None)
-        return {
-            "grant_id": (chosen or {}).get("grant_id") or "ai-default",
-            "scopes": granted,
-            "granted_scopes": granted,
-            "expires_at_ns": (chosen or {}).get("expires_at_ns", 9223372036854775807),
-        }
+        granted = [key for key in CAPABILITIES if state[key]]
+        # Any matching grant suffices per capability. All requested capabilities
+        # must remain available together. Never name one grant for a split decision.
+        evidence = {key: matches[key] for key in required or granted}
+        chosen = [rows[0] for rows in evidence.values()]
+        single = chosen and all(row == chosen[0] for row in chosen)
+        return dict(grant_id=chosen[0]["grant_id"] if single else None,
+                    scopes=granted, granted_scopes=granted, capability_grants=evidence,
+                    checked_at_ns=now, expires_at_ns=min((g["expires_at_ns"] for g in chosen), default=None))
 
 
 class ApprovalStore:
@@ -335,6 +343,17 @@ class ApprovalStore:
 TOOL_SCOPES: dict[str, tuple[str, ...]] = {
     # research
     "list_components": ("research",),
+    "market_overview": ("research",),
+    "local_market_capabilities": ("research",),
+    "search_local_data": ("research",),
+    "get_market_data_schema": ("research",),
+    "inspect_data_sample": ("research",),
+    "validate_data_mapping": ("research",),
+    "validate_market_data": ("research",),
+    "register_dataset": ("research",),
+    "get_dataset_capabilities": ("research",),
+    "read_dataset_rows": ("research",),
+    "read_local_fields": ("research",),
     "validate_strategy_manifest": ("research", "data"),
     # data
     "list_market_sources": ("data",),
@@ -379,7 +398,15 @@ TASK_OWNER_SCOPE = {
 BASE_TOOLS = frozenset({"get_session_context", "get_local_activity", "open_workbench"})
 
 RESEARCH_TOOLS = frozenset({
-    "update_research_objective", "list_components", "list_market_sources",
+    "update_research_objective", "list_components", "list_market_sources", "market_overview", "local_market_capabilities",
+    "search_local_data", "read_local_fields",
+    "get_market_data_schema",
+    "inspect_data_sample",
+    "validate_data_mapping",
+    "validate_market_data",
+    "register_dataset",
+    "get_dataset_capabilities",
+    "read_dataset_rows",
     "validate_strategy_manifest", "submit_backtest", "cancel_backtest",
     "get_storage_usage", "set_storage_retention", "read_research_method",
     "run_interval_series", "read_interval_series", "run_interval_portfolio",
@@ -440,7 +467,7 @@ def read_capability_state(path: Path, principal: str) -> dict[str, Any]:
         raise PolicyError("GRANTS_STORE_MISSING", str(path)) from exc
     except OSError as exc:
         raise PolicyError("GRANTS_STORE_UNREADABLE", f"{path}: {exc}") from exc
-    state = GrantStore(path, principal).capability_state()
+    state = GrantStore(path, principal).capability_state(raw)
     result = {capability: bool(state[capability]) for capability in CAPABILITIES}
     result.update(configured=bool(state.get("configured")), migration_required=bool(state.get("migration_required")),
                   revision=hashlib.sha256(raw).hexdigest())
@@ -481,21 +508,18 @@ def set_capability_state(path: Path, principal: str, values: dict[str, bool], *,
         store = GrantStore(path, principal, now_ns=now)
         # _load validates the schema, principal, scopes and expiry fields.
         try:
-            previous = store.capability_state()
+            previous = store.capability_state(raw)
         except (ValueError, TypeError, KeyError) as exc:
             raise PolicyError("GRANTS_STORE_INVALID", str(exc)) from exc
         old_values = {capability: bool(previous[capability]) for capability in CAPABILITIES}
-        try:
-            document = json.loads(raw.decode("utf-8-sig"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise PolicyError("GRANTS_STORE_INVALID", f"{path}: {exc}") from exc
+        document = store._document
         grants = document["grants"]
         managed = [grant for grant in grants
                    if grant.get("grant_id") == CAPABILITY_GRANT_ID or grant.get("source") == CAPABILITY_SOURCE]
-        expires_at = MAX_GRANT_EXPIRES_AT_NS
-        if managed and isinstance(managed[0].get("expires_at_ns"), int) and managed[0]["expires_at_ns"] > now:
-            expires_at = min(expires_at, managed[0]["expires_at_ns"])
-        entry = dict(managed[0]) if managed else {}
+        active = store._active(managed, now)
+        # Consolidation cannot extend any remaining managed permission.
+        expires_at = min((g["expires_at_ns"] for g in active), default=MAX_GRANT_EXPIRES_AT_NS)
+        entry = dict(active[0]) if active else {}
         entry.update({
             "grant_id": entry.get("grant_id") if isinstance(entry.get("grant_id"), str) else CAPABILITY_GRANT_ID,
             "scopes": [capability for capability in CAPABILITIES if normalized[capability]],
@@ -522,11 +546,12 @@ def set_capability_state(path: Path, principal: str, values: dict[str, bool], *,
             suffix += 1
         backup.write_bytes(raw)
         atomic_write_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
-        updated = GrantStore(path, principal, now_ns=now).capability_state()
+        written = path.read_bytes()
+        updated = GrantStore(path, principal, now_ns=now).capability_state(written)
         result = {capability: bool(updated[capability]) for capability in CAPABILITIES}
         result.update(configured=bool(updated.get("configured")),
                       migration_required=bool(updated.get("migration_required")),
-                      revision=hashlib.sha256(path.read_bytes()).hexdigest(), changed=True,
+                      revision=hashlib.sha256(written).hexdigest(), changed=True,
                       backup=backup.name)
         # Local, non-secret audit trail.  A failure to append the audit does not undo
         # the already durable grants write, but is reported to the caller.

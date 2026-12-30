@@ -471,6 +471,7 @@ impl Harness {
 
     fn report_for(&self, order: &ApprovedOrderRef, kind: VenueReportKind) -> VenueReport {
         VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: VenueId::new("sim").unwrap(),
             account: AccountId::new("v2-acct").unwrap(),

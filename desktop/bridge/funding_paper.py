@@ -146,7 +146,7 @@ def resolve(bridge, account_id):
         grant = cap.get("grant") or {}
         if (ctx["status"].get("status") == "OK" and cap.get("projection") == "DURABLE"
                 and grant.get("principal") == ctx["principal"] and grant.get("revoked") is False
-                and grant.get("expires_at_ms", 0) > ctx["now_ms"]):
+                and type(grant.get("expires_at_ms")) is int and grant["expires_at_ms"] > ctx["now_ms"]):
             try:
                 approvals = _contract_approvals(ctx, grant)
             except (ValueError, OSError, TypeError, KeyError, AttributeError):
@@ -229,7 +229,7 @@ def _contract(ctx, params, command_id):
     grant = cap.get("grant") or {}
     if (ctx["status"]["status"] != "OK" or cap.get("projection") != "DURABLE" or cap.get("pending")
             or grant.get("revoked") is not False or grant.get("principal") != ctx["principal"]
-            or not ctx["now_ms"] < expiry <= grant["expires_at_ms"]):
+            or type(grant.get("expires_at_ms")) is not int or not ctx["now_ms"] < expiry <= grant["expires_at_ms"]):
         raise ValueError("CONTRACT_GRANT_INVALID")
     changes = dict(strategy_id=strategy, contract_kind=kind, expires_at_ms=str(expiry),
                    instrument=ctx["svc"]["domain"]["instrument"], asset=ctx["svc"]["quote"])

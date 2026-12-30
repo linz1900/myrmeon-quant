@@ -770,6 +770,8 @@ struct Watch {
     last_discard: Option<(&'static str, Cut, Cut)>,
     outcome: &'static str,
     verified: Option<Cut>,
+    binance: Option<crate::binance::retained::Proof>,
+    reserved_only: bool,
     suspect: Option<Suspect>,
     coverage: Json,
     mark: Option<Cash>,
@@ -792,10 +794,16 @@ struct Watch {
     hint: crate::account_watch::AccountHint,
     last_sent_ns: i64,
     recheck: crate::account_watch::inventory_refresh::Recheck,
+    // Writer-scoped sequence. A read already in flight cannot satisfy a new click.
+    requested_read: i64,
+    dispatched_read: i64,
+    finished_read: i64,
+    matched_read: i64,
 }
 #[derive(Clone, Debug)]
 struct ResourceObservation {
     archive: archive::Proofs,
+    unconfirmed_clients: BTreeSet<String>,
     selection: Option<archive::Selection>,
     stamp: crate::account_watch::ResourceStamp,
     snapshot: std::sync::Arc<Snapshot>,
@@ -841,6 +849,8 @@ impl Watch {
             last_discard: None,
             outcome: "UNOBSERVED",
             verified: None,
+            binance: None,
+            reserved_only: false,
             suspect: None,
             coverage: Json::Null,
             mark: None,
@@ -856,6 +866,7 @@ impl Watch {
             hint: crate::account_watch::AccountHint::new(),
             last_sent_ns: 0,
             recheck: Default::default(),
+            requested_read: 0, dispatched_read: 0, finished_read: 0, matched_read: 0,
         })
     }
     fn retry(&mut self, now: i64, reason: &'static str) {
@@ -1168,7 +1179,7 @@ impl Watch {
         now: &Cut,
     ) -> Result<bool> {
         if fence.inventory.is_none() {
-            if !rt.economic_restore_complete {
+            if !rt.economic_restore_complete && !rt.restore.personal_review_ready {
                 return Ok(false);
             }
             let guard = inventory_guard_from_records(rt)?;
@@ -1319,6 +1330,11 @@ impl Watch {
     }
 
 
+    fn missing_clients(&self) -> impl Iterator<Item = &str> {
+        self.binance.iter().filter(|_| self.reserved_only).flat_map(|p| p.missing_clients())
+            .chain(self.resource.iter().flat_map(|r| r.unconfirmed_clients.iter().map(String::as_str)))
+    }
+
     fn poll(
         &mut self,
         rt: &Runtime,
@@ -1336,6 +1352,7 @@ impl Watch {
                 }
             };
             self.busy = false;
+            self.finished_read = self.dispatched_read;
             if self.discard_if_changed(cut, now, result.is_ok()) {
                 return None;
             }
@@ -1422,7 +1439,8 @@ impl Watch {
                 // available for this managed-personal lane. Strategy lanes and
                 // an unavailable guard keep the strict old path.
                 let localized = self.managed_personal
-                    && (fence.inventory.is_some() || rt.economic_restore_complete);
+                    && (fence.inventory.is_some() || rt.economic_restore_complete
+                        || rt.restore.personal_review_ready);
                 let prior_shortages: BTreeMap<AssetId, Cash> = if localized {
                     fence
                         .inventory
@@ -1567,6 +1585,7 @@ impl Watch {
                 }
                 self.resource = view.conflict.is_none().then(|| ResourceObservation {
                     archive: prepared.proofs,
+                    unconfirmed_clients: inputs.unconfirmed_clients,
                     selection: prepared.selection,
                     stamp,
                     snapshot: snapshot.clone(),
@@ -1576,7 +1595,23 @@ impl Watch {
                 fence.resources = Some(view);
                 diff
             } else {
-                match snapshot.compare(rt.core(), unbroadcast) {
+                self.binance = None;
+                let personal = (rt.config.has_manual_book() || rt.config.fixed_margin_books()) && rt.config.binance.is_some()
+                    && rt.config.polymarket.is_none() && unbroadcast.is_none();
+                let strict = snapshot.compare(rt.core(), unbroadcast);
+                self.reserved_only = false;
+                let comparison = if personal {
+                    match snapshot.compare_binance_holds(rt.core()) {
+                        Ok(None) if super::order_isolation::range_verified(rt) || strict == Ok(None) => {
+                            self.reserved_only = strict != Ok(None);
+                            self.binance = Some(crate::binance::retained::Proof::capture(&snapshot, rt.core()));
+                            Ok(None)
+                        }
+                        _ if !rt.restore.personal_review_ready => strict,
+                        other => other,
+                    }
+                } else { strict };
+                match comparison {
                     Ok(diff) => diff,
                     Err(_) => {
                         self.retry(now.start, "INCOMPLETE_EVIDENCE");
@@ -1584,6 +1619,11 @@ impl Watch {
                     }
                 }
             };
+            // Publish the missing-order cut and its funding view together.
+            // tick temporarily owns Protection, so read this watch directly.
+            let mut missing = rt.restore.held_orders.clone();
+            missing.extend(self.missing_clients().map(str::to_owned));
+            fence.predecessors = rt.core().placement_predecessors(&missing).collect();
             self.coverage = snapshot.summary();
             self.next = now.start.saturating_add(self.interval);
             self.failures = 0;
@@ -1616,6 +1656,7 @@ impl Watch {
                 self.verified = Some(cut);
                 self.suspect = None;
                 self.outcome = "MATCHED";
+                self.matched_read = self.finished_read;
                 self.mark = snapshot.mark;
                 self.position_marks = snapshot.position_marks.clone();
                 self.public_mark_ns = snapshot.public_mark_ns;
@@ -1623,9 +1664,13 @@ impl Watch {
                 fence.proof_generation = Some(cut.generation);
             }
         }
+        if self.requested_read > self.dispatched_read && !self.busy && self.failures == 0 {
+            let gap = crate::account_watch::inventory_refresh::min_gap(self.interval);
+            self.next = self.next.min(self.last_sent_ns.saturating_add(gap));
+        }
         self.accelerate_for_hint(now.start);
         self.accelerate_resource_recheck(now.start);
-        if !self.busy && now.start >= self.next {
+        if !rt.shutdown.active() && !self.busy && now.start >= self.next {
             #[cfg(feature="interval")]
             let exclusions=crate::account_watch::expired_flat(rt.core(),now.wall);
             #[cfg(not(feature="interval"))]
@@ -1642,6 +1687,7 @@ impl Watch {
                 if indexed { self.delta.sent(rt.core()); }
                 self.busy = true;
                 self.last_sent_ns = now.start;
+                self.dispatched_read = self.requested_read;
                 self.recheck.sent();
             } else {
                 self.retry(now.start, "OBSERVER_UNAVAILABLE");
@@ -2007,9 +2053,14 @@ pub(super) fn init(rt: &mut Runtime, read: Option<Read>) -> Result<()> {
             }
     if rt.config.managed_personal_resource_scope() {
         (p.fence.inventory_quote, p.fence.inventory_bases) = inventory_dependencies(rt);
-        // Restore only from verified replay/checkpoint state (P0). A fresh
-        // process with complete replay gets an empty guard and starts sampling.
-        if rt.economic_restore_complete {
+        // The scoped replay already has a verified local prefix. Install the
+        // same durable inventory guard before the first observation. Waiting
+        // for personal_review_ready here would require a globally matched
+        // balance before the guard can attribute a shortage to its asset.
+        // This neither resumes the gateway nor confirms a missing liability.
+        if rt.economic_restore_complete || rt.restore.personal_review_ready
+            || super::order_isolation::candidate(&rt.config, &rt.restore)
+        {
             let guard = inventory_guard_from_records(rt)?;
             if let Some(watch) = p.watch.as_mut() {
                 watch.inventory_sample = guard.next_sample();
@@ -2087,7 +2138,40 @@ pub(super) fn registered_pair(rt:&mut Runtime){
         rt.gateway.set_risk_fence(rt.protection.fence.clone());
     }
 }
+pub(super) fn drain_pending(rt: &Runtime) -> bool {
+    rt.protection.watch.as_ref().is_some_and(|watch| watch.busy)
+        || rt.protection.pending_exit.is_some() || rt.protection.cash_ack.is_some()
+}
+
+/// Install the replayed inventory veto before opening the personal lane.
+/// This grants no authority and performs no journal or account operation.
+pub(super) fn prepare_personal_review(rt: &mut Runtime) -> Result<()> {
+    if rt.config.managed_personal_resource_scope() {
+        if rt.protection.fence.inventory.is_none() {
+            let guard = inventory_guard_from_records(rt)?;
+            let watch = rt.protection.watch.as_mut().filter(|w| w.managed_personal)
+                .ok_or(EconError::Unsupported("personal account watch missing"))?;
+            watch.inventory_sample = watch.inventory_sample.max(guard.next_sample());
+            rt.protection.fence.inventory = Some(guard);
+            rt.gateway.set_risk_fence(rt.protection.fence.clone());
+        }
+        Ok(())
+    } else if rt.protection.binance_liabilities_matched(rt) {
+        Ok(())
+    } else {
+        Err(EconError::Unsupported("personal current account evidence missing"))
+    }
+}
+
 pub(super) fn tick(rt: &mut Runtime) {
+    if rt.restore.personal_review_ready && rt.config.managed_personal_resource_scope()
+        && rt.protection.fence.inventory.is_none() && prepare_personal_review(rt).is_err()
+    {
+        rt.protection.blocked = true;
+        rt.protection.fence.valid_until = Some(0);
+        rt.gateway.set_risk_fence(rt.protection.fence.clone());
+        return;
+    }
     if rt.protection.watch.is_none() {
         return loss::maintain(rt, false);
     }
@@ -2113,6 +2197,14 @@ pub(super) fn tick(rt: &mut Runtime) {
         .as_mut()
         .unwrap()
         .poll(rt, &mut p.fence, p.unbroadcast);
+    // Invalidate the existing gateway lease immediately on a failed read.
+    // The account poll never renews it using incomplete order information.
+    if rt.restore.personal_review_ready && rt.config.binance.is_some()
+        && !p.watch.as_ref().is_some_and(|w| w.binance.is_some() && w.outcome == "MATCHED"
+            && w.verified.is_some_and(|cut| cut.mismatch_global(Cut::here(rt), w.ttl).is_none()))
+    {
+        p.fence.valid_until = Some(0);
+    }
     if let Some(seq) = p.cash_ack {
         if rt.journal.durable_prefix() < seq {
             p.fence.valid_until = Some(0);
@@ -2191,6 +2283,7 @@ pub(super) fn tick(rt: &mut Runtime) {
         }
     };
     rt.protection = p;
+    capital::refresh_risk_fence(rt);
     if inventory_wrote || resolution_wrote {
         flush_core_events(rt);
     }
@@ -2202,6 +2295,31 @@ pub(super) fn tick(rt: &mut Runtime) {
 /// already-shared Fence so the actual writer excludes only its own reservation
 /// and still deducts every other unreflected obligation.
 pub(super) fn refresh_resource(rt: &mut Runtime) {
+    // A first lost response can invalidate the previous matched observation
+    // before the watch has entered reservation-only mode. Request the existing
+    // bounded read now. No new account fence and no renewal of the old proof.
+    if !rt.restore.personal_review_ready && !rt.protection.reservations_only()
+        && rt.config.binance.is_some() && rt.core().capital_domain_uncertain()
+    {
+        if let Some(watch) = rt.protection.watch.as_ref() {
+            if watch.binance.as_ref().is_some_and(|proof| !proof.still_funded(rt.core())) {
+                watch.hint.notify();
+            }
+        }
+    }
+    if (rt.restore.personal_review_ready || rt.protection.reservations_only()) && rt.config.binance.is_some() {
+        // The same shared Fence is read at the gateway's first write. Local
+        // events can only narrow a live lease, never extend its observation.
+        if !rt.protection.binance_funded(rt) {
+            if let Some(w) = rt.protection.watch.as_mut() {
+                w.binance = None;
+                w.next = 0;
+            }
+            rt.protection.fence.valid_until = Some(0);
+            rt.gateway.set_risk_fence(rt.protection.fence.clone());
+        }
+        return;
+    }
     let Some(observed) = rt
         .protection
         .watch
@@ -2211,6 +2329,8 @@ pub(super) fn refresh_resource(rt: &mut Runtime) {
     else {
         return;
     };
+    let missing = super::order_isolation::missing_clients(rt);
+    let predecessors: std::sync::Arc<[_]> = rt.core().placement_predecessors(&missing).collect();
     let stamp = observed.stamp;
     let subset = observed.selection.as_ref().and_then(|s| s.updated(rt.core()));
     let inputs = match crate::account_watch::resource_current(subset.as_ref(), rt.core()) {
@@ -2253,11 +2373,13 @@ pub(super) fn refresh_resource(rt: &mut Runtime) {
     };
     // A local event may be newer than the last venue snapshot. Keep its
     // provisional block on the Fence only, never in the next watch sample.
-    if rt.protection.fence.resources.as_ref() != Some(&view) {
+    let resource_changed = rt.protection.fence.resources.as_ref() != Some(&view);
+    if resource_changed || rt.protection.fence.predecessors != predecessors {
+        rt.protection.fence.predecessors = predecessors;
         // A booked buy may make the owner's shares exceed the old wallet
         // total even if no read straddled the fill. Only a newly larger
         // provisional deficit should request another observation.
-        if view.conflict.is_none() {
+        if resource_changed && view.conflict.is_none() {
             if let Some(watch) = rt.protection.watch.as_mut().filter(|w| w.managed_personal) {
                 watch.recheck.request();
             }
@@ -2555,22 +2677,17 @@ pub(super) fn resource_requirement_deny(
     }
 }
 
-/// Authoritative per-order fee ceiling for a personal instrument: the current
-/// registered market fee rule when a dynamic instrument is bound, otherwise the
-/// configured venue ceiling Core admission itself enforces. A caller-declared
-/// lower number is never used as the reservation upper bound.
+/// An explicit ceiling limits eligibility. It never reprices a registration.
 pub(super) fn personal_fee_ceiling(
     rt: &Runtime,
     instrument: &InstrumentId,
-) -> myrmeon_core::fixed::Bps {
-    let configured = rt.config.fee_bps;
-    rt.core()
-        .personal_markets()
-        .get(instrument)
-        .and_then(|row| row.int_field("fee_upper_bps").ok())
-        .and_then(|bps| myrmeon_core::fixed::Bps::new(bps).ok())
-        .filter(|known| known.0 <= configured.0)
-        .unwrap_or(configured)
+    declared: myrmeon_core::fixed::Bps,
+) -> std::result::Result<myrmeon_core::fixed::Bps, &'static str> {
+    let fee = rt.core().instrument_fee_bps(instrument).map_err(|_| "RESOURCE_TERMS_INVALID")?;
+    if declared.0 < fee.0 {
+        return Err("ORDER_FEE_LIMIT");
+    }
+    Ok(fee)
 }
 
 /// Personal terms-level entry point for `personal::step` (before
@@ -2651,10 +2768,10 @@ pub(super) fn personal_terms_resource_deny(
     };
     // Reserve at the venue's current fee rule (per minimum unit, rounded up by
     // `fee_ceil`), not at whatever lower ceiling the caller claimed.
-    let fee_bps = personal_fee_ceiling(rt, &instrument);
-    if declared.0 < fee_bps.0 {
-        return Some("ORDER_FEE_LIMIT");
-    }
+    let fee_bps = match personal_fee_ceiling(rt, &instrument, declared) {
+        Ok(fee) => fee,
+        Err(reason) => return Some(reason),
+    };
     let kind = order.str_field("order_type").unwrap_or("");
     let quantity_kind = order.str_field("quantity_kind").unwrap_or("");
     let quote = match AssetId::new(&rt.config.quote) {
@@ -2763,6 +2880,13 @@ impl Protection {
         self.fence.restriction(&proposal.strategy_instance, false, mono.ticks_ns, proposal.auth_generation)
             .unwrap_or("ACCOUNT_PROTECTION")
     }
+    // Isolation needs full authority even when a sale reduces exposure.
+    pub(super) fn independent_spot_ready(&self, rt: &Runtime, strategy: &StrategyId) -> bool {
+        self.account_sync_reason(rt).is_none()
+            && self.fence.restriction(strategy, false, rt.authority.now().ticks_ns,
+                rt.core().auth_generation()).is_none()
+    }
+
     pub(super) fn account_sync_reason(&self, rt: &Runtime) -> Option<&'static str> {
         if self.fence.conflict {
             Some("ACCOUNT_CONFLICT")
@@ -2786,6 +2910,31 @@ impl Protection {
         }
         if let Some(reason) = self.account_sync_reason(rt) {
             return Some(reason);
+        }
+        // Match the scoped dispatch requirement before installing an order.
+        // Until-deadline requests can wait here without consuming a new ID or
+        // being sealed as not sent at the Journal barrier.
+        if super::recovery_review::shared_conflict(rt) {
+            return Some("RECOVERY_SHARED_CONFLICT");
+        }
+        if super::order_isolation::required(rt) {
+            if let Err(reason) = rt.core().checked_order_scope(&super::order_isolation::missing_clients(rt)) {
+                return Some(reason);
+            }
+            if !super::order_isolation::range_verified(rt) {
+                return Some("CLIENT_RANGE_UNAVAILABLE");
+            }
+            if !self.holds_verified(rt, None) {
+                return Some(match rt.config.product {
+                    Product::PredictionClaim => "PREDICTION_RESERVATION_UNVERIFIED",
+                    Product::Spot => "SPOT_RESERVATION_UNVERIFIED",
+                    Product::Perpetual => "MARGIN_RESERVATION_UNVERIFIED",
+                });
+            }
+            if rt.restore.personal_review_ready && rt.config.managed_personal_resource_scope()
+                && self.fence.inventory.is_none() {
+                return Some("AWAITING_ACCOUNT_RECHECK");
+            }
         }
         if reduction && self.reducing(owner) && !super::operator::durable_reduction_only(rt, owner) {
             return Some("REDUCTION_NOT_RELEASED");
@@ -2841,6 +2990,39 @@ impl Protection {
         view.desk_draw_limit(owner, quote, free)
     }
 
+    pub(super) fn missing_clients(&self) -> impl Iterator<Item = &str> {
+        self.watch.iter().flat_map(|w| w.missing_clients())
+    }
+
+    pub(super) fn reservations_only(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.reserved_only)
+    }
+
+    // Normalize product-specific measurements here. Admission and risk scope
+    // have no knowledge of the remote API or its error vocabulary.
+    pub(super) fn holds_verified(&self, rt: &Runtime, client: Option<&str>) -> bool {
+        if self.uncertain(rt) || self.release.is_some() { return false; }
+        match rt.config.product {
+            Product::PredictionClaim => self.fence.resources.is_some()
+                && rt.core().prediction_recovery_holds().is_some_and(|holds|
+                    client.is_none_or(|id| holds.iter().any(|h| h.client_order_id == id))),
+            Product::Spot | Product::Perpetual => self.binance_funded(rt),
+        }
+    }
+
+    pub(super) fn binance_funded(&self, rt: &Runtime) -> bool {
+        !self.uncertain(rt) && self.release.is_none() && (rt.config.manual_orders_authorized() || rt.config.fixed_margin_books()) && rt.config.binance.is_some()
+            && rt.config.polymarket.is_none() && !rt.config.perp_hedge_mode
+            && self.watch.as_ref().is_some_and(|w| w.outcome == "MATCHED"
+                && w.verified.is_some_and(|cut| cut.mismatch_global(Cut::here(rt), w.ttl).is_none())
+                && w.binance.as_ref().is_some_and(|proof| proof.still_funded(rt.core())))
+    }
+
+    /// A current-account proof for the personal scope. Never a history,
+    /// restart, authority or permission to resubmit the retained order.
+    pub(super) fn binance_liabilities_matched(&self, rt: &Runtime) -> bool {
+        self.restart_matched(rt) && self.binance_funded(rt)
+    }
     pub(super) fn restart_matched(&self, rt:&Runtime)->bool {
         !self.uncertain(rt) && self.release.is_none() && self.watch.as_ref().is_some_and(|w|
             w.outcome=="MATCHED" && w.verified.is_some_and(|cut|w.verified_matches(cut,Cut::here(rt))))
@@ -2865,6 +3047,41 @@ impl Protection {
                 .fence
                 .stale(rt.core().auth_generation(), rt.authority.now().ticks_ns)
     }
+    pub(super) fn request_account_read(&mut self) -> Option<i64> {
+        let watch = self.watch.as_mut()?;
+        if watch.requested_read == watch.dispatched_read {
+            watch.requested_read = watch.requested_read.checked_add(1)?;
+        }
+        Some(watch.requested_read)
+    }
+
+    fn cash_status(&self, rt: &Runtime) -> Option<Json> {
+        let core = rt.core();
+        let quote = &core.config().quote;
+        let owner = StrategyId::new("desk-tickets").ok()?;
+        let reserved = core.ledger().strategies().try_fold(Cash::ZERO, |v, (_, book)|
+            v.checked_add(book.assets.balance(quote).reserved)).ok()?;
+        let free = core.spendable_cash(&owner).ok()?;
+        let desk = core.ledger().strategy(&owner).map(|book| book.assets.balance(quote).free)
+            .unwrap_or(Cash::ZERO).min(free);
+        let shared = free.checked_sub(desk).ok()?;
+        let (available, venue) = match self.fence.resources.as_ref() {
+            Some(view) if view.stamp.fresh(core.auth_generation(), rt.authority.now().ticks_ns)
+                && self.fence.inventory_asset_block(std::slice::from_ref(quote)).is_none() =>
+                (view.ceiling_for_new(&owner, quote)?, Some(view.assets.get(quote)?.available)),
+            None if !self.watch.as_ref()?.managed_personal || rt.config.product == Product::Perpetual =>
+                (free, None),
+            _ => return None,
+        };
+        Some(Json::object().set("asset", Json::str(quote.as_str()))
+            .set("reserved", Json::str(reserved.to_canonical()))
+            .set("desk_free", Json::str(desk.to_canonical()))
+            .set("shared_free", Json::str(shared.to_canonical()))
+            .set("ledger_free", Json::str(free.to_canonical()))
+            .set("venue_free", venue.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null))
+            .set("available", Json::str(available.min(free).to_canonical())))
+    }
+
     pub(super) fn status(&self, rt: &Runtime) -> Json {
         let now = rt.authority.now().ticks_ns;
         let valid =
@@ -2875,6 +3092,11 @@ impl Protection {
             .map(|w| {
                 Json::object()
                     .set("state", Json::str(w.outcome))
+                    .set("read_finished", Json::int(w.finished_read))
+                    .set("read_matched", Json::int(w.matched_read))
+                    .set("cash", if valid && w.outcome == "MATCHED" && rt.config.has_manual_book() {
+                        self.cash_status(rt).unwrap_or(Json::Null)
+                    } else { Json::Null })
                     .set("discarded_cuts", Json::int(w.discarded.min(i64::MAX as u64) as i64))
                     .set("last_discard", w.last_discard.map(|(reason, from, to)| {
                         Json::object()

@@ -181,6 +181,7 @@ pub fn fill_report(
     instrument: &str,
 ) -> VenueReport {
     VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-sim").unwrap(),

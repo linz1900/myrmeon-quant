@@ -1,5 +1,6 @@
 """Real workbench dispatch and runtime planning against a synthetic private lane."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -51,20 +52,47 @@ class ReviewBoundary(unittest.TestCase):
         for name, row in (("service", self.svc), ("control", self.control)):
             (self.lane / (name + ".json")).write_text(json.dumps(row), encoding="utf8")
 
+    def extension_review(self):
+        grant = self.desk.cap["grant"]
+        proof = dict(grant_id=grant["grant_id"], grant_generation=grant["grant_generation"], auth_generation=4,
+                     previous_expires_at_ms=grant["expires_at_ms"], reviewed_grant_digest="a" * 64,
+                     grant_sha256=fixture.cli._desk_digest(grant))
+        self.desk.status["grant_extension_review"] = proof
+        return proof
+
+    def extension_reply(self, command):
+        receipt = dict(command_id=command["command_id"], command_digest=fixture.cli._desk_digest(command),
+                       epoch=2, sequence=7, event_id="c" * 64, effect=dict(grant_extension=command, credits=[]))
+        return dict(status=self.reply, receipt=receipt)
+
     def transport(self, binary, *args, timeout=None, request=None):
         self.assertEqual(binary, "myrmeon-control")
         if args == ("credentials", "status"):
             return dict(ok=True, accounts=[self.account])
         if args[0] == "capital":
-            self.assertIn(args[1], ("grant", "exit-principal", "revoke"))
+            self.assertIn(args[1], ("grant", "exit-principal", "exit-position", "revoke", "extend"))
             member = request["lanes"][0] if args[1] == "grant" else request
-            self.assertEqual(member["reviewed_desk_binding"], self.desk.status["desk_binding"])
+            if self.svc["mode"] == "LIVE_CONTROLLED":
+                self.assertNotIn("reviewed_desk_binding", member)
+            else:
+                self.assertEqual(member["reviewed_desk_binding"], self.desk.status["desk_binding"])
             command = member["request"]
             self.assertNotIn("reviewed_desk_binding", command)
             self.posts.append(command)
             row = {k: command[k] for k in ("command_id", "grant_id", "grant_generation")}
-            return dict(members=[dict(row, account_id="acct-sim", principal="private-operator",
-                                      reply=dict(status="DURABLE", receipt={"command_id": row["command_id"]}))])
+            reply = dict(status="DURABLE", receipt={"command_id": row["command_id"]})
+            if args[1] == "exit-position":
+                self.assertEqual((command["action"], member["asset"], command["asset"]),
+                                 ("EXIT_POSITION", "USDT", "BTC"))
+                self.assertEqual(self.svc["mode"], "LIVE_CONTROLLED")
+                if self.reply == "timeout":
+                    raise subprocess.TimeoutExpired(["private-test"], 12)
+            if args[1] == "extend":
+                self.assertEqual(command["action"], "EXTEND_GRANT")
+                if self.reply == "timeout":
+                    raise subprocess.TimeoutExpired(["private-test"], 12)
+                reply = self.extension_reply(command)
+            return dict(members=[dict(row, account_id="acct-sim", principal="private-operator", reply=reply)])
         if args == ("--config", str(self.lane / "control.json"), "--action", "status"):
             if self.service_status is None:
                 raise subprocess.TimeoutExpired(["private-test"], 3)
@@ -72,8 +100,16 @@ class ReviewBoundary(unittest.TestCase):
         self.assertEqual(args[:-1], ("--config", str(self.lane / "control.json"), "--action", "capital",
                                      "--principal", "private-operator", "--request"))
         request = fixture.cli.document(Path(args[-1]))
-        if request == {"action": "STATUS"}:
+        if request == {"action": "STATUS"} or request == {"action": "STATUS", "inventory_instrument": "BTCUSDT"}:
+            if "inventory_instrument" in request:
+                self.assertEqual(self.svc["mode"], "LIVE_CONTROLLED")
             return self.desk.status
+        if "review_command_id" in request:
+            grant = self.desk.cap["grant"]
+            identity = request["review_command_id"]
+            self.assertEqual(request, dict(action="STATUS", grant_id=grant["grant_id"],
+                                           grant_generation=grant["grant_generation"], review_command_id=identity))
+            return self.owner_review(identity)
         if request == {"action": "RISK_STATUS", "scope": "account"}:
             return self.risk
         if request["action"] == "RISK_STATUS":
@@ -91,6 +127,9 @@ class ReviewBoundary(unittest.TestCase):
             self.lookups.append(request)
             result = dict(type="CAPITAL_RESULT", status="OK", receipts=[
                 dict(status="DURABLE", receipt=dict(command_id=request["desktop_commands"][0]["command_id"]))])
+            command = request["desktop_commands"][0]
+            if command["action"] == "EXTEND_GRANT":
+                result["receipts"] = [self.extension_reply(command)]
             if "desk_binding" in self.desk.status:
                 result["desk_binding"] = self.desk.status["desk_binding"]
             return result
@@ -115,6 +154,49 @@ class ReviewBoundary(unittest.TestCase):
         result = self.invoke("preview", input=self.data)
         self.assertEqual(result["changes"]["manual_after"], "9200")
         return dict(review_id=result["review_id"], digest=result["digest"])
+
+    def test_revoked_inventory_is_reviewed_in_base_units_and_retry_reads_receipt(self):
+        source = self.desk.inventory()
+        source["instrument"] = "BTCUSDT"
+        grant = self.desk.cap["grant"]
+        grant["revoked"] = True
+        balance = self.desk.cap["source_balance"]
+        balance.update(funding_evidence_ready=False, exit_evidence_ready=True)
+        free = {"desk-tickets": "0.04", "B": "0.06"}
+        self.desk.status["inventory"] = dict(asset="BTC", instrument="BTCUSDT", financial_revision=4,
+                                             free_by_strategy=free)
+        data = dict(action="exit_position", allocation_id="book-B", asset="BTC", instrument="BTCUSDT",
+                    quantity="0.02", financial_revision="4")
+        view = self.invoke("view")
+        book, = [row for row in view["books"] if row["allocation_id"] == "book-B"]
+        self.assertIn("GRANT_INACTIVE", view["blocked_reasons"])
+        self.assertNotIn("MISSING_LIMIT", view["missing_evidence"])
+        self.assertNotIn("allocate", view["allowed_actions"])
+        self.assertIn("exit_position", book["allowed_actions"], view)
+        self.assertNotIn("exit", book["allowed_actions"])
+        self.assertEqual(book["exit_position"], dict(asset="BTC", instrument="BTCUSDT", available="0.06",
+                                                    financial_revision=view["revision"]))
+        self.assertEqual(view["revision"], "4")
+        preview = self.invoke("preview", input=data)
+        self.assertEqual(preview["expires_at_ms"], 110000)
+        self.assertEqual(preview["changes"], dict(strategy_id="B", allocation_id="book-B",
+                         instrument="BTCUSDT", asset="BTC", quantity="0.02", financial_revision="4",
+                         available_before="0.06", available_after="0.04", desk_before="0.04", desk_after="0.06"))
+        review = dict(review_id=preview["review_id"], digest=preview["digest"])
+        with patch.dict(free, B="0.03"):
+            self.assertEqual(self.invoke("confirm", **review)["stage"], "STALE")
+        self.assertFalse(self.posts)
+        self.reply = "timeout"
+        self.assertEqual(self.invoke("confirm", **review)["stage"], "UNKNOWN")
+        self.assertEqual(len(self.posts), 1)
+        expected = dict(action="EXIT_POSITION", command_id=review["review_id"], grant_id=grant["grant_id"],
+                        grant_generation=grant["grant_generation"], allocation_id="book-B", instrument="BTCUSDT",
+                        asset="BTC", quantity="0.02", financial_revision=4, expires_at_ms=110000)
+        self.assertEqual(self.posts[0], expected)
+        self.assertEqual(self.invoke("confirm", **review)["stage"], "DURABLE")
+        self.assertEqual(self.lookups[-1]["desktop_commands"], [expected])
+        self.assertEqual(len(self.posts), 1)
+        self.assertTrue(grant["revoked"])
 
     def test_dispatch_and_lost_reply_recheck_original_only(self):
         self.assertIsNone(self.invoke("status"))
@@ -667,6 +749,46 @@ class ReviewBoundary(unittest.TestCase):
         self.bind_prediction()
         self.check_personal_grants_and_exit()
 
+    def test_switched_initial_grant_keeps_short_review_and_explicit_task(self):
+        off = {"mode": "OFF"}
+        args = dict(action="authorize", grant_id="reviewed", max_principal=off, task_limit="800",
+                    task_id="trend", strategy_ids=["A"], allow_additional_principal=False,
+                    expires_at_ms=off)
+        unbound = dict(type="CAPITAL_RESULT", status="UNBOUND")
+        with patch.dict(self.desk.status, unbound, clear=True):
+            self.assertTrue(self.invoke("view")["grant_switches_available"])
+            for changed in (dict(max_principal={"mode": "OFF", "value": "1"}), dict(task_limit=off),
+                            dict(expires_at_ms={}), dict(max_principal=None)):
+                self.invoke("preview", input=dict(args, **changed), error="FUNDING_INPUT_INVALID")
+            self.invoke("preview", input=dict(action="renew", expires_at_ms=off), error="FUNDING_INPUT_INVALID")
+            review = self.invoke("preview", input=args)
+            self.assertEqual(review["changes"]["max_principal"], "OFF")
+            self.assertEqual(review["changes"]["expires_at_ms"], "OFF")
+            self.assertEqual(review["expires_at_ms"], self.clock.return_value + funding._TTL_MS)
+            self.clock.return_value = review["expires_at_ms"]
+            self.assertEqual(self.invoke("confirm", review_id=review["review_id"],
+                                         digest=review["digest"])["stage"], "STALE")
+            self.assertFalse(self.posts)
+            review = self.invoke("preview", input=args)
+            proof = dict(review_id=review["review_id"], digest=review["digest"])
+            self.assertEqual(self.invoke("confirm", **proof)["stage"], "DURABLE")
+            command, = self.posts
+            self.assertEqual(command["principal_limit"], off)
+            self.assertEqual(command["expires_at_ms"], off)
+            self.assertEqual(command["task_limits"]["trend"]["max_principal"], "800")
+
+    def test_personal_owner_cannot_disable_a_grant_term(self):
+        self.bind_personal(verified=True)
+        source = dict(self.desk.cap["source_balance"], exit_evidence_ready=False)
+        unbound = dict(type="CAPITAL_RESULT", status="UNBOUND", desk_binding="b" * 64, source_balance=source)
+        args = dict(action="authorize", grant_id="reviewed", max_principal={"mode": "OFF"}, task_limit="800",
+                    task_id="trend", strategy_ids=["A"], allow_additional_principal=False,
+                    expires_at_ms="3000000000000")
+        with patch.dict(self.desk.status, unbound, clear=True):
+            self.assertFalse(self.invoke("view").get("grant_switches_available"))
+            self.invoke("preview", input=args, error="FUNDING_ACTION_DENIED")
+            self.assertFalse(self.posts)
+
     def check_personal_grants_and_exit(self):
         args = dict(action="authorize", grant_id="reviewed", max_principal="3000", task_limit="2000",
                     task_id="trend", strategy_ids=["A", "B"], allow_rotation=True,
@@ -688,13 +810,202 @@ class ReviewBoundary(unittest.TestCase):
                 self.assertIsNone(self.invoke("view")["manual_free"])
             self.invoke("preview", input=dict(args, max_reinvest_bps="1"), error="FUNDING_INPUT_INVALID")
             post(args)
+        self.extension_review()
         post(dict(action="renew", expires_at_ms="3000000000000"))
         post(dict(action="revoke"))
         self.desk.inactive(revoked=True)
         post(dict(action="exit", allocation_id="book-A", amount="700"))
-        self.assertEqual([p["action"] for p in self.posts], ["AUTHORIZE", "AUTHORIZE", "REVOKE", "EXIT_PRINCIPAL"])
+        self.assertEqual([p["action"] for p in self.posts], ["AUTHORIZE", "EXTEND_GRANT", "REVOKE", "EXIT_PRINCIPAL"])
         with patch.object(self, "service_status", None):
             self.assertEqual(self.invoke("view")["operation"]["stage"], "DURABLE")
+
+    def owner_review(self, identity):
+        cap = self.desk.cap
+        grant = cap["grant"]
+        impact = dict(grant_sha256=funding._digest(grant), generation=grant["grant_generation"],
+                      expired=cap["grant_expired"], contracts=[])
+        prior = funding._digest(dict(schema="myrmeon-desk-replacement/1",
+                                     financial_revision=cap["source_balance"]["financial_revision"], impact=impact))
+        return dict(self.desk.status, available_command_id=identity, reviewed_replacement_digest=prior)
+
+    def task_addition(self):
+        book = self.desk.inactive()
+        book["revolving"]["closed_contract_generation"] = 1
+        cap = self.desk.cap
+        cap["contracts"] = [dict(strategy_id="A", allocation_id="book-A", contract_id="first", kind="CONTINUOUS",
+                                 grant_id="reviewed", grant_generation=3, generation=1, expires_at_ms=10000)]
+        cap["grant"]["principal_source"]["strategies_by_task"]["trend"] = ["A"]
+        cap["grant"]["task_limits"]["trend"]["max_cumulative_notional"] = "190"
+        return dict(action="renew", task_id="second", strategy_id="B", task_limit="800.00", expires_at_ms="90000")
+
+    def test_expired_task_addition_confirms_one_bound_authorization_without_cash(self):
+        data = self.task_addition()
+        before = deepcopy(self.desk.status)
+        review = self.invoke("preview", input=data)
+        changes = review["changes"]
+        self.assertEqual((changes["task_id"], changes["strategy_id"], changes["amount"]), ("second", "B", "0"))
+        self.assertEqual((changes["committed"], changes["affected_strategies"]), ("800", ""))
+        self.assertEqual(json.loads(changes["group_budgets"])["second"],
+                         dict(previous_max_principal="0", max_principal="800", committed="0"))
+        self.assertEqual(review["expires_at_ms"], 90000)
+        self.assertFalse(self.posts)
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "DURABLE")
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "DURABLE")
+        command, = self.posts
+        expected = deepcopy(before["capital"]["grant"])
+        expected.update(grant_generation=4, expires_at_ms=90000)
+        expected["task_limits"]["second"] = dict(max_principal="800", allow_additional_principal=False)
+        expected["principal_source"]["strategies_by_task"]["second"] = ["B"]
+        digest = funding._digest(dict(schema="myrmeon-desk-task-addition/1",
+            prior_review_sha256=self.owner_review(review["review_id"])["reviewed_replacement_digest"],
+            next_grant_sha256=funding._digest(expected)))
+        terms = {k: v for k, v in expected.items() if k not in ("principal", "credential_binding", "revoked")}
+        self.assertEqual(command, dict(terms, action="AUTHORIZE", command_id=review["review_id"],
+                                       reviewed_replacement_digest=digest))
+        self.assertEqual(before, self.desk.status)
+
+        draw = dict(self.data, task_id="second", strategy_id="B", allocation_id="book-B")
+        self.invoke("preview", input=draw, error="FUNDING_ACTION_DENIED")
+        # Simulate the owner's next durable projection before a separate draw.
+        cap = self.desk.cap
+        cap.update(grant=expected, grant_expired=False)
+        cap["source_balance"].update(financial_revision=5, funding_evidence_ready=True, exit_evidence_ready=False)
+        cap["allocations"][0]["financial_revision"] = 5
+        cap["task_remaining"]["second"] = "800"
+        self.invoke("preview", input=dict(draw, amount="800.00000001"), error="FUNDING_PLAN_BLOCKED")
+        second = self.invoke("preview", input=draw)
+        self.assertEqual(second["changes"]["task_after"], "0")
+        self.assertEqual(len(self.posts), 1)
+        for _ in range(2):
+            result = self.invoke("confirm", review_id=second["review_id"], digest=second["digest"])
+            self.assertEqual(result["stage"], "DURABLE")
+        self.assertEqual([post["action"] for post in self.posts], ["AUTHORIZE", "ALLOCATE"])
+        self.assertEqual((self.posts[1]["strategy_id"], self.posts[1]["amount"]), ("B", "800"))
+
+    def test_new_task_needs_current_owner_proof_and_durable_closure(self):
+        data = self.task_addition()
+        cap = self.desk.cap
+        review = self.invoke("preview", input=data)
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        for row, changes in [(cap, dict(grant_expired=False)), (cap["grant"], dict(revoked=True)),
+                             (cap, dict(projection="AWAITING_JOURNAL")), (cap, dict(pending={})),
+                             (cap["source_balance"], dict(financial_revision=5)),
+                             (cap["source_balance"], dict(exit_evidence_ready=False)),
+                             (self.desk.status, dict(workers=[dict(strategy_id="A")])),
+                             (cap["allocations"][0]["revolving"], dict(closed_contract_generation=0)),
+                             (cap["task_committed"], dict(second="0")),
+                             (cap["grant"]["task_limits"]["trend"], dict(max_cumulative_notional="191"))]:
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        owner = self.owner_review(review["review_id"])
+        for change in [dict(available_command_id="other"), dict(reviewed_replacement_digest="0" * 64),
+                       dict(reviewed_replacement_digest=None)]:
+            with patch.object(self, "owner_review", return_value=dict(owner, **change)):
+                self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        self.assertFalse(self.posts)
+        self.assertFalse(list((self.lane / ".desktop-funding").glob("*.attempt.json")))
+
+    def test_new_task_rejects_reused_ownership_expansion_and_live(self):
+        data = self.task_addition()
+        for changes in (dict(task_limit="0"), dict(task_limit="3000.00000001"), dict(task_id="trend"),
+                        dict(strategy_id="A"), dict(strategy_id="desk-tickets"), dict(expires_at_ms="50000")):
+            self.invoke("preview", input=dict(data, **changes), error="FUNDING_PLAN_BLOCKED")
+        for changes in (dict(max_principal="3001"), dict(task_limits=dict(trend="2500")),
+                        dict(allow_rotation=True), dict(allow_additional_principal=True), dict(amount="800")):
+            self.invoke("preview", input=dict(data, **changes), error="FUNDING_INPUT_INVALID")
+        with patch.dict(self.desk.cap, grant_expired=False):
+            self.invoke("preview", input=data, error="FUNDING_ACTION_DENIED")
+        with patch.dict(self.desk.cap["grant"], revoked=True):
+            self.invoke("preview", input=data, error="FUNDING_ACTION_DENIED")
+        self.bind_personal(verified=True)
+        self.invoke("preview", input=data, error="FUNDING_ACTION_DENIED")
+        self.assertFalse(self.posts)
+
+    def test_unchanged_renewal_rechecks_terms_without_attempt_or_native_command(self):
+        self.bind_personal(verified=True)
+        grant = self.desk.cap["grant"]
+        data = dict(action="renew", max_principal="3000", task_limits={"trend": "2000"},
+                    expires_at_ms=str(grant["expires_at_ms"]))
+        review = self.invoke("preview", input=data)
+        self.assertEqual(review["changes"]["operation"], "UNCHANGED")
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        result = self.invoke("confirm", **confirm)
+        self.assertEqual((result["stage"], result["command_ids"], result["steps"]), ("UNCHANGED", [], []))
+        self.assertIsNone(self.invoke("status", operation_id=review["review_id"]))
+        grant["task_limits"]["trend"]["allow_additional_principal"] = False
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        self.assertFalse(self.posts or self.lookups)
+
+    def test_extension_choices_require_matching_private_review(self):
+        self.assertFalse(self.invoke("view")["grant"].get("extension_available"))
+        proof = self.extension_review()
+        self.assertTrue(self.invoke("view")["grant"]["extension_available"])
+        for changed in (dict(grant_generation=True), dict(reviewed_grant_digest=None),
+                        dict(grant_sha256="c" * 64), dict(previous_expires_at_ms=1)):
+            with patch.dict(proof, changed):
+                self.assertFalse(self.invoke("view")["grant"].get("extension_available"))
+        self.clock.return_value = proof["previous_expires_at_ms"]
+        self.assertFalse(self.invoke("view")["grant"].get("extension_available"))
+
+    def test_extension_rechecks_authority_and_prior_deadline_only(self):
+        self.bind_personal(verified=True)
+        proof = self.extension_review()
+        deadline = proof["previous_expires_at_ms"]
+        data = dict(action="renew", expires_at_ms=str(deadline + 86_400_000))
+        review = self.invoke("preview", input=data)
+        self.assertEqual(review["changes"]["operation"], "EXTEND_GRANT")
+        self.assertEqual(review["changes"]["grant_generation"], "3")
+        self.assertNotIn("financial_revision", review["changes"])
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        for change in (dict(auth_generation=5), dict(reviewed_grant_digest="d" * 64)):
+            with patch.dict(proof, **change):
+                self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        with patch.dict(self.desk.status, grant_extension_review=None):
+            self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        with patch.dict(self.desk.cap, grant_expired=True):
+            self.assertEqual(self.invoke("confirm", **confirm)["stage"], "STALE")
+        self.assertFalse(self.posts)
+        self.desk.cap["source_balance"].update(financial_revision=5, free="9800")
+        self.reply = "AWAITING_JOURNAL"
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "PENDING")
+        self.reply = "DURABLE"
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "DURABLE")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.lookups[0]["desktop_commands"], self.posts)
+
+        self.clock.return_value = deadline - 1
+        fresh = self.invoke("preview", input=data)
+        self.assertEqual(fresh["expires_at_ms"], deadline)
+        self.clock.return_value = deadline
+        self.assertEqual(self.invoke("confirm", review_id=fresh["review_id"], digest=fresh["digest"])["stage"], "STALE")
+        self.assertEqual(len(self.posts), 1)
+
+    def test_extension_requires_matching_effect_and_original_lookup_after_lost_reply(self):
+        self.bind_personal(verified=True)
+        proof = self.extension_review()
+        data = dict(action="renew", expires_at_ms=str(proof["previous_expires_at_ms"] + 1))
+        review = self.invoke("preview", input=data)
+        confirm = dict(review_id=review["review_id"], digest=review["digest"])
+        self.reply = "timeout"
+        self.assertEqual(self.invoke("confirm", **confirm)["stage"], "UNKNOWN")
+        self.reply = "DURABLE"
+        del self.desk.status["grant_extension_review"]
+        original, = self.posts
+        self.desk.cap["grant"]["expires_at_ms"] += 1
+        receipt = self.extension_reply(original)["receipt"]
+        for change in (dict(command_digest="0" * 64), dict(sequence=True), dict(event_id="invalid"),
+                       dict(effect=dict(grant_extension=dict(original, expires_at_ms=123), credits=[])),
+                       dict(effect=dict(grant_extension=original, credits=["unexpected"])),
+                       dict(effect=dict(grant_extension=original, credits=[], financial_revision_before=5)),
+                       dict(effect=dict(grant_extension=original, credits=[], financial_revision_before=True,
+                                        financial_revision_after=6))):
+            with self.subTest(change=change), patch.object(self, "extension_reply", return_value=dict(
+                    status="DURABLE", receipt=dict(receipt, **change))):
+                self.assertEqual(self.invoke("confirm", **confirm)["stage"], "UNKNOWN")
+        self.assertEqual(self.invoke("status", operation_id=review["review_id"])["stage"], "DURABLE")
+        self.assertTrue(all(q["desktop_commands"] == [original] for q in self.lookups))
+        self.assertEqual(len(self.posts), 1)
 
     def test_personal_principal_moves_commit_only_the_reviewed_command(self):
         self.bind_personal(verified=True)

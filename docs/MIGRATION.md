@@ -18,18 +18,25 @@ Set the new program paths on your desktop shortcut, MCP host and supervisor befo
 
 When switching an account, record its open orders and unsettled responsibility. Use the operator-approved stop and reconciliation procedure on the active deployment before another deployment can send for that account. For rollback, select the previous program and the configuration and database that belong to it. Reconcile financial responsibility before resuming sending.
 
-The Windows helper uses `scripts/install_release.ps1 -Prefix PREFIX -Status` to inspect versioned installs. `-Rollback` verifies and selects a previous slot. `-Uninstall -Tag TAG` removes that selected program slot. Keep external ConfigRoot, DataRoot, PostgreSQL and host Skills when removing program files.
+The Windows helper uses `scripts/install_release.ps1 -Prefix PREFIX -Status` to inspect versioned installs. `-Rollback` verifies and selects a previous slot. For 2.5.0 development, `-Uninstall` targets the literal `default` tag. Specify `-Tag TAG` for one named installation. If the tag occurs in multiple versions, add `-TargetVersion VERSION` matching the exact entry shown by `-Status`. A missing, ambiguous or inconsistent identity stops the operation before removal. `-Force` cannot override slot identity. Keep external ConfigRoot, DataRoot, PostgreSQL and host Skills when removing program files.
 
-## Update an installation in the same deployment format
+For new installs, rollback selects the program in use immediately before installation. If you installed B after A, switched back to A and then replaced B, rollback returns to A. A missing or changed predecessor leaves the current selection intact. Older history without a recorded predecessor or manifest hash still uses the prior chronological entry. Keep the original history and manifest with every retained copy.
 
-Verify the SHA-256 and extract the new package separately. Use its `scripts/Myrmeon.py` against the installed program from the same deployment format. Preview changes before applying. The updater validates the package, preserves local edits and defers runtime changes while affected processes are active.
+A normal uninstall refuses missing or modified installed files. For a deliberate uninstall, adding `-Force` keeps modified files and removes only matching payloads. Extra files, including caches, can leave the directory in place. A missing manifest, a changed pinned manifest or a reparse point still stops removal. If cleanup fails after deselection, inspect the named directory and check `-Status` before further changes. Preserve the remaining files and selection records. See [ADR 0198](adr/0198-selection-and-owned-files.md).
+
+## Preview and stage a full replacement
+
+In 2.5.0 development, `upgrade` only compares releases. It cannot update program files or the host Skill. The former `--apply` and `--parent-skill` options refuse before a change. A patch preview is never a replacement package. Process observations do not prove maintenance readiness.
+
+Verify the published digest independently. Extract the complete ZIP to a separate directory and run its helper. The example assumes the variables point to the verified files and a disposable prefix. Stop existing applications first.
 
 ```powershell
 & $myrPython $newMyrmeon upgrade --program $myrProgram --package $myrZip --sha256 $myrSha
-& $myrPython $newMyrmeon upgrade --program $myrProgram --package $myrZip --sha256 $myrSha --apply
+& $newInstaller -Prefix $prefix -PackagePath $myrZip
+& $newInstaller -Prefix $prefix -Status
 ```
 
-For the optional host Parent Skill, pass its explicit path with `--parent-skill`. User-edited copies are preserved. The adopted method catalogue remains in the selected DataRoot. [RSI Workspace](../RSI-WORKSPACE.md)
+During installation, reserve `-Force` for a deliberate replacement of the same version and tag. The helper retains the prior physical copy. When selection is interrupted, run the new helper with `-Status` before reconnecting. If conflicting records prevent recovery, keep all copies and the pending marker for investigation. Verify the selected desktop, bridge and MCP before use. Selection does not verify startup or grant trading permission. After new economic writes, follow [forward recovery](adr/0009-ledger-forward-recovery.md). Keep the adopted method catalogue in the selected DataRoot. See [RSI Workspace](../RSI-WORKSPACE.md).
 
 ## Agent entry upgrade
 

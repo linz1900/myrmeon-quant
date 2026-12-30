@@ -44,11 +44,11 @@ pub(super) fn hash(v: &Json, k: &str) -> Result<B256> {
 /// must be resolved from the PositionManager registry at the receipt's canonical block.
 /// Any ambiguous multi-operation receipt stays out of the economic posting path.
 pub(super) fn observe_position_redemption(
-    asset: &OutcomeAsset, wallet: Address, tx: B256, module: Address, witness: &Json,
+    asset: &OutcomeAsset, wallet: Address, tx: B256, resolve_module: impl FnOnce() -> Result<Address>, witness: &Json,
 ) -> Result<Json> {
     use super::MarketVersion;
     if asset.version != MarketVersion::PositionManager || wallet == Address::ZERO
-        || tx == B256::ZERO || module == Address::ZERO
+        || tx == B256::ZERO
     {
         return Err(invalid("invalid PositionManager redemption scope"));
     }
@@ -80,16 +80,27 @@ pub(super) fn observe_position_redemption(
     if final_height < height {
         return Ok(result.set("status", Json::str("AWAITING_FINALITY")));
     }
+    let payer: Address = receipt.str_field("from")?.parse().map_err(|_| invalid("receipt fee payer"))?;
+    if payer == Address::ZERO { return Err(invalid("invalid Polygon transaction fee payer")); }
+    let gas = U256::from(number(receipt, "gasUsed")?) * U256::from(number(receipt, "effectiveGasPrice")?);
+    let result = result.set("block_hash", Json::str(format!("{block:#x}")))
+        .set("fee_asset", Json::str("POL"))
+        .set("fee_payer", Json::str(format!("{payer:#x}")))
+        .set("fee_wei", Json::str(gas.to_string()));
     match number(receipt, "status")? {
         0 => return Ok(result.set("status", Json::str("TRANSACTION_REVERTED"))),
         1 => {}
         _ => return Err(invalid("unknown transaction status")),
     }
+    // Only a successful call can produce a module payout or burn.
+    let module = resolve_module()?;
+    if module == Address::ZERO { return Err(invalid("invalid PositionManager redemption scope")); }
     let mut router_event = None;
     let mut payout = None;
     let mut transfer = U256::ZERO;
     let mut burn = U256::ZERO;
     let mut credit = U256::ZERO;
+    let mut other_wallet_move = false;
     let mut seen = BTreeSet::new();
     for raw in field(receipt, "logs")?.as_array().ok_or_else(|| invalid("receipt logs"))? {
         let log = NativeLog::parse(raw, tx, block, height)?;
@@ -118,11 +129,24 @@ pub(super) fn observe_position_redemption(
                     &mut transfer
                 } else if row.from == module && row.to == Address::ZERO && row.operator == module {
                     &mut burn
-                } else { continue };
+                } else {
+                    other_wallet_move |= (row.from == wallet || row.to == wallet) && !row.value.is_zero();
+                    continue;
+                };
                 *amount = amount.checked_add(row.value).ok_or_else(|| invalid("position movement overflow"))?;
+            }
+        } else if log.emitter == ledger && topic == TransferBatch::SIGNATURE_HASH {
+            let row = decode::<TransferBatch>(&log.topics, &log.data)?;
+            if row.from == wallet || row.to == wallet {
+                if row.ids.len() != row.values.len() {
+                    return Err(invalid("ERC-1155 batch size mismatch"));
+                }
+                other_wallet_move |= row.ids.iter().zip(&row.values)
+                    .any(|(id, value)| *id == position && !value.is_zero());
             }
         } else if log.emitter == collateral && topic == Transfer::SIGNATURE_HASH {
             let row = decode::<Transfer>(&log.topics, &log.data)?;
+            other_wallet_move |= row.from == wallet && !row.value.is_zero();
             if row.to == wallet {
                 if row.from != Address::ZERO {
                     return Err(invalid("unrelated collateral credit in redemption transaction"));
@@ -134,20 +158,19 @@ pub(super) fn observe_position_redemption(
     let Some((index, amount)) = router_event else {
         return Ok(result.set("status", Json::str("NO_REDEMPTION")));
     };
+    // The posting represents only one burn and its payout. Do not credit gross
+    // proceeds or release inventory when the same wallet also moved either asset.
+    if other_wallet_move {
+        return Err(invalid("unattributed wallet movement in PositionManager redemption"));
+    }
     if amount.is_zero() || amount != transfer || amount != burn || payout != Some((amount, credit)) {
         return Err(invalid("redemption and wallet movements disagree"));
     }
-    let payer: Address = receipt.str_field("from")?.parse().map_err(|_| invalid("receipt fee payer"))?;
-    let gas = U256::from(number(receipt, "gasUsed")?) * U256::from(number(receipt, "effectiveGasPrice")?);
     Ok(result.set("status", Json::str("FINALIZED_REDEMPTION"))
-        .set("block_hash", Json::str(format!("{block:#x}")))
         .set("log_index", Json::str(index.to_string()))
         .set("burned_1e6", Json::str(amount.to_string()))
         .set("received_1e6", Json::str(credit.to_string()))
-        .set("collateral_contract", Json::str(format!("{collateral:#x}")))
-        .set("fee_asset", Json::str("POL"))
-        .set("fee_payer", Json::str(format!("{payer:#x}")))
-        .set("fee_wei", Json::str(gas.to_string())))
+        .set("collateral_contract", Json::str(format!("{collateral:#x}"))))
 }
 
 pub(super) fn decode<T: SolEvent>(topics: &[B256], data: &[u8]) -> Result<T> {
@@ -155,6 +178,7 @@ pub(super) fn decode<T: SolEvent>(topics: &[B256], data: &[u8]) -> Result<T> {
         .map_err(|_| invalid("invalid event ABI for bound contract"))
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct NativeLog {
     pub(super) index: u64,
     pub(super) emitter: Address,
@@ -222,6 +246,28 @@ fn movement(
             .set("to", Json::str(format!("{to:#x}")))
             .set("amount_1e6", Json::str(amount.to_string())),
     );
+}
+
+/// Discover candidates only. Callers must use observe() on the same witness
+/// before accepting any wallet, token, amount or chain evidence.
+pub(super) fn wallet_candidates(
+    tx: B256, witness: &Json, wallet: Address, exchanges: &BTreeSet<Address>,
+) -> Result<BTreeSet<(Address, String, B256)>> {
+    let body = field(witness, "receipt")?;
+    let height = number(body, "blockNumber")?;
+    let block = hash(body, "blockHash")?;
+    let mut out = BTreeSet::new();
+    for raw in field(body, "logs")?.as_array().ok_or_else(|| invalid("receipt logs"))? {
+        let log = NativeLog::parse(raw, tx, block, height)?;
+        if exchanges.contains(&log.emitter) && log.topics.first() == Some(&OrderFilled::SIGNATURE_HASH) {
+            let fill = decode::<OrderFilled>(&log.topics, &log.data)?;
+            if fill.maker == wallet {
+                out.insert((log.emitter, fill.tokenId.to_string(), fill.orderHash));
+                if out.len() > 128 { return Err(invalid("wallet receipt order limit")); }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Find a signed native order for a replayed intent whose POST acknowledgement was lost.
@@ -525,14 +571,53 @@ mod redemption_tests {
                     .set("logs", Json::array(logs)))
         };
         for credit in [0, 1_250_000] {
-            let proof = observe_position_redemption(&asset, wallet, tx, module, &witness(credit, true, false)).unwrap();
+            let proof = observe_position_redemption(&asset, wallet, tx, || Ok(module), &witness(credit, true, false)).unwrap();
             assert_eq!(proof.str_field("status").unwrap(), "FINALIZED_REDEMPTION");
             assert_eq!(proof.str_field("received_1e6").unwrap(), credit.to_string());
             assert_eq!(proof.str_field("burned_1e6").unwrap(), amount.to_string());
             assert_eq!(proof.str_field("fee_wei").unwrap(), "100");
         }
-        assert!(observe_position_redemption(&asset, wallet, tx, module, &witness(1, true, true)).is_err());
-        let pending = observe_position_redemption(&asset, wallet, tx, module, &witness(0, false, false)).unwrap();
+        assert!(observe_position_redemption(&asset, wallet, tx, || Ok(module), &witness(1, true, true)).is_err());
+        let extra = |emitter, data| {
+            let source = witness(1_250_000, true, false);
+            let receipt = source.get("receipt").unwrap().clone();
+            let mut logs = receipt.get("logs").unwrap().as_array().unwrap().to_vec();
+            logs.push(log(5, emitter, data));
+            let source = source.set("receipt", receipt.set("logs", Json::array(logs)));
+            observe_position_redemption(&asset, wallet, tx, || Ok(module), &source)
+        };
+        let other = address!("0000000000000000000000000000000000000003");
+        let one = U256::from(1);
+        assert!(extra(collateral, Transfer { from: wallet, to: other, value: one }.encode_log_data()).is_err());
+        assert!(extra(ledger, TransferSingle {
+            operator: other, from: other, to: wallet, id: token, value: one,
+        }.encode_log_data()).is_err());
+        let batch = |id| TransferBatch {
+            operator: wallet, from: wallet, to: other, ids: vec![one, id], values: vec![one, one],
+        }.encode_log_data();
+        assert!(extra(ledger, batch(token)).is_err());
+        // A different token does not change either leg of this redemption.
+        assert_eq!(extra(ledger, batch(U256::from(2))).unwrap().str_field("status"), Ok("FINALIZED_REDEMPTION"));
+        let original = witness(0, true, false);
+        let failed = original.get("receipt").unwrap().clone()
+            .set("status", Json::str("0x0")).set("logs", Json::array(vec![]));
+        let failure = original.set("receipt", failed);
+        let revert = super::super::positions::observe_redemption_transaction(
+            std::slice::from_ref(&asset), &asset.asset_id, wallet, tx, |method, params| {
+                let key = match method {
+                    "eth_chainId" => "chain_id",
+                    "eth_getTransactionReceipt" => "receipt",
+                    "eth_getBlockByNumber" if params[0].as_str() == Some("finalized") => "finalized",
+                    "eth_getBlockByNumber" => "block",
+                    _ => panic!("unexpected contract lookup on a revert: {method}"),
+                };
+                Ok(failure.get(key).unwrap().clone())
+            }).unwrap();
+        assert_eq!(revert.str_field("status"), Ok("TRANSACTION_REVERTED"));
+        assert_eq!(revert.str_field("fee_wei"), Ok("100"));
+        assert_eq!(revert.str_field("fee_payer").unwrap(), format!("{wallet:#x}"));
+        assert!(revert.get("burned_1e6").is_none() && revert.get("received_1e6").is_none());
+        let pending = observe_position_redemption(&asset, wallet, tx, || Ok(module), &witness(0, false, false)).unwrap();
         assert_eq!(pending.str_field("status").unwrap(), "AWAITING_FINALITY");
         assert!(pending.get("received_1e6").is_none());
     }

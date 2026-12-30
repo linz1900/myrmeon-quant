@@ -34,7 +34,7 @@ export function RunTable({
                 {row.strategy_id ?? "—"} {row.strategy_version ? `· ${row.strategy_version}` : ""}
               </td>
               <td>{row.state}</td>
-              <td>{row.outcome_status ?? "—"}</td>
+              <td>{row.result_verdict ?? "—"}</td>
               <td>{utc(row.created_at_ns)}</td>
               <td>
                 <button className="ghost" onClick={() => onOpen(row.task_id)}>

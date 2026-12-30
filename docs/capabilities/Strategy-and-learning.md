@@ -1,5 +1,9 @@
 # Strategy composition and learning
 
+## Pending orders in another strategy
+
+A strategy keeps its own contract identity and approval. Its next order uses the current resource and predecessor checks shared with manual entry. A noncrossing order on a different book can proceed if its exposure is covered. A same-book sale may require the cost basis of a prior purchase. Uncertain status does not permit a second submission of the original intent. See [execution protection](../execution-protection.md).
+
 See [custom strategies](../custom-strategies.md) for named inputs, compiled Rust
 functions, standalone Rust and Python processes in Replay and Paper, and export to native rules.
 [Custom observations](../custom-observations.md) supply external inputs. [Operator actions](../wind-down-design.md)
@@ -69,6 +73,14 @@ For whole-side protection, the operator may include `LONG` or `SHORT` in `close_
 The venue checks symbol filters and account qualifications. Backtest and simulated Paper do not reproduce venue activation, queueing or whole-side triggers. Deployment still refuses mixed-side OTO/OTOCO, OPO/OPOCO, Spot quote-target sells and unbounded Spot buy debit.
 
 For operator steps and mode boundaries, use [Native lane procedures](../lane-operations.md#native-execution-and-live). Each newly eligible trigger can produce another order. A risk limit or short dispatch deadline is not a total order count.
+
+## Experimental online learning
+
+Built-in online learning is an **Experimental** feature in 2.5.0 development. To keep it off, use a plan without `online.direction_probability` or `online.candle`. Check the exact plan and component versions before activation. Including Candle in the binary does not schedule training. Ordinary EMA and rolling statistics have no model to adopt. Existing mode and permission limits still apply. A changed plan requires a new review.
+
+The direction estimator uses local counters. Candle v2 has one background fit at a time per selected learner inside the strategy Worker. Its window mode refits preprocessing, parameters and optimizer on the frozen rows. Online mode carries state forward across continuous inputs. A gap discards pending work. A retained confirmed model does not make the interrupted stream ready. The MCP `list_components` result includes `experimental_components` for available online learners. See [the operating limits](../adr/0044-experimental-learning.md).
+
+For Python and external Rust strategies using `with_economic_events`, a skipped input preserves the previous snapshot. A successful idle response consumes it. If restore reports `CALLBACK_BASELINE_INCOMPLETE`, use a verified earlier economic snapshot and replay the source history. Do not replace unknown fees or positions with zero. These snapshot changes are separate from ordered fill notifications.
 
 ## Candle model options
 

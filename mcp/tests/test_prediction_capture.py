@@ -18,7 +18,8 @@ import replay_segments as replay
 
 def book(sequence, identity, price=".4", channel="BOOK_SNAPSHOT"):
     return dict(channel=channel, source_generation=1, source_sequence=sequence, occurrence=identity,
-                available_at_ns=sequence * 100, binding={}, rules_version="1", provenance="fixture",
+                available_at_ns=sequence * 100, binding=dict(instrument="pm.fixture", channel=channel,
+                product="PREDICTION_CLAIM", venue="polymarket"), rules_version="1", provenance="polymarket-market:fixture",
                 continuity="COMPLETE", payload={"asks": [dict(price=".6", qty="2")],
                                                 "bids": [dict(price=price, qty="2")]})
 
@@ -44,12 +45,12 @@ class CaptureTests(unittest.TestCase):
 
     def inspect(self, data, code=0):
         reader.write(self.quality, dict(raw=report(data), status="FAILED" if code else "READY",
-                                        raw_integrity="COMPLETE", source_gaps=0))
+                                        raw_integrity="COMPLETE", source_gaps=0, venue="polymarket", instrument="pm.fixture"))
         with patch.object(replay, "records", return_value=data):
             return self.read(code)
 
     def read(self, code):
-        return reader.inspect_archive(self.args, dict(name="Up", index=0), self.quality, self.folder, code, 1)
+        return reader.inspect_archive(self.args, dict(name="Up", index=0, market_id="123", asset_id="1234", instrument="pm.fixture", condition="fixture", rules="1"), self.quality, self.folder, code, 1)
 
     def test_empty_and_refused(self):
         self.assertEqual(self.inspect([])["reason"], "NO_DATA")
@@ -67,7 +68,7 @@ class CaptureTests(unittest.TestCase):
         compressed = zstandard.ZstdCompressor().compress(b"".join(data))
         (self.folder / "archive.zst").write_bytes(compressed[:-1])
         reader.write(self.quality, dict(raw={**report(data), "bytes_written": len(compressed)}, status="READY",
-                                        raw_integrity="COMPLETE", source_gaps=0))
+                                        raw_integrity="COMPLETE", source_gaps=0, venue="polymarket", instrument="pm.fixture"))
         self.assertEqual(self.read(0)["reason"], "RAW_ARCHIVE_CORRUPT")
 
     def test_invalid_json(self):

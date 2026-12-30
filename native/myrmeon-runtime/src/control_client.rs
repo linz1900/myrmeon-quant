@@ -89,6 +89,21 @@ pub fn status(config: &ControlClientConfig, boot: &str) -> Result<Json> {
 }
 
 pub fn status_report(config: &ControlClientConfig, boot: &str, historical: bool) -> Result<Json> {
+    status_with_client_tag(config, boot, historical, None)
+}
+
+pub fn account_refresh(config: &ControlClientConfig, boot: &str, writer: &str) -> Result<Json> {
+    let command = ControlCommand::new(
+        "control-client", format!("refresh-{}", crate::jsonutil::now_ns()), config.mode,
+        ScopeId::new(&config.scope)?, 0, None, ControlAction::Status,
+    )?;
+    let message = protocol::control_message(&command).set("refresh_writer", Json::str(writer));
+    send_control_frame(&mut connect(config, boot)?, config, message)
+}
+
+pub fn status_with_client_tag(
+    config: &ControlClientConfig, boot: &str, historical: bool, query: Option<Json>,
+) -> Result<Json> {
     let command = ControlCommand::new(
         "control-client",
         format!("status-{}", crate::jsonutil::now_ns()),
@@ -99,6 +114,9 @@ pub fn status_report(config: &ControlClientConfig, boot: &str, historical: bool)
         ControlAction::Status,
     )?;
     let mut message = protocol::control_message(&command);
+    if let Some(query) = query {
+        message = message.set("client_tag_query", query);
+    }
     if historical {
         message = message.set("performance", Json::str("historical"));
     }

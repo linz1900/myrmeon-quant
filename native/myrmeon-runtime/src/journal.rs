@@ -24,6 +24,8 @@ pub(crate) mod prefix;
 
 #[path = "journal_order_identity.rs"]
 mod order_identity;
+#[path = "journal_paper_namespace.rs"]
+pub(crate) mod paper_namespace;
 #[path = "journal_archive.rs"]
 mod archive;
 pub(crate) use archive::{archived_order, was_order_archived, ArchivedOrderKey};
@@ -190,6 +192,12 @@ pub(crate) fn ensure_schema(pg: &mut PgConnection) -> Result<()> {
              durable_prefix bigint NOT NULL,\
              durable_digest text NOT NULL,\
              updated_at timestamptz NOT NULL DEFAULT now()\
+         );\
+         CREATE TABLE IF NOT EXISTS myrmeon_journal.paper_namespace_owners (\
+             namespace_digest text PRIMARY KEY,\
+             stream_id text NOT NULL UNIQUE,\
+             owner_digest text NOT NULL,\
+             requires_range boolean NOT NULL\
          );",
     )
     .map_err(|e| EconError::InvalidInput(format!("pg schema: {e}")))?;
@@ -2039,6 +2047,8 @@ pub enum AckReject {
     DurableAheadOfProduced { ack: u64, produced: u64 },
     /// Forged/ahead ACK: the claimed received prefix exceeds the producer's `P`.
     ReceivedAheadOfProduced { ack: u64, produced: u64 },
+    /// A reply cannot verify a retained suffix that was never in this append.
+    AheadOfAppend { received: u64, through: u64 },
     /// `D <= R` must hold; an ACK violating it is inconsistent.
     DurableAheadOfReceived { durable: u64, received: u64 },
     /// `D` is monotone: an ACK below the already verified durable prefix is stale/forged.
@@ -2062,6 +2072,16 @@ pub enum AckReject {
 }
 
 impl AckReject {
+    pub(crate) fn is_integrity_fault(&self) -> bool {
+        matches!(self,
+            Self::DurableAheadOfProduced { .. }
+                | Self::ReceivedAheadOfProduced { .. }
+                | Self::AheadOfAppend { .. }
+                | Self::DurableAheadOfReceived { .. }
+                | Self::DurableDigestMismatch { .. }
+        )
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             AckReject::NoActiveSession => "NO_ACTIVE_SESSION",
@@ -2070,6 +2090,7 @@ impl AckReject {
             AckReject::EpochMismatch { .. } => "EPOCH_MISMATCH",
             AckReject::DurableAheadOfProduced { .. } => "DURABLE_AHEAD_OF_PRODUCED",
             AckReject::ReceivedAheadOfProduced { .. } => "RECEIVED_AHEAD_OF_PRODUCED",
+            AckReject::AheadOfAppend { .. } => "AHEAD_OF_APPEND",
             AckReject::DurableAheadOfReceived { .. } => "DURABLE_AHEAD_OF_RECEIVED",
             AckReject::DurableRegression { .. } => "DURABLE_REGRESSION",
             AckReject::ReceivedRegression { .. } => "RECEIVED_REGRESSION",
@@ -2101,6 +2122,10 @@ impl std::fmt::Display for AckReject {
             AckReject::ReceivedAheadOfProduced { ack, produced } => write!(
                 f,
                 "received prefix {ack} is ahead of produced prefix {produced}"
+            ),
+            AckReject::AheadOfAppend { received, through } => write!(
+                f,
+                "received prefix {received} exceeds the append ending at {through}"
             ),
             AckReject::DurableAheadOfReceived { durable, received } => {
                 write!(f, "durable prefix {durable} is ahead of received {received}")
@@ -2169,6 +2194,9 @@ pub struct JournalOutbox {
     retained: BTreeMap<u64, DomainEvent>,
     event_sizes: BTreeMap<u64, usize>,
     session: Option<String>,
+    /// Diagnostic only. A WELCOME establishes a baseline, never an ACK.
+    session_start_durable: u64,
+    last_ack_advance: Option<u64>,
     max_retained: usize,
     /// Exact byte size of the retained raw copies: the sum of each retained event's
     /// canonical JSON bytes. O(1) for status/backpressure, maintained on produce/release.
@@ -2199,6 +2227,8 @@ impl JournalOutbox {
             retained: BTreeMap::new(),
             event_sizes:BTreeMap::new(),
             session: None,
+            session_start_durable: 0,
+            last_ack_advance: None,
             max_retained: DEFAULT_MAX_RETAINED_EVENTS,
             pending_bytes: 0,
             last_released: Vec::new(),
@@ -2432,6 +2462,8 @@ impl JournalOutbox {
             ));
         }
         self.session = Some(session);
+        self.session_start_durable = self.durable;
+        self.last_ack_advance = None;
         self.received = self.durable;
         Ok(self.retained.len())
     }
@@ -2441,6 +2473,7 @@ impl JournalOutbox {
     /// re-authenticate and retransmit `D+1..=P`.
     pub fn session_lost(&mut self) -> usize {
         self.session = None;
+        self.last_ack_advance = None;
         self.received = self.durable;
         self.retained.len()
     }
@@ -2448,6 +2481,10 @@ impl JournalOutbox {
     /// The raw append frame for the current retained prefix, or `None` when no session is
     /// active or nothing is outstanding. The identical frame is used for retransmission.
     pub fn append_message(&self) -> Option<Json> {
+        self.append_with_end().map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn append_with_end(&self) -> Option<(Json, u64)> {
         if self.session.is_none() || self.retained.is_empty() {
             return None;
         }
@@ -2456,14 +2493,16 @@ impl JournalOutbox {
         let frame=protocol::journal_append(&self.stream_id,self.epoch,&[]);
         let mut size=frame.canonical_string().len();
         let mut events=Vec::new();
+        let mut through = self.durable;
         for (sequence,event) in &self.retained {
             let next=size+self.event_sizes[sequence]+usize::from(!events.is_empty());
             // Aim for 1 MiB ordinary batches. One larger legal event travels alone.
             if !events.is_empty() && next>1024*1024 {break;}
             events.push(event.to_json());
+            through = *sequence;
             size=next;
         }
-        Some(frame.set("events",Json::array(events)))
+        Some((frame.set("events",Json::array(events)), through))
     }
 
     /// Validate one ACK against the exact producer state and apply its progress atomically.
@@ -2473,6 +2512,10 @@ impl JournalOutbox {
     /// identifies the event at the claimed durable prefix, and every event the ACK would
     /// release is still retained as an identical raw event.
     pub fn validate_ack(&mut self, ack: &JournalAck) -> std::result::Result<AckProgress, AckReject> {
+        self.validate_append_ack(ack, self.produced)
+    }
+
+    fn validate_append_ack(&mut self, ack: &JournalAck, through: u64) -> std::result::Result<AckProgress, AckReject> {
         // A rejected/duplicate ACK releases nothing: never leave a previous batch takeable.
         self.last_released.clear();
         let current_session = self
@@ -2509,6 +2552,9 @@ impl JournalOutbox {
                 produced: self.produced,
             });
         }
+        if ack.received_prefix > through {
+            return Err(AckReject::AheadOfAppend { received: ack.received_prefix, through });
+        }
         if ack.durable_prefix > ack.received_prefix {
             return Err(AckReject::DurableAheadOfReceived {
                 durable: ack.durable_prefix,
@@ -2543,6 +2589,7 @@ impl JournalOutbox {
             }
             let duplicate = ack.received_prefix == self.received;
             self.received = ack.received_prefix;
+            self.last_ack_advance = Some(0);
             return Ok(AckProgress {
                 session_id: ack.session_id.clone(),
                 received_prefix: ack.received_prefix,
@@ -2595,6 +2642,7 @@ impl JournalOutbox {
         self.durable = ack.durable_prefix;
         self.durable_digest = ack.verified_digest;
         self.received = ack.received_prefix;
+        self.last_ack_advance = Some(ack.durable_prefix - previous_durable);
         Ok(AckProgress {
             session_id: ack.session_id.clone(),
             received_prefix: ack.received_prefix,
@@ -2612,18 +2660,19 @@ impl JournalOutbox {
         &mut self,
         frame: &Json,
     ) -> std::result::Result<AckProgress, AckReject> {
-        self.apply_ack_frame_with_header(frame).map(|(progress, _)| progress)
+        self.apply_ack_frame_with_header(frame, self.produced).map(|(progress, _)| progress)
     }
 
     /// Return the already parsed header only after the retained prefix was verified.
     pub(crate) fn apply_ack_frame_with_header(
         &mut self,
         frame: &Json,
+        through: u64,
     ) -> std::result::Result<(AckProgress, JournalAck), AckReject> {
         let ack = protocol::journal_ack_from(frame).map_err(|error| AckReject::Malformed {
             detail: error.to_string(),
         })?;
-        let progress = self.validate_ack(&ack)?;
+        let progress = self.validate_append_ack(&ack, through)?;
         Ok((progress, ack))
     }
 
@@ -2641,6 +2690,11 @@ impl JournalOutbox {
             .set("pending_bytes", Json::int(self.pending_bytes as i64))
             .set("max_retained", Json::int(self.max_retained as i64))
             .set("capacity_blocked", Json::Bool(self.capacity_blocked()))
+            .set("session_connected", Json::Bool(self.session.is_some()))
+            .set("session_start_durable_prefix", self.session.as_ref()
+                .map_or(Json::Null, |_| Json::int(self.session_start_durable as i64)))
+            .set("last_ack_durable_advance", self.last_ack_advance
+                .map_or(Json::Null, |delta| Json::int(delta as i64)))
             .set(
                 "released_events_total",
                 Json::int(self.released_events_total as i64),
@@ -2732,6 +2786,24 @@ fn durable_matches(pg: &mut PgConnection, stream_id: &str, epoch: u64, duplicate
     Ok(matched == Some(duplicates.len()))
 }
 
+// A different lane directory must not permit another PAPER writer to
+// start at the same empty stream. Use the actual database session, separate
+// from the short transaction locks used to commit each batch. The stream
+// lease ends on disconnect. The PAPER namespace assignment survives it.
+fn claim_paper_writer(pg: &mut PgConnection, id: &str) -> Result<bool> {
+    let domain = id.strip_prefix("domain:").ok_or(EconError::Unsupported("PAPER domain required"))?;
+    myrmeon_core::ids::RiskDomainId::new(domain)?;
+    let name = pg::quote_literal(&format!("myrmeon-paper-writer/1:{id}"));
+    let rows = pg.simple_query(&format!(
+        "SELECT CASE WHEN pg_try_advisory_lock(hashtextextended({name}, 0)) THEN 1 ELSE 0 END"
+    )).map_err(|_| EconError::Unsupported("PAPER writer check unavailable"))?;
+    match rows.as_slice() {
+        [row] if row.len() == 1 && row[0].as_deref() == Some("1") => Ok(true),
+        [row] if row.len() == 1 && row[0].as_deref() == Some("0") => Ok(false),
+        _ => Err(EconError::Unsupported("invalid PAPER writer result")),
+    }
+}
+
 fn serve_session(
     mut stream: std::net::TcpStream, config: &JournalConfig, boot: &str, streams: JournalStreams,
     prefix_publisher: Option<&prefix::HeadPublisher>,
@@ -2755,7 +2827,11 @@ fn serve_session(
         .open(config.state_dir.join("errors.jsonl"))
         .map_err(|e| EconError::InvalidInput(format!("error log: {e}")))?;
         let session = format!("journal-{}-{}", std::process::id(), jsonutil::now_ns());
+        let mut paper_writer = None;
+        let mut paper_owner = None;
         let welcome = protocol::message(protocol::WELCOME)
+            .set("paper_stream_writer", Json::Bool(true))
+            .set(paper_namespace::FIELD, Json::str(paper_namespace::VERSION))
             .set("session", Json::str(session.clone()))
             .set("pid", Json::int(std::process::id() as i64));
         if write_frame(&mut stream, &welcome).is_err() {
@@ -2799,6 +2875,28 @@ fn serve_session(
                 }
                 break;
             };
+            if message.str_field("type") == Ok(protocol::JOURNAL_PAPER_WRITER) {
+                let id = message.str_field("stream_id")?;
+                if paper_writer.is_some() || message.str_field("session")? != session
+                    || message.str_field(paper_namespace::FIELD) != Ok(paper_namespace::VERSION) {
+                    return Err(EconError::Conflict { what: "unexpected PAPER writer request" });
+                }
+                let acquired = claim_paper_writer(&mut pg, id)?;
+                write_frame(&mut stream, &protocol::message(protocol::JOURNAL_PAPER_WRITER)
+                    .set("session", Json::str(&session)).set("stream_id", Json::str(id))
+                    .set(paper_namespace::FIELD, Json::str(paper_namespace::VERSION))
+                    .set("acquired", Json::Bool(acquired)))
+                    .map_err(|e| EconError::InvalidInput(e.to_string()))?;
+                if !acquired { return Ok(()); }
+                paper_writer = Some(id.to_owned());
+                continue;
+            }
+            if message.str_field("type") == Ok(protocol::JOURNAL_PAPER_NAMESPACE) {
+                let id = paper_writer.as_deref().filter(|_| paper_owner.is_none())
+                    .ok_or(EconError::Unsupported("PAPER namespace requires one stream claim"))?;
+                paper_owner = Some(paper_namespace::Owner::accept(&mut pg, &mut stream, id, &session, &message)?);
+                continue;
+            }
             if message.str_field("type") == Ok(protocol::JOURNAL_VERIFY) {
                 let (id, epoch, events) = protocol::journal_append_from(
                     &message.set("type", Json::str(protocol::JOURNAL_APPEND)))?;
@@ -2848,9 +2946,17 @@ fn serve_session(
             if message.str_field("type")==Ok(protocol::JOURNAL_STREAM_HEAD) {
                 let id=message.str_field("stream_id")?;
                 let literal=pg::quote_literal(id);
-                let chain = if config.rolling_prefix {
+                #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                let verify_empty = message.get("verify_empty_spot_watermark") == Some(&Json::Bool(true))
+                    && !config.rolling_prefix && !config.identity_index.enabled;
+                #[cfg(not(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures")))]
+                let verify_empty = false;
+                // Fence an append whose client died while its backend was still committing.
+                if config.rolling_prefix || verify_empty {
                     pg.simple_query(&stream_transaction_start(id))
                         .map_err(|error| EconError::InvalidInput(error.to_string()))?;
+                }
+                let chain = if config.rolling_prefix {
                     prefix::load(&mut pg, &config.state_dir, id)?
                 } else {
                     None
@@ -2874,10 +2980,18 @@ fn serve_session(
                     .set("last_epoch", Json::int(epoch)).set("watermark_epoch", Json::int(watermark_epoch))
                     .set("durable_prefix", Json::int(prefix))
                     .set("durable_digest", Json::str(digest.hex()));
+                #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                let reply = if verify_empty
+                    && epoch > 0 && epoch == watermark_epoch && prefix == 0 && digest == Digest::ZERO
+                    && empty_spot_witness_absent(&config.state_dir, id)
+                    && crate::recovery::empty_spot::verified_zero(&mut pg, id, epoch as u64)?
+                {
+                    reply.set("verified_empty_watermark", Json::Bool(true))
+                } else { reply };
                 let reply = if let Some(chain) = chain {
                     chain.describe(id, reply.set("identity_index_enabled", Json::Bool(config.identity_index.enabled)))
                 } else { reply };
-                if config.rolling_prefix {
+                if config.rolling_prefix || verify_empty {
                     pg.simple_query("COMMIT").map_err(|error| EconError::InvalidInput(error.to_string()))?;
                 }
                 write_frame(&mut stream,&reply).map_err(|e|EconError::InvalidInput(format!("stream head reply: {e}")))?;
@@ -2920,6 +3034,15 @@ fn serve_session(
                 );
                 continue;
             };
+            if paper_writer.as_ref().is_some_and(|id| id != &stream_id) {
+                return Err(EconError::Conflict { what: "PAPER writer stream changed" });
+            }
+            if paper_writer.is_some() && paper_owner.is_none()
+                || paper_owner.as_ref().is_some_and(|owner| events.iter().any(|e| !owner.covers(e)))
+                || paper_owner.is_none() && events.iter().any(paper_namespace::paper_admission)
+            {
+                return Err(EconError::Conflict { what: "PAPER client namespace changed or missing" });
+            }
             let slot = streams.lock().map_err(|_|EconError::Conflict{what:"Journal stream registry"})?
                 .entry(stream_id.clone()).or_default().clone();
             let mut holder = slot.lock().map_err(|_|EconError::Conflict{what:"Journal stream owner"})?;
@@ -3235,6 +3358,31 @@ fn serve_session(
                 .set("received_events", Json::int(events.len() as i64));
             let _ = writeln!(acks_log, "{}", line.canonical_string());
             let _ = acks_log.flush();
+            // Hold the actual post-commit reply until the private recovery
+            // test kills this Journal process. The owner lock is released,
+            // so a second session can also exercise the stale writer fence.
+            #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "local-covered-journal"))]
+            if stream_id == "domain:dated" && config.rolling_prefix {
+                let gate = config.state_dir.join(format!("test-epoch-{}-{}", epoch, ack.durable_prefix));
+                if gate.is_file() {
+                    crate::jsonutil::save_bytes_durable(
+                        &gate.with_extension("committed"), ack.verified_digest.hex().as_bytes(),
+                    )?;
+                    // No path to a late ACK. The guarded parent owns the child lifetime.
+                    return read_frame(&mut stream)
+                        .map(|_| ()).map_err(|e| EconError::InvalidInput(e.to_string()));
+                }
+            }
+            // Controlled process probe only. Commit the close marker normally,
+            // then lose the response on every resend until the fixture releases it.
+            #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            if events.iter().any(|event| event.event_type == myrmeon_core::event::DomainEventType::ShutdownBoundaryRecorded)
+                && config.state_dir.join("test-drop-close-ack").is_file()
+            {
+                let _ = std::fs::write(config.state_dir.join("test-close-ack-withheld"), b"withheld");
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                break;
+            }
             if write_frame(&mut stream, &ack_frame(&ack, prefix)).is_err() {
                 break;
             }
@@ -3245,6 +3393,16 @@ fn serve_session(
 #[cfg(test)]
 #[path = "journal_fault_tests.rs"]
 mod fault_tests;
+
+#[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+fn empty_spot_witness_absent(directory: &Path, stream: &str) -> bool {
+    // A cold append would reject an admitted rolling stream. A dangling
+    // witness or an unavailable state directory is insufficient evidence too.
+    directory.is_dir() && matches!(
+        std::fs::symlink_metadata(prefix::witness_path(directory, stream)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -3258,6 +3416,23 @@ mod tests {
 
     include!("journal_venue_ownership_tests.rs");
     include!("journal_prefix_append_benchmark.rs");
+
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    #[test]
+    fn b1_empty_spot_requires_a_verifiably_absent_rolling_witness() {
+        let dir = std::env::temp_dir().join(format!("spot-witness-{}-{}", std::process::id(), crate::jsonutil::now_ns()));
+        let stream = "domain:empty";
+        assert!(!empty_spot_witness_absent(&dir, stream));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(empty_spot_witness_absent(&dir, stream));
+        let path = prefix::witness_path(&dir, stream);
+        std::fs::write(&path, b"stale").unwrap();
+        assert!(!empty_spot_witness_absent(&dir, stream));
+        assert!(!empty_spot_witness_absent(&path, stream));
+        assert!(empty_spot_witness_absent(&dir, "domain:other"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     fn live_pg_config() -> Option<PgConfig> {
         let port = std::env::var("MYRMEON_TEST_PG_PORT").ok()?.parse::<u16>().ok()?;

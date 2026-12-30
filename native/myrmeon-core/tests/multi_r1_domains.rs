@@ -277,6 +277,7 @@ impl Fixture {
 
     fn cancel_report(&self, order: &ApprovedOrderRef, account: &str, instrument: &str) -> VenueReport {
         VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: VenueId::new("sim").unwrap(),
             account: AccountId::new(account).unwrap(),
@@ -1016,6 +1017,7 @@ fn parent_rule_uses_serial_owner_with_separate_ledgers_and_no_partial_reservatio
 
     // Releasing the order releases the shared occupancy; C can then take the group.
     let cancel = VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-shared").unwrap(),
@@ -1094,6 +1096,7 @@ fn snapshot_rebuild_preserves_domains_rules_auth_and_unknown_obligation() {
     assert_eq!(ambiguous[0].order_id, a_order.logical_order_id);
     // A late verifiable fill resolves it once after the rebuild.
     let fill = VenueReport {
+        claim_position: None,
         gross_quote: None,
         venue: VenueId::new("sim").unwrap(),
         account: AccountId::new("acct-shared").unwrap(),

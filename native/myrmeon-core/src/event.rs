@@ -964,6 +964,8 @@ impl DecisionReceipt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DomainEventType {
+    #[cfg(feature = "local-covered-journal")]
+    LocalCoveredTransition,
     PaperPerpMarginPolicyInstalled,
     DecisionAccepted,
     DecisionRejected,
@@ -978,6 +980,7 @@ pub enum DomainEventType {
     ConflictObserved,
     PersonalMaintenanceEnded,
     StopEffective,
+    ShutdownBoundaryRecorded,
     NoOrderRecorded,
     RecoveryObserved,
     CapitalManagementInstalled,
@@ -985,6 +988,7 @@ pub enum DomainEventType {
     PersonalMarketRegistered,
     PersonalRequestChanged,
     IntervalPairRegistered,
+    ClientRangeReserved,
 }
 
 impl DomainEventType {
@@ -1004,10 +1008,14 @@ impl DomainEventType {
             DomainEventType::ConflictObserved => "CONFLICT_OBSERVED",
             DomainEventType::PersonalMaintenanceEnded => "PERSONAL_MAINTENANCE_ENDED",
             DomainEventType::StopEffective => "STOP_EFFECTIVE",
+            DomainEventType::ShutdownBoundaryRecorded => "SHUTDOWN_BOUNDARY_RECORDED",
             DomainEventType::NoOrderRecorded => "NO_ORDER_RECORDED",
             DomainEventType::RecoveryObserved => "RECOVERY_OBSERVED",
+            #[cfg(feature = "local-covered-journal")]
+            DomainEventType::LocalCoveredTransition => "LOCAL_COVERED_TRANSITION_V1",
             DomainEventType::PersonalMarketRegistered => "PERSONAL_MARKET_REGISTERED",
             DomainEventType::PersonalRequestChanged => "PERSONAL_REQUEST_CHANGED",
+            DomainEventType::ClientRangeReserved => "CLIENT_RANGE_RESERVED",
             DomainEventType::IntervalPairRegistered => "INTERVAL_PAIR_REGISTERED",
             DomainEventType::RiskProtectionChanged => "RISK_PROTECTION_CHANGED",
             DomainEventType::CapitalManagementInstalled => "CAPITAL_MANAGEMENT_INSTALLED",
@@ -1030,10 +1038,14 @@ impl DomainEventType {
             "CONFLICT_OBSERVED" => DomainEventType::ConflictObserved,
             "PERSONAL_MAINTENANCE_ENDED" => DomainEventType::PersonalMaintenanceEnded,
             "STOP_EFFECTIVE" => DomainEventType::StopEffective,
+            "SHUTDOWN_BOUNDARY_RECORDED" => DomainEventType::ShutdownBoundaryRecorded,
             "NO_ORDER_RECORDED" => DomainEventType::NoOrderRecorded,
             "RECOVERY_OBSERVED" => DomainEventType::RecoveryObserved,
+            #[cfg(feature = "local-covered-journal")]
+            "LOCAL_COVERED_TRANSITION_V1" => DomainEventType::LocalCoveredTransition,
             "PERSONAL_MARKET_REGISTERED" => DomainEventType::PersonalMarketRegistered,
             "PERSONAL_REQUEST_CHANGED" => DomainEventType::PersonalRequestChanged,
+            "CLIENT_RANGE_RESERVED" => DomainEventType::ClientRangeReserved,
             "INTERVAL_PAIR_REGISTERED" => DomainEventType::IntervalPairRegistered,
             "RISK_PROTECTION_CHANGED" => DomainEventType::RiskProtectionChanged,
             "CAPITAL_MANAGEMENT_INSTALLED" => DomainEventType::CapitalManagementInstalled,
@@ -1066,14 +1078,16 @@ pub struct DomainEvent {
 }
 
 impl DomainEvent {
-    /// Supplemental time for an already verified fill changes neither inventory
-    /// nor cash. Keep the event for audit, reconciliation and replay, without
-    /// opening another valuation cut for that same economic fill.
+    /// Supplemental evidence for a fill or an extension intent does not
+    /// open another valuation cut for the same economic transition.
     pub fn changes_valuation(&self) -> bool {
         use DomainEventType::*;
         match self.event_type {
             RecoveryObserved => self.payload.str_field("disposition") != Ok("FILL_TIME_EVIDENCE"),
-            FillApplied | CapitalManagementInstalled | ReconciliationInstalled | ConflictObserved => true,
+            CapitalManagementInstalled => self.payload.str_field("schema") != Ok(crate::capital::CONFIRMATION_SCHEMA),
+            #[cfg(feature = "local-covered-journal")]
+            LocalCoveredTransition => true,
+            FillApplied | ReconciliationInstalled | ConflictObserved => true,
             _ => false,
         }
     }
@@ -1272,6 +1286,12 @@ impl DomainEvent {
                 "event_id does not match event identity".into(),
             ));
         }
+        #[cfg(feature = "local-covered-journal")]
+        if event.event_type == DomainEventType::LocalCoveredTransition
+            && (!crate::delivery::journal::valid_envelope(&event) || &event.to_json() != value)
+        {
+            return Err(EconError::InvalidInput("invalid local delivery envelope".into()));
+        }
         Ok(event)
     }
 }
@@ -1289,6 +1309,8 @@ pub enum TransportKind {
     CancelHandedOff,
     CancelPossiblySent,
     CancelProvenNotSent,
+    CancelRefused,
+    CancelRefusedOpen,
 }
 
 impl TransportKind {
@@ -1305,6 +1327,8 @@ impl TransportKind {
             TransportKind::CancelHandedOff => "CANCEL_HANDED_OFF",
             TransportKind::CancelPossiblySent => "CANCEL_POSSIBLY_SENT",
             TransportKind::CancelProvenNotSent => "CANCEL_PROVEN_NOT_SENT",
+            TransportKind::CancelRefused => "CANCEL_REFUSED",
+            TransportKind::CancelRefusedOpen => "CANCEL_REFUSED_OPEN",
         }
     }
 
@@ -1321,6 +1345,8 @@ impl TransportKind {
             "CANCEL_HANDED_OFF" => TransportKind::CancelHandedOff,
             "CANCEL_POSSIBLY_SENT" => TransportKind::CancelPossiblySent,
             "CANCEL_PROVEN_NOT_SENT" => TransportKind::CancelProvenNotSent,
+            "CANCEL_REFUSED" => TransportKind::CancelRefused,
+            "CANCEL_REFUSED_OPEN" => TransportKind::CancelRefusedOpen,
             other => return Err(EconError::InvalidInput(format!("unknown transport kind {other}"))),
         })
     }
@@ -1441,9 +1467,64 @@ impl VenueReportKind {
     }
 }
 
+/// Finalized Polygon receipt coordinates. The native trade id still binds the
+/// transaction and log. The block hash checks consistency at a shared height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimPosition {
+    pub height: u64,
+    pub log_index: u64,
+    pub block_hash: Digest,
+}
+
+impl ClaimPosition {
+    pub fn validate(&self, native_trade_id: &str) -> Result<()> {
+        let invalid = || EconError::InvalidInput("invalid Polygon fill position".into());
+        let (tx, index) = native_trade_id.strip_prefix("137:0x")
+            .and_then(|id| id.split_once(':')).ok_or_else(invalid)?;
+        if self.height == 0 || self.block_hash == Digest::ZERO
+            || tx.len() != 64 || !tx.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || tx.bytes().all(|b| b == b'0') || index != self.log_index.to_string()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    // Keep full unsigned range and omit the field entirely on legacy rows.
+    fn to_json(self) -> Json {
+        Json::object()
+            .set("height", Json::str(self.height.to_string()))
+            .set("log_index", Json::str(self.log_index.to_string()))
+            .set("block_hash", Json::str(self.block_hash.hex()))
+    }
+
+    pub(crate) fn attach(row: Json, position: Option<Self>) -> Json {
+        match position {
+            Some(position) => row.set("claim_position_v1", position.to_json()),
+            None => row,
+        }
+    }
+
+    pub(crate) fn read(row: &Json) -> Result<Option<Self>> {
+        let Some(value) = row.get("claim_position_v1") else { return Ok(None) };
+        let invalid = || EconError::InvalidJson("invalid claim_position_v1".into());
+        let hash = value.str_field("block_hash")?;
+        if !hash.is_ascii() { return Err(invalid()); }
+        let position = Self {
+            height: value.str_field("height")?.parse().map_err(|_| invalid())?,
+            log_index: value.str_field("log_index")?.parse().map_err(|_| invalid())?,
+            block_hash: Digest::parse_hex(hash)?,
+        };
+        position.validate(row.str_field("native_trade_id")?)?;
+        if position.to_json() != *value { return Err(invalid()); }
+        Ok(Some(position))
+    }
+}
+
 /// Venue report (execution fact). Fill fields are only meaningful for fill kinds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VenueReport {
+    pub claim_position: Option<ClaimPosition>,
     /// Authoritative gross collateral amount when a venue reports base and quote independently.
     pub gross_quote: Option<Cash>,
     pub venue: VenueId,
@@ -1467,6 +1548,7 @@ impl VenueReport {
     pub(crate) fn same_fill_economics(&self, other: &Self) -> bool {
         self.venue == other.venue && self.account == other.account && self.instrument == other.instrument
             && self.native_trade_id == other.native_trade_id && self.client_order_id == other.client_order_id
+            && self.claim_position == other.claim_position
             && self.venue_order_id == other.venue_order_id && self.qty == other.qty && self.price == other.price
             && self.fee == other.fee && self.fee_asset == other.fee_asset
             && matches!(other.kind,VenueReportKind::PartiallyFilled | VenueReportKind::Filled)
@@ -1476,7 +1558,7 @@ impl VenueReport {
             Some(amount) => Json::object().set("gross_quote",cash_json(amount)),
             None => Json::object(),
         };
-        row
+        ClaimPosition::attach(row, self.claim_position)
             .set("schema", Json::str("myrmeon-venue-report/1"))
             .set("venue", Json::str(self.venue.as_str()))
             .set("instrument", Json::str(self.instrument.as_str()))
@@ -1505,7 +1587,15 @@ impl VenueReport {
     }
 
     pub fn from_json(value: &Json) -> Result<VenueReport> {
+        let claim_position = ClaimPosition::read(value)?;
+        let kind = VenueReportKind::parse(value.str_field("kind")?)?;
+        if claim_position.is_some() && (value.str_field("venue")? != "polymarket"
+            || !matches!(kind, VenueReportKind::PartiallyFilled | VenueReportKind::Filled))
+        {
+            return Err(EconError::InvalidJson("position outside a Polymarket fill".into()));
+        }
         Ok(VenueReport {
+            claim_position,
             gross_quote: value.get("gross_quote").map(|_|cash_field(value,"gross_quote")).transpose()?,
             venue: VenueId::new(value.str_field("venue")?)?,
             account: AccountId::new(value.str_field("account")?)?,
@@ -1513,7 +1603,7 @@ impl VenueReport {
             venue_order_id: value.str_field("venue_order_id")?.to_string(),
             client_order_id: value.str_field("client_order_id")?.to_string(),
             native_trade_id: opt_str_field(value, "native_trade_id")?,
-            kind: VenueReportKind::parse(value.str_field("kind")?)?,
+            kind,
             qty: qty_field(value, "qty")?,
             price: price_field(value, "price")?,
             fee: cash_field(value, "fee")?,

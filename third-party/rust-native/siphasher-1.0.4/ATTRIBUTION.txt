@@ -6,4 +6,4 @@ Source: https://github.com/jedisct1/rust-siphash
 Package: https://crates.io/crates/siphasher/1.0.4
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

@@ -1,0 +1,124 @@
+/* Strategy library and reports use the same two-pane hierarchy as Markets. */
+.split.research-split {
+  grid-template-columns: minmax(290px, 30%) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 0;
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--card-radius);
+  overflow-wrap: anywhere;
+}
+.research-split > .split-list,
+.research-split > .split-detail {
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+}
+.research-split > .split-list {
+  background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+  border-inline-end: 1px solid var(--border-soft);
+  border-radius: var(--card-radius) 0 0 var(--card-radius);
+  padding: 16px 12px;
+}
+.research-split > .split-detail {
+  border-radius: 0 var(--card-radius) var(--card-radius) 0;
+  padding: 24px clamp(20px, 3vw, 40px);
+}
+.research-split:has(> .split-detail:empty) { display: block; }
+.research-split > .split-detail:empty { display: none; }
+.research-split:has(> .split-detail:empty) > .split-list {
+  padding: 36px 16px;
+  background: none;
+  text-align: center;
+  border: 0;
+}
+.research-split .research-heading,
+.backtest-history .backtest-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.research-heading h3 { margin: 0; font-size: 22px; }
+.research-heading p { margin: 4px 0 0; font-size: 13px; color: var(--secondary); }
+.research-split .research-note {
+  color: var(--secondary);
+  font-size: 13px;
+  margin: 24px 0 0;
+  border-top: 1px solid var(--border-soft);
+  padding-top: 14px;
+}
+.research-prompt {
+  margin: 0;
+  text-align: center;
+  color: var(--secondary);
+  padding: 48px 12px;
+}
+.research-split > .split-detail:has(> .research-prompt:only-child) { display: grid; align-items: center; }
+.research-split .split-list th {
+  font-size: 12px;
+  background: var(--panel);
+  font-weight: 500;
+}
+.research-split .split-list :is(th, td) { padding: 10px 8px; white-space: normal; }
+.research-split .split-list :is(th, td):last-child { text-align: end; }
+.research-split .split-list tbody tr { cursor: pointer; }
+.research-split .split-list td button,
+.research-split .report-list button.link {
+  padding: 0;
+  background: transparent;
+  border: none;
+  font-weight: 600;
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.research-split .report-list li {
+  border: 0;
+  padding: 10px 12px;
+  border-radius: var(--btn-radius);
+}
+.research-split .report-list button.link { width: 100%; }
+.research-split .split-list tbody tr:hover,
+.research-split .report-list li:hover { background: var(--border-soft); }
+.research-split .report-list li.on,
+.research-split .split-list tr.selected td { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+.research-split .report-list li.on,
+.research-split .split-list tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
+
+.new-backtest-row .new-backtest { flex-flow: row wrap; align-items: center; }
+.backtest-history,
+.backtest-tools {
+  margin-top: 16px;
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--card-radius);
+  padding: 0 clamp(12px, 2vw, 28px);
+}
+.backtest-history > .tabs { overflow-x: auto; margin: 4px 0 12px; white-space: nowrap; }
+.backtest-history .backtest-footer { color: var(--secondary); font-size: 13px; padding: 14px 0; }
+.backtest-history .backtest-footer .toolbar { margin: 0; }
+.backtest-tools details.panel {
+  border: 0;
+  margin: 0;
+  border-radius: 0;
+  padding: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.backtest-tools details.panel + details.panel { border-top: 1px solid var(--border-soft); }
+.backtest-tools details.panel > summary { cursor: pointer; padding: 14px 0; }
+.backtest-tools details.panel > summary::marker { color: var(--secondary); }
+.backtest-tools details.panel[open] { padding-bottom: 16px; }
+.backtest-tools :is(fieldset, select) { min-width: 0; max-width: 100%; }
+@media (max-width: 840px) {
+  .split.research-split { grid-template-columns: minmax(0, 1fr); }
+  .research-split > .split-list {
+    max-height: 36vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-soft);
+    border-radius: var(--card-radius) var(--card-radius) 0 0;
+  }
+  .research-split > .split-detail { padding: 16px; min-height: auto; }
+}

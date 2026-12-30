@@ -1899,6 +1899,61 @@ pub struct NativeProgramEngine {
     venue: Option<crate::ids::VenueId>,
 }
 
+fn supported_cash_condition(expr: &Expr) -> bool {
+    let visible = |v: &Operand| {
+        matches!(
+            v,
+            Operand::BestBid
+                | Operand::BestAsk
+                | Operand::EmaFast
+                | Operand::EmaSlow
+                | Operand::Position
+                | Operand::CashFree
+                | Operand::BaseFree
+                | Operand::Const(_)
+        )
+    };
+    match expr {
+        Expr::Always => true,
+        Expr::Compare { left, right, .. } => visible(left) && visible(right),
+        Expr::And(items) | Expr::Or(items) => items.iter().all(supported_cash_condition),
+        Expr::Not(item) => supported_cash_condition(item),
+    }
+}
+
+impl Program {
+    /// The common, bounded native rule set for private cash simulations.
+    pub fn from_local_cash(raw: &Json) -> Result<Self> {
+        let program = Program::from_json(raw)?;
+        if &program.to_json() != raw || program.rules.is_empty() {
+            return Err(EconError::Conflict { what: "noncanonical or empty local program" });
+        }
+        // Refuse unsupported actions before data selection, even in a branch
+        // that happens to be unreachable in this run.
+        for rule in &program.rules {
+            if !supported_cash_condition(&rule.when) {
+                return Err(EconError::Unsupported("local cash condition"));
+            }
+            match &rule.action {
+                RuleAction::NoOrder => {}
+                RuleAction::BuyIoc {
+                    price_offset_bps, ..
+                }
+                | RuleAction::SellAllIoc { price_offset_bps }
+                    if (0..=10_000).contains(price_offset_bps) => {}
+                _ => return Err(EconError::Unsupported("local cash action")),
+            }
+        }
+        Ok(program)
+    }
+}
+
+pub(crate) struct CashIntent {
+    pub(crate) side: Side,
+    pub(crate) price: Price,
+    pub(crate) qty: Qty,
+}
+
 impl NativeProgramEngine {
     pub fn new(program: Program, fast_period: i64, slow_period: i64) -> Result<NativeProgramEngine> {
         if fast_period <= 0 || slow_period <= 0 || fast_period >= slow_period {
@@ -1925,82 +1980,57 @@ impl NativeProgramEngine {
         self.instrument = Some(instrument);
     }
 
-    fn update_ema(previous: i128, price: i128, period: i64) -> i128 {
-        // ema = previous + (price - previous) / period, integer division toward zero.
-        let delta = price - previous;
-        previous + delta / period as i128
-    }
-
-    fn best_price(cut: &MarketCut, side: Side) -> Option<Price> {
-        match side {
-            Side::Buy => cut.asks.first().map(|l| l.price),
-            Side::Sell => cut.bids.first().map(|l| l.price),
-        }
-    }
-
-    fn offset_price(price: Price, offset_bps: i64, side: Side) -> Result<Price> {
-        let delta = Cash::from(price).fee_ceil(crate::fixed::Bps::new(offset_bps.abs())?)?;
-        let raw = match side {
-            Side::Buy => price.raw() as i128 + delta.raw(),
-            Side::Sell => price.raw() as i128 - delta.raw(),
-        };
-        if raw <= 0 {
-            return Err(EconError::InvalidInput("offset price is not positive".into()));
-        }
-        let narrowed = i64::try_from(raw).map_err(|_| EconError::Overflow("offset price"))?;
-        Ok(Price::from_raw(narrowed))
-    }
-}
-
-impl StrategyEngine for NativeProgramEngine {
-    fn install(&mut self, manifest: &StrategyManifest) -> Result<()> {
-        manifest.verify()?;
-        self.program.verify(manifest)?;
-        self.manifest = Some(manifest.clone());
-        Ok(())
-    }
-
-    fn on_event(
-        &mut self,
-        state: &mut WorkerState,
-        input: &StrategyInput,
-        clock: &dyn LogicalClock,
-    ) -> Result<DecisionDraft> {
-        let manifest = self.manifest.as_ref()
-            .ok_or_else(|| EconError::InvalidInput("engine not installed".into()))?;
-        let now = clock.now();
-        if now.timeline_id != input.logical_time.timeline_id {
-            return Err(EconError::ClockNamespace {
-                expected: input.logical_time.timeline_id.as_str().to_string(),
-                observed: now.timeline_id.as_str().to_string(),
-            });
-        }
+    /// Advance only the native price indicators and the observed input cursor.
+    /// A verified history can reconstruct these without evaluating rules,
+    /// creating a proposal or advancing the accepted decision cursor.
+    pub fn observe_cut(&self, state: &mut WorkerState, cut: &MarketCut) -> Result<bool> {
         let same_generation =
-            input.cut.cut_ref.source_generation == state.last_source_generation;
+            cut.cut_ref.source_generation == state.last_source_generation;
         if same_generation
-            && input.cut.cut_ref.apply_sequence <= state.last_apply_sequence
+            && cut.cut_ref.apply_sequence <= state.last_apply_sequence
             && state.samples > 0
         {
-            // Duplicate or replayed cut: deterministic no-op, no new actions.
-            return Ok(DecisionDraft {
-            state_before: Digest::ZERO,
-            position_guard: None,
-                actions: vec![Action::NoOrder],
-                state_after: state.digest(),
-            });
+            return Ok(false);
         }
-        let price = input
-            .cut
+        let price = cut
             .last_price
-            .or_else(|| input.cut.bids.first().map(|l| l.price))
-            .or_else(|| input.cut.asks.first().map(|l| l.price))
+            .or_else(|| cut.bids.first().map(|l| l.price))
+            .or_else(|| cut.asks.first().map(|l| l.price))
             .ok_or_else(|| EconError::InvalidInput("market cut without price".into()))?;
         state.ema_fast = Self::update_ema(state.ema_fast, price.raw() as i128, self.fast_period);
         state.ema_slow = Self::update_ema(state.ema_slow, price.raw() as i128, self.slow_period);
         state.samples += 1;
-        state.last_apply_sequence = input.cut.cut_ref.apply_sequence;
-        state.last_source_generation = input.cut.cut_ref.source_generation;
+        state.last_apply_sequence = cut.cut_ref.apply_sequence;
+        state.last_source_generation = cut.cut_ref.source_generation;
+        Ok(true)
+    }
 
+    /// Evaluate the closed native rule set against an already observed cut.
+    /// This is pure and does not advance state, invoke Worker callbacks, admit
+    /// a decision or access a venue. Local audits use the original account view.
+    pub fn actions_for_observation(&self, state: &WorkerState, input: &StrategyInput) -> Result<Vec<Action>> {
+        let mut actions = Vec::new();
+        for intent in self.cash_intents(state, input)? {
+            actions.push(Action::PlaceIoc {
+                venue: self.venue.clone().ok_or(EconError::InvalidInput("venue not configured".into()))?,
+                instrument: self.instrument.clone().ok_or(EconError::InvalidInput("instrument not configured".into()))?,
+                product: Product::Spot,
+                side: intent.side,
+                price: intent.price,
+                qty: intent.qty,
+            });
+        }
+        if actions.is_empty() {
+            actions.push(Action::NoOrder);
+        }
+        Ok(actions)
+    }
+
+    // Evaluate amounts before binding to an order type. The execution model
+    // owns the quantity grid, funding tests, venue identity and settlement.
+    pub(crate) fn cash_intents(&self, state: &WorkerState, input: &StrategyInput) -> Result<Vec<CashIntent>> {
+        let manifest = self.manifest.as_ref()
+            .ok_or_else(|| EconError::InvalidInput("engine not installed".into()))?;
         // Rules must observe the features derived from the updated private state.
         let mut eval_input = input.clone();
         eval_input.features = compute_features(&input.cut, state);
@@ -2030,19 +2060,7 @@ impl StrategyEngine for NativeProgramEngine {
                     )?;
                     let qty = crate::ledger::cash_to_qty(scale_qty(budget, limit)?)?;
                     if qty.is_positive() {
-                        actions.push(Action::PlaceIoc {
-                            venue: self
-                                .venue
-                                .clone()
-                                .ok_or(EconError::InvalidInput("venue not configured".into()))?,
-                            instrument: self.instrument.clone().ok_or(EconError::InvalidInput(
-                                "instrument not configured".into(),
-                            ))?,
-                            product: Product::Spot,
-                            side: Side::Buy,
-                            price: limit,
-                            qty,
-                        });
+                        actions.push(CashIntent { side: Side::Buy, price: limit, qty });
                     }
                 }
                 RuleAction::SellAllIoc { price_offset_bps } => {
@@ -2051,26 +2069,79 @@ impl StrategyEngine for NativeProgramEngine {
                             .ok_or_else(|| EconError::InvalidInput("no bid liquidity".into()))?;
                         let limit = Self::offset_price(base, price_offset_bps, Side::Sell)?;
                         let qty = crate::ledger::cash_to_qty(Cash(input.account.base_free))?;
-                        actions.push(Action::PlaceIoc {
-                            venue: self.venue.clone().ok_or(EconError::InvalidInput(
-                                "venue not configured".into(),
-                            ))?,
-                            instrument: self.instrument.clone().ok_or(
-                                EconError::InvalidInput("instrument not configured".into()),
-                            )?,
-                            product: Product::Spot,
-                            side: Side::Sell,
-                            price: limit,
-                            qty,
-                        });
+                        actions.push(CashIntent { side: Side::Sell, price: limit, qty });
                     }
                 }
             }
         }
         manifest.check_action_count(actions.len())?;
-        if actions.is_empty() {
-            actions.push(Action::NoOrder);
+        Ok(actions)
+    }
+
+    fn update_ema(previous: i128, price: i128, period: i64) -> i128 {
+        // ema = previous + (price - previous) / period, integer division toward zero.
+        let delta = price - previous;
+        previous + delta / period as i128
+    }
+
+    fn best_price(cut: &MarketCut, side: Side) -> Option<Price> {
+        match side {
+            Side::Buy => cut.asks.first().map(|l| l.price),
+            Side::Sell => cut.bids.first().map(|l| l.price),
         }
+    }
+
+    /// Use the same limit rounding at Worker evaluation and Service revalidation.
+    pub fn offset_price(price: Price, offset_bps: i64, side: Side) -> Result<Price> {
+        let distance = offset_bps.checked_abs().ok_or(EconError::Overflow("offset bps"))?;
+        let delta = Cash::from(price).fee_ceil(crate::fixed::Bps::new(distance)?)?;
+        let raw = match side {
+            Side::Buy => price.raw() as i128 + delta.raw(),
+            Side::Sell => price.raw() as i128 - delta.raw(),
+        };
+        if raw <= 0 {
+            return Err(EconError::InvalidInput("offset price is not positive".into()));
+        }
+        let narrowed = i64::try_from(raw).map_err(|_| EconError::Overflow("offset price"))?;
+        Ok(Price::from_raw(narrowed))
+    }
+}
+
+impl StrategyEngine for NativeProgramEngine {
+    fn install(&mut self, manifest: &StrategyManifest) -> Result<()> {
+        manifest.verify()?;
+        self.program.verify(manifest)?;
+        self.manifest = Some(manifest.clone());
+        Ok(())
+    }
+
+    fn on_event(
+        &mut self,
+        state: &mut WorkerState,
+        input: &StrategyInput,
+        clock: &dyn LogicalClock,
+    ) -> Result<DecisionDraft> {
+        if self.manifest.is_none() {
+            return Err(EconError::InvalidInput("engine not installed".into()));
+        }
+        let now = clock.now();
+        if now.timeline_id != input.logical_time.timeline_id {
+            return Err(EconError::ClockNamespace {
+                expected: input.logical_time.timeline_id.as_str().to_string(),
+                observed: now.timeline_id.as_str().to_string(),
+            });
+        }
+        if !self.observe_cut(state, &input.cut)? {
+            // Duplicate or replayed cut: deterministic no-op, no new actions.
+            return Ok(DecisionDraft {
+                state_before: Digest::ZERO,
+                position_guard: None,
+                actions: vec![Action::NoOrder],
+                state_after: state.digest(),
+            });
+        }
+
+        let actions = self.actions_for_observation(state, input)?;
         Ok(DecisionDraft {
             state_before: Digest::ZERO,
             position_guard: None,
@@ -2098,7 +2169,8 @@ impl StrategyEngine for NativeProgramEngine {
     }
 }
 
-fn scale_qty(budget: Cash, price: Price) -> Result<Cash> {
+/// Floor a cash budget to the same fixed-point size used by a BUY_IOC rule.
+pub fn scale_qty(budget: Cash, price: Price) -> Result<Cash> {
     // qty = budget / price with 1e-8 scaling: budget_raw * SCALE / price_raw
     if !price.is_positive() {
         return Err(EconError::InvalidInput("price must be positive".into()));

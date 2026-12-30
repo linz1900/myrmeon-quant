@@ -34,13 +34,18 @@ with tempfile.TemporaryDirectory() as tmp:
                    state="CONFIGURED", revision=3, live_enabled=True)
     for name in ("service", "control", "reader", "journal", "supervisor"):
         save(lane / (name + ".json"), {"fixture": name})
+    common = dict(mode="LIVE", token="fixture", control_token="fixture-local", timeline="fixture",
+                  boot_file=str(lane / "boot"))
+    save(lane / "control.json", dict(common, scope="binance-BTCUSDT", principal="private-operator",
+                                       control_addr="127.0.0.1:1234"))
     save(lane / "service.json", {
-        "mode": "LIVE", "account_schema": "myrmeon-account/2", "execution_authorizations": [],
+        **common, "bind": "127.0.0.1:1234", "account_schema": "myrmeon-account/2", "execution_authorizations": [],
         "domain": {"venue": "binance", "product": "SPOT", "account": "fixture", "instrument": "BTCUSDT", "risk_domain": "fixture-risk"},
         "venue": {"credential_revision": 3}, "base": "BTC", "quote": "USDT", "fee_bps": 10,
         "capital": {"cap": "100"}, "limits": {"max_order_notional": "20", "max_in_flight_notional": "40",
             "max_position_notional": "80", "min_order_notional": "1", "max_open_orders": 2, "price_band_bps": 250},
-        "account_policy": {"schema":"personal-policy/1", "sources": {"max_order_notional": "EXPLICIT", "price_band_bps": "EXPLICIT"}},
+        "account_policy": {"schema":"personal-policy/1", "sources": {
+            "max_order_notional": "EXPLICIT", "price_band_bps": "EXPLICIT", "max_open_orders": "DEFAULT"}},
         "execution_risk": {"manual_operator": "private-operator"},
     })
     save(lane / "live-review.json", {"lane": {"lane_sha256": "a" * 64}})
@@ -52,7 +57,9 @@ with tempfile.TemporaryDirectory() as tmp:
     save(contracts / ("1" * 32 + ".review.json"), {"strategy": "personal-account",
         "lane": lane.relative_to(root).as_posix(), "review": digest})
     save(contracts / ("1" * 32 + ".submitted.json"), {"review_sha256": digest})
-    status = {"economic_restore_complete": True, "stopped": False, "gateway_stopped": False,
+    status = {"mode": "LIVE", "scope": "binance-BTCUSDT", "account_id": "fixture", "risk_domain": "fixture-risk",
+              "writer_instance_id": "writer", "boot_namespace": "boot", "writer_epoch": 4,
+              "type": "STATUS_REPORT", "economic_restore_complete": True, "stopped": False, "gateway_stopped": False,
               "send_control": "AUTHORIZED", "restore_reason": "DURABLE_REPLAY_AND_VENUE_RECONCILIATION_COMPLETE",
               "responsibilities": {"as_of_ns": 123, "journal_durable": 7, "risk": {
                   "account_runtime": {"sync_ready": True},
@@ -70,11 +77,12 @@ with tempfile.TemporaryDirectory() as tmp:
         personal_fingerprint = staticmethod(fingerprint)
         def __init__(self): self.current = status; self.account = account
         manual_authority = staticmethod(runtime.manual_authority)
+        account_limit_evidence = staticmethod(runtime.account_limit_evidence)
         trading_permission = staticmethod(runtime.trading_permission)
         registered_lane = staticmethod(runtime.registered_lane)
         local_database_issue = staticmethod(runtime.local_database_issue)
-        def _missing_recovery_evidence(self, _lane, _epoch=None, _writer_instance_id=None):
-            return ["VENUE_TAPE"]
+        def _recovery_evidence(self, _lane, _epoch=None, _writer_instance_id=None):
+            return ["VENUE_TAPE"], ["SPOT_OPEN_SET_MISMATCH"]
         def native(self, name, *args, **kwargs):
             if args[:2] == ("credentials", "status"): return {"accounts": [self.account]}
             if args[-1] == "status":
@@ -98,7 +106,21 @@ with tempfile.TemporaryDirectory() as tmp:
         assert pending["last_sync_at_ns"] is None
     cli.current = status
     assert row["ticket_defaults"]["max_order"] == "20"
+    assert row["ticket_defaults"]["max_open_orders"] == 2
+    assert row["ticket_defaults"]["limit_evidence"]["max_open_orders"] == dict(
+        state="FINITE", source="DEFAULT", value=2)
     assert row["ticket_defaults"]["price_band_bps"] == 250
+    service = runtime.document(lane / "service.json")
+    for value in (0, 2**53 + 1, 2**63 - 1):
+        adjusted = {**service, "limits": dict(service["limits"], max_open_orders=value)}
+        save(lane / "service.json", adjusted)
+        digest = runtime._desk_digest(adjusted)
+        cli.account = dict(account, approved_lane_sha256=digest, registered_lane_sha256=digest)
+        rendered = json.loads(json.dumps(op.accounts()))["accounts"][0]["ticket_defaults"]
+        assert rendered["max_open_orders"] == (str(value) if value > 2**53 - 1 else value)
+        assert rendered["limit_evidence"]["max_open_orders"]["state"] == "FINITE"
+    save(lane / "service.json", service)
+    cli.account = account
     assert "recovery_receipt" not in row
     cli.current = None
     row = op.accounts()["accounts"][0]
@@ -122,6 +144,7 @@ with tempfile.TemporaryDirectory() as tmp:
     row = op.accounts()["accounts"][0]
     assert row["service_status"] == "needs_review" and row["allowed_actions"] == []
     assert row["missing_evidence"] == ["VENUE_TAPE"]
+    assert row["recovery_conflicts"] == ["SPOT_OPEN_SET_MISMATCH"]
     cli.account = {**account, "service_config": None}
     assert op.accounts()["accounts"][0]["service_status"] == "needs_repair"
     cli.account = unopened
@@ -145,7 +168,7 @@ with tempfile.TemporaryDirectory() as tmp:
     activity = op.activity("fixture")
     assert activity["complete"] is True and activity["requests"][0]["request_id"] == "order-request", activity
     assert activity["orders"][0]["_request_id"] == "order-request"
-    assert activity["revision"] == "7" and activity["scope"] == {"account": "fixture"}
+    assert activity["revision"] == "7" and activity["scope"] == {"account": "fixture", "lane_id": lane.name}
     assert calls[0]["account_id"] == "fixture" and calls[0]["limit"] == 25
     assert "cursor" not in calls[0]
     op.activity("fixture", "7:25", 10)

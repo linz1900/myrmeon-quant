@@ -581,6 +581,16 @@ impl PerpLedger {
             })
     }
 
+    /// Gross close PnL across all symbols and position sides of one owner.
+    /// Flat axes retain their realized result. Fees and funding have their own postings.
+    pub fn realized_pnl_for(&self, strategy: &StrategyId) -> Result<Cash> {
+        self.positions
+            .get(strategy)
+            .into_iter()
+            .flat_map(|positions| positions.values())
+            .try_fold(Cash::ZERO, |sum, position| sum.checked_add(position.realized_pnl))
+    }
+
     pub fn total_realized_pnl(&self) -> Result<Cash> {
         let mut total = Cash::ZERO;
         for by_instrument in self.positions.values() {
@@ -857,6 +867,81 @@ impl PerpLedger {
         Ok(settlement)
     }
 
+    /// Reconcile a restored position with all installed executions on its own axis.
+    /// Venue time cannot recover the original installation order of late fills.
+    pub(crate) fn check_snapshot_fills<'a>(
+        &'a self,
+        orders: impl Iterator<Item = &'a crate::oms::OrderEntry>,
+        params: PerpMarginParams,
+    ) -> Result<()> {
+        use crate::fixed::SCALE;
+
+        #[derive(Default)]
+        struct Totals {
+            qty: Cash,
+            fees: Cash,
+            count: u64,
+            value: Cash,
+            fraction: i128,
+            mixed: bool,
+            margin: Cash,
+        }
+
+        let mismatch = || EconError::Conflict {
+            what: "perpetual position disagrees with installed fills",
+        };
+        let mut totals = BTreeMap::new();
+        for order in orders.filter(|o| !o.fills.is_empty()) {
+            let key = (&order.strategy, &order.instrument, order.perp_position_side()?);
+            let row = totals.entry(key).or_insert_with(Totals::default);
+            for fill in &order.fills {
+                if !fill.qty.is_positive() || !fill.price.is_positive() || fill.fee.is_negative() {
+                    return Err(mismatch());
+                }
+                let delta = if order.side == Side::Buy { fill.qty } else { fill.qty.checked_neg()? };
+                row.mixed |= !row.qty.is_zero() && row.qty.is_positive() != delta.is_positive();
+                if !row.mixed {
+                    row.margin = row.margin.checked_add(params.initial_margin(fill.price, fill.qty)?)?;
+                }
+                row.qty = row.qty.checked_add(delta)?;
+                row.fees = row.fees.checked_add(fill.fee)?;
+                row.count = row.count.checked_add(1).ok_or_else(mismatch)?;
+                // Keep sub-atom value without multiplying lifetime turnover by SCALE.
+                let raw = raw_notional(fill.price, delta)?;
+                row.value = row.value.checked_add(Cash::from_raw(raw / SCALE))?;
+                row.fraction = row.fraction.checked_add(raw % SCALE).ok_or_else(mismatch)?;
+            }
+        }
+
+        for (owner, positions) in &self.positions {
+            for ((instrument, side), position) in positions {
+                let row = totals.remove(&(owner, instrument, *side)).ok_or_else(mismatch)?;
+                // Signed purchases minus sales plus realized P&L equals signed open basis.
+                let basis = position.known_basis()?;
+                let signed = if position.is_short() { -basis } else { basis };
+                let fraction = row.fraction.checked_add(position.realized_remainder_raw)
+                    .and_then(|sum| sum.checked_sub(signed % SCALE))
+                    .ok_or_else(mismatch)?;
+                let value = row.value.checked_add(position.realized_pnl)?
+                    .checked_add(Cash::from_raw(fraction / SCALE))?;
+                // Margin and open fee shares after reductions depend on installation order.
+                let opening_mismatch = !row.mixed
+                    && (row.margin != position.margin || row.fees != position.open_entry_fees
+                        || !position.realized_pnl.is_zero() || position.realized_remainder_raw != 0);
+                if row.qty != position.qty || row.fees != position.fees_paid
+                    || row.count != position.fill_count || opening_mismatch
+                    || fraction % SCALE != 0 || value != Cash::from_raw(signed / SCALE)
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        if !totals.is_empty() {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
     /// Structural invariants for every stored position.
     pub fn check_invariants(&self) -> Result<()> {
         for by_instrument in self.positions.values() {
@@ -976,6 +1061,33 @@ mod tests {
         assert_eq!(settlement.margin_added, cash("40"));
         assert_eq!(settlement.entry_price_after, price("150"));
         assert_eq!(ledger.position(&s1, &btc).unwrap().qty, cash("4"));
+    }
+
+    #[test]
+    fn c7_gross_realized_includes_closed_axes_and_excludes_other_owners_and_fees() {
+        let mut ledger = PerpLedger::new();
+        let a = strategy("A");
+        let b = strategy("B");
+        let btc = instrument();
+        let eth = InstrumentId::new("ETHUSDT-PERP").unwrap();
+        assert_eq!(ledger.realized_pnl_for(&a).unwrap(), Cash::ZERO);
+        for (owner, id, axis, side, px, expected) in [
+            (&a, &btc, PositionSide::Long, Side::Buy, "100", "0"),
+            (&a, &btc, PositionSide::Short, Side::Sell, "110", "0"),
+            (&b, &btc, PositionSide::Both, Side::Buy, "80", "0"),
+            (&b, &btc, PositionSide::Both, Side::Sell, "110", "0"),
+            (&a, &btc, PositionSide::Long, Side::Sell, "97", "-3"),
+            (&a, &btc, PositionSide::Short, Side::Buy, "108", "-1"),
+            (&a, &eth, PositionSide::Both, Side::Buy, "15", "-1"),
+            (&a, &eth, PositionSide::Both, Side::Sell, "14", "-2"),
+            (&a, &btc, PositionSide::Long, Side::Buy, "95", "-2"),
+        ] {
+            ledger.settle_fill_on(owner, id, axis, params(), side, cash("1"), price(px), cash("0.01"), 10).unwrap();
+            assert_eq!(ledger.realized_pnl_for(&a).unwrap(), cash(expected));
+            ledger = PerpLedger::from_state_json(&ledger.to_state_json()).unwrap();
+            assert_eq!(ledger.realized_pnl_for(&a).unwrap(), cash(expected));
+        }
+        assert_eq!(ledger.realized_pnl_for(&b).unwrap(), cash("30"));
     }
 
     #[test]

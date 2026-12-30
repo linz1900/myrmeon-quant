@@ -11,6 +11,9 @@ path = "src/lib.rs"
 
 [features]
 default = []
+client-range-fixtures = []
+paper-fee-fixtures = []
+local-covered-journal = []
 interval = ["dep:serde", "dep:serde_json"]
 candle = ["dep:candle-core", "dep:candle-nn", "dep:serde", "dep:serde_json"]
 candle-cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]

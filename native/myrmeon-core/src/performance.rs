@@ -113,7 +113,11 @@ impl EconomicCore {
                 .ok_or(EconError::NotFound {
                     what: "fill asset binding",
                 })?;
-            for fill in order.fills.iter().filter(|fill| !fill.fee.is_zero()) {
+            for fill in &order.fills {
+                let fee = self.effective_fill_fee(order, fill);
+                if fee.is_zero() {
+                    continue;
+                }
                 let base_fee = &fill.fee_asset == base;
                 let (closed, delivered) = if order.side == Side::Buy {
                     let key = NativeFillKey {
@@ -124,7 +128,7 @@ impl EconomicCore {
                     }
                     .digest();
                     let delivered = if base_fee {
-                        fill.qty.checked_sub(fill.fee)?
+                        fill.qty.checked_sub(fee)?
                     } else {
                         fill.qty
                     };
@@ -136,7 +140,7 @@ impl EconomicCore {
                 if closed.is_zero() {
                     continue;
                 }
-                let native = share(fill.fee, closed, delivered)?;
+                let native = share(fee, closed, delivered)?;
                 let quote_value = if fill.fee_asset == self.config.quote {
                     if order.side == Side::Sell {
                         // FIFO settlements already deducted the selling fee.
@@ -153,7 +157,7 @@ impl EconomicCore {
                         }
                         None => fill.price.mul_qty_floor(cash_to_qty(fill.qty)?)?,
                     };
-                    let full = share(principal, fill.fee, fill.qty)?;
+                    let full = share(principal, fee, fill.qty)?;
                     let value = share(full, closed, delivered)?;
                     result.gross = result.gross.checked_add(value)?;
                     Some(value)
@@ -197,21 +201,26 @@ impl EconomicCore {
             if redeemed {
                 redemption_fee = redemption_fee.checked_sub(order.fees)?;
             }
-            for fill in order.fills.iter().filter(|fill| !fill.fee.is_zero()) {
+            for fill in &order.fills {
+                let fee = self.effective_fill_fee(order, fill);
+                if fee.is_zero() {
+                    continue;
+                }
                 if &fill.fee_asset != quote {
                     if !result.issues.contains(&"UNVALUED_REALIZED_FEE_ASSET") {
                         result.issues.push("UNVALUED_REALIZED_FEE_ASSET");
                     }
-                    result.fee(order.side, &fill.fee_asset, fill.fee, None)?;
+                    result.fee(order.side, &fill.fee_asset, fee, None)?;
                     continue;
                 }
                 if order.side == Side::Sell {
                     // FIFO settlements already deducted the selling fee.
-                    result.gross = result.gross.checked_add(fill.fee)?;
-                    result.fee(Side::Sell, quote, fill.fee, Some(fill.fee))?;
+                    result.gross = result.gross.checked_add(fee)?;
+                    result.fee(Side::Sell, quote, fee, Some(fee))?;
                 }
             }
         }
+        // The buy index already includes quote fees posted after execution.
         let buy_fees = self
             .orders
             .indexed_buy_fees(owner)
@@ -242,13 +251,12 @@ impl EconomicCore {
     }
 
     fn perp_realized(&self, owner: &StrategyId) -> Result<Realized> {
-        let mut result = Realized::new(Cash::ZERO);
+        let mut result = Realized::new(self.perp.realized_pnl_for(owner)?);
         for order in self.orders.values().filter(|o| &o.strategy == owner) {
             result.fee(order.side, &self.config.quote, order.fees, Some(order.fees))?;
         }
         if let Some((_, positions)) = self.perp.strategies().find(|(id, _)| *id == owner) {
             for position in positions.values() {
-                result.gross = result.gross.checked_add(position.realized_pnl)?;
                 if position.is_flat() {
                     continue;
                 }
@@ -282,6 +290,16 @@ impl EconomicCore {
         if funding.is_none() {
             pnl.issues.push("HISTORICAL_FUNDING_OWNER_UNKNOWN");
         }
+        // Keep booked funding and attributed trade amounts visible. A disputed
+        // wallet cannot establish the net settlement of a perpetual account.
+        let pending_reconciliation = self.is_perp() && self.account_observations.unresolved();
+        if pending_reconciliation {
+            pnl.issues.push("PERP_ACCOUNT_RECONCILIATION_PENDING");
+        }
+        let pending_redemption_fee = !self.account_observations.reverted_fees.is_empty();
+        if pending_redemption_fee {
+            pnl.issues.push("REVERTED_REDEMPTION_FEE_UNATTRIBUTED");
+        }
         let mut pending_fees: BTreeMap<AssetId, Cash> = BTreeMap::new();
         let mut pending_count = 0;
         for (_, report, _) in self
@@ -299,7 +317,11 @@ impl EconomicCore {
             .orders
             .values()
             .any(|o| &o.strategy == owner && o.state.is_terminal() && !o.terminal_fills_complete());
-        let complete = pending_count == 0 && !missing_fills;
+        let awaiting_fee = self.paper_quote_fee_pending(owner);
+        if awaiting_fee {
+            pnl.issues.push("PAPER_QUOTE_FEE_PENDING");
+        }
+        let complete = pending_count == 0 && !missing_fills && !awaiting_fee;
         if pending_count > 0 {
             pnl.issues.push("FILL_PENDING_SETTLEMENT");
         }
@@ -323,6 +345,7 @@ impl EconomicCore {
             complete.then_some(pnl.gross)
         };
         let net = gross
+            .filter(|_| !pending_reconciliation && !pending_redemption_fee)
             .zip(fees)
             .zip(funding)
             .map(|((gross, fees), funding)| gross.checked_sub(fees)?.checked_add(funding))
@@ -334,16 +357,20 @@ impl EconomicCore {
                 asset_amounts(pending_fees.iter().map(|(asset, &n)| (asset, n))),
             );
         }
-        // Display only. Subtract the surviving FIFO lots from actual buy
-        // consideration. Neither gross PnL nor entry costs are recomputed from prices.
-        // Non-quote fees and externally sourced inventory lack this common basis.
+        // A change of ownership closes no trade. Reconcile the sold or
+        // redeemed FIFO basis to gross proceeds separately from entry fees.
+        // Missing payout evidence makes the denominator unavailable only.
         let basis = if !self.is_perp() && pnl.issues.is_empty() && book.non_quote_fees.is_empty()
             && book.lots.iter().all(|lot| lot.fill_ref.is_some())
         {
-            book.lifetime_bought.checked_sub(book.deployed_cost(Cash::ZERO, true)?).ok()
-                .filter(|v| v.is_positive())
-                .filter(|v| self.config.descriptor.product == Product::PredictionClaim
-                    || gross.is_some_and(|g| v.checked_add(g).ok() == Some(book.lifetime_sold)))
+            let flows = self.capital.position_transfer_flows(owner)?;
+            let closed = book.lifetime_bought.checked_add(flows.cost_in)
+                .and_then(|v| v.checked_sub(flows.cost_out))
+                .and_then(|v| v.checked_sub(book.deployed_cost(Cash::ZERO, true)?)).ok();
+            let proceeds = self.quote_redemption_proceeds(owner)
+                .and_then(|paid| book.lifetime_sold.checked_add(paid)).ok();
+            closed.filter(|v| v.is_positive() && proceeds.is_some()
+                && gross.is_some_and(|g| v.checked_add(g).ok() == proceeds))
         } else { None };
         Ok(row
             .set("closed_entry_cost", amount(basis))

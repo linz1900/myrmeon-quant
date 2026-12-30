@@ -12,7 +12,7 @@ import tempfile
 import time
 from uuid import uuid4
 
-from replay_segments import BOOK_CHANNELS, scan, stage
+from replay_segments import BOOK_CHANNELS, OutcomeConflict, raw_archive, scan, stage
 
 
 def native(binary, switch, request):
@@ -49,6 +49,14 @@ def failed(outcome, reason, reader_exit=None):
             "reason": reason, "usable_duration_ns": 0, "exclusion_counts": {reason: 1}}
 
 
+def bound_outcome(claim, outcome):
+    # Native Reader derives the instrument from the ledger, condition and token.
+    # It pins the full original Gamma claim (including labels) as rules_version.
+    encoded = json.dumps(claim, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return {**outcome, "condition": claim["conditionId"].lower(),
+            "rules": hashlib.sha256(encoded).hexdigest(), "market_id": claim["id"]}
+
+
 def inspect_archive(args, outcome, quality_path, folder, reader_exit, depth):
     result = failed(outcome, "QUALITY_REPORT_MISSING", reader_exit)
     try:
@@ -56,6 +64,11 @@ def inspect_archive(args, outcome, quality_path, folder, reader_exit, depth):
             result["excluded"] = []
             result.pop("reason")
             project_archive(args, outcome, quality_path, folder, result, depth)
+    except raw_archive.ArchiveTailError as error:
+        result = failed(outcome, "RAW_ARCHIVE_CORRUPT", reader_exit)
+        result["readable_prefix_records"] = error.readable_prefix_records
+    except OutcomeConflict:
+        result = failed({"name": "UNVERIFIED"}, "OUTCOME_BINDING_CONFLICT", reader_exit)
     except (json.JSONDecodeError, UnicodeError, KeyError, AttributeError, TypeError, ArithmeticError):
         result = failed(outcome, "DECODE_FAILED", reader_exit)
     except (ValueError, OSError):
@@ -92,6 +105,9 @@ def project_archive(args, outcome, quality_path, folder, result, depth):
     quality = json.loads(quality_path.read_text(encoding="utf-8"))
     raw_report = quality["raw"]
     archive = quality_path.parent / raw_report["file"]
+    if archive.resolve().parent != quality_path.parent.resolve():
+        raise ValueError("Archive outside capture directory")
+    result["missing_archive_evidence"] = raw_archive.missing_evidence(raw_report)
     result.update(reader_status=quality["status"], raw_archive=str(archive), quality_file=str(quality_path),
                   raw_integrity=quality["raw_integrity"], source_gaps=quality["source_gaps"],
                   required_book_depth=depth)
@@ -103,16 +119,22 @@ def project_archive(args, outcome, quality_path, folder, result, depth):
                 capture = json.loads(marker.read_text(encoding="utf-8"))
                 duration = capture["ended_at_ns"] - capture["started_at_ns"]
                 if duration >= 0 and capture["archive_file"] == archive.name:
-                    result.update(recording_duration_ns=duration, reconnects=capture.get("reconnects"))
+                    result.update(recording_duration_ns=duration, reconnects=capture.get("reconnects"),
+                                  started_ns=capture["started_at_ns"], ended_ns=capture["ended_at_ns"])
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # An optional observation must not invalidate the sealed archive.
     if quality["raw_integrity"] != "COMPLETE" or not raw_report["complete"]:
         result["excluded"].append({"reason": "RAW_ARCHIVE_UNVERIFIED"})
         return
-    segments, excluded, digest = scan(archive, raw_report, depth)
+    segments, excluded, digest = scan(archive, raw_report, depth, expected=outcome)
     result["excluded"] = excluded
     if not segments:
         return
+    if (not outcome.get("asset_id") or outcome.get("market_id") != args.market_id
+            or quality.get("venue") != "polymarket" or quality.get("instrument") != outcome.get("instrument")):
+        raise OutcomeConflict("Reader market differs from the selected outcome")
+    result.update(instrument=outcome["instrument"], asset_id=outcome["asset_id"],
+                  condition_id=outcome["condition"])
     for index, segment in enumerate(segments, 1):
         segment["id"] = f"o{outcome['index']}-s{index:03}"
     with tempfile.TemporaryDirectory(dir=folder) as temp:
@@ -173,12 +195,21 @@ def record_outcome(args, market, outcome):
         "feed_mode": "wire", "wire_protocol": "polymarket", "wire_public_ws": args.ws,
         "polymarket_market": market, "publish_depth": args.depth, "active_refresh": False,
     }
+    if args.deadline_ns is not None:
+        remaining = (args.deadline_ns - time.time_ns()) // 1_000_000
+        if remaining < 1:
+            return failed(outcome, "WINDOW_ELAPSED")
+        config["capture_duration_ms"] = min(config["capture_duration_ms"], remaining)
     write(folder / "reader.json", config)
     started = time.monotonic_ns()
     with (folder / "reader.stderr.log").open("w", encoding="utf-8") as stderr:
         run = subprocess.run([args.reader, "--config", folder / "reader.json"],
                              stdout=subprocess.DEVNULL, stderr=stderr, check=False)
     duration = time.monotonic_ns() - started
+    if args.capture_only:
+        write(folder / "recording.json", {"reader_exit": run.returncode, "recording_duration_ns": duration})
+        return {"outcome": outcome["name"], "status": "CAPTURED" if not run.returncode else "FAILED",
+                "reader_exit": run.returncode, "recording_duration_ns": duration}
     result = inspect_archive(args, outcome, folder / "raw-quality.json", folder, run.returncode, args.depth)
     result.setdefault("recording_duration_ns", duration)
     return result
@@ -192,8 +223,17 @@ def capture_one(args, claim, outcome):
         source = args.from_capture.resolve() / name
         target = args.output / name
         target.mkdir()
-        depth = json.loads((source / "reader.json").read_text(encoding="utf-8"))["publish_depth"]
-        return inspect_archive(args, outcome, source / "raw-quality.json", target, None, depth)
+        if source.resolve().parent != args.from_capture.resolve():
+            raise ValueError("Invalid capture directory")
+        config_path = source / "reader.json"
+        if not config_path.is_file():
+            return failed(outcome, "OUTCOME_NOT_RECORDED")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if config.get("instrument") != outcome["instrument"] or config.get("polymarket_market") != claim:
+            return failed({"name": "UNVERIFIED"}, "OUTCOME_BINDING_CONFLICT")
+        recording = source / "recording.json"
+        code = json.loads(recording.read_text(encoding="utf-8"))["reader_exit"] if recording.is_file() else None
+        return inspect_archive(args, outcome, source / "raw-quality.json", target, code, config["publish_depth"])
     except (OSError, subprocess.SubprocessError):
         return failed(outcome, "READER_IO_FAILED")
     except (ValueError, KeyError, TypeError, RuntimeError):
@@ -270,7 +310,9 @@ def main():
     parser.add_argument("--outcome", help="capture one named outcome; default is all outcomes")
     parser.add_argument("--market-json", type=Path, help="use saved Gamma metadata for a controlled fixture")
     parser.add_argument("--ws", default="OFFICIAL", help="official market channel or a loopback test fixture")
+    parser.add_argument("--deadline-ns", type=int, help="stop recording at this Unix nanosecond boundary")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--capture-only", action="store_true", help="seal Raw inputs for deferred projection")
     mode.add_argument("--from-capture", type=Path, help="inspect a saved native capture without recording new data")
     mode.add_argument("--run-segment", help="run native Replay over a segment in the output directory")
     mode.add_argument("--list-segments", action="store_true", help="list segments from a Reader capture or historical import")
@@ -317,20 +359,25 @@ def main():
         return 1
     if described["id"] != args.market_id or described["mapping"] != "RESOLVED":
         parser.error("market ID or outcome binding could not be verified")
-    outcomes = [item for item in described["outcomes"] if args.outcome is None or item["name"] == args.outcome]
+    outcomes = [bound_outcome(claim, item) for item in described["outcomes"]
+                if args.outcome is None or item["name"] == args.outcome]
     if not outcomes:
         parser.error("the requested outcome does not belong to this market")
     args.output.mkdir(parents=True)
     args.timeline = f"capture-pm-{args.market_id}-{uuid4().hex}"
     write(args.output / "market.json", market)
-    if args.from_capture and args.outcome is None:
+    if args.from_capture and args.outcome is None and not (args.from_capture / "recording-request.json").exists():
         outcomes = [o for o in outcomes if (args.from_capture / f"outcome-{o['index']}").is_dir()]
         if not outcomes:
             parser.error("No saved Reader outcome directories found")
+    if args.capture_only:
+        write(args.output / "recording-request.json", {"outcomes": outcomes})
     with ThreadPoolExecutor(max_workers=min(2, len(outcomes))) as pool:
         captures = list(pool.map(lambda outcome: capture_one(args, claim, outcome), outcomes))
     report = {"market_id": args.market_id, "captures": captures}
     atomic_write_text(args.output / "capture-result.json", json.dumps(report, ensure_ascii=False))
+    if args.capture_only:
+        return int(any(row["status"] != "CAPTURED" for row in captures))
     datasets = [{key: value for key, value in row.items() if key != "projection"}
                 for item in captures for row in item.get("datasets", [])]
     if datasets:

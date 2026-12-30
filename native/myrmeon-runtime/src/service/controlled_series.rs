@@ -400,33 +400,60 @@ pub(super) mod rolling {
             proof,
         })
     }
+    pub(in crate::service) struct Replay {
+        restored: Vec<Window>,
+        next_index: i64,
+    }
+
+    /// Derive each past window only from the sealed series and its durable
+    /// proof. Discovery and opening-inventory checks belong to future slots.
+    pub(in crate::service) fn replay(
+        c: &ServiceConfig,
+        core: &EconomicCore,
+        markets: &mut crate::polymarket::transport::MarketRegistry,
+    ) -> Result<Option<Replay>> {
+        let Some(src) = c.rolling_source.as_ref() else {
+            if !core.rolling_proofs().is_empty() {
+                return Err(EconError::Unsupported("missing rolling authority"));
+            }
+            return Ok(None);
+        };
+        let p = src.get("series_authority")
+            .ok_or(EconError::Unsupported("missing rolling authority"))?;
+        let first = p.int_field("first_ns")?;
+        let period = p.int_field("period_ns")?;
+        let mut next_index = 1;
+        let mut restored = Vec::new();
+        for (pair, proof) in core.rolling_proofs() {
+            let n = pair.start_ns.checked_sub(first).and_then(|d| d.checked_div(period))
+                .ok_or(EconError::Unsupported("invalid restored rolling period"))?;
+            let w = derive(src, n, proof.clone())?;
+            if w.pair != *pair || n < next_index {
+                return Err(EconError::Unsupported("restored rolling claim mismatch"));
+            }
+            markets.restore_pair(pair, &w.claims, c.fee_bps)?;
+            restored.push(w);
+            next_index = n + 1;
+        }
+        Ok(Some(Replay { restored, next_index }))
+    }
+
     pub(in crate::service) fn open(
         c: &ServiceConfig,
         venue: Arc<Transport>,
-        core: &EconomicCore,
+        replay: Option<Replay>,
         service_addr: String,
     ) -> Result<Option<State>> {
         let Some(src) = c.rolling_source.clone() else {
             return Ok(None);
         };
-        let p = src
-            .get("series_authority")
+        let p = src.get("series_authority")
             .ok_or(EconError::Unsupported("missing rolling authority"))?;
         let first = p.int_field("first_ns")?;
         let period = p.int_field("period_ns")?;
         let count = p.int_field("count")?;
-        let mut index = 1;
-        let mut restored = vec![];
-        for (pair, proof) in core.rolling_proofs() {
-            let n = (pair.start_ns - first) / period;
-            let w = derive(&src, n, proof.clone())?;
-            if w.pair != *pair || n < index {
-                return Err(EconError::Unsupported("restored rolling claim mismatch"));
-            }
-            venue.extend_rolling(pair, &w.claims)?;
-            restored.push(w);
-            index = n + 1;
-        }
+        let Replay { restored, next_index: mut index } = replay
+            .ok_or(EconError::Unsupported("missing verified rolling claims"))?;
         let (tx, inbox) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -502,7 +529,7 @@ pub(super) mod rolling {
         if !rt.economic_restore_complete
             || (rt.stopped && !super::awaiting_window(rt))
             || rt.core().is_stopped()
-            || rt.journal_blocked
+            || journal_admission_blocked(rt)
         {
             return Ok(());
         }
@@ -599,6 +626,9 @@ pub(super) mod rolling {
             .append_window(w.pin)?;
         rt.authorized_sources.extend(w.sources.clone());
         rt.config.market_sources.extend(w.sources);
+        for id in &w.pair.instruments {
+            protection::loss::published(rt, id)?;
+        }
         let state = rt.rolling.as_mut().unwrap();
         let index = state.delivered.len();
         state.delivered.push(Delivery {

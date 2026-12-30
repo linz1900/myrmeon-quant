@@ -1,6 +1,10 @@
 //! myrmeon-replay: deterministic Backtest runner using the shared Rust kernel.
 //!
-//! # Exit convention (I08)
+//! The independent stdin-only local inspection and simulation commands
+//! return 0 for a verified result (including a requested PREFIX), 1 on
+//! refusal and 2 for usage. Only COMPLETE covers the full local tape.
+//!
+//! # Configured Backtest exit convention (I08)
 //!
 //! Completion is judged from the real `outcome.status` of the produced report, never
 //! from determinism alone:
@@ -75,10 +79,174 @@ fn callback(spec:&myrmeon_core::strategy::custom::Spec, inputs:&myrmeon_core::st
 }
 
 fn main() {
-    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE [--out FILE] | --check-config FILE | --research") {
+    if myrmeon_runtime::cli::print_info(env!("CARGO_BIN_NAME"), "--config FILE [--out FILE] | --check-config FILE | --research | --validate-local-table SHA256 | --local-market-capabilities SHA256 SCOPE [EXPECTED] | --run-local-market SHA256 SCOPE EXPECTED ID ACTION | --prepare-local-portfolio SHA256 SCOPE EXPECTED MODE VISIBLE_THEN_MEMBER [CLOCK_NS ...] | --settle-local-market SHA256 SCOPE EXPECTED ID MODE PRIOR_SHA256 [CLOCK_NS ...] AT_NS | --inspect-local-depth SHA256 < REQUEST | --simulate-local-depth SHA256 [COUNT] | --resume-local-depth SHA256 PRIOR_SHA256 [COUNT] | --stream-local-depth HEADER_SHA256 [CURSOR_SHA256] | --stream-local-worker WORKER_SHA256 HEADER_SHA256 [CURSOR_SHA256] | --audit-local-cash BINDING_SHA256 | --review-local-cash BINDING_SHA256") {
         return;
     }
     let explicit: Vec<_> = std::env::args_os().skip(1).collect();
+    if explicit.first().is_some_and(|arg| arg == "--validate-local-table") {
+        if explicit.len() != 2 {
+            eprintln!("LOCAL_TABLE_USAGE");
+            std::process::exit(EXIT_USAGE);
+        }
+        let pin = explicit[1].to_str().unwrap_or("");
+        match myrmeon_runtime::local_depth::market_table::validate(std::io::stdin().lock(), pin) {
+            Ok(report) => println!("{}", report.canonical_string()),
+            Err(_) => {
+                eprintln!("LOCAL_TABLE_INVALID");
+                std::process::exit(EXIT_FAILED);
+            }
+        }
+        return;
+    }
+    if explicit.first().is_some_and(|arg| arg == "--local-market-capabilities"
+        || arg == "--run-local-market" || arg == "--settle-local-market" || arg == "--prepare-local-portfolio") {
+        use myrmeon_runtime::local_depth::catalog::{Access, Catalog, STALE};
+        let query = explicit[0] == "--local-market-capabilities";
+        let settle = explicit[0] == "--settle-local-market";
+        let portfolio = explicit[0] == "--prepare-local-portfolio";
+        if (query && !(3..=4).contains(&explicit.len()))
+            || (settle && !(8..=1031).contains(&explicit.len()))
+            || (portfolio && !(6..=1030).contains(&explicit.len()))
+            || (!query && !settle && !portfolio && explicit.len() != 6)
+        {
+            eprintln!("LOCAL_MARKETS_USAGE");
+            std::process::exit(EXIT_USAGE);
+        }
+        let result = (|| {
+            let arg = |i: usize| explicit[i].to_str().ok_or(EconError::Unsupported("market argument"));
+            let catalog = Catalog::read(std::io::stdin().lock(), arg(1)?, Access::parse(arg(2)?)?)?;
+            if query {
+                catalog.capabilities(if explicit.len() == 4 { Some(arg(3)?) } else { None }).cloned()
+            } else if settle || portfolio {
+                let start = if portfolio { 6 } else { 7 };
+                let clocks = (start..explicit.len()).map(|i| {
+                    let value = arg(i)?;
+                    value.parse::<i64>().ok()
+                        .filter(|ns| *ns >= 0 && ns.to_string() == value)
+                        .ok_or(EconError::Unsupported("market delivery clock"))
+                }).collect::<Result<Vec<_>, _>>()?;
+                if portfolio {
+                    if arg(5)? != "VISIBLE_THEN_MEMBER" {
+                        return Err(EconError::Unsupported("portfolio tie order"));
+                    }
+                    catalog.portfolio(arg(3)?, arg(4)?, &clocks)
+                } else {
+                    catalog.settle(arg(3)?, arg(4)?, arg(5)?, arg(6)?, &clocks)
+                }
+            } else {
+                catalog.run(arg(3)?, arg(4)?, arg(5)?)
+            }
+        })();
+        match result {
+            Ok(report) => println!("{}", report.canonical_string()),
+            Err(error) => {
+                if matches!(error, EconError::Conflict { what: STALE }) {
+                    eprintln!("LOCAL_MARKETS_STALE");
+                } else {
+                    eprintln!("LOCAL_MARKETS_INVALID");
+                }
+                std::process::exit(EXIT_FAILED);
+            }
+        }
+        return;
+    }
+    if explicit.first().is_some_and(|arg| arg == "--audit-local-cash" || arg == "--review-local-cash") {
+        let [_, pin] = explicit.as_slice() else {
+            eprintln!("usage: myrmeon-replay (--audit-local-cash | --review-local-cash) BINDING_SHA256 < EVIDENCE");
+            std::process::exit(EXIT_USAGE);
+        };
+        use myrmeon_runtime::local_depth::committed::{inspect_cut, review_cut};
+        let input = std::io::stdin().lock();
+        let pin = pin.to_str().unwrap_or_default();
+        let result = if explicit[0] == "--review-local-cash" {
+            review_cut(input, pin)
+        } else {
+            inspect_cut(input, pin)
+        };
+        match result {
+            Ok(summary) => println!("{}", summary.canonical_string()),
+            Err(_) => {
+                eprintln!("LOCAL_CASH_AUDIT_REFUSED");
+                std::process::exit(EXIT_FAILED);
+            }
+        }
+        return;
+    }
+    if explicit.first().is_some_and(|arg| arg == "--stream-local-worker") {
+        if !(3..=4).contains(&explicit.len()) {
+            eprintln!("usage: myrmeon-replay --stream-local-worker WORKER_SHA256 HEADER_SHA256 [CURSOR_SHA256]");
+            std::process::exit(EXIT_USAGE);
+        }
+        let result = myrmeon_runtime::local_depth::run_worker_stream(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            explicit[1].to_str().unwrap_or_default(),
+            explicit[2].to_str().unwrap_or_default(),
+            explicit.get(3).map(|arg| arg.to_str().unwrap_or_default()),
+        );
+        if let Err(err) = result {
+            eprintln!("LOCAL_STREAM_REFUSED {err}");
+            std::process::exit(EXIT_FAILED);
+        }
+        return;
+    }
+    if explicit.first().is_some_and(|arg| arg == "--stream-local-depth") {
+        if !(2..=3).contains(&explicit.len()) {
+            eprintln!("usage: myrmeon-replay --stream-local-depth HEADER_SHA256 [CURSOR_SHA256]");
+            std::process::exit(EXIT_USAGE);
+        }
+        let result = myrmeon_runtime::local_depth::run_stream(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            explicit[1].to_str().unwrap_or_default(),
+            explicit.get(2).map(|arg| arg.to_str().unwrap_or_default()),
+        );
+        if let Err(err) = result {
+            eprintln!("LOCAL_STREAM_REFUSED {err}");
+            std::process::exit(EXIT_FAILED);
+        }
+        return;
+    }
+    let resume = explicit.first().is_some_and(|arg| arg == "--resume-local-depth");
+    if resume || explicit.first().is_some_and(|arg| arg == "--simulate-local-depth") {
+        let required = if resume { 3 } else { 2 };
+        if !(required..=required + 1).contains(&explicit.len()) {
+            eprintln!("usage: myrmeon-replay --simulate-local-depth SHA256 [COUNT] | --resume-local-depth SHA256 PRIOR_SHA256 [COUNT]");
+            std::process::exit(EXIT_USAGE);
+        }
+        let pin = explicit[1].to_str().unwrap_or_default();
+        let prior = resume.then(|| explicit[2].to_str().unwrap_or_default());
+        let count = explicit.get(required).map(|arg| {
+            arg.to_str().and_then(|s| s.parse::<usize>().ok()).unwrap_or_else(|| {
+                eprintln!("invalid local input count");
+                std::process::exit(EXIT_USAGE);
+            })
+        });
+        match myrmeon_runtime::local_depth::run_pinned(std::io::stdin().lock(), pin, prior, count) {
+            Ok(report) => println!("{}", report.canonical_string()),
+            Err(err) => {
+                eprintln!("LOCAL_CASH_REFUSED {err}");
+                std::process::exit(EXIT_FAILED);
+            }
+        }
+        return;
+    }
+    if explicit.first().is_some_and(|arg| arg == "--inspect-local-depth") {
+        let [_, pin] = explicit.as_slice() else {
+            eprintln!("usage: myrmeon-replay --inspect-local-depth SHA256 < REQUEST");
+            std::process::exit(EXIT_USAGE);
+        };
+        match myrmeon_runtime::local_depth::inspect_reference(
+            std::io::stdin().lock(), pin.to_str().unwrap_or_default(),
+        ) {
+            Ok(report) => println!("{}", report.canonical_string()),
+            Err(_) => {
+                eprintln!("LOCAL_DEPTH_INSPECTION_REFUSED");
+                std::process::exit(EXIT_FAILED);
+            }
+        }
+        return;
+    }
     if let [action, path] = explicit.as_slice() {
         if action == "--check-config" {
             let path = Path::new(path);

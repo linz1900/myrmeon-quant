@@ -1,0 +1,14 @@
+.portfolio-returns .table-wrap { max-width: 100%; }
+.portfolio-returns td { text-align: right; vertical-align: top; }
+.portfolio-returns th[scope=col]:not(:first-child) { text-align: right; }
+.portfolio-returns th[scope=row] {
+  white-space: normal;
+  min-width: 10rem;
+  max-width: 22rem;
+  vertical-align: top;
+}
+.portfolio-returns table[aria-label] tbody tr:first-child { background: var(--raised); font-weight: 600; }
+.portfolio-returns small { display: block; font-weight: 400; color: var(--secondary); }
+.portfolio-returns .portfolio-gap { color: var(--accent-strong); }
+.portfolio-returns summary { cursor: pointer; color: var(--secondary); padding-block: 6px; }
+.portfolio-returns details + details { border-top: 1px solid var(--border-soft); }

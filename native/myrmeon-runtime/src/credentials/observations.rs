@@ -80,10 +80,23 @@ pub fn record(
     let failure = failure.or(match comparison {
         "MATCH" => None,
         "MISMATCH" => Some("ACCOUNT_IDENTITY_MISMATCH"),
+        "UNOBSERVED" if readings.and_then(|v| v.get("wallet_authority"))
+            .is_some_and(|v| v.str_field("reason") == Ok("POLYMARKET_SIGNER_KEY_MISMATCH")) =>
+            Some("POLYMARKET_SIGNER_KEY_MISMATCH"),
         "UNOBSERVED" if readings.and_then(|v| v.get("network")).is_some_and(|net|
             net.str_field("status") == Ok("UNAVAILABLE") &&
             matches!(net.str_field("reason"), Ok("CLOB_TLS_NOT_ESTABLISHED" | "VENUE_TLS_NOT_ESTABLISHED"))
         ) => Some("ACCOUNT_NETWORK_UNAVAILABLE"),
+        "UNOBSERVED" => match readings.and_then(|v| v.get("private_authentication"))
+            .and_then(|v| v.str_field("reason").ok()) {
+            Some(reason @ ("BINANCE_ACCESS_DENIED_2015" | "CLOB_AUTH_REJECTED" | "CLOB_AUTH_ACCESS_DENIED" | "CLOB_AUTH_RATE_LIMITED"
+                | "CLOB_AUTH_RESPONSE_UNAVAILABLE" | "CLOB_SIGNER_KEY_NOT_LISTED"
+                | "CLOB_SIGNER_API_KEY_ASSOCIATION_UNVERIFIED")) => Some(reason),
+            _ if readings.and_then(|v| v.get("wallet_authority")).is_some_and(|v|
+                v.str_field("reason") == Ok("POLYMARKET_WALLET_AUTHORITY_UNVERIFIED")) =>
+                Some("POLYMARKET_WALLET_AUTHORITY_UNVERIFIED"),
+            _ => Some("ACCOUNT_IDENTITY_UNOBSERVED"),
+        },
         _ => Some("ACCOUNT_IDENTITY_UNOBSERVED"),
     });
     let readings = readings.filter(|_| failure.is_none());
@@ -171,6 +184,10 @@ pub fn record(
     }
     if let Some(reason) = failure {
         record = record.set("last_error", Json::str(reason));
+    } else if readings.and_then(|v| v.get("private_authentication"))
+        .is_some_and(|v| v.str_field("reason") == Ok("BINANCE_ACCESS_DENIED_2015")) {
+        // A USD-M balance can authenticate while another signed read is denied.
+        record = record.set("last_error", Json::str("BINANCE_ACCESS_DENIED_2015"));
     } else if let Some(first) = segment_errors.first() {
         record = record.set("last_error", Json::str(first.clone()));
     }
@@ -297,6 +314,22 @@ mod tests {
         let rotated = record(&dir, "a", &identity(), 2, "MISMATCH", Some(&wrong), None).unwrap();
         assert!(segments(&accounts(&rotated)["a"]).is_empty());
         assert!(accounts(&rotated)["a"].get("last_matched_at_ns").is_none());
+    }
+
+    #[test]
+    fn unverified_private_read_persists_only_known_reasons() {
+        let dir = temp();
+        for reason in ["BINANCE_ACCESS_DENIED_2015", "CLOB_AUTH_REJECTED", "CLOB_AUTH_ACCESS_DENIED", "CLOB_AUTH_RATE_LIMITED",
+                       "CLOB_SIGNER_KEY_NOT_LISTED", "CLOB_AUTH_RESPONSE_UNAVAILABLE", "unknown"] {
+            let part = Json::object().set("reason", Json::str(reason));
+            let snapshot = Json::object().set("private_authentication", part).set("balance", Json::str("999"));
+            let doc = record(&dir, "a", &identity(), 1, "UNOBSERVED", Some(&snapshot), None).unwrap();
+            let row = &accounts(&doc)["a"];
+            let expected = if reason == "unknown" { "ACCOUNT_IDENTITY_UNOBSERVED" } else { reason };
+            assert_eq!(row.str_field("last_error"), Ok(expected));
+            assert!(segments(row).is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

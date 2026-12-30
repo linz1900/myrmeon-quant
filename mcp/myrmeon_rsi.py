@@ -1,6 +1,8 @@
 """Initialize and read the external Myrmeon research method workspace."""
+import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -41,20 +43,111 @@ def prepare_resources(data_root: Path):
                 pass
 
 
+def _candidate_stat(path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1)):
+        raise ValueError(f"Redirected candidate path: {path}")
+    return info
+
+
+def _candidate_exists(root, target):
+    current = root
+    for part in target.relative_to(root).parts:
+        current /= part
+        try:
+            info = _candidate_stat(current)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise FileExistsError(f"Expected a candidate directory: {current}")
+    return True
+
+
+def _candidate_tree(folder, expected=None):
+    """Snapshot the small packaged tree or verify an existing draft against it."""
+    entries = {item.name: item for item in folder.iterdir()}
+    conflict = f"Preserve or move the existing candidate first: {folder}"
+    if expected is not None and entries.keys() != expected.keys():
+        raise FileExistsError(conflict)
+    tree = {}
+    for name, item in entries.items():
+        info = _candidate_stat(item)
+        original = expected[name] if expected is not None else None
+        if stat.S_ISDIR(info.st_mode):
+            if isinstance(original, bytes):
+                raise FileExistsError(conflict)
+            tree[name] = _candidate_tree(item, original)
+        elif stat.S_ISREG(info.st_mode):
+            if expected is not None and (not isinstance(original, bytes) or info.st_size != len(original)):
+                raise FileExistsError(conflict)
+            with item.open("rb") as stream:
+                tree[name] = stream.read(-1 if original is None else len(original) + 1)
+            if expected is not None and original != tree[name]:
+                raise FileExistsError(conflict)
+        else:
+            raise ValueError(f"Unexpected candidate entry: {item}")
+    return tree
+
+
+def _publish_candidate(staged, target):
+    if os.name == "nt":
+        staged.rename(target)  # Windows refuses even an empty existing directory.
+        return
+    # POSIX rename can replace an empty directory created after preflight.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(staged), os.fsencode(target)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    else:
+        raise OSError("Exclusive candidate publication is unavailable")
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+
 def stage_candidates(data_root: Path):
-    """Prepare optional review methods without selecting or updating a revision."""
+    """Stage review copies only. A retry may reuse exact copies, never edited drafts."""
+    _candidate_stat(data_root)
     root = data_root.resolve(strict=True)
+    packaged = Path(__file__).resolve().parent
+    pending = []
     for name in ("myrmeon-parent", "myrmeon-context-management", "myrmeon-reviewer"):
+        source = packaged / "skills" / name
         target = root / "skills" / name / "candidates" / INITIAL
-        if target.resolve() != target or target.is_symlink():
-            raise ValueError("Redirected candidate path")
-        if target.exists():
-            raise FileExistsError(f"Preserve or move the existing candidate first: {target}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-            staged = Path(tmp) / name
-            shutil.copytree(Path(__file__).parent / "skills" / name, staged)
-            staged.rename(target)
+        if not _candidate_exists(packaged, source):
+            raise FileNotFoundError(source)
+        expected = _candidate_tree(source)
+        if not isinstance(expected.get("SKILL.md"), bytes):
+            raise ValueError(f"Missing packaged SKILL.md: {source}")
+        if _candidate_exists(root, target):
+            _candidate_tree(target, expected)
+        else:
+            pending.append((source, target, expected))
+
+    published = []
+    try:
+        for source, target, expected in pending:
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                staged = Path(tmp) / source.name
+                shutil.copytree(source, staged, symlinks=True)
+                _candidate_tree(staged, expected)
+                if _candidate_exists(root, target):
+                    raise FileExistsError(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not _candidate_exists(root, target.parent):
+                    raise FileNotFoundError(target.parent)
+                _publish_candidate(staged, target)
+                published.append(source.name)
+    except (Exception, KeyboardInterrupt) as exc:
+        if published:
+            exc.add_note(f"Partial candidate staging. Published {', '.join(published)}. "
+                         "Retry --stage to reuse unchanged copies. No adoption was made.")
+        raise
 
 
 def initialize(data_root: Path) -> bool:

@@ -4,6 +4,9 @@ use myrmeon_core::ids::{ClientOrderId, InstrumentId, Product, Side, VenueId};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+#[path = "shared_paper_gateway_tests.rs"]
+mod shared_paper_gateway;
+
 struct CountWrites(AtomicUsize);
 
 impl VenueTransport for CountWrites {
@@ -137,7 +140,113 @@ fn interval_series_fence(uncertain: bool) {
     assert_eq!(venue.0.load(Ordering::Relaxed), 0);
     let gate = writer.lock_gate();
     assert_eq!(gate.authority_blocker(&old, &writer.lane(), 1, gate.grant_for(&strategy),
-        None, true, &writer.clock.now()), None);
+        None, None, true, &writer.clock.now()), None);
+}
+
+#[test]
+fn restored_capital_risk_never_revives_a_queued_placement() {
+    struct Peer(Mutex<Vec<String>>);
+    impl VenueTransport for Peer {
+        fn endpoint(&self) -> String {
+            "controlled-writer".into()
+        }
+        fn send_order(&self, message: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()> {
+            let id = message.str_field("logical_order_id").unwrap().to_owned();
+            first(&mut || {
+                self.0.lock().unwrap().push(id.clone());
+                Ok(1)
+            })?;
+            if id == Digest::of(b"ambiguous").hex() {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            Ok(())
+        }
+    }
+    for ambiguous in [false, true] {
+        let owner = StrategyId::new("leased").unwrap();
+        let old = approved(&owner, "queued");
+        let fresh = approved(&owner, "fresh");
+        let mut other = approved(&owner, "ambiguous");
+        other.instrument = InstrumentId::new("ETHUSDT").unwrap();
+        let (reached, paused) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let mut config = GatewayWriterConfig::new(
+            "risk-revision",
+            Mode::LiveControlled,
+            "acct",
+            "controlled-writer",
+        );
+        config.send_workers = 2;
+        let config = config.with_test_barrier(Arc::new(PauseFirst {
+            id: old.logical_order_id,
+            paused: reached,
+            release: Mutex::new(wait),
+        }));
+        let peer = Arc::new(Peer(Mutex::new(Vec::new())));
+        let mut writer = GatewayWriter::spawn(
+            config,
+            peer.clone(),
+            AuthorityClockHandle::new("risk-revision"),
+            Box::new(move |e| tx.send(e).unwrap()),
+        );
+        let lease = Digest::of(b"same-lease");
+        writer.bind_capital_lease(
+            &owner,
+            lease,
+            crate::jsonutil::now_ns() + 10_000_000_000,
+            None,
+        );
+        let submit = |order| {
+            assert_eq!(
+                writer.submit_with_capital_lease(order, None, 0, Some(lease)),
+                SubmitAttemptOutcome::PendingHandoff
+            )
+        };
+        let fact = |order: &ApprovedOrderRef, kind| {
+            let GatewayEvent::Fact(f) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                panic!()
+            };
+            assert_eq!((f.logical_order_id, f.kind), (order.logical_order_id, kind));
+            f
+        };
+        submit(old.clone());
+        paused.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut expected = Vec::new();
+        if ambiguous {
+            submit(other.clone());
+            fact(&other, TransportKind::WriterStarted);
+            let pending = fact(&other, TransportKind::PossiblySent);
+            assert!(writer
+                .lock_gate()
+                .capital_unobserved_attempts
+                .contains(&pending.attempt_id));
+            writer.record_capital_attempt_observed(pending.attempt_id);
+            assert!(writer.lock_gate().capital_unobserved_attempts.is_empty());
+            expected.push(other.logical_order_id.hex());
+        } else {
+            writer.set_capital_risk_blocked(true);
+            writer.set_capital_risk_blocked(false);
+        }
+        assert!(writer.capital_lease_active(&owner));
+        release.send(()).unwrap();
+        let refused = fact(&old, TransportKind::ProvenNotSent);
+        assert_eq!(
+            refused.wire_digest,
+            NotSentReason::RiskRestricted.wire_digest()
+        );
+        assert_eq!(
+            diagnostic_not_sent(refused.kind, refused.wire_digest),
+            Some("RISK_RESTRICTED")
+        );
+        submit(fresh.clone());
+        fact(&fresh, TransportKind::WriterStarted);
+        fact(&fresh, TransportKind::HandedOff);
+        expected.push(fresh.logical_order_id.hex());
+        writer.shutdown();
+        assert_eq!(*peer.0.lock().unwrap(), expected);
+        assert!(rx.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -197,6 +306,9 @@ fn replaced_capital_lease_is_fenced_inside_first_write() {
         let GatewayEvent::Fact(fact) = events.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("expected actual writer transport fact");
         };
+        if fact.kind == TransportKind::ProvenNotSent {
+            assert_eq!(fact.wire_digest, NotSentReason::StrategyAuthorizationExpired.wire_digest());
+        }
         dispositions.push((fact.logical_order_id, fact.kind));
     }
     assert_eq!(
@@ -219,6 +331,7 @@ fn replaced_capital_lease_is_fenced_inside_first_write() {
     let GatewayEvent::Fact(fact) = events.recv_timeout(Duration::from_secs(5)).unwrap() else {
         panic!("expected expired placement disposition");
     };
+    assert_eq!(fact.wire_digest, NotSentReason::StrategyAuthorizationExpired.wire_digest());
     assert_eq!(
         (fact.logical_order_id, fact.kind),
         (expired.logical_order_id, TransportKind::ProvenNotSent)
@@ -228,7 +341,7 @@ fn replaced_capital_lease_is_fenced_inside_first_write() {
         let enqueue_grant = gate.grant_for(&strategy);
         let clock = writer.clock.now();
         assert_eq!(
-            gate.authority_blocker(&new, &writer.lane(), 1, enqueue_grant, None, true, &clock),
+            gate.authority_blocker(&new, &writer.lane(), 1, enqueue_grant, None, None, true, &clock),
             None
         );
     }
@@ -396,6 +509,7 @@ fn panic_after_prefix_closes_queue_and_keeps_the_possible_send() {
     for _ in 0..3 {
         match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
             GatewayEvent::Fact(f) => facts.push(f.kind),
+            GatewayEvent::RefusedCancelOpen(_) => panic!("unexpected cancellation proof"),
             GatewayEvent::TransportError(_) => notified = true,
         }
     }
@@ -652,5 +766,262 @@ fn t26_scoped_resume_order_and_stop_at_first_write() {
         check(&manual, "manualstopped", false);
         check(&b, "excludedstopped", false);
         assert_eq!(venue.0.load(Ordering::SeqCst), before);
+    }
+}
+
+
+#[test]
+fn shutdown_waits_for_every_claim_and_queued_verdict() {
+    // Block all writers after their claim on different instruments. A second
+    // round for the same keys is now queued, with no writer able to take it.
+    struct PauseClaims(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl WriterBarrier for PauseClaims {
+        fn reached(&self, point: WriterBarrierPoint, _: &ApprovedOrderRef) {
+            if point == WriterBarrierPoint::BeforeFirstWrite {
+                self.0.send(()).unwrap();
+                self.1.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
+    }
+    let strategy = StrategyId::new("boundary").unwrap();
+    for count in [1, 4, 16] {
+        let (held, pauses) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let mut config = GatewayWriterConfig::new(
+            "gw-boundary", Mode::LiveControlled, "acct", "controlled-writer",
+        ).with_test_barrier(Arc::new(PauseClaims(held, Mutex::new(waiting))));
+        config.send_workers = count;
+        let venue = Arc::new(CountWrites(AtomicUsize::new(0)));
+        let (tx, events) = mpsc::channel();
+        let mut writer = GatewayWriter::spawn(config, venue.clone(),
+            AuthorityClockHandle::new("gateway-boundary"),
+            Box::new(move |event| tx.send(event).unwrap()));
+        for round in 0..2 {
+            for i in 0..count {
+                let mut order = approved(&strategy, &format!("order{round}n{i}"));
+                order.instrument = InstrumentId::new(format!("TEST{i}")).unwrap();
+                assert!(writer.submit(order, 0));
+            }
+            if round == 0 {
+                for _ in 0..count { pauses.recv_timeout(Duration::from_secs(5)).unwrap(); }
+            }
+        }
+        assert!(writer.begin_drain().is_none());
+        writer.stop();
+        let join = writer.begin_drain().unwrap();
+        assert!(!join.is_finished());
+        for _ in 0..count { release.send(()).unwrap(); }
+        join.join().unwrap();
+        let mut orders = BTreeSet::new();
+        for (i, event) in events.try_iter().enumerate() {
+            let GatewayEvent::Fact(fact) = event else { panic!("writer failure"); };
+            assert_eq!(fact.kind, TransportKind::ProvenNotSent);
+            assert_eq!(fact.writer_sequence, i as u64 + 1);
+            assert!(orders.insert(fact.logical_order_id));
+        }
+        assert_eq!(orders.len(), 2 * count);
+        assert_eq!(venue.0.load(Ordering::Acquire), 0);
+        assert_eq!(writer.in_flight_count(), 0);
+    }
+}
+
+#[test]
+fn shutdown_waits_for_last_callback_even_when_in_flight_is_zero() {
+    let strategy = StrategyId::new("boundary").unwrap();
+    let (paused, held) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let mut writer = GatewayWriter::spawn(
+        GatewayWriterConfig::new("gw-boundary", Mode::LiveControlled, "acct", "controlled-writer"),
+        Arc::new(CountWrites(AtomicUsize::new(0))),
+        AuthorityClockHandle::new("gateway-boundary"),
+        Box::new(move |event| {
+            if let GatewayEvent::Fact(fact) = event {
+                if fact.kind == TransportKind::HandedOff {
+                    paused.send(()).unwrap();
+                    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+        }));
+    assert!(writer.submit(approved(&strategy, "order"), 0));
+    held.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(writer.in_flight_count(), 0);
+    writer.stop();
+    let join = writer.begin_drain().unwrap();
+    assert!(!join.is_finished());
+    release.send(()).unwrap();
+    join.join().unwrap();
+}
+
+#[test]
+fn shutdown_waits_for_last_post_write_verdict() {
+    shutdown_with_held_writers(DrainPause::AfterWrite);
+}
+
+#[test]
+fn shutdown_waits_for_last_worker_after_all_handoffs() {
+    shutdown_with_held_writers(DrainPause::AfterHandoff);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DrainPause {
+    AfterWrite,
+    AfterHandoff,
+}
+
+fn shutdown_with_held_writers(phase: DrainPause) {
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct HeldVenue {
+        phase: DrainPause,
+        writes: AtomicUsize,
+        paused: mpsc::Sender<mpsc::Sender<()>>,
+        resumed: mpsc::Sender<()>,
+    }
+
+    impl HeldVenue {
+        fn pause(&self) {
+            let (release, waiting) = mpsc::channel();
+            self.paused.send(release).unwrap();
+            waiting.recv_timeout(WAIT).unwrap();
+            self.resumed.send(()).unwrap();
+        }
+    }
+
+    impl VenueTransport for HeldVenue {
+        fn send_order(&self, _: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()> {
+            first(&mut || {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(1)
+            })?;
+            // The synthetic write and WriterStarted have completed outside
+            // this wait. No writer holds the first-write gate while paused.
+            if self.phase == DrainPause::AfterWrite {
+                self.pause();
+            }
+            Ok(())
+        }
+
+        fn endpoint(&self) -> String {
+            "controlled-writer".into()
+        }
+    }
+
+    impl WriterBarrier for HeldVenue {
+        fn reached(&self, point: WriterBarrierPoint, _: &ApprovedOrderRef) {
+            if self.phase == DrainPause::AfterHandoff && point == WriterBarrierPoint::HandoffAfter {
+                self.pause();
+            }
+        }
+    }
+
+    let strategy = StrategyId::new("boundary").unwrap();
+    for count in [1, 4, 16] {
+        let (paused, holds) = mpsc::channel();
+        let (resumed, exits) = mpsc::channel();
+        let venue = Arc::new(HeldVenue {
+            phase, writes: AtomicUsize::new(0), paused, resumed,
+        });
+        let mut config = GatewayWriterConfig::new(
+            "gw-boundary", Mode::LiveControlled, "acct", "controlled-writer",
+        ).with_test_barrier(venue.clone());
+        config.send_workers = count;
+        let (tx, events) = mpsc::channel();
+        let mut writer = GatewayWriter::spawn(config, venue.clone(),
+            AuthorityClockHandle::new("gateway-boundary"),
+            Box::new(move |event| tx.send(event).unwrap()));
+        let mut expected = BTreeSet::new();
+        for i in 0..count {
+            let mut order = approved(&strategy, &format!("written{i}"));
+            order.instrument = InstrumentId::new(format!("TEST{i}")).unwrap();
+            assert!(expected.insert(order.logical_order_id));
+            assert!(writer.submit(order, 0));
+        }
+        let mut releases: Vec<_> = (0..count).map(|_| holds.recv_timeout(WAIT).unwrap()).collect();
+        let last = releases.pop().unwrap();
+        assert_eq!(venue.writes.load(Ordering::Acquire), count);
+
+        let mut starts = expected.clone();
+        let mut handoffs = expected;
+        let mut sequence = 0;
+        let mut next_fact = || {
+            let GatewayEvent::Fact(fact) = events.recv_timeout(WAIT).unwrap() else {
+                panic!("unexpected writer failure");
+            };
+            sequence += 1;
+            assert_eq!(fact.writer_sequence, sequence);
+            assert_eq!(fact.attempt_id, SendAttemptId::derive(fact.logical_order_id, 1, 0));
+            fact
+        };
+        let after_write = phase == DrainPause::AfterWrite;
+        for _ in 0..if after_write { count } else { 2 * count } {
+            let fact = next_fact();
+            match fact.kind {
+                TransportKind::WriterStarted => assert!(starts.remove(&fact.logical_order_id)),
+                TransportKind::HandedOff if !after_write => {
+                    assert!(!starts.contains(&fact.logical_order_id));
+                    assert!(handoffs.remove(&fact.logical_order_id));
+                }
+                _ => panic!("unexpected fact before STOP"),
+            }
+        }
+        assert!(starts.is_empty());
+        assert!(events.try_recv().is_err());
+        assert_eq!(writer.in_flight_count(), if after_write { count as u64 } else { 0 });
+        writer.stop();
+        // Probe STOP while dispatch is still open. Keep the post-handoff
+        // case free of queued work so only worker retirement can hold it.
+        let probe = approved(&strategy, "stopped");
+        if after_write {
+            assert!(writer.submit(probe.clone(), 0));
+        }
+        let join = writer.begin_drain().unwrap();
+        assert!(!writer.submit(approved(&strategy, "closed"), 0));
+        assert!(!join.is_finished());
+        for release in releases {
+            release.send(()).unwrap();
+            exits.recv_timeout(WAIT).unwrap();
+        }
+        if after_write {
+            // A released worker can also drain the STOP probe. With one
+            // writer that verdict necessarily follows the last handoff.
+            let mut check_outcome = |fact: TransportFact| {
+                if fact.logical_order_id == probe.logical_order_id {
+                    assert_eq!(fact.kind, TransportKind::ProvenNotSent);
+                    assert_eq!(fact.wire_digest, NotSentReason::StopClosed.wire_digest());
+                } else {
+                    assert_eq!(fact.kind, TransportKind::HandedOff);
+                    assert!(handoffs.remove(&fact.logical_order_id));
+                }
+            };
+            if count > 1 {
+                for _ in 0..count {
+                    check_outcome(next_fact());
+                }
+            }
+            assert_eq!(writer.sent_count(), count as u64 - 1);
+            assert_eq!(writer.in_flight_count(), 1);
+            assert!(!join.is_finished());
+            last.send(()).unwrap();
+            check_outcome(next_fact());
+            if count == 1 {
+                check_outcome(next_fact());
+            }
+        } else {
+            assert!(handoffs.is_empty());
+            assert_eq!(writer.in_flight_count(), 0);
+            assert!(!join.is_finished());
+            last.send(()).unwrap();
+        }
+        exits.recv_timeout(WAIT).unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || done.send(join.join().is_ok()).unwrap());
+        assert!(finished.recv_timeout(WAIT).unwrap());
+        assert!(handoffs.is_empty());
+        assert!(events.try_recv().is_err());
+        assert_eq!(writer.attempted_count(), count as u64 + u64::from(after_write));
+        assert_eq!(writer.send_started_count(), count as u64);
+        assert_eq!(writer.sent_count(), count as u64);
+        assert_eq!(writer.in_flight_count(), 0);
+        assert_eq!(venue.writes.load(Ordering::Acquire), count);
     }
 }

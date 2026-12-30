@@ -52,7 +52,7 @@ fn addresses(asset: &OutcomeAsset) -> Result<(Address, Address, Address)> {
     ))
 }
 
-fn binary(outcomes: &[OutcomeAsset]) -> Result<[&OutcomeAsset; 2]> {
+pub(super) fn binary(outcomes: &[OutcomeAsset]) -> Result<[&OutcomeAsset; 2]> {
     let [first, second] = outcomes else {
         return Err(invalid("CTF redemption requires two registered outcomes"));
     };
@@ -98,11 +98,29 @@ fn pair_field<'a>(witness: &'a Json, key: &str) -> Result<[&'a str; 2]> {
     ])
 }
 
-fn position_id(collateral: Address, collection: B256) -> U256 {
+pub(super) fn position_id(collateral: Address, collection: B256) -> U256 {
     let mut packed = [0; 52];
     packed[..20].copy_from_slice(collateral.as_slice());
     packed[20..].copy_from_slice(collection.as_slice());
     U256::from_be_bytes(keccak256(packed).0)
+}
+
+// Both the read-only resolution and the final receipt use collection order
+// by outcome index. The CTF position depends on its backing collateral.
+pub(super) fn checked_positions(
+    [first, second]: [&OutcomeAsset; 2],
+    collections: [B256; 2],
+) -> Result<[U256; 2]> {
+    let backing = if first.negative_risk == Some(true) { WRAPPED_NEG_RISK } else { USDCE };
+    let ids = collections.map(|id| position_id(backing, id));
+    if collections.contains(&B256::ZERO)
+        || ids != [unsigned(&first.asset_id)?, unsigned(&second.asset_id)?]
+    {
+        return Err(invalid(
+            "canonical CTF collection IDs do not match registered outcome tokens",
+        ));
+    }
+    Ok(ids)
 }
 
 fn payouts(witness: &Json, burned: Pair) -> Result<Pair> {
@@ -401,14 +419,7 @@ pub(super) fn observe_ctf_redemption(
             .parse()
             .map_err(|_| invalid("invalid collection ID"))?,
     ];
-    let ids = collections.map(|id| position_id(backing, id));
-    if collections.contains(&B256::ZERO)
-        || ids != [unsigned(&first.asset_id)?, unsigned(&second.asset_id)?]
-    {
-        return Err(invalid(
-            "canonical CTF collection IDs do not match registered outcome tokens",
-        ));
-    }
+    let ids = checked_positions([first, second], collections)?;
     let proof = position_movements(
         &logs,
         ledger,
@@ -613,7 +624,7 @@ fn verify_wrapped_credit(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloy_primitives::{hex, LogData};
     use myrmeon_core::ids::InstrumentId;
@@ -844,6 +855,238 @@ mod tests {
             ),
         ]);
         logs
+    }
+
+    // Emulate reads only. Every contract query must target the same canonical
+    // block as the observation. Resolution precedes the observed transaction.
+    fn read(source: &Json, method: &str, params: Vec<Json>) -> Result<Json> {
+        use crate::polymarket::positions::{
+            balanceOfCall, getCollectionIdCall, payoutDenominatorCall, payoutNumeratorsCall,
+        };
+        use alloy_sol_types::SolCall;
+        match method {
+            "eth_chainId" => return Ok(field(source, "chain_id")?.clone()),
+            "eth_getTransactionReceipt" => {
+                assert_eq!(params, [Json::str(format!("{TX:#x}"))]);
+                return Ok(field(source, "receipt")?.clone());
+            }
+            "eth_getBlockByNumber" => {
+                let key = match params[0].as_str().unwrap() {
+                    "finalized" => "finalized",
+                    "0x10" => "block",
+                    other => panic!("unexpected block {other}"),
+                };
+                return Ok(field(source, key)?.clone());
+            }
+            "eth_call" => {}
+            _ => panic!("unexpected observation {method}"),
+        }
+        assert_eq!(
+            params[1].str_field("blockHash")?,
+            field(source, "block")?.str_field("hash")?
+        );
+        assert!(params[1].bool_field("requireCanonical")?);
+        assert_eq!(
+            params[0].str_field("to")?,
+            MarketVersion::Ctf.position_ledger()
+        );
+        let data = hex::decode(&params[0].str_field("data")?[2..]).unwrap();
+        let value = if data.starts_with(&payoutDenominatorCall::SELECTOR) {
+            assert_eq!(
+                payoutDenominatorCall::abi_decode_validate(&data)
+                    .unwrap()
+                    .conditionId,
+                CONDITION
+            );
+            unsigned(source.str_field("payout_denominator")?)?
+        } else if data.starts_with(&payoutNumeratorsCall::SELECTOR) {
+            let args = payoutNumeratorsCall::abi_decode_validate(&data).unwrap();
+            assert_eq!(args.conditionId, CONDITION);
+            unsigned(
+                pair_field(source, "payout_numerators")?[usize::try_from(args.index).unwrap()],
+            )?
+        } else if data.starts_with(&getCollectionIdCall::SELECTOR) {
+            let args = getCollectionIdCall::abi_decode_validate(&data).unwrap();
+            assert_eq!(args.conditionId, CONDITION);
+            assert_eq!(args.parent, B256::ZERO);
+            return Ok(Json::str(
+                pair_field(source, "collection_ids")?[usize::try_from(args.indexSet).unwrap() - 1],
+            ));
+        } else {
+            let args = balanceOfCall::abi_decode_validate(&data).unwrap();
+            assert_eq!(args.owner, WALLET);
+            let side = COLLECTIONS
+                .iter()
+                .position(|id| position_id(USDCE, *id) == args.id)
+                .unwrap();
+            U256::from([6_000_000u64, 5_000_000][side])
+        };
+        Ok(Json::str(format!("0x{value:064x}")))
+    }
+
+    /// Supply the Service test with actual adapter results, including the cuts
+    /// that contain no credit. No client, network or sender is constructed.
+    pub(crate) fn resolution_and_receipts() -> Result<(Vec<Json>, Json, Json, Json, Json)> {
+        use crate::polymarket::positions::{observe_redemption_transaction, observe_resolution};
+        let claims = assets(false);
+        let before = Json::object()
+            .set("hash", Json::str(format!("{:#x}", B256::repeat_byte(9))))
+            .set("number", Json::str("0xf"));
+        let resolution = |weights| {
+            let block = if weights == [0, 0] {
+                Json::object()
+                    .set("hash", Json::str(format!("{:#x}", B256::repeat_byte(10))))
+                    .set("number", Json::str("0xe"))
+            } else {
+                before.clone()
+            };
+            let source = witness(vec![], weights)
+                .set("block", block.clone())
+                .set("finalized", block);
+            observe_resolution(&claims, WALLET, |m, p| read(&source, m, p))
+        };
+        let unresolved = resolution([0, 0])?;
+        assert_eq!(unresolved.str_field("status")?, "UNRESOLVED");
+        let resolved = resolution([1, 0])?;
+        assert_eq!(resolved.str_field("status")?, "PAYOUT_DETERMINED");
+        assert_eq!(
+            resolved.str_field("redemption_scope")?,
+            "FULL_WALLET_CONDITION"
+        );
+        let balances = resolved.config_array("outcomes")?.unwrap();
+        let logs = adapter_logs(false, [6_000_000, 5_000_000], 6_000_000);
+        let source = witness(logs.clone(), [1, 0]);
+        let inspect = |source: &Json| {
+            observe_redemption_transaction(&claims, &claims[0].asset_id, WALLET, TX, |m, p| {
+                read(source, m, p)
+            })
+        };
+        let absent = inspect(&source.clone().set("receipt", Json::Null))?;
+        let pending = inspect(&source.clone().set("finalized", before))?;
+        let fork = Json::object()
+            .set("hash", Json::str(format!("{:#x}", B256::repeat_byte(8))))
+            .set("number", Json::str("0x10"));
+        let orphan = inspect(&source.clone().set("block", fork))?;
+        assert_eq!(absent.str_field("status")?, "RECEIPT_UNAVAILABLE");
+        assert_eq!(pending.str_field("status")?, "AWAITING_FINALITY");
+        assert_eq!(orphan.str_field("status")?, "NONCANONICAL");
+        let wrong_tokens = source.clone().set(
+            "collection_ids",
+            Json::array(
+                COLLECTIONS
+                    .into_iter()
+                    .rev()
+                    .map(|id| Json::str(format!("{id:#x}")))
+                    .collect(),
+            ),
+        );
+        assert!(inspect(&wrong_tokens).is_err());
+        assert!(inspect(&witness(logs.clone(), [0, 1])).is_err());
+        let mut repeated = logs;
+        repeated.push(repeated[0].clone());
+        assert!(inspect(&witness(repeated, [1, 0])).is_err());
+        let sponsored = inspect(&source)?;
+        let receipt = field(&source, "receipt")?
+            .clone()
+            .set("from", Json::str(format!("{WALLET:#x}")))
+            .set("gasUsed", Json::str("0x5208"))
+            .set("effectiveGasPrice", Json::str("0x2540be400"));
+        let failed = receipt
+            .clone()
+            .set("status", Json::str("0x0"))
+            .set("logs", Json::array(vec![]));
+        let revert_source = source.clone().set("receipt", failed.clone());
+        let reverted =
+            observe_redemption_transaction(&claims, &claims[0].asset_id, WALLET, TX, |m, p| {
+                assert_ne!(m, "eth_call", "no historical payout lookup on a revert");
+                read(&revert_source, m, p)
+            })?;
+        let moved = Json::object()
+            .set("hash", Json::str(format!("{:#x}", B256::repeat_byte(8))))
+            .set("number", Json::str("0x10"));
+        let noncanonical = inspect(&revert_source.clone().set("block", moved))?;
+        assert_eq!(noncanonical.str_field("status")?, "NONCANONICAL");
+        assert!(noncanonical.get("fee_wei").is_none());
+        let sponsored_revert = inspect(&source.clone().set(
+            "receipt",
+            failed.set("from", Json::str(format!("{RELAYER:#x}"))),
+        ))?;
+        assert_eq!(reverted.str_field("status")?, "TRANSACTION_REVERTED");
+        assert_eq!(reverted.str_field("fee_wei")?, "210000000000000");
+        assert!(reverted.get("outcomes").is_none());
+        let paid = inspect(&source.set("receipt", receipt))?;
+        assert_eq!(paid.str_field("fee_wei")?, "210000000000000");
+        assert_eq!(
+            paid.str_field("condition_id")?,
+            resolved.str_field("condition")?
+        );
+        assert_eq!(paid.str_field("received_1e6")?, "6000000");
+        let rows = paid.config_array("outcomes")?.unwrap();
+        assert_eq!(rows.len(), 2);
+        for i in 0..2 {
+            assert_eq!(
+                rows[i].str_field("asset_id")?,
+                balances[i].str_field("asset_id")?
+            );
+            assert_eq!(
+                rows[i].str_field("wallet_debit_1e6")?,
+                balances[i].str_field("wallet_balance_1e6")?
+            );
+            assert_eq!(
+                rows[i].str_field("burned_1e6")?,
+                balances[i].str_field("wallet_balance_1e6")?
+            );
+            assert_eq!(rows[i].str_field("received_1e6")?, ["6000000", "0"][i]);
+        }
+        Ok((
+            vec![unresolved, resolved, absent, pending, orphan],
+            paid,
+            sponsored,
+            reverted,
+            sponsored_revert,
+        ))
+    }
+
+    #[test]
+    fn resolution_requires_both_canonical_tokens_before_reporting_balances() {
+        use crate::polymarket::positions::{observe_redemption_transaction, observe_resolution};
+        let claims = assets(false);
+        let source = witness(adapter_logs(false, [6_000_000, 5_000_000], 6_000_000), [1, 0]);
+        let inspect = |pair: &[OutcomeAsset], source: &Json| {
+            observe_resolution(pair, WALLET, |m, p| read(source, m, p))
+        };
+        let original = inspect(&claims, &source).unwrap();
+        let reversed = [claims[1].clone(), claims[0].clone()];
+        assert_eq!(inspect(&reversed, &source).unwrap(), original);
+        let receipt = |pair: &[OutcomeAsset]| {
+            observe_redemption_transaction(pair, &claims[0].asset_id, WALLET, TX, |m, p| {
+                read(&source, m, p)
+            })
+        };
+        assert_eq!(receipt(&claims).unwrap(), receipt(&reversed).unwrap());
+        let pending = witness(vec![], [0, 0]);
+        assert_eq!(inspect(&claims, &pending).unwrap().str_field("status"), Ok("UNRESOLVED"));
+        for observed in [&source, &pending] {
+            for ids in [[COLLECTIONS[1], COLLECTIONS[0]], [COLLECTIONS[0], B256::ZERO],
+                        [COLLECTIONS[0], COLLECTIONS[0]]] {
+                let altered = observed.clone().set("collection_ids", Json::array(
+                    ids.map(|id| Json::str(format!("{id:#x}"))).to_vec(),
+                ));
+                assert!(inspect(&claims, &altered).is_err());
+            }
+            let absent = observed.clone().set("collection_ids", Json::Null);
+            assert!(inspect(&claims, &absent).is_err());
+            let mut swapped = claims.clone();
+            swapped[0].asset_id = claims[1].asset_id.clone();
+            swapped[1].asset_id = claims[0].asset_id.clone();
+            assert!(inspect(&swapped, observed).is_err());
+            let mut wrong_backing = claims.clone();
+            wrong_backing.iter_mut().for_each(|a| a.negative_risk = Some(true));
+            assert!(inspect(&wrong_backing, observed).is_err());
+        }
+        let mut foreign = claims.clone();
+        foreign[1].market_id = "2".into();
+        assert!(observe_resolution(&foreign, WALLET, |_, _| panic!("mixed markets")).is_err());
     }
 
     #[test]

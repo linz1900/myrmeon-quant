@@ -1,5 +1,7 @@
 # Myrmeon Candle online learning
 
+**Experimental feature in 2.5.0 development.** Select a learner explicitly in the plan. Ordinary strategies need no trainer, model confirmation or learning checkpoint. For an ordinary deployment, omit both online learners. Shared host resource and Service verification delays under mixed workloads remain under evaluation. See [the isolation decision](../docs/adr/0044-experimental-learning.md).
+
 A strategy can bind the experimental Rust components online.candle@1 and feature.lag_return@2 into a calculation plan for Backtest or Paper. The Worker updates the model from normalized market events and evaluates the existing rule IR against its published prediction. The strategy's approved execution scope, account state, order deadline, and economic checks still apply.
 
 Lag decision material is explicitly versioned: `feature.lag_return@2` publishes bounded incremental `myrmeon-lag-decision/2` material (fixed logical-sequence leaves with a Merkle root bound to the window length, order and generation) instead of re-folding the whole window each decision. The retired `feature.lag_return@1` decision bytes remain byte-compatible as historical reference evidence, but the installed registry no longer registers `@1`: a plan that still declares `feature.lag_return@1` fails closed as an unsupported component version. New plans, probes and documentation must declare `feature.lag_return@2`.

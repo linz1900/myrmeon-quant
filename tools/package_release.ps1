@@ -10,6 +10,7 @@
 #   <PackageName>/sample/                   self-contained deterministic backtest smoke
 #   <PackageName>/scripts/smoke.ps1         clean-environment smoke (does NOT need Rust)
 #   <PackageName>/scripts/install_release.ps1 versioned local install, rollback and uninstall
+#   <PackageName>/scripts/journal_database.ps1 opt-in local database sign-in tool
 #   <PackageName>/SHA256SUMS                integrity manifest for every shipped file
 #   <PackageName>/RELEASE-MANIFEST.json     package identity + binary hashes + SBOM refs
 #
@@ -53,6 +54,9 @@ function Resolve-InputPath {
     if ([System.IO.Path]::IsPathRooted($Path)) { return [System.IO.Path]::GetFullPath($Path) }
     return [System.IO.Path]::GetFullPath((Join-Path $Root $Path))
 }
+if (!$DesktopExe) { throw 'The Windows x64 package requires -DesktopExe.' }
+$DesktopExe = Resolve-InputPath $DesktopExe
+if (!(Test-Path -LiteralPath $DesktopExe -PathType Leaf)) { throw "Desktop Release executable missing: $DesktopExe" }
 $BuildRecord = Resolve-InputPath $BuildRecord
 $EvidenceDir = Resolve-InputPath $EvidenceDir
 $DistDir = Resolve-InputPath $DistDir
@@ -194,6 +198,10 @@ $packageReplacements = @($privacyPairList.ToArray() | Sort-Object -Property @{ E
 $privacyAllowlistPath = Join-Path $Root 'tools\privacy-allowlist.txt'
 $privacyScanDir = Join-Path $EvidenceDir 'privacy'
 $zipPath = Join-Path $DistDir ($packageName + '.zip')
+$zipChecksumPath = $zipPath + '.sha256'
+if ((Test-Path -LiteralPath $zipChecksumPath) -and !$Force) {
+    throw "package checksum already exists: $zipChecksumPath (use -Force to overwrite)"
+}
 if (Test-Path $zipPath) {
     if (-not $Force) { throw "package already exists: $zipPath (use -Force to overwrite)" }
     Remove-Item $zipPath -Force
@@ -206,6 +214,7 @@ $sampleDir = Join-Path $stage 'sample'
 $scriptsDir = Join-Path $stage 'scripts'
 New-Item -ItemType Directory -Force $binDir, $sbomDir, $docsDir, $sampleDir, $scriptsDir | Out-Null
 Copy-Item -LiteralPath (Join-Path $Root 'tools\install_release.ps1') -Destination $scriptsDir
+Copy-Item -LiteralPath (Join-Path $Root 'tools\journal_database.ps1') -Destination $scriptsDir
 
 Write-Host "packaging $packageName (version $Version, toolchain $($record.toolchain.rustc_version))"
 
@@ -274,64 +283,67 @@ Write-Host ("binaries: {0} (all match current native/target/release)" -f $binary
 
 # --------------------------------------------------------------------------------------
 # Local stdio product and its version-bound Rust helpers.
-$productFiles = @(
-    'mcp/myrmeon_mcp_server.py', 'mcp/myrmeon_mcp_product.py', 'mcp/myrmeon_mcp_polymarket.py', 'mcp/myrmeon_mcp_ledger.py',
-    'mcp/myrmeon_mcp_workbench_open.py',
-    'mcp/myrmeon_mcp_lifecycle.py', 'mcp/myrmeon_mcp_policy.py', 'mcp/myrmeon_mcp_proc.py',
-    'mcp/myrmeon_mcp_env.py', 'src/myrmeon/runtime/mcp_server.py',
-    'mcp/myrmeon_raw_io.py', 'mcp/myrmeon_storage.py', 'mcp/myrmeon_mcp_reports.py', 'mcp/myrmeon_mcp_rustbridge.py', 'mcp/myrmeon_mcp_schema.py', 'mcp/research-catalog.json',
-    'mcp/backtest-presets.json', 'mcp/requirements.txt', 'mcp/requirements.lock.txt',
-    'mcp/templates/research-report.md', 'AGENTS.md', 'docs/command-reference.md', 'docs/research-parameters.md', 'mcp/README.md', 'mcp/LIFECYCLE.md', 'mcp/CANDLE.md', 'mcp/POLYMARKET.md', 'mcp/candle_probe.py', 'mcp/myrmeon_worker_checkpoint.py', 'mcp/product_probe.py', 'mcp/paper_delivery_probe.py',
-    'docs/MIGRATION.md', 'docs/live-account-upgrades.md', 'docs/lane-operations.md',
-    'configs/backtest-ema.json', 'datasets/synthetic-spot-600.jsonl',
-    'datasets/b13-binance-books.json', 'datasets/b13-funding-observations.jsonl'
-)
-$optionalDocs = @('docs/credentials.md', 'docs/fault-observations.md', 'docs/cpu-affinity.md') | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) -PathType Leaf }
-$productFiles += @($optionalDocs)
-$desktopSharedFiles = @(
-    'ui/backtest_client.py', 'ui/candles.py', 'ui/market_capture.py', 'ui/workspace_panel.py'
-)
-foreach ($relative in $productFiles) {
-    $destination = Join-Path $stage $relative
-    New-Item -ItemType Directory -Force (Split-Path $destination -Parent) | Out-Null
-    Copy-Item -LiteralPath (Join-Path $Root $relative) -Destination $destination
-}
-$desktopProduct = $null
-if ($DesktopExe) {
-    $DesktopExe = Resolve-InputPath $DesktopExe
-    if (-not (Test-Path -LiteralPath $DesktopExe -PathType Leaf)) { throw "Desktop Release executable missing: $DesktopExe" }
-    # Include the unified product's approved runtime files and mapped assets.
-    foreach ($line in Get-Content -LiteralPath (Join-Path $Root 'release/runtime-files.txt')) {
+function Copy-DesktopRuntimeFiles($Root, $stage) {
+    # Validate the complete mapping before copying. Every destination has one owner.
+    $shared = @(
+        'ui/backtest_client.py', 'ui/candles.py', 'ui/capture_roots.py',
+        'ui/market_capture.py', 'ui/raw_archive.py', 'ui/workspace_panel.py'
+    )
+    $required = $shared + @(
+        'desktop/bridge/workbench_bridge.py', 'desktop/bridge/installed_selection.py',
+        'desktop/bridge/fault_observations.py', 'scripts/Start-Myrmeon-Desktop.ps1',
+        'scripts/Test-Myrmeon.py', 'scripts/Verify-Myrmeon.py',
+        'scripts/Use-Myrmeon.ps1', 'scripts/Myrmeon.py',
+        'mcp/requirements.lock.txt', 'mcp/myrmeon_mcp_session.py', 'mcp/myrmeon_rsi.py',
+        'mcp/myrmeon_mcp_server.py', 'mcp/myrmeon_mcp_policy.py', 'src/myrmeon/runtime/mcp_server.py'
+    )
+    $rows = [ordered]@{}
+    foreach ($line in Get-Content -LiteralPath (Join-Path $Root 'release/runtime-files.txt') -Encoding UTF8) {
         $line = $line.Trim()
-        if (-not $line -or $line.StartsWith('#')) { continue }
-        $mapping = $line -split ' => ', 2
+        if (!$line -or $line.StartsWith('#')) { continue }
+        $mapping = $line -split ' => '
+        if ($mapping.Count -gt 2) { throw "Invalid runtime mapping: $line" }
+        foreach ($path in $mapping) {
+            if ($path -notmatch '\A[a-z0-9_./-]+\z' -or $path -match '^/|//|\.(/|$)|/$') {
+                throw "Invalid runtime manifest path: $path"
+            }
+        }
         $relative = $mapping[-1]
-        if ($relative -in @('scripts/Start-Myrmeon-Desktop.ps1', 'desktop/bridge/workbench_bridge.py')) { continue }
-        if ($relative.StartsWith('ui/') -and $relative -notin $desktopSharedFiles) { continue }
-        if ($relative -eq 'scripts/Verify-Myrmeon.py') { continue } # Legacy web verifier.
+        if (($relative -like 'ui/*' -or $mapping[0] -like 'ui/*') -and
+            ($relative -cnotin $shared -or $mapping[0] -cne $relative)) {
+            throw "Unexpected shared module: $relative"
+        }
+        if ($rows.Contains($relative) -or $relative -in 'desktop/Myrmeon.exe','scripts/install_release.ps1','scripts/smoke.ps1','scripts/journal_database.ps1') {
+            throw "Duplicate runtime destination: $relative"
+        }
+        $src = Join-Path $Root $mapping[0]
+        if (!(Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing runtime source: $src" }
+        $rows[$relative] = $src
+    }
+    foreach ($item in $required) {
+        if ($item -cnotin $rows.Keys) { throw "Missing desktop runtime entry: $item" }
+    }
+    foreach ($relative in $rows.Keys) {
         $destination = Join-Path $stage $relative
-        New-Item -ItemType Directory -Force (Split-Path $destination -Parent) | Out-Null
-        Copy-Item -LiteralPath (Join-Path $Root $mapping[0]) -Destination $destination -Force
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+        [IO.File]::Copy($rows[$relative], $destination, $false)
     }
-    $desktopFiles = [ordered]@{
-        'desktop/Myrmeon.exe' = $DesktopExe
-        'desktop/bridge/workbench_bridge.py' = (Join-Path $Root 'desktop/bridge/workbench_bridge.py')
-        'scripts/Start-Myrmeon-Desktop.ps1' = (Join-Path $Root 'release/runtime/Start-Myrmeon-Desktop.ps1')
-    }
-    foreach ($relative in $desktopFiles.Keys) {
-        $destination = Join-Path $stage $relative
-        New-Item -ItemType Directory -Force (Split-Path $destination -Parent) | Out-Null
-        Copy-Item -LiteralPath $desktopFiles[$relative] -Destination $destination
-    }
-    $desktopProduct = [ordered]@{
-        entry = 'scripts/Start-Myrmeon-Desktop.ps1'
-        executable = 'desktop/Myrmeon.exe'
-        executable_sha256 = (Get-Sha256Hex -Path (Join-Path $stage 'desktop/Myrmeon.exe'))
-        bridge = 'desktop/bridge/workbench_bridge.py'
-        requires = 'shared Python 3.12, mcp/, ui/ and bin/ from this installation'
-        files = @($desktopFiles.Keys) + $desktopSharedFiles
-        dependencies = 'mcp/requirements.lock.txt'
-    }
+    return @($rows.Keys)
+}
+
+$productFiles = @(Copy-DesktopRuntimeFiles $Root $stage)
+$exePath = Join-Path $stage 'desktop/Myrmeon.exe'
+[IO.File]::Copy($DesktopExe, $exePath, $false)
+$desktopProduct = [ordered]@{
+    entry = 'scripts/Start-Myrmeon-Desktop.ps1'
+    executable = 'desktop/Myrmeon.exe'
+    executable_sha256 = (Get-Sha256Hex -Path $exePath)
+    bridge = 'desktop/bridge/workbench_bridge.py'
+    requires = 'shared Python 3.12, mcp/, ui/ and bin/ from this installation'
+    files = @('desktop/Myrmeon.exe') + @($productFiles | Where-Object {
+        $_ -like 'desktop/*' -or $_ -like 'ui/*' -or $_ -eq 'scripts/Start-Myrmeon-Desktop.ps1'
+    })
+    dependencies = 'mcp/requirements.lock.txt'
 }
 
 $mcpHelperNames = @('list_components', 'validate_strategy_manifest', 'interval')
@@ -348,59 +360,53 @@ $mcpHelpers = foreach ($helperName in $mcpHelperNames) {
     [pscustomobject][ordered]@{name=$helperName; file=$relative; sha256=$digest; bytes=$recorded[0].bytes}
 }
 $mcpProduct = [ordered]@{transport='stdio'; entry='src/myrmeon/runtime/mcp_server.py'; sdk='mcp/requirements.lock.txt'; helpers=$mcpHelpers; files=$productFiles}
-$gitCommit = $null
-$gitTree = $null
-$gitMarker = Join-Path $Root '.git'
-if (Test-Path -LiteralPath $gitMarker) {
-    if (Get-Command git -ErrorAction SilentlyContinue) {
-        $gitCommit = (& git -C $Root rev-parse HEAD).Trim()
-        $gitTree = (& git -C $Root rev-parse 'HEAD^{tree}').Trim()
-    } else {
-        # git.exe is not a requirement of the packaging host. Read the recorded identity
-        # from the repository metadata rather than failing the whole packaging run; the
-        # tree digest stays null because that needs git object hashing.
-        $gitDir = if (Test-Path -LiteralPath $gitMarker -PathType Container) { $gitMarker } else {
-            $pointer = Get-Content -Raw -LiteralPath $gitMarker
-            if ($pointer -match 'gitdir:\s*(.+)') { $Matches[1].Trim() -replace '/', '\' } else { $null }
-        }
-        if ($gitDir -and (Test-Path -LiteralPath $gitDir -PathType Container)) {
-            $commonDir = $gitDir
-            $commonFile = Join-Path $gitDir 'commondir'
-            if (Test-Path -LiteralPath $commonFile -PathType Leaf) {
-                $relative = (Get-Content -Raw -LiteralPath $commonFile).Trim() -replace '/', '\'
-                $commonDir = [System.IO.Path]::GetFullPath((Join-Path $gitDir $relative))
-            }
-            $headFile = Join-Path $gitDir 'HEAD'
-            if (Test-Path -LiteralPath $headFile -PathType Leaf) {
-                $head = (Get-Content -Raw -LiteralPath $headFile).Trim()
-                if ($head -match '^ref:\s*(.+)$') {
-                    $refName = $Matches[1].Trim()
-                    foreach ($base in @($gitDir, $commonDir)) {
-                        $refFile = Join-Path $base ($refName -replace '/', '\')
-                        if (Test-Path -LiteralPath $refFile -PathType Leaf) {
-                            $gitCommit = (Get-Content -Raw -LiteralPath $refFile).Trim()
-                            break
-                        }
-                    }
-                    if (-not $gitCommit) {
-                        $packedFile = Join-Path $commonDir 'packed-refs'
-                        if (Test-Path -LiteralPath $packedFile -PathType Leaf) {
-                            foreach ($line in Get-Content -LiteralPath $packedFile) {
-                                if ($line -match '^([0-9a-f]{40})\s+(\S+)$' -and $Matches[2] -eq $refName) {
-                                    $gitCommit = $Matches[1]
-                                    break
-                                }
-                            }
-                        }
-                    }
-                } elseif ($head -match '^[0-9a-f]{40}$') {
-                    $gitCommit = $head
-                }
-            }
-        }
+# A stable local build can include staged, unstaged and untracked inputs.
+# Report Git as the source only for a verified clean checkout. Never put
+# file names, repository locations or Git diagnostic text in the archive.
+function Get-PackageLineage {
+    param([string]$SourceRoot, [string]$CandidateDigest, [string]$StagedDigest)
+    $result = [ordered]@{
+        source_commit = $null
+        source_tree = $null
+        base_commit = $null
+        base_tree = $null
+        worktree_status = 'UNVERIFIED'
+        candidate_source_tree_digest = $CandidateDigest
+        staged_set_digest = $StagedDigest
+        productization_base = '672dfb52de68edc8b6897d4aaf66c1e5b300f008'
     }
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$git) { return $result }
+    $options = @('--no-optional-locks', '-C', $SourceRoot, '-c', 'core.fsmonitor=false')
+    $oid = '^(?:[0-9a-f]{40}|[0-9a-f]{64})$'
+    try {
+        # A release source can be a tracked subdirectory of an engineering
+        # checkout. Refuse to attribute an untracked copy to an unrelated parent.
+        $tracked = @(& $git.Source @options ls-files --error-unmatch -- native/Cargo.toml desktop/package.json 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $tracked.Count -ne 2) { return $result }
+        $head = @(& $git.Source @options rev-parse --verify 'HEAD^{commit}' 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or $head[0] -cnotmatch $oid) { return $result }
+        $result.base_commit = $head[0]
+        $tree = @(& $git.Source @options rev-parse --verify ($head[0] + '^{tree}') 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $tree.Count -ne 1 -or $tree[0] -cnotmatch $oid) { return $result }
+        $result.base_tree = $tree[0]
+        $changes = @(& $git.Source @options status --porcelain=v1 --untracked-files=normal --ignore-submodules=none 2>$null)
+        if ($LASTEXITCODE -ne 0) { return $result }
+        $end = @(& $git.Source @options rev-parse --verify 'HEAD^{commit}' 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $end.Count -ne 1 -or $end[0] -cne $head[0]) { return $result }
+        if ($changes.Count -eq 0) {
+            $result.worktree_status = 'CLEAN'
+            $result.source_commit = $result.base_commit
+            $result.source_tree = $result.base_tree
+        } else {
+            $result.worktree_status = 'DIRTY'
+        }
+    } catch {
+        # Missing or unreadable Git metadata cannot establish a clean source.
+        return $result
+    }
+    return $result
 }
-$lineage = [ordered]@{source_commit=$gitCommit; source_tree=$gitTree; productization_base='672dfb52de68edc8b6897d4aaf66c1e5b300f008'}
 
 # 3. SBOM (path-redacted copy: component data and hashes unchanged)
 # --------------------------------------------------------------------------------------
@@ -447,101 +453,29 @@ $docValues = @{
     CARGO_LOCK_DIGEST = $record.source.cargo_lock_sha256
 }
 $installDoc = @'
-# INSTALL - @PACKAGE@
-
-This is the **Myrmeon Quant Windows x86-64 release**. It is a controlled research release and
-carries no production/live trading authority. The packaged binaries were built with
-the pinned Rust toolchain (@RUSTC@) and are self-contained
-console executables - **installing and running them does not require Rust**.
-
-## Requirements
-
-* Windows x86-64 (Windows 10/11 or Windows Server 2019+); the binaries link only
-  against the system VC runtime/UCRT shipped with Windows.
-* PowerShell 5.1+ for the helper scripts.
-* No administrator rights, no services, no PATH changes, no registry writes.
-
-## Contents
-
-| Path | Purpose |
-| --- | --- |
-| `bin\` | 9 release binaries (`myrmeon-paper-exit`, `myrmeon-control`, `myrmeon-journal`, `myrmeon-reader`, `myrmeon-replay`, `myrmeon-sim-venue`, `myrmeon-strategy-worker`, `myrmeon-supervisor`, `myrmeon-trading-service`) |
-| `sbom\` | CycloneDX 1.5 SBOM + raw cargo metadata |
-| `docs\` | this document, UNINSTALL, ROLLBACK, RELEASE-NOTES, BUILD-PROVENANCE |
-| `sample\` | self-contained deterministic backtest used by the clean-environment smoke |
-| `scripts\smoke.ps1` | clean-environment smoke test (no Rust required) |
-| `scripts\install_release.ps1` | optional versioned local install, status, rollback and uninstall |
-| `SHA256SUMS` | SHA-256 of every shipped file except itself and `PACKAGE-MANIFEST.json` (which records the same hashes) |
-| `PACKAGE-MANIFEST.json` | compatibility integrity manifest for in-place upgrades (lists every shipped file with size and SHA-256) |
-| `RELEASE-MANIFEST.json` | package identity, binary hashes, SBOM references |
-| `LICENSE` | PolyForm Noncommercial License 1.0.0 |
-| `THIRD-PARTY-NOTICES.md` | third-party component notices (dependency inventory in `sbom/`) |
-| `third-party\` | licence texts, Apache NOTICE retention, Microsoft loader notice and `LICENSES-INDEX.json` |
-
-When `desktop/Myrmeon.exe` is present, run `scripts/Start-Myrmeon-Desktop.ps1`
-with the same external `-ConfigRoot`, `-DataRoot` and Python 3.12 environment
-used by MCP. Supply its Python executable with `-Python` if needed.
-
-## Step 1 - verify integrity (recommended)
-
-Open PowerShell in the extracted package root.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke.ps1 -OutFile (Join-Path $env:TEMP 'myrmeon-smoke-result.json')
-# exit code 0 == package verified and the shipped backtest reproduces its expected digests
-```
-
-The smoke script restricts `PATH` to the Windows system directories, proves that
-`cargo`/`rustc`/`rustup` are not resolvable, verifies every `SHA256SUMS` entry,
-runs `myrmeon-control.exe` (usage path), and re-runs the shipped deterministic backtest
-through `myrmeon-replay.exe`, comparing event/ledger/manifest digests with
-`sample\expected-report.json`.
-
-## Step 2 - install into a local prefix
-
-The extracted package runs in place. To keep versioned copies, use the included
-helper from the extracted package root. Choose a writable prefix outside the
-extracted directory.
-
-```powershell
-$prefix = Join-Path $env:LOCALAPPDATA 'Myrmeon\installation'
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_release.ps1 -PackagePath . -Prefix $prefix
-if ($LASTEXITCODE -ne 0) { throw 'Myrmeon installation failed.' }
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_release.ps1 -Prefix $prefix -Status
-```
-
-That helper keeps versioned installs, records a `SHA256SUMS`-verified install
-manifest and a `history.json`, and supports uninstall/rollback. It never edits the
-system PATH, registry, services or global state.
-
-## Step 3 - configure and run
-
-Run the packaged backtest from the extracted package root, or from the version
-directory shown by the installer status command.
-
-```powershell
-.\bin\myrmeon-replay.exe --config .\sample\backtest-smoke.json --out (Join-Path $env:TEMP 'myrmeon-replay-report.json')
-```
-
-For the local MCP workflow and trusted Paper configuration, see [mcp/README.md](../mcp/README.md).
-
-This release is not production-ready; no live venue, private API,
-credentials or capital movement are used.
-'@
-$installDoc = Expand-ReleaseMarkdown $installDoc $docValues
-if ($desktopProduct) {
-    $installDoc = @'
 # Install Myrmeon on Windows
 
 Follow [installation](../INSTALL.md) for checksum verification, Python, first-time setup and the workbench. Use [Start here](../START-HERE.md) for research, Paper and Live entry points and [migration](MIGRATION.md) for version changes and existing data.
+
+## Optional Windows sign-in for a local journal database
+
+The installer leaves startup unchanged. For an existing PostgreSQL 16 cluster listening only on 127.0.0.1, verify the original data directory, binaries and port with the database running. Set $pgBin, $cluster and $port to those exact values. Run these commands from the package root.
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\journal_database.ps1 -Action Enable -BinDirectory $pgBin -DataDirectory $cluster -Port $port
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\journal_database.ps1 -Action Status
+
+Enable creates a shortcut in the current user's Startup folder and a pinned copy under LocalAppData\Myrmeon\JournalLogin. Windows may delay or disable sign-in programs. Status verifies the shortcut and database independently of a sign-in event. Check last-login.json under LocalAppData\Myrmeon\JournalLogin for the last hidden invocation. Use Start to run the same checks and start the bound database on demand. Changed binaries, a different cluster or unexpected network settings require review. Disable and enable again after an approved replacement. This tool cannot resume trading, clear a stop or initialize a database.
 '@
-}
 Write-TextFile -Path (Join-Path $docsDir 'INSTALL.md') -Value $installDoc
 
 $uninstallDoc = @'
 # Uninstall an installed version
 
 Review [Live account compatibility](live-account-upgrades.md) and [rollback requirements](MIGRATION.md#stop-roll-back-or-uninstall) for the existing version helper and for keeping external operator data and outstanding trading responsibility intact.
+
+If the separate sign-in helper is enabled, run this command from the package root to remove its shortcut. This leaves the database running and its data and local helper files intact.
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\journal_database.ps1 -Action Disable
 '@
 Write-TextFile -Path (Join-Path $docsDir 'UNINSTALL.md') -Value $uninstallDoc
 
@@ -558,6 +492,16 @@ $releaseNotes = @'
 Status: **research release, NOT production-ready**.
 This package is a controlled research release for research and simulation use; it contains
 no live venue credentials or capital.
+
+## Controlled execution and recovery
+
+See [controlled configuration and limits](controlled-execution.md).
+
+* An independently funded Binance Spot limit order can use GTC or IOC during a covered dispute, including on the same pair. The writer rechecks permission before sending. Uncertain bids and fee holds remain in place.
+* Binance Spot and USD-M lanes can opt into durable tagged ranges under the original namespace. Old identifiers remain readable. A tag confers no ownership or permission to send.
+* Shared PAPER strategies can restore [reviewed custom state](custom-strategies.md#recovering-a-user-defined-paper-strategy) after an approved pause. Both restart reviews still apply.
+
+The local verification scope uses private loopback peers and isolated PAPER workspaces. External venue behavior and real account migration remain unverified.
 
 ## Identity
 
@@ -940,57 +884,6 @@ finally {
 Write-TextFile -Path (Join-Path $scriptsDir 'smoke.ps1') -Value $smokeScript
 
 # Package README (root)
-$packageReadme = @'
-# @PACKAGE@
-
-Myrmeon Quant Windows x86-64 release. **Research release: not a claim of
-production readiness; the package contains no live venue credentials or capital.**
-
-Start with [installation](INSTALL.md) or [中文说明](README_CN.md). The local Agent can
-read adopted research methods through [RSI Workspace](RSI-WORKSPACE.md). See
-[runtime options](docs/runtime-options.md) for configuration and [Paper benchmark evidence](docs/benchmarks/ema-paper-20261210.md)
-for the historical local measurements. The official project is [Myrmeon Quant](https://github.com/linz1900/myrmeon-quant).
-
-## Strategy budgets
-
-The local operator reviews strategy budgets independently of account setup.
-Keep an existing wallet on its original approved Service and Journal.
-See [Live account upgrades](docs/live-account-upgrades.md) and
-[operator grants](docs/lane-operations.md#set-up-a-capital-managed-live-owner).
-
-## Quick verify
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 -OutFile smoke-result.json
-```
-
-The smoke test needs no Rust toolchain and no network: it verifies every file hash,
-runs `myrmeon-control.exe`, and reproduces the shipped deterministic backtest digests.
-
-## Layout
-
-| Path | Content |
-| --- | --- |
-| `bin\` | 9 release binaries |
-| `sbom\` | CycloneDX 1.5 SBOM + raw `cargo metadata` |
-| `docs\` | INSTALL, UNINSTALL, ROLLBACK, RELEASE-NOTES, BUILD-PROVENANCE, IDENTITY-LABELS |
-| `sample\` | deterministic backtest config, dataset, expected report, control example |
-| `scripts\smoke.ps1` | clean-environment smoke test |
-| `scripts\install_release.ps1` | local versioned install and rollback. See [installation](docs/INSTALL.md). |
-| `SHA256SUMS` | SHA-256 of every shipped file except itself and `PACKAGE-MANIFEST.json` (which records the same hashes) |
-| `PACKAGE-MANIFEST.json` | compatibility integrity manifest for in-place upgrades (every shipped file with size and SHA-256) |
-| `RELEASE-MANIFEST.json` | package identity, binary hashes, SBOM references |
-| `LICENSE` | PolyForm Noncommercial License 1.0.0 |
-| `THIRD-PARTY-NOTICES.md` | third-party component notices (dependency inventory in `sbom\`) |
-| `third-party\` | licence texts, Apache NOTICE retention, Microsoft loader notice and `LICENSES-INDEX.json` |
-
-When `desktop/Myrmeon.exe` is present, run `scripts/Start-Myrmeon-Desktop.ps1`
-with the same external `-ConfigRoot`, `-DataRoot` and Python 3.12 environment
-used by MCP. Supply its Python executable with `-Python` if needed.
-
-Built with pinned Rust `@RUSTC@` from source-tree digest
-`@NATIVE_DIGEST@`. See `docs\BUILD-PROVENANCE.json`.
-'@
 function Assert-LiveAccountExamples([string]$Directory) {
     # Limit checks to new templates and instructions. Historical approvals must stay intact.
     foreach ($relative in @('README.md', 'README_CN.md', 'docs/lane-operations.md', 'docs/live-account-upgrades.md')) {
@@ -1012,9 +905,6 @@ function Assert-LiveAccountExamples([string]$Directory) {
     }
 }
 
-if (-not $desktopProduct) {
-    Write-TextFile -Path (Join-Path $stage 'README.md') -Value (Expand-ReleaseMarkdown $packageReadme $docValues)
-}
 Assert-LiveAccountExamples $stage
 
 # --------------------------------------------------------------------------------------
@@ -1062,7 +952,7 @@ Write-Host ("third-party licence bundle: {0} components, {1} files verified" -f 
 # --------------------------------------------------------------------------------------
 $denyPathPatterns = @(
     '^review/', '^evidence/',
-    '^tools/(?!check_custom_strategy\.py$|research/(?:paper_exit_group\.py|prepare_paper_callback\.py|rust-strategy/(?:Cargo\.toml|src/lib\.rs)|myrmeon_(?:callback_host|strategy|export|source|intents)\.py|README\.md|interval_summary\.py|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|holdout\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
+    '^tools/(?!check_custom_strategy\.py$|research/(?:paper_exit_group\.py|prepare_paper_callback\.py|paused_fill_count\.py|execution_score\.(?:py|json)|rust-strategy/(?:Cargo\.(?:toml|lock)|src/lib\.rs|examples/execution_score\.rs)|myrmeon_(?:callback_host|strategy|export|source|intents|data_catalog|datasets|market_types|markets|subscriptions|quote_map|quote_packets|source_archive)\.py|README\.md|interval_summary\.py|binance/(?:README\.md|tardis_snapshot_replay\.py)|polymarket/(?:README\.md|capture\.py|holdout\.py|import_external\.py|project_capture\.py|record_reader\.py|replay_segments\.py|stream\.py))$)',
     ('^docs/' + 'HANDOFF-'),
     '^desktop/(verify|dist|src|src-tauri|docs)/'
 )
@@ -1078,6 +968,7 @@ if ($privacyScan.warning_count -gt 0) {
         "release: " + ($warnings -join '; ') + ". Report: evidence/release/privacy/privacy-scan.json")
 }
 Write-Host ("privacy gate: PASS ({0} files, layout {1}, staged digest {2})" -f $privacyScan.files_scanned, $layoutReport.verdict, $privacyScan.staged_set_digest)
+$lineage = Get-PackageLineage -SourceRoot $Root -CandidateDigest $record.source.candidate_source_tree_digest -StagedDigest $privacyScan.staged_set_digest
 $releaseManifest = [ordered]@{
     brand              = 'Myrmeon'
     lineage            = $lineage
@@ -1163,6 +1054,7 @@ $releaseManifest = [ordered]@{
         rollback_notes = 'docs/ROLLBACK.md'
         smoke_script   = 'scripts/smoke.ps1'
         install_script = 'scripts/install_release.ps1'
+        optional_database_tool = 'scripts/journal_database.ps1'
         package_manifest = 'PACKAGE-MANIFEST.json'
         system_changes = 'none (no PATH, registry, service or scheduled-task changes)'
     }
@@ -1187,7 +1079,7 @@ foreach ($file in $stagedFiles) {
 }
 Write-TextFile -Path (Join-Path $stage 'SHA256SUMS') -Value (($sumLines.ToArray() -join "`n") + "`n")
 
-# Compatibility package manifest for in-place upgrades (release/runtime/myrmeon_upgrade.py)
+# Compatibility package manifest for read-only comparisons (release/runtime/myrmeon_upgrade.py)
 # and INSTALL.md's fallback integrity check. It lists every staged file except itself;
 # SHA256SUMS is included (it was written first), while PACKAGE-MANIFEST.json records the
 # same hashes and therefore excludes only itself.
@@ -1206,11 +1098,12 @@ $packageManifest = [ordered]@{
     product       = 'Myrmeon'
     target        = 'x86_64-pc-windows-msvc'
     deployment_format = 'myrmeon-deployment/1'
-    source_commit = $gitCommit
+    source_commit = $lineage.source_commit
+    lineage       = $lineage
     files         = $packageManifestRows.ToArray()
 }
 Write-JsonFile -Path (Join-Path $stage 'PACKAGE-MANIFEST.json') -Value $packageManifest -Depth 10
-Write-Host ("staged files: {0}" -f (($packageManifestRows.Count) + 2))
+Write-Host ("staged files: {0}" -f (($packageManifestRows.Count) + 1))
 
 # --------------------------------------------------------------------------------------
 
@@ -1240,7 +1133,7 @@ finally {
 $zipHash = Get-Sha256Hex -Path $zipPath
 $zipItem = Get-Item $zipPath
 Write-Host ("zip: {0} ({1} bytes, sha256 {2})" -f $zipPath, $zipItem.Length, $zipHash)
-Write-TextFile -Path (Join-Path $DistDir 'SHA256SUMS') -Value ("{0}  {1}`n" -f $zipHash, ($packageName + '.zip'))
+# Publish neither checksum until the archive member verification and configured smoke step finish.
 
 # --------------------------------------------------------------------------------------
 # 8b. Re-read the finished zip as an independent artifact: hash every member from the
@@ -1353,6 +1246,11 @@ if (-not $SkipVerify) {
 # 10. Evidence manifests (pipeline + dist)
 # --------------------------------------------------------------------------------------
 $zipSha256 = Get-Sha256Hex -Path $zipPath
+if ($zipSha256 -cne $zipHash) { throw 'Packaged ZIP changed during verification' }
+$sha256SumsPath = Join-Path $DistDir 'SHA256SUMS'
+$zipChecksum = "{0}  {1}`n" -f $zipSha256, $zipItem.Name
+Write-TextFile -Path $sha256SumsPath -Value $zipChecksum
+Write-TextFile -Path $zipChecksumPath -Value $zipChecksum
 $pipelineManifest = [ordered]@{
     schema             = 'myrmeon-release-pipeline/2'
     dry_run            = [bool]($DryRun -or $AllowUnstableSource)
@@ -1378,6 +1276,7 @@ $pipelineManifest = [ordered]@{
     }
     toolchain          = $record.toolchain
     source             = $releaseManifest.source
+    lineage            = $lineage
     binaries           = $binaryManifestArray
     local_mcp          = $mcpProduct
     sbom               = $releaseManifest.sbom
@@ -1403,6 +1302,7 @@ Write-JsonFile -Path (Join-Path $DistDir 'dist-manifest.json') -Value ([ordered]
     zip          = ($packageName + '.zip')
     zip_bytes    = $zipItem.Length
     zip_sha256   = $zipSha256
+    zip_checksum = ($packageName + '.zip.sha256')
     zip_members_count = $zipMembersArray.Count
     zip_exe_member_sha256 = @($exeMemberChecksArray | ForEach-Object { [ordered]@{ name = $_.name; sha256 = $_.zip_member_sha256 } })
     generated_at_utc = (Get-Date).ToUniversalTime().ToString('o')
@@ -1418,10 +1318,11 @@ $actualZipHash = Get-Sha256Hex -Path $zipPath
 if ($actualZipHash -ne $zipSha256) {
     throw "identity check failed: zip hash changed between manifest write and identity ($actualZipHash != $zipSha256)"
 }
-$sha256SumsPath = Join-Path $DistDir 'SHA256SUMS'
-$sha256SumsText = if (Test-Path $sha256SumsPath) { [System.IO.File]::ReadAllText($sha256SumsPath).Trim() } else { '' }
-if ($sha256SumsText -ne ("{0}  {1}" -f $zipSha256, ($packageName + '.zip'))) {
-    throw "identity check failed: dist/SHA256SUMS does not contain the packaged zip hash"
+$expectedChecksum = Get-TextSha256 -Text ("{0}  {1}.zip`n" -f $actualZipHash, $packageName)
+foreach ($checksumPath in @($sha256SumsPath, $zipChecksumPath)) {
+    if ((Get-Sha256Hex -Path $checksumPath) -cne $expectedChecksum) {
+        throw "identity check failed: incorrect ZIP checksum file $checksumPath"
+    }
 }
 $releaseManifestPath = Join-Path $EvidenceDir 'release-manifest.json'
 $releaseManifestHash = Get-Sha256Hex -Path $releaseManifestPath
@@ -1600,6 +1501,7 @@ $identity = [ordered]@{
     supersedes           = 'myrmeon-candidate-identity/2'
     dry_run              = [bool]($DryRun -or $AllowUnstableSource)
     candidate_version    = $Version
+    lineage              = $lineage
     profile              = 'myrmeon-release/2'
     contract_revision    = '2.1'
     freeze_tag           = $FreezeTag
@@ -1657,6 +1559,7 @@ $identity = [ordered]@{
         bytes      = $zipItem.Length
         sha256     = $actualZipHash
         sha256sums = 'evidence/release/dist/SHA256SUMS'
+        checksum_file = "evidence/release/dist/$packageName.zip.sha256"
     }
     evidence_manifests   = [ordered]@{
         release_manifest_path = 'evidence/release/release-manifest.json'
@@ -1670,6 +1573,7 @@ $identity = [ordered]@{
     consistency          = [ordered]@{
         zip_hash_recomputed_matches      = $true
         sha256sums_matches_package       = $true
+        zip_checksum_matches_package     = $true
         release_manifest_zip_sha256      = $pipelineManifest.zip_sha256
         dist_manifest_zip_sha256         = $zipSha256
         zip_exe_members_match_build_record = ($exeMemberMatchCount -eq $binaryManifestArray.Count)

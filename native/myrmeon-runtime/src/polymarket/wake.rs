@@ -214,6 +214,7 @@ fn counter(value: &AtomicU64) -> i64 {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct QueryEvidence {
+    pub(crate) order_not_found: bool,
     /// Latest `clob_order_state` cumulative quantity seen in this query, if any.
     pub(crate) qty: Option<Qty>,
     pub(crate) status_terminal: bool,
@@ -763,6 +764,15 @@ impl OrderWatch {
         Ok(TerminalStep::Delivered)
     }
 
+    // Unverified stream activity can veto a cancel retry. It never proves OPEN.
+    pub(super) fn clear_for_cancel_observation(&self) -> bool {
+        !self.finished.load(Ordering::Acquire) && self.state.lock().is_ok_and(|state| {
+            !state.in_flight && !state.sealing && !state.terminal && state.forwarded.is_none()
+                && !state.need_followup && state.latest_version == state.covered_version
+                && !state.trade_overflow && state.demands.values().all(|demand| demand.settled)
+        })
+    }
+
     pub(crate) fn terminal_recheck_pending(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.forwarded.is_some() && !state.terminal
@@ -912,6 +922,11 @@ impl OrderWatch {
         } else {
             None
         };
+    }
+
+    pub(crate) fn newer_signal(&self, version: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.latest_version > version || state.demands.values().any(|d| !d.settled)
     }
 
     pub(crate) fn next_delay(&self, poll: Duration) -> Duration {

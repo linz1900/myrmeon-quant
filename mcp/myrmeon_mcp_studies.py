@@ -233,8 +233,8 @@ def publish(product, root, key, doc, result, ledger):
         "",
         "Full evidence: [" + key + ".json](" + key + ".json)",
         "",
-        "|Case|Signal anchors (s)|Delay (s)|Signals|Available|Paired|Estimates|Status|Capital|",
-        "|---|---|---|---|---|---|---|---|---|",
+        "|Case|Signal anchors (s)|Delay (s)|Signals|Raw samples|Eligible|Paired|Estimates|Status|Capital|",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in result["scenarios"]:
         lines.append(
@@ -246,6 +246,7 @@ def publish(product, root, key, doc, result, ledger):
                     s["anchors"],
                     s["delay"],
                     s["signals"],
+                    s["raw_samples"],
                     s["available"],
                     s["paired"]["n"],
                     s["estimated"],
@@ -261,7 +262,7 @@ def publish(product, root, key, doc, result, ledger):
                 + str(s["forecast_hits"])
                 + "/"
                 + str(s["forecast_tested"])
-                + "||||||||"
+                + "|||||||||"
             )
     report = write(".md", "\n".join(lines) + "\n")
 

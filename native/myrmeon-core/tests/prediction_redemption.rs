@@ -10,6 +10,7 @@ fn cash(value: &str) -> Cash {
 
 #[test]
 fn finalized_redemption_splits_shared_wallet_and_survives_both_recovery_paths() {
+    let mut digests = vec![];
     for (received, asset_code, fee_asset, pnl) in [
         ("1.25", "pUSD", "pUSD", [cash("-0.315"), cash("-0.21")]),
         ("0", "pUSD", "pUSD", [cash("-1.065"), cash("-0.71")]),
@@ -77,7 +78,13 @@ fn finalized_redemption_splits_shared_wallet_and_survives_both_recovery_paths() 
         let rows = state.get("applied_redemptions").unwrap().as_array().unwrap();
         let proofs = rows.iter().filter(|row| row.get("settlement_fact").unwrap() != &Json::Null).count();
         let foreign = asset_code != "pUSD" && received != "0";
-        assert_eq!(proofs, usize::from(fee_asset == "POL" || foreign));
+        // Current Journal entries retain every positive payout for cost attribution.
+        // The reservation marker carries the digest only, never a second payout.
+        assert_eq!(journal[1].payload.bool_field("retain_quote_proceeds"), Ok(true));
+        let retain = received != "0" || (fee_asset == "POL" && !sponsored);
+        assert_eq!(proofs, usize::from(retain));
+        assert_eq!(rows.iter().filter(|row| row.get("settlement_fact") == Some(&fact)).count(),
+            usize::from(retain));
         if foreign {
             let mut old = rows.to_vec();
             for row in &mut old {
@@ -102,6 +109,7 @@ fn finalized_redemption_splits_shared_wallet_and_survives_both_recovery_paths() 
         }
         let compact = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
         let expected_digest = f.core.semantic_digest();
+        digests.push(Json::str(expected_digest.hex()));
         for mut core in [f.core, replayed, snapshotted, compact] {
             assert_eq!(core.semantic_digest(), expected_digest);
             assert!(!core.apply_finalized_prediction_redemption(&fact, &f.logical, &f.mono).unwrap());
@@ -147,4 +155,7 @@ fn finalized_redemption_splits_shared_wallet_and_survives_both_recovery_paths() 
             }
         }
     }
+    let digest = Digest::of_json(&Json::array(digests));
+    // The six complete pre-extraction redemption states in fixture order.
+    assert_eq!(digest.hex(), "83e7e6cfb8222699a1a04bbcd7a5b48bd8471fab0ad3f73b72fa4ae52b0eb31c");
 }

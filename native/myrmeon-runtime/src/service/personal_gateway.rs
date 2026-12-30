@@ -3,10 +3,77 @@ use super::*;
 use myrmeon_core::event::ApprovedOrderRef;
 use myrmeon_core::oms::{OrderEntry, OrderState};
 
+struct Queued {
+    id: String,
+    order: ApprovedOrderRef,
+    ticket: Option<MarketTicket>,
+    queued: i64,
+    wallet_epoch: Option<u64>,
+    isolated: bool,
+    original: gateway::PersonalFence,
+}
+
 #[derive(Default)]
-pub(super) struct Pending(
-    std::collections::BTreeMap<u64, (String, ApprovedOrderRef, Option<MarketTicket>, i64, Option<u64>)>,
-);
+pub(super) struct Pending(std::collections::BTreeMap<u64, Queued>);
+
+/// Constructed only on the durable release path. The writer receives this exact
+/// placement, never a boolean authorizing a strategy or a whole account.
+pub(crate) struct Permit {
+    original: gateway::PersonalFence,
+    order: ApprovedOrderRef,
+    epoch: u64,
+    delivery: Arc<super::shutdown::Delivery>,
+    applied: u64,
+    lease: Option<Digest>,
+}
+
+impl std::fmt::Debug for Permit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalPermit").field("order", &self.order.logical_order_id)
+            .field("epoch", &self.epoch).finish_non_exhaustive()
+    }
+}
+
+impl Permit {
+    fn checked(rt: &Runtime, order: &ApprovedOrderRef, original: gateway::PersonalFence) -> Option<Self> {
+        let epoch = rt.gateway.personal_proof_epoch(&rt.config.account, order, &original)?;
+        let applied = rt.shutdown.applied_reports();
+        if !rt.shutdown.delivery.intact_at(applied)
+            || rt.restore.held_orders.contains(order.client_order_id.as_str())
+            || !super::order_isolation::personal_permit(rt, order)
+        {
+            return None;
+        }
+        Some(Self {
+            original, order: order.clone(), epoch, delivery: rt.shutdown.delivery.clone(), applied, lease: None,
+        })
+    }
+
+    pub(super) fn worker(rt: &Runtime, order: &ApprovedOrderRef,
+        original: gateway::PersonalFence, lease: Digest) -> Option<Self> {
+        let epoch = rt.gateway.personal_proof_epoch(&rt.config.account, order, &original)?;
+        let applied = rt.shutdown.applied_reports();
+        if !rt.shutdown.delivery.intact_at(applied) {return None;}
+        Some(Self {original, order: order.clone(), epoch,
+            delivery: rt.shutdown.delivery.clone(), applied, lease: Some(lease)})
+    }
+
+    pub(crate) fn lease(&self) -> Option<Digest> { self.lease }
+
+    pub(crate) fn order(&self) -> &ApprovedOrderRef { &self.order }
+
+    pub(crate) fn fence(&self) -> &gateway::PersonalFence { &self.original }
+
+    pub(crate) fn current(&self, order: &ApprovedOrderRef, first_epoch: Option<u64>) -> bool {
+        // WouldBlock has no prefix and must still match the original economic cut.
+        // After a positive prefix, applying this very order's WriterStarted changes
+        // Core. Every fragment still checks delivery, authority, STOP and resources.
+        self.order == *order && first_epoch.is_none_or(|epoch| self.epoch == epoch)
+            && self.delivery.intact_at(self.applied)
+    }
+}
+
+pub(super) fn drain_pending(rt: &Runtime) -> bool { !rt.personal_gateway.0.is_empty() }
 
 fn unavailable() -> EconError {
     EconError::Unsupported("PERSONAL_ORDER_UNAVAILABLE")
@@ -47,9 +114,11 @@ pub(super) fn enqueue(
     let wallet_epoch = if order.product == Product::Perpetual {
         rt.gateway.usdm_scope_epoch()
     } else { None };
-    rt.personal_gateway
-        .0
-        .insert(seq, (id.to_owned(), order, ticket, queued, wallet_epoch));
+    let original = rt.gateway.personal_fence(&order.strategy_instance);
+    let isolated = super::order_isolation::required(rt);
+    rt.personal_gateway.0.insert(seq, Queued {
+        id: id.to_owned(), order, ticket, queued, wallet_epoch, isolated, original,
+    });
     Ok(())
 }
 
@@ -61,7 +130,8 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
         .first_key_value()
         .is_some_and(|(seq, _)| *seq <= durable)
     {
-        let (_, (id, order, ticket, queued, wallet_epoch)) = rt.personal_gateway.0.pop_first().unwrap();
+        let (_, Queued { id, order, ticket, queued, wallet_epoch, isolated, original }) =
+            rt.personal_gateway.0.pop_first().unwrap();
         let mono = rt.authority.now();
         if !bound(rt, &id).is_some_and(|o| {
             o.state == OrderState::Installed && !o.writer_started && o.venue_order_id.is_none()
@@ -76,9 +146,13 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
                 .set("logical_order_id",Json::str(order.logical_order_id.hex()))
                 .set("journal_wait_ns",Json::int(mono.ticks_ns.saturating_sub(queued)))
                 .set("remaining_at_gateway_ns",Json::int(order.deadline_mono_ns.saturating_sub(mono.ticks_ns))));
+        // A cleared hold must not silently promote a queued isolated order to
+        // the ordinary path after a stop, revocation or replacement of the lane.
+        let isolated = isolated || super::order_isolation::required(rt);
+        let mut permit = None;
         let reason = if mono.ticks_ns >= order.deadline_mono_ns {
             Some("DEADLINE_EXPIRED")
-        } else if !rt.economic_restore_complete
+        } else if (!rt.economic_restore_complete && !rt.restore.personal_review_ready)
             || rt.stopped
             || rt.core().is_stopped()
             || rt.gateway.is_stopped()
@@ -92,20 +166,25 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
         } else if order.product == Product::Perpetual
             && (wallet_epoch.is_none() || wallet_epoch != rt.gateway.usdm_scope_epoch()) {
             Some("CAPITAL_USDM_WALLET_BINDING")
-        } else if rt.backpressure || rt.gateway_disconnected || rt.journal_blocked {
+        } else if rt.backpressure || rt.gateway_disconnected || journal_admission_blocked(rt) {
             Some("SERVICE_UNAVAILABLE")
         } else if rt.protection.uncertain(rt) {
             Some(rt.protection.wait_reason(rt))
-        } else if rt.core().capital_domain_uncertain() {
-            Some("RISK_RESTRICTED")
         } else {
             let reduction = bound(rt, &id).zip(rt.core().personal_terms(&id)).is_some_and(|(entry, terms)| {
                 rt.core().personal_reduction_available(owner, terms, Some(entry)).unwrap_or(false)
             });
             if order.perp_options.reduce_only && !reduction {
                 Some("REDUCTION_NOT_PROVEN")
+            } else if let Some(reason) = rt.protection.personal_restriction(rt, owner, reduction) {
+                Some(reason)
+            } else if let Some(reason) = super::order_isolation::installed_dependency(rt, &order) {
+                Some(reason)
+            } else if isolated {
+                permit = Permit::checked(rt, &order, original);
+                permit.is_none().then_some("RISK_RESTRICTED")
             } else {
-                rt.protection.personal_restriction(rt, owner, reduction)
+                None
             }
         };
         if let Some(reason) = reason {
@@ -130,15 +209,25 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
             }
             rt.observe_scoped_responsibility(order.logical_order_id);
         } else {
-            let result = rt.gateway.submit_personal_order(order.clone(), ticket, mono.ticks_ns);
+            let result = match permit {
+                Some(proof) => rt.gateway.submit_isolated_personal(proof, ticket, mono.ticks_ns),
+                None => rt.gateway.submit_personal_order(order.clone(), ticket, mono.ticks_ns),
+            };
             record_placement_handoff(rt, &order, mono.ticks_ns, result);
         }
         flush_core_events(rt);
     }
 }
 
+// A replayed ACK is history, not a fresh venue confirmation. Keep its fills,
+// identifiers and revision available for reconciliation without reviving it.
+fn retained(rt: &Runtime, o: &OrderEntry) -> bool {
+    o.is_open() && super::order_isolation::retained(rt, o.client_order_id.as_str())
+}
+
 fn can_cancel(rt: &Runtime, o: &OrderEntry) -> bool {
-    matches!(o.state, OrderState::Acked | OrderState::PartiallyFilled)
+    !retained(rt, o)
+        && matches!(o.state, OrderState::Acked | OrderState::PartiallyFilled)
         && operator::cancellable(o, rt.core().auth_generation())
         && rt.operator_cancel.is_none()
         && risk_dispatch::available(rt)
@@ -146,7 +235,9 @@ fn can_cancel(rt: &Runtime, o: &OrderEntry) -> bool {
 }
 
 pub(super) fn activity_order(rt: &Runtime, o: &OrderEntry, allow_cancel: bool) -> Json {
-    operator::order_view(rt.core(), o, allow_cancel)
+    let held = retained(rt, o);
+    operator::order_view(rt.core(), o, allow_cancel && !held)
+        .set("state", Json::str(if held { "UNKNOWN" } else { o.state.as_str() }))
         .set("client_order_id", Json::str(o.client_order_id.as_str()))
         .set(
             "venue_order_id",
@@ -187,8 +278,9 @@ pub(super) fn status(rt: &Runtime, id: &str) -> Result<Json> {
             .personal_gateway
             .0
             .values()
-            .any(|(_, pending, ..)| pending.logical_order_id == a.logical_order_id);
+            .any(|pending| pending.order.logical_order_id == a.logical_order_id);
         let (s, d) = match o.state {
+            _ if retained(rt, o) => ("UNKNOWN", "POSSIBLY_SENT"),
             OrderState::Installed if waiting => ("INSTALLED", "NOT_STARTED"),
             OrderState::Installed | OrderState::Unknown => ("UNKNOWN", "POSSIBLY_SENT"),
             OrderState::Sent if o.handed_off => ("UNKNOWN", "HANDED_OFF"),

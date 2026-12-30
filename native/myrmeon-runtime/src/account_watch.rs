@@ -99,6 +99,7 @@ pub(crate) struct Fence {
     pub reducing_books: BTreeSet<StrategyId>,
     // Volatile current-resource evidence. None is the old strict account-proof lane.
     pub resources: Option<ResourceView>,
+    pub predecessors: Arc<[myrmeon_core::core::PlacementPredecessor]>,
     // Localized inventory incidents are separate from the whole-account proof.
     // Only the managed-personal Polymarket witness installs this state.
     pub inventory: Option<current_resources::inventory::InventoryGuard>,
@@ -305,6 +306,13 @@ impl Fence {
         })
     }
     pub fn order(&self, o: &ApprovedOrderRef, now: i64) -> bool {
+        // A newer observation can reveal a missing predecessor after enqueue.
+        // Re-evaluate the exact queued terms before any reduction bypass.
+        if self.predecessors.iter().any(|old| old.dependency(
+            &o.strategy_instance, &o.instrument, o.side, o.price, o.native_order.as_ref(),
+        ).is_some()) {
+            return true;
+        }
         // Inventory attribution is evaluated before the generic reduction
         // bypass: an old SELL is still a trade dependent on the short asset,
         // and a target-rebuy BUY may spend pUSD while depending on the token.
@@ -996,6 +1004,7 @@ pub(crate) struct ResourceInputs {
     pub owner_free: BTreeMap<StrategyId, BTreeMap<AssetId, Cash>>,
     pub owned_claims: BTreeMap<AssetId, Cash>,
     pub current: BTreeMap<LogicalOrderId, ResourceExposure>,
+    pub(crate) unconfirmed_clients: BTreeSet<String>,
     /// Obligations the observation actually attests, keyed to their worst
     /// committed amount at that cut.  Absence means unreflected, never zero.
         pub baseline: BTreeMap<LogicalOrderId, Cash>,
@@ -1009,6 +1018,30 @@ pub(crate) struct ResourceInputs {
         pub(crate) retained_reflected: BTreeMap<LogicalOrderId, ReflectedFills>,
 }
 
+// A versioned PAPER fee belongs to the closing execution. The original
+// fill keeps its zero fee and the terminal OMS row no longer owns the hold.
+fn separate_paper_fee(
+    core: &EconomicCore,
+    order: &myrmeon_core::oms::OrderEntry,
+) -> (Cash, Cash) {
+    let descriptor = &core.config().descriptor;
+    if descriptor.mode == myrmeon_core::ids::Mode::Paper
+        && order.product == Product::Spot
+        && order.side == Side::Buy
+    {
+        if let Some(fill) = order.fills.last().filter(|f| f.fee.is_zero()) {
+            let key = myrmeon_core::ids::NativeFillKey {
+                venue: order.venue.clone(),
+                account: descriptor.account.clone(),
+                instrument: order.instrument.clone(),
+                native_trade_id: fill.native_trade_id.clone(),
+            };
+            return core.separate_quote_fee(order.id, key.digest());
+        }
+    }
+    (Cash::ZERO, Cash::ZERO)
+}
+
 fn order_worst(
     core: &EconomicCore,
     order: &myrmeon_core::oms::OrderEntry,
@@ -1018,7 +1051,10 @@ fn order_worst(
     }
     let cfg = core.config();
     let mut worst = if order.side == Side::Buy {
-        order.reserved_cash
+        let (hold, paid) = separate_paper_fee(core, order);
+        order.reserved_cash.checked_add(hold)
+            .and_then(|amount| amount.checked_add(paid))
+            .map_err(|error| error.to_string())?
     } else {
         order.reserved_qty
     };
@@ -1102,6 +1138,10 @@ pub(crate) fn resource_current(
                     .map_err(|error| error.to_string())?;
             }
         }
+        // Physical claims above are counted exactly once. A pooled ceiling is
+        // a per-request limit only and must never be summed across owners.
+        free.insert(core.config().quote.clone(),
+            core.spendable_cash(owner).map_err(|err| err.to_string())?);
         inputs.owner_free.insert(owner.clone(), free);
     }
     for (id, order) in archive::rows(core, subset) {
@@ -1195,6 +1235,13 @@ pub(crate) fn coverage_matches(
         return false;
     }
     if coverage.block_hash.len() != 66 || !coverage.block_hash.starts_with("0x") {
+        return false;
+    }
+    if fill.claim_position.is_some_and(|position| {
+        position.validate(&fill.native_trade_id).is_err()
+            || position.height != coverage.block_number || position.log_index != coverage.log_index
+            || !coverage.block_hash[2..].eq_ignore_ascii_case(&position.block_hash.hex())
+    }) {
         return false;
     }
     if coverage.block_number == cut.block_number
@@ -1470,14 +1517,60 @@ fn own_row_matches(
     key: &(String, String),
     order: &myrmeon_core::oms::OrderEntry,
 ) -> bool {
+    own_row_identity(snapshot, key, order) && snapshot.pm_consistent(key)
+        && snapshot.pm_filled.get(key) == Some(&Some(order.filled_qty))
+}
+
+fn own_row_identity(
+    snapshot: &Snapshot,
+    key: &(String, String),
+    order: &myrmeon_core::oms::OrderEntry,
+) -> bool {
     let Some(terms) = snapshot.pm_terms.get(key) else { return false };
     snapshot.pm_orders_observed && snapshot.orders.contains(key)
         && snapshot.pm_row_active_valid(key)
         && key.0 == order.instrument.as_str()
         && Some(key.1.as_str()) == order.venue_order_id.as_deref()
         && terms.side == order.side && terms.size == order.qty && terms.price == order.price
-        && snapshot.pm_consistent(key)
-        && snapshot.pm_filled.get(key) == Some(&Some(order.filled_qty))
+}
+
+/// A retained debit needs a bounded original obligation and no contradictory
+/// current facts. Fill credits and inventory reconciliation require their own
+/// stronger evidence. No historical read outcome is an authorization.
+fn retained_debit(
+    core: &EconomicCore,
+    snapshot: &Snapshot,
+    key: &(String, String),
+    order: &myrmeon_core::oms::OrderEntry,
+    exposure: &ResourceExposure,
+) -> bool {
+    if !snapshot.pm_full_hold.contains(key) || !snapshot.pm_orders_observed
+        || key.0 != order.instrument.as_str() || Some(&key.1) != order.venue_order_id.as_ref()
+        || snapshot.locked.get(exposure.asset.as_str()) != Some(&Cash::ZERO)
+    {
+        return false;
+    }
+    let terms = if snapshot.orders.contains(key) {
+        if !own_row_identity(snapshot, key, order) || !snapshot.pm_cut_matches(key) {
+            return false;
+        }
+        let Some(Some(filled)) = snapshot.pm_filled.get(key) else { return false; };
+        if *filled < order.filled_qty || *filled >= order.qty
+            || snapshot.pm_own_verified.get(key).is_some_and(|q|
+                q.is_some_and(|v| v < *filled || v > order.qty))
+        {
+            return false;
+        }
+        snapshot.pm_terms.get(key)
+    } else {
+        snapshot.pm_pending.get(key)
+    };
+    let Some(terms) = terms else { return false; };
+    snapshot.pm_cut_covers(key, terms)
+        && terms.side == order.side && terms.size == order.qty && terms.price == order.price
+        && order.native_order.as_ref().is_some_and(|native| terms.kind == native.order_type)
+        && core.prediction_order_hold(&order.id).is_some_and(|h|
+            h.asset == exposure.asset && h.amount.is_positive() && h.amount <= exposure.worst)
 }
 
 /// One pass per observation, limited to the assets that actually need inventory
@@ -1590,16 +1683,24 @@ pub(crate) fn resource_inputs(
     let mut local_unavailable = BTreeSet::new();
     for (id, order) in archive::rows(core, subset) {
         let wallet_key = order.venue_order_id.as_ref()
-            .map(|venue_id| (order.instrument.as_str().to_owned(), venue_id.clone()))
-            .filter(|key| snapshot.orders.contains(key));
-        let seen = wallet_key.is_some();
+            .map(|venue_id| (order.instrument.as_str().to_owned(), venue_id.clone()));
+        let seen = wallet_key.as_ref().is_some_and(|key| snapshot.orders.contains(key));
         if prediction {
-            if let Some(key) = wallet_key.as_ref() {
+            if let Some(key) = wallet_key.as_ref().filter(|_| seen) {
                 register_pm_wallet_row(
                     snapshot, key.clone(), order.side, &quote,
                     core.instrument_base(&order.instrument), &mut accounted, &mut local_unavailable,
                 )?;
             }
+        }
+        if prediction && order.is_open() && order.venue_order_id.as_ref().is_some_and(|venue|
+            {
+                let key = (order.instrument.as_str().to_owned(), venue.clone());
+                snapshot.pm_pending_execution.contains(&key)
+                    || snapshot.pm_prior_detail_qty.get(&key).is_some_and(|qty| *qty > order.filled_qty)
+            })
+        {
+            inputs.unconfirmed_clients.insert(order.client_order_id.as_str().to_owned());
         }
         let Some(exposure) = inputs.current.get(id) else {
             if seen && prediction {
@@ -1643,6 +1744,21 @@ pub(crate) fn resource_inputs(
                     }
                 }
             }
+            continue;
+        }
+        if let Some(key) = wallet_key.as_ref().filter(|key| prediction
+            && !own_row_matches(snapshot, key, order)
+            && retained_debit(core, snapshot, key, order, exposure))
+        {
+            if !seen && !accounted.insert(key.clone()) {
+                return Err("RESOURCE_ORDER_IDENTITY_CONFLICT".into());
+            }
+            if !seen || snapshot.pm_filled.get(key) != Some(&Some(order.filled_qty))
+                || snapshot.pm_own_verified.get(key).is_some_and(|q| q.is_some_and(|v| v > order.filled_qty))
+            {
+                inputs.unconfirmed_clients.insert(order.client_order_id.as_str().to_owned());
+            }
+            // No baseline credit. Deduct the entire local obligation exactly once.
             continue;
         }
         if seen && prediction {
@@ -1743,7 +1859,11 @@ pub(crate) fn resource_inputs(
                 inputs.retained_reflected.insert(*id, retained);
             }
         } else if seen || complete_terminal {
-            inputs.baseline.insert(*id, exposure.worst);
+            // A completed principal is not evidence that the outstanding
+            // quote fee was paid. Only a later cut can net the posted fee.
+            let (hold, _) = separate_paper_fee(core, order);
+            let reflected = exposure.worst.checked_sub(hold).map_err(|e| e.to_string())?;
+            inputs.baseline.insert(*id, reflected);
         }
         // A local order not visible in this snapshot is not proof that it was
         // never sent. It remains in `inputs.current` without a baseline entry,
@@ -1801,6 +1921,8 @@ pub(crate) struct FeePolicy {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
+    /// Personal Binance watch only. Never accepted as complete account history.
+    pub(crate) binance: Option<crate::binance::retained::Observation>,
     pub(crate) pm_orders_observed: bool,
     /// Current venue fee rule and its version for external open orders.
     pub(crate) pm_fee_policy: Option<FeePolicy>,
@@ -1826,6 +1948,12 @@ pub(crate) struct Snapshot {
     /// the original order + trades + finalized receipts; `None` means checked
     /// but unverified; absence falls back to conservative wallet-row handling.
     pub(crate) pm_own_verified: BTreeMap<(String, String), Option<Cash>>,
+    /// Authenticated wallet binding with no evidence outside the original upper bound.
+    /// Eligible only for retaining the full debit. Never authorizes a credit.
+    pub(crate) pm_full_hold: BTreeSet<(String, String)>,
+    /// Negative evidence only. Never qualifies as a cut, debit credit or fill.
+    pub(crate) pm_prior_detail_qty: BTreeMap<(String, String), Cash>,
+    pub(crate) pm_pending_execution: BTreeSet<(String, String)>,
     pub balances: BTreeMap<String, Cash>,
     // Explicit adapter-attested venue-free amount.  Legacy total/locked-only
     // snapshots leave this empty and remain on the old exact compare path.
@@ -1947,8 +2075,6 @@ impl Snapshot {
         core: &EconomicCore,
         unbroadcast: Option<myrmeon_core::ids::Digest>,
     ) -> Result<Option<String>> {
-        let c = core.config();
-        let product = c.descriptor.product;
         let mut ids = BTreeSet::new();
         if core.has_unresolved_settlement()
             || (core.has_pending_prediction_redemptions()
@@ -1973,6 +2099,19 @@ impl Snapshot {
         if ids != self.orders {
             return Ok(Some("OPEN_ORDER_IDENTITY".into()));
         }
+        self.compare_balances(core)
+    }
+
+    /// Account for every Binance row and every retained local debit before
+    /// applying the ordinary balance, position and shared margin checks.
+    pub(crate) fn compare_binance_holds(&self, core: &EconomicCore) -> Result<Option<String>> {
+        self.binance.as_ref().ok_or_else(unavailable)?.check(self, core)?;
+        self.compare_balances(core)
+    }
+
+    fn compare_balances(&self, core: &EconomicCore) -> Result<Option<String>> {
+        let c = core.config();
+        let product = c.descriptor.product;
         for (name, value) in &self.balances {
             let asset = AssetId::new(name)?;
             let mut expected = core.ledger().total(&asset)?;
@@ -1995,7 +2134,9 @@ impl Snapshot {
         if !self.retired.is_empty() && (product != Product::PredictionClaim ||
             self.retired.iter().any(|id| self.balances.contains_key(id) ||
                 AssetId::new(id).and_then(|asset| core.ledger().total(&asset)) != Ok(Cash::ZERO)) ||
-            core.active_orders().any(|order|self.retired.contains(order.instrument.as_str()))) {
+            core.pending_installations() != 0 || core.has_unresolved_settlement() ||
+            core.has_pending_prediction_redemptions() ||
+            core.recovery_obligations().any(|order|self.retired.contains(order.instrument.as_str()))) {
             return Err(unavailable());
         }
         if product == Product::PredictionClaim && c.descriptor.settlement_assets.iter()
@@ -2056,7 +2197,10 @@ pub(crate) type Read = Box<dyn Fn(WatchInput) -> Result<Snapshot> + Send>;
 #[cfg(feature="interval")]
 pub(crate) fn expired_flat(core:&EconomicCore, now:i64)->BTreeSet<String>{
     let mut skip=BTreeSet::new();
-    if core.rolling_proofs().is_empty() || core.has_unresolved_settlement() || core.has_pending_prediction_redemptions(){return skip;}
+    // A decision may already hold quote before its order enters the index.
+    // Hold all exclusions until every installation can be checked by identity.
+    if core.rolling_proofs().is_empty() || core.pending_installations() != 0 ||
+        core.has_unresolved_settlement() || core.has_pending_prediction_redemptions(){return skip;}
     for (pair,_) in core.rolling_proofs() {
         if pair.end_ns<=now {
             for id in &pair.instruments {
@@ -2066,7 +2210,7 @@ pub(crate) fn expired_flat(core:&EconomicCore, now:i64)->BTreeSet<String>{
             }
         }
     }
-    for order in core.active_orders(){skip.remove(order.instrument.as_str());}
+    for order in core.recovery_obligations(){skip.remove(order.instrument.as_str());}
     skip
 }
 pub(crate) fn account_assets(c: &crate::service::ServiceConfig) -> BTreeSet<String> {
@@ -2396,6 +2540,9 @@ pub(crate) fn order_reflection_asset(
 ) -> Option<AssetId> {
     order_worst_asset(core, order)
 }
+
+#[cfg(all(test, feature = "paper-fee-fixtures"))]
+mod paper_fee_capacity;
 
 #[cfg(test)]
 mod tests {
@@ -2924,6 +3071,7 @@ mod tests {
         order.venue_order_id = Some("0xorder".into());
         order.reserved_cash = c("2.38");
         order.fills = vec![FillRecord {
+            claim_position: None,
             gross_quote: Some(c("3.0")),
             native_trade_id: "137:0xabc:7".into(),
             fill_digest: Digest::of(b"fill"),
@@ -3041,6 +3189,26 @@ mod tests {
         no_cut.pm_cut = None;
         assert_eq!(reflection_for(&no_cut, &obs_stamp, None).baseline, None);
     }
+    #[test]
+    fn booked_claim_position_must_agree_with_receipt_coverage_below_the_cut() {
+        let mut order = buy_fill_order();
+        let snapshot = evidence_snapshot(200, &hash('a'));
+        let cut = snapshot.pm_cut.as_ref().unwrap();
+        let mut receipt = snapshot.pm_fill_coverage["137:0xabc:7"].clone();
+        receipt.tx_hash = hash('2');
+        receipt.native_trade_id = format!("137:{}:7", receipt.tx_hash);
+        order.fills[0].native_trade_id = receipt.native_trade_id.clone();
+        order.fills[0].claim_position = Some(myrmeon_core::event::ClaimPosition {
+            height: 150, log_index: 7, block_hash: Digest::from_bytes([0x11; 32]),
+        });
+        assert!(coverage_matches(cut, &receipt, &order, &order.fills[0]));
+        receipt.block_number = 151;
+        assert!(!coverage_matches(cut, &receipt, &order, &order.fills[0]));
+        receipt.block_number = 150;
+        receipt.block_hash = hash('3');
+        assert!(!coverage_matches(cut, &receipt, &order, &order.fills[0]));
+    }
+
     #[test]
     fn prior_reflection_requires_same_cut_identity_claim_and_order_terms() {
         let order = buy_fill_order();

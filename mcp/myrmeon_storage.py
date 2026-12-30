@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -74,23 +75,31 @@ def configure_retention(path, principal, kind, days):
 
 def inventory(config, sample_db):
     roots, policy = configuration(config)
+    ui = str(Path(__file__).resolve().parents[1] / "ui")
+    if ui not in sys.path:
+        sys.path.insert(0, ui)
+    from capture_roots import configured_roots
+
+    raw_roots = configured_roots({**os.environ, "MYRMEON_STORAGE_CONFIG": str(config)})
     sample_db.parent.mkdir(parents=True, exist_ok=True)
     rows = {}
     with closing(sqlite3.connect(sample_db)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS sample (path TEXT PRIMARY KEY, tick REAL, size INTEGER)")
         for name, root in roots.items():
             size = count = 0
-            for file in visit(root):
+            locations = raw_roots if name == "raw" else [root]
+            for file in (item for path in locations if path.is_dir() for item in visit(path)):
                 try:
                     size += file.stat().st_size
                     count += 1
                 except FileNotFoundError:
                     continue
             now = time.time()
-            key = str(root)
+            key = os.pathsep.join(map(str, locations))
             previous = db.execute("SELECT tick,size FROM sample WHERE path=?", (key,)).fetchone()
             elapsed = now - previous[0] if previous else None
             rows[name] = {"bytes": size, "files": count, "free_bytes": shutil.disk_usage(root).free,
+                          "roots": [str(path) for path in locations],
                           "retention_days": policy.get(name), "sample_interval_s": elapsed,
                           "net_growth_bytes_per_s": (size-previous[1])/elapsed if elapsed and elapsed>0 else None}
             db.execute("INSERT OR REPLACE INTO sample VALUES (?,?,?)", (key, now, size))

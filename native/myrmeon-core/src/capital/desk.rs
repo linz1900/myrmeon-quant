@@ -89,6 +89,10 @@ impl DeskPrincipal {
             )
     }
 
+    pub(super) fn allows_disabled_limits(&self) -> bool {
+        self.product == Product::Spot && matches!(self.mode, Mode::Paper | Mode::LiveControlled)
+    }
+
     pub(super) fn includes_previous(&self, previous: &Self) -> bool {
         let mut expected = previous.clone();
         expected.by_task.clone_from(&self.by_task);
@@ -96,6 +100,21 @@ impl DeskPrincipal {
             && previous.by_task.iter().all(|(task, ids)| {
                 self.by_task.get(task).is_some_and(|next| ids.is_subset(next))
             })
+    }
+
+    /// Removing the sole added Task must restore the entire old authority,
+    /// including every membership and the exact rotation permissions.
+    pub(super) fn added_task_owner(&self, previous: &Self, task: &str) -> Option<&StrategyId> {
+        let owners = self.by_task.get(task)?;
+        if !matches!(self.mode, Mode::Paper | Mode::LiveControlled) || owners.len() != 1 {
+            return None;
+        }
+        let mut original = self.clone();
+        original.by_task.remove(task);
+        if &original != previous {
+            return None;
+        }
+        owners.first()
     }
 
     fn venue(&self) -> &'static str {
@@ -123,6 +142,9 @@ pub struct RevolvingBook {
     pub other_returned: Cash,
     pub other_in: Cash,
     pub other_out: Cash,
+    /// Received FIFO cost and entry fees already paid out as other cash.
+    /// This leaves the cash ledger but was never trading income.
+    pub transferred_basis_out: Cash,
     pub net: Cash,
     pub deficit: Cash,
     pub closed_contract_generation: u64,
@@ -134,7 +156,8 @@ impl RevolvingBook {
     }
 
     pub(crate) fn loss_and_deficit(&self, principal: Cash) -> Result<(Cash, Cash)> {
-        let shortfall = self.other_flow()?.checked_add(self.net)?.min(Cash::ZERO).checked_neg()?;
+        let shortfall = self.other_flow()?.checked_add(self.transferred_basis_out)?
+            .checked_add(self.net)?.min(Cash::ZERO).checked_neg()?;
         // Existing non-principal value absorbs a loss first. A real negative
         // balance beyond principal remains a liability, not a second charge.
         let loss = self.loss.max(shortfall.min(principal));
@@ -142,8 +165,12 @@ impl RevolvingBook {
     }
 
     pub(crate) fn to_json(&self) -> Json {
-        Json::object()
-            .set("returned_principal", cash_json(self.returned))
+        let row = if self.transferred_basis_out.is_zero() {
+            Json::object()
+        } else {
+            Json::object().set("transferred_basis_out", cash_json(self.transferred_basis_out))
+        };
+        row.set("returned_principal", cash_json(self.returned))
             .set("principal_loss", cash_json(self.loss))
             .set("other_returned", cash_json(self.other_returned))
             .set("other_in", cash_json(self.other_in))
@@ -163,6 +190,8 @@ impl RevolvingBook {
             other_returned: cash(row, "other_returned")?,
             other_in: cash(row, "other_in")?,
             other_out: cash(row, "other_out")?,
+            transferred_basis_out: row.get("transferred_basis_out")
+                .map(|_| cash(row, "transferred_basis_out")).transpose()?.unwrap_or_default(),
             net: cash(row, "net")?,
             deficit: cash(row, "deficit")?,
             closed_contract_generation: row.uint_field("closed_contract_generation")?,
@@ -174,6 +203,7 @@ impl RevolvingBook {
                 value.other_returned,
                 value.other_in,
                 value.other_out,
+                value.transferred_basis_out,
                 value.deficit,
             ]
             .iter()
@@ -207,17 +237,26 @@ impl CapitalAllocation {
         let Some(r) = &self.revolving else {
             return Ok(Cash::ZERO);
         };
-        Ok(r.net.checked_add(r.other_flow()?)?.checked_add(r.loss)?.max(Cash::ZERO))
+        Ok(r.net.checked_add(r.other_flow()?)?.checked_add(r.transferred_basis_out)?
+            .checked_add(r.loss)?.max(Cash::ZERO))
     }
 
-    /// Classify an amount only after the caller has proved clear inventory,
-    /// orders, fees and cash. Use this for both the preview and the posting.
+    /// Legacy books without transfers have cash equal to their trading limit.
     pub fn return_parts(&self, total: Cash) -> Result<(Cash, Cash)> {
-        let other = self.surplus()?.min(total);
+        self.settled_return_parts(total, self.managed_principal()?.checked_add(self.surplus()?)?)
+    }
+
+    /// Only use after the Core's independent flat cash proof. Transferred
+    /// inventory can leave less principal in cash, or bring back more cash
+    /// than was ever allocated. Pay ordinary surplus, then recovered cost,
+    /// then unconsumed principal. No draw permission comes from this proof.
+    pub(crate) fn settled_return_parts(&self, total: Cash, free: Cash) -> Result<(Cash, Cash)> {
+        let managed = self.managed_principal()?;
+        let other = self.surplus()?.max(free.checked_sub(managed)?).min(total);
         let principal = total.checked_sub(other)?;
-        if !total.is_positive()
+        if !total.is_positive() || total > free
             || self.revolving.as_ref().is_none_or(|r| !r.deficit.is_zero())
-            || principal > self.managed_principal()?
+            || principal > managed
         {
             return Err(EconError::Conflict { what: "transfer exceeds reconciled book cash" });
         }

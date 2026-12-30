@@ -15,8 +15,20 @@ use std::process::Child;
 
 #[path="capital/personal_market.rs"] pub(super) mod personal_market;
 #[path="capital/paper.rs"] pub(super) mod paper;
+#[path="capital/extension.rs"] pub(super) mod extension;
+
+#[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+#[path = "capital/cold_sale.rs"]
+pub(super) mod cold_sale;
+
+#[path="capital/restart.rs"] pub(super) mod restart;
 
 pub(super) struct Owner {
+    restarts: BTreeMap<StrategyId, restart::Prior>,
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    cold_sale: Option<cold_sale::Consent>,
+    pub(super) pending_independent: Option<super::independent_spot::Pending>,
+    pub(super) history: super::independent_spot::Acquisition,
     market_probe: Option<personal_market::Probe>,
     addr: String,
     #[cfg(feature="polymarket-native")]
@@ -40,6 +52,7 @@ pub(super) struct Owner {
     usdm_funding_in_flight: bool,
     next_usdm_funding_poll: Instant,
     risk_blocked: bool,
+    pub(super) isolated: VecDeque<order_isolation::Pending>,
     workers: BTreeMap<StrategyId, Worker>,
     offline: BTreeMap<StrategyId, OfflineWorker>,
     pending_sends: BTreeMap<StrategyId, PendingSend>,
@@ -152,11 +165,17 @@ impl Owner {
             pending_session: None,
             pending_activation: None,
             deferred_revoke: None,
+            pending_independent: None,
+            history: Default::default(),
+            #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            cold_sale: None,
             risk_blocked: false,
+            isolated: Default::default(),
             preflights: BTreeMap::new(),
             usdm_transport,
             usdm_funding_in_flight: false,
             next_usdm_funding_poll: Instant::now(),
+            restarts: BTreeMap::new(),
             workers: BTreeMap::new(),
             offline: BTreeMap::new(),
             pending_sends: BTreeMap::new(),
@@ -169,7 +188,7 @@ pub(super) fn owner_credential_binding(config: &ServiceConfig) -> Option<Digest>
         return config.paper_service_digest;
     }
     #[cfg(feature = "capital-controlled-fixtures")]
-    if config.mode == Mode::LiveControlled {
+    if config.mode == Mode::LiveControlled && config.capital_fixture.is_some() {
         return config.capital_fixture.as_ref().map(|(digest, _)| *digest);
     }
     crate::credentials::capital_credential_binding(config).ok()
@@ -325,7 +344,7 @@ fn verified_binding(
         );
     }
     #[cfg(feature = "capital-controlled-fixtures")]
-    if config.mode == Mode::LiveControlled {
+    if config.mode == Mode::LiveControlled && config.capital_fixture.is_some() {
         let (digest, witness_dir) = config
             .capital_fixture
             .as_ref()
@@ -436,6 +455,14 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         let reply = query(rt, principal, raw, capability.as_ref());
         return send_to_id(&rt.sessions, sid, &reply);
     }
+    if action == Ok("EXTEND_GRANT") {
+        if !operator || capability.is_some() || principal != "private-operator" {
+            send_error(rt, sid, invalid("PERSONAL_OWNER_REQUIRED"));
+        } else if let Err(error) = extension::dispatch(rt, sid, raw) {
+            send_error(rt, sid, error);
+        }
+        return true;
+    }
     let preflight = action == Ok("PREFLIGHT");
     if preflight && rt.config.mode == Mode::Paper && raw.as_object().is_none_or(|o| o.len() != 2) {
         send_error(rt, sid, invalid("PAPER_CAPITAL_PREFLIGHT_INVALID"));
@@ -515,6 +542,10 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, message: &Json) -> bool {
         && matches!(&request.action, CapitalAction::ActivateContract { .. })) {
         send_error(rt, sid, invalid("CAPITAL_VERIFICATION_BUSY"));
         return true;
+    }
+    if !preflight && matches!(&request.action, CapitalAction::Revoke(_)) {
+        // Do not let an already queued exception cross the review window.
+        rt.gateway.invalidate_independent_spot();
     }
     owner.verifying = true;
     let tx = owner.tx.clone();
@@ -608,12 +639,14 @@ fn subscribe_symbol_book(rt:&mut Runtime,symbol:&str,key:Digest)->Result<()> {
     let stop=cancel.clone();
     thread::Builder::new().name("binance-book".into()).spawn(move||{
         let mut delay=250;
-        while !cancel.load(Ordering::Acquire) {
+        let mut attempts = crate::reader::ManagedAttempts::new(settings.max_reconnects);
+        while !cancel.load(Ordering::Acquire) && attempts.begin() {
             settings.source_generation=jsonutil::now_ns().max(1) as u64;
             let started=Instant::now();
             let link=PairInput{link:PairLink::Single,cancel:cancel.clone(),end_ns:i64::MAX,
                 generation:0,refresh:Default::default()};
             let _=run_config(settings.clone(),Some(link));
+            if !attempts.available() || cancel.load(Ordering::Acquire) { break; }
             if started.elapsed()>Duration::from_secs(10){delay=250;}
             thread::sleep(Duration::from_millis(delay));
             delay=(delay*2).min(5000);
@@ -632,6 +665,7 @@ fn publish_symbol(rt:&mut Runtime,c:&CapitalContract)->Result<()> {
         super::protection::registered_pair(rt);
         rt.capital_owner.as_ref().and_then(|o|o.binance.as_ref()).ok_or_else(||invalid("NO_BINANCE_OWNER"))?.publish_symbol(&id)?;
         add_binance_route(&mut rt.config,&id,row)?;
+        super::protection::loss::published(rt, &id)?;
         rt.authorized_sources.push(ticket_source(&rt.config,id.as_str())?);
     }
     Ok(())
@@ -691,7 +725,6 @@ fn subscribe_claim_book(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Di
         .set("wire_protocol", Json::str("polymarket"))
         .set("wire_public_ws", Json::str("OFFICIAL"))
         .set("authorized_scope", Json::str("data:public:polymarket"))
-        .set("max_reconnects", Json::int(0))
         .set("interval_ms", Json::int(0))
         .set("publish_depth", Json::int(1)))?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -700,7 +733,8 @@ fn subscribe_claim_book(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Di
     thread::Builder::new().name("personal-book".into()).spawn(move || {
         let mut delay = 250;
         let mut generation = initial;
-        while !cancel.load(Ordering::Acquire) {
+        let mut attempts = crate::reader::ManagedAttempts::new(settings.max_reconnects);
+        while !cancel.load(Ordering::Acquire) && attempts.begin() {
             generation = generation.saturating_add(1).max(jsonutil::now_ns().max(1) as u64);
             settings.source_generation = generation;
             let input = PairInput { link: PairLink::Single, cancel: cancel.clone(), end_ns: i64::MAX,
@@ -709,7 +743,9 @@ fn subscribe_claim_book(rt: &mut Runtime, id: &InstrumentId, row: &Json, key: Di
             let result = run_config(settings.clone(), Some(input));
             if cancel.load(Ordering::Acquire) { break; }
             let _ = jsonutil::save(&dir.join("retry.json"), &Json::object()
-                .set("reader_failed", Json::Bool(result.is_err())).set("time_ns", Json::int(jsonutil::now_ns())));
+                .set("reader_failed", Json::Bool(result.is_err()))
+                .set("retry_exhausted", Json::Bool(!attempts.available())).set("time_ns", Json::int(jsonutil::now_ns())));
+            if !attempts.available() { break; }
             if began.elapsed() > Duration::from_secs(10) { delay = 250; }
             thread::sleep(Duration::from_millis(delay));
             delay = (delay * 2).min(5000);
@@ -788,6 +824,7 @@ fn check_definition(config: &ServiceConfig, contract: &CapitalContract) -> Resul
     let takeover = doc.contains_key("position_transfer");
     if takeover && !desk
         || doc.len() != 3 + usize::from(desk) + usize::from(symbol.is_some()) + usize::from(exit.is_some()) + usize::from(takeover)
+            + usize::from(contract.resume_if_running()) + usize::from(contract.shared_quote())
         || !["instrument", "manifest", "program"]
             .iter()
             .all(|key| doc.contains_key(*key))
@@ -980,7 +1017,8 @@ fn capability_allows(rt: &Runtime, cap: &Capability, request: &CapitalCommand) -
                         .is_ok_and(|id| delegated_instrument(rt, cap, &id)))
         }
         CapitalAction::Authorize(_) | CapitalAction::Revoke(_)
-        | CapitalAction::ReturnPrincipal { .. } | CapitalAction::ExitPrincipal { .. } => false,
+        | CapitalAction::ReturnPrincipal { .. } | CapitalAction::ExitPrincipal { .. }
+        | CapitalAction::ExitPosition { .. } => false,
     }
 }
 
@@ -999,6 +1037,16 @@ pub(super) fn ticket_wait(rt: &Runtime, owner: &StrategyId, id: &str) -> Option<
         || rt.gateway.is_stopped() || rt.core().capital().active_contract(owner, contract_now_ms(rt)).is_none()
     { return Some("SEND_GATE_CLOSED"); }
     Some(rt.protection.wait_reason(rt))
+}
+
+// Explicit cancellations cannot cross an unresolved owner transition.
+// Read the authenticated in-memory binding without opening credentials.
+pub(super) fn manual_cancel_owner_ready(rt: &Runtime, binding: Digest) -> bool {
+    rt.capital_owner.as_ref().is_some_and(|owner| {
+        owner.credential_binding == Some(binding)
+            && !owner.verifying && owner.pending_session.is_none()
+            && owner.pending_activation.is_none() && owner.deferred_revoke.is_none()
+    })
 }
 
 pub(super) fn live_desk_binding(rt: &Runtime) -> Option<Digest> {
@@ -1125,6 +1173,22 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         }
         let mut receipts = Vec::new();
         for row in commands {
+            if row.str_field("action") == Ok("EXTEND_GRANT") {
+                let Ok(command) = myrmeon_core::capital::GrantExtension::from_json(row) else {
+                    return result("BLOCKED");
+                };
+                if !extension::bound(rt) || command.grant.grant_id != grant.grant_id
+                    || command.grant.generation != generation
+                {
+                    return result("BLOCKED");
+                }
+                match rt.core().grant_extension_receipt(&command) {
+                    Ok(Some(submission)) => receipts.push(submission_json(&submission)),
+                    Ok(None) => {}
+                    Err(_) => return result("BLOCKED").set("reason", Json::str("COMMAND_MISMATCH")),
+                }
+                continue;
+            }
             let mut raw = row.clone();
             if raw.str_field("action") == Ok("AUTHORIZE") {
                 if raw.get("credential_binding").is_some_and(|v| v.as_str() != Some(&grant.credential_binding.hex()))
@@ -1265,7 +1329,7 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
     let expiry = |event: &DomainEvent| {
         event.event_type == myrmeon_core::event::DomainEventType::CapitalManagementInstalled
             && matches!(event.payload.str_field("schema"),
-                Ok("myrmeon-desk-contract-expired/1" | "myrmeon-grant-expired/1"))
+                Ok("myrmeon-desk-contract-expired/1" | "myrmeon-grant-expired/1" | "myrmeon-contract-ended/1"))
     };
     let projection_status = if rt.core().pending_capital_receipt().is_some()
         || rt.journal.pending_matching(expiry)
@@ -1277,12 +1341,14 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
     };
     if let Some(cap) = capability {
         let grant = capital.grant().expect("checked capability grant");
+        // A delegated capability never inherits an operator-only desk grant.
+        let Some(expiry) = grant.expires_at_ms else { return result("BLOCKED"); };
         let limit = &grant.task_limits[&cap.task_id];
         let projection = Json::object()
             .set("grant_id", Json::str(&cap.grant.grant_id))
             .set("grant_generation", Json::int(cap.grant.generation as i64))
             .set("task_id", Json::str(&cap.task_id))
-            .set("expires_at_ms", Json::int(grant.expires_at_ms as i64))
+            .set("expires_at_ms", Json::int(expiry as i64))
             .set("revoked", Json::Bool(grant.revoked))
             .set("account_liability", Json::str(grant.account_liability.as_str()))
             .set(
@@ -1329,9 +1395,22 @@ pub(super) fn query(rt: &Runtime, principal: &str, request: &Json, capability: O
         };
         projection = projection.set("source_balance", balance);
     }
-    let reply = owner_reply("OK").set("capital", projection).set("workers", worker_status(rt));
+    let mut reply = owner_reply("OK").set("capital", projection).set("workers", worker_status(rt));
+    if projection_status == "DURABLE" && principal == "private-operator" && capability.is_none()
+        && extension::ready(rt)
+    {
+        if let Ok(review) = rt.core().grant_extension_review(contract_now_ms(rt)) {
+            reply = reply.set("grant_extension_review", review);
+        }
+    }
     match available_id {
-        Some(id) => reply.set("available_command_id", Json::str(id)),
+        Some(id) => {
+            let reply = reply.set("available_command_id", Json::str(id));
+            match rt.core().reviewed_replacement_digest() {
+                Ok(digest) => reply.set("reviewed_replacement_digest", Json::str(digest.hex())),
+                Err(_) => reply,
+            }
+        }
         None => reply,
     }
 }
@@ -1345,6 +1424,7 @@ pub(super) fn worker_status(rt: &Runtime) -> Json {
                 Json::object()
                     .set("strategy_id", Json::str(id.as_str()))
                     .set("worker_ready", Json::Bool(worker.ready.is_some()))
+                    .set("restart_authorized", Json::Bool(restart::allowed(rt, id)))
                     .set("ordered_input", Json::Bool(worker.ordered))
                     .set(
                         "worker_recovery",
@@ -1387,10 +1467,16 @@ fn dispatch_verified(rt: &mut Runtime, verified: Verified) {
     }
 }
 
+fn desk_grant_bound(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
+    rt.config.accepts_principal_grant(grant)
+        && (!grant.has_disabled_limit()
+            || rt.capital_owner.as_ref().and_then(|o| o.credential_binding) == Some(grant.credential_binding))
+        && (rt.config.mode != Mode::Live || live_desk_binding(rt) == Some(grant.credential_binding))
+}
+
 fn desk_balance(rt: &Runtime, grant: &myrmeon_core::capital::CapitalGrant) -> Result<Json> {
-    let bound = rt.config.accepts_principal_grant(grant)
-        && (rt.config.mode != Mode::Live || live_desk_binding(rt) == Some(grant.credential_binding));
-    desk_source_balance(rt, bound, !rt.core().capital().grant_expired() && grant.contains_time(contract_now_ms(rt)))
+    desk_source_balance(rt, desk_grant_bound(rt, grant),
+        !rt.core().capital().grant_expired() && grant.contains_time(contract_now_ms(rt)))
 }
 
 fn desk_source_balance(rt: &Runtime, bound: bool, funding: bool) -> Result<Json> {
@@ -1423,7 +1509,7 @@ fn desk_exit_idle(rt: &Runtime) -> bool {
     rt.capital_owner.as_ref().is_some_and(|owner| {
         owner.pending_activation.is_none() && owner.pending_sends.is_empty()
             && owner.workers.is_empty() && owner.offline.is_empty()
-    }) && rt.core().active_orders().next().is_none()
+    }) && rt.core().desk_exit_orders_clear(None)
 }
 
 // Bind the confirmed amount to the reviewed source, grant and destination.
@@ -1479,15 +1565,19 @@ fn principal_review(rt: &Runtime, request: &CapitalCommand) -> Result<Digest> {
         .set("grant", grant.to_json())
         .set("source_balance", desk_balance(rt, grant)?)
         .set("allocation", book)
-        .set("remaining_principal", Json::str(capital.remaining_principal().to_canonical()))
+        .set("remaining_principal", capital.remaining_principal_json())
         .set("task_remaining", Json::str(remaining.to_canonical()))
         .set("task_committed", capital.committed_task_principal(task)
             .map_or(Json::Null, |cash| Json::str(cash.to_canonical())))
         .set("request", command);
+    // With the grant ceiling disabled, remaining_principal carries no
+    // amount. Bind the reviewed charge against the independent account cap.
+    if grant.principal_limit.is_none() && !matches!(request.action, CapitalAction::TransferPosition { .. }) {
+        plan = plan.set("allocated_principal", Json::str(capital.allocated_principal().to_canonical()));
+    }
     if let CapitalAction::Split { source_allocation_id, allocations, .. } = &request.action {
-        let source = capital.allocation(source_allocation_id).ok_or_else(|| invalid("DESK_ALLOCATION_REQUIRED"))?;
         let total = allocations.iter().try_fold(Cash::ZERO, |sum, a| sum.checked_add(a.amount))?;
-        let (principal, other) = source.return_parts(total)?;
+        let (principal, other) = rt.core().reviewed_desk_return(source_allocation_id, total)?;
         let destinations = allocations.iter().map(|a| {
             capital.allocation(&a.allocation_id).map_or(Ok(Json::Null), |book|
                 rt.core().capital_book_exit_view(&book.strategy, &bids, &asks))
@@ -1555,16 +1645,27 @@ fn desk_posting_ready(rt: &Runtime, action: &CapitalAction) -> bool {
         Allocate { allocation, .. } => ready(&allocation.strategy),
         TransferPosition {
             strategy_id,
+            instrument,
             sources,
             ..
         } => {
-            ready(strategy_id)
+            super::order_isolation::disposition_dependency(rt, instrument).is_none()
+                && super::protection::loss::position_priced(rt, instrument, strategy_id, sources)
+                && ready(strategy_id)
                 && sources.iter().all(|source| {
                     rt.core()
                         .capital()
                         .allocation_for_strategy(&source.source_strategy)
                         .is_none_or(|book| ready(&book.strategy))
                 })
+        }
+        ExitPosition { allocation_id, instrument, quantity, .. } => {
+            let Some(source) = rt.core().capital().allocation(allocation_id) else { return false; };
+            let transfer = myrmeon_core::capital::PositionTransferSource {
+                source_strategy: source.strategy.clone(), quantity: *quantity,
+            };
+            source.revolving.is_some() && ready(&source.strategy)
+                && super::protection::loss::position_priced(rt, instrument, &desk, &[transfer])
         }
         ActivateContract { contract, .. } => ready(&contract.strategy),
         // The source is also checked for non-desk splits below.
@@ -1588,6 +1689,14 @@ fn contract_review(rt: &Runtime, command: Digest, nonce: Digest) -> Result<Diges
 }
 
 fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
+    // Returning inventory is a private, controlled Spot desk operation.
+    // Never accept a pool witness or a delegated transfer for this path.
+    if matches!(request.action, CapitalAction::ExitPosition { .. })
+        && (rt.config.mode != Mode::LiveControlled || rt.config.product != Product::Spot
+            || rt.core().capital().grant().is_none_or(|g| g.desk_source.is_none()))
+    {
+        return Err(invalid("DESK_CAPITAL_NOT_ENABLED"));
+    }
     // Apply Core's activation and replay rule before staging any venue work.
     if let CapitalAction::ActivateContract { contract, .. } = &request.action {
         contract.check_execution_scope(rt.config.mode)?;
@@ -1595,10 +1704,22 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
     let current = rt.core().capital().grant();
     let authority = match &request.action {
         CapitalAction::Authorize(next) => {
-            if current.is_some_and(|old| old.desk_source != next.desk_source
-                && !(rt.core().capital().grant_expired() && old.validate_expired_renewal(next).is_ok()))
+            if current.is_some_and(|old| old.principal_limit.is_some() != next.principal_limit.is_some()
+                || old.expires_at_ms.is_some() != next.expires_at_ms.is_some())
             {
-                return Err(invalid("CAPITAL_FUNDING_SOURCE_CHANGED"));
+                return Err(invalid("CAPITAL_GRANT_LIMIT_MODE_CHANGED"));
+            }
+            if let Some(old) = current.filter(|old| old.desk_source != next.desk_source) {
+                // One additional Task changes the source membership. Verify the
+                // exact two-sided review here before staging any venue operation.
+                let allowed = rt.core().capital().grant_expired()
+                    && (old.validate_expired_renewal(next).is_ok()
+                        || rt.config.mode == Mode::LiveControlled
+                            && request.reviewed_replacement_digest.is_some_and(|digest|
+                                rt.core().reviewed_task_addition_digest(next).is_ok_and(|proof| proof == digest)));
+                if !allowed {
+                    return Err(invalid("CAPITAL_FUNDING_SOURCE_CHANGED"));
+                }
             }
             // An account opened with Manual cash cannot switch sources.
             if current.is_none() && rt.config.has_manual_book()
@@ -1618,9 +1739,7 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
         };
     };
     let live = rt.config.mode == Mode::Live;
-    if !rt.config.accepts_principal_grant(grant)
-        || live && live_desk_binding(rt) != Some(grant.credential_binding)
-    {
+    if !desk_grant_bound(rt, grant) {
         return Err(invalid("DESK_CAPITAL_NOT_ENABLED"));
     }
     // Keep one principal action allowlist for both markets and replay.
@@ -1633,7 +1752,8 @@ fn desk_operation(rt: &Runtime, request: &CapitalCommand) -> Result<bool> {
                 contract.desk_order_cap().is_ok()
             } else {
                 contract.definition.as_object().is_some_and(|fields| fields.keys().all(|key|
-                        matches!(key.as_str(), "instrument" | "manifest" | "program" | "manual_exit" | "position_transfer")))
+                        matches!(key.as_str(), "instrument" | "manifest" | "program" | "manual_exit" | "position_transfer"
+                            | "restart_policy_v1" | "shared_quote_v1")))
             };
             valid && rt.core().desk_instrument_allowed(grant, &InstrumentId::new(contract.definition.str_field("instrument")?)?)
                 && rt.core().capital().allocation(&contract.allocation_id).is_some_and(|book|
@@ -1695,6 +1815,7 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
             | CapitalAction::Split { source_allocation_id: allocation_id, .. }
             | CapitalAction::ReturnPrincipal { allocation_id, .. }
             | CapitalAction::ExitPrincipal { allocation_id, .. }
+            | CapitalAction::ExitPosition { allocation_id, .. }
                 if desk && rt.core().capital().allocation(allocation_id)
                     .is_some_and(|book| book.strategy != *original && book.revolving.is_some()) => {}
             CapitalAction::TransferPosition { .. } => {}
@@ -1728,11 +1849,17 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     if !matches!(&request.action, CapitalAction::Revoke(_))
         && (!management_ready(rt)
             || journal_admission_blocked(rt)
-            || rt.core().capital_domain_uncertain())
+            || rt.core().capital_domain_uncertain() || rt.protection.reservations_only())
     {
         return Err(invalid("CAPITAL_OWNER_NOT_READY"));
     }
-    if !rt.economic_restore_complete {
+    // A partial review must never disable revocation of the original grant.
+    if !rt.economic_restore_complete && !(rt.restore.personal_review_ready
+        && matches!(&request.action, CapitalAction::Revoke(_))) {
+        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        if !preflight && matches!(request.action, CapitalAction::Revoke(_)) {
+            cold_sale::fence_revocation(rt, &request)?;
+        }
         return Err(invalid("CAPITAL_ECONOMIC_RESTORE_REQUIRED"));
     }
     if desk && !matches!(request.action, CapitalAction::Revoke(_))
@@ -1740,7 +1867,14 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
     {
         return Err(invalid("DESK_CAPITAL_ACCOUNT_EVIDENCE_REQUIRED"));
     }
-    if matches!(request.action, CapitalAction::ExitPrincipal { .. }) && !desk_exit_idle(rt) {
+    if matches!(request.action, CapitalAction::ExitPosition { .. })
+        && rt.core().capital().grant().is_none_or(|grant| !grant.revoked)
+    {
+        return Err(invalid("DESK_CAPITAL_EXIT_REQUIRES_REVOCATION"));
+    }
+    if matches!(request.action, CapitalAction::ExitPrincipal { .. } | CapitalAction::ExitPosition { .. })
+        && !desk_exit_idle(rt)
+    {
         return Err(invalid("DESK_CAPITAL_EXIT_NOT_IDLE"));
     }
     if desk && !request.is_operator_command() && !matches!(request.action, CapitalAction::ActivateContract { .. })
@@ -1759,7 +1893,8 @@ fn apply(rt: &mut Runtime, verified: Verified) -> Result<Option<Json>> {
         });
         let changing_busy_book = match &request.action {
             CapitalAction::AddPrincipal { allocation_id, .. } | CapitalAction::ReturnPrincipal { allocation_id, .. }
-            | CapitalAction::ExitPrincipal { allocation_id, .. } => !idle(allocation_id),
+            | CapitalAction::ExitPrincipal { allocation_id, .. }
+            | CapitalAction::ExitPosition { allocation_id, .. } => !idle(allocation_id),
             CapitalAction::Split { source_allocation_id, allocations, .. } =>
                 !idle(source_allocation_id) || allocations.iter().any(|a|
                     capital.allocation(&a.allocation_id).is_some() && !idle(&a.allocation_id)),
@@ -2032,23 +2167,62 @@ fn durable_json(receipt: &CapitalReceipt) -> Json {
     result("DURABLE").set("receipt", receipt.to_json())
 }
 
+// The Journal proves the event identity, not when the owner observed it.
+// Record the owner clock when the exact intent ACK is observed. Its new
+// deadline cannot be used until that observation is itself durable.
+pub(super) fn observe_extension_deadline(rt: &mut Runtime) -> Result<u64> {
+    let now = contract_now_ms(rt);
+    if rt.core().capital().confirmed_grant().is_some()
+        && rt.core().grant_expiry_deadline_ms().is_some_and(|deadline| now >= deadline)
+    {
+        retire_expired_desk_workers(rt, now);
+        if !rt.core().capital().grant_expired() {
+            return Err(invalid("GRANT_EXPIRY_UNRECORDED"));
+        }
+    }
+    Ok(now)
+}
+
 pub(super) fn acknowledged(rt: &mut Runtime, released: &[DomainEvent]) {
     if rt.capital_owner.is_none() {
         return;
     }
-    if let Some(pending) = rt.core().pending_capital_receipt() {
+    if let Some((epoch, sequence, id)) = rt.core().pending_capital_ack_target() {
         let event = released.iter().find(|event| {
-            event.stream_epoch == pending.epoch
-                && event.sequence == pending.sequence
-                && event.event_id == pending.event_id
+            event.stream_epoch == epoch && event.sequence == sequence && event.event_id == id
         });
         if let Some(event) = event {
-            match rt.core_mut().ack_capital_command(
-                event.stream_epoch,
-                event.sequence,
-                event.event_id,
-            ) {
+            let extension = rt.core().pending_capital_receipt()
+                .is_some_and(|receipt| receipt.effect.get("grant_extension").is_some());
+            let result = if extension {
+                let Ok(now) = observe_extension_deadline(rt) else {
+                    // An unrecorded closure keeps the original session and risk fence.
+                    rt.backpressure = true;
+                    rt.gateway.set_capital_risk_blocked(true);
+                    return;
+                };
+                if event.payload.str_field("schema") == Ok("myrmeon-grant-extension/3") {
+                    let mono = rt.authority.now();
+                    let logical = rt.visible_time(&mono, None);
+                    let result = rt.core_mut().ack_grant_extension_intent(
+                        epoch, sequence, id, now, &logical, &mono,
+                    );
+                    if let Ok(None) = result {
+                        // The proof is ordered behind all intervening events. Keep the
+                        // original receipt and caller pinned until its own ACK arrives.
+                        flush_core_events(rt);
+                    }
+                    result
+                } else {
+                    rt.core_mut().ack_capital_command(epoch, sequence, id)
+                }
+            } else {
+                rt.core_mut().ack_capital_command(epoch, sequence, id)
+            };
+            match result {
                 Ok(Some(receipt)) => {
+                    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                    super::spot_receipts::capital_acknowledged(rt, event, &receipt);
                     if event.payload.get("effect").and_then(|e| e.get("net_inflow_by_strategy")).is_some() {
                         super::protection::loss::capital_acknowledged(rt, event);
                     }
@@ -2198,65 +2372,7 @@ fn lease_id(contract: &CapitalContract) -> Digest {
 }
 
 pub(super) fn restore_workers(rt: &mut Runtime) {
-    // Replaying a Live book restores economic obligations, never a Worker.
-    // Only controlled simulation may recreate a sender from a previous epoch.
-    if rt.capital_owner.is_none() || rt.config.mode != Mode::LiveControlled
-        || rt.core().capital().grant().is_some_and(|grant| grant.desk_source.is_some())
-    {
-        return;
-    }
-    let contracts: Vec<_> = rt.core().capital().contracts().cloned().collect();
-    for contract in contracts {
-        let strategy = &contract.strategy;
-        rt.gateway.authorize_strategy(strategy.as_str());
-        let ready_for_launch = rt
-            .core()
-            .capital()
-            .active_contract(strategy, contract_now_ms(rt))
-            .is_some()
-            && rt.economic_restore_complete
-            && !rt.stopped_strategies.contains(strategy);
-        if ready_for_launch
-            && !rt
-                .capital_owner
-                .as_ref()
-                .expect("enabled owner")
-                .workers
-                .contains_key(strategy)
-        {
-            if contract_manifest(&contract).ok().is_some_and(|manifest| {
-                crate::worker::paper_recovery_policy(&manifest) == "CANDLE_CPU_ASYNC_ADOPTION"
-            }) {
-                rt.gateway.close_capital_lease(strategy);
-                if rt
-                    .durable_fences
-                    .insert(
-                        strategy.clone(),
-                        "CAPITAL_ORDERED_CROSS_SERVICE_PROOF_REQUIRED",
-                    )
-                    .is_none()
-                {
-                    write_fault(
-                        rt,
-                        rt.faults
-                            .observe(
-                                "WORKER",
-                                "CAPITAL_ORDERED_WORKER",
-                                "BLOCKED",
-                                "CAPITAL_ORDERED_CROSS_SERVICE_PROOF_REQUIRED",
-                            )
-                            .set(
-                                "evidence",
-                                Json::object().set("strategy_id", Json::str(strategy.as_str())),
-                            ),
-                    );
-                }
-                continue;
-            }
-            let resume_allowed = contract.kind == CapitalContractKind::Continuous;
-            launch_and_log(rt, &contract, false, resume_allowed);
-        }
-    }
+    restart::restore(rt);
 }
 
 #[cfg(test)]
@@ -2338,6 +2454,7 @@ fn launch(
     }
     let owner = rt.capital_owner.as_mut().expect("enabled owner");
     let mut old_child = None;
+    if restart_release { owner.restarts.remove(strategy); }
     if let Some(old) = owner.workers.remove(strategy) {
         if old.authorization.manifest_digest != contract.manifest_digest {
             rt.worker_inputs
@@ -2445,6 +2562,10 @@ fn launch(
             "ready_file",
             Json::str(root.join("worker.ready").to_string_lossy()),
         );
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    let worker_cfg = if let Some(approval) = &owner.cold_sale {
+        worker_cfg.set("reinitialize_approval", Json::str(approval.reset_ref(contract)?))
+    } else { worker_cfg };
     thread::spawn(move || {
         if let Some(mut child) = old_child {
             let _ = child.kill();
@@ -2491,18 +2612,27 @@ pub(super) fn retire_expired_desk_workers(rt: &mut Runtime, now: u64) {
     let Some(owner) = rt.capital_owner.as_ref() else { return; };
     let capital = rt.core().capital();
     let Some(grant) = capital.grant() else { return; };
-    let record = rt.economic_restore_complete && !journal_admission_blocked(rt)
-        && rt.core().pending_capital_receipt().is_none();
-    let due = now >= grant.expires_at_ms && !grant.revoked && !capital.grant_expired();
-    let desk = grant.desk_source.is_some();
-    if !desk && !due { return; }
+    let due = !grant.revoked && !capital.grant_expired()
+        && rt.core().grant_expiry_deadline_ms().is_some_and(|deadline| now >= deadline);
+    // Only an extension leaves the old grant and contracts in force while
+    // pending. Its due closure is an existing obligation. Preserve it behind
+    // the extension in the outbox or deferred queue even under backpressure.
+    // Closing a generation consumes no cash and needs no venue history.
+    // A scoped recovery has the local ledger and may retain unknown orders.
+    let record = (rt.economic_restore_complete || rt.restore.personal_review_ready
+        || restart::any(rt)) && match rt.core().pending_capital_receipt() {
+        Some(pending) => pending.effect.get("grant_extension").is_some()
+            && (due || !journal_admission_blocked(rt)),
+        None => !journal_admission_blocked(rt),
+    };
+
     // The gateway must close even while a previous handoff is draining or
     // journaling is blocked. Never release the outstanding order's funds here.
     let expired: Vec<_> = capital.contracts().filter(|c| {
         let id = &c.strategy;
         let worker = owner.workers.contains_key(id) || owner.offline.contains_key(id)
             || owner.pending_sends.contains_key(id) || owner.waiting_ticket.contains_key(id);
-        due || desk && (c.expires_at_ms <= now && (worker || record && capital.confirmed_contract(id).is_some())
+        due || (c.expires_at_ms <= now && (worker || record && capital.confirmed_contract(id).is_some())
             || worker && record && capital.confirmed_contract(id).is_none())
     }).map(|c| c.strategy.clone()).collect();
     if expired.is_empty() && !due { return; }
@@ -2526,10 +2656,8 @@ pub(super) fn retire_expired_desk_workers(rt: &mut Runtime, now: u64) {
     let logical = rt.visible_time(&mono, None);
     let mut changed = false;
     let observe = (|| -> Result<()> {
-        if desk {
-            for id in &expired {
-                changed |= rt.core_mut().observe_desk_expiry(id, now, &logical, &mono)?;
-            }
+        for id in &expired {
+            changed |= rt.core_mut().observe_desk_expiry(id, now, &logical, &mono)?;
         }
         if due {
             changed |= rt.core_mut().observe_grant_expiry(now, &logical, &mono)?;
@@ -2545,10 +2673,38 @@ pub(super) fn retire_expired_desk_workers(rt: &mut Runtime, now: u64) {
     if changed { flush_core_events(rt); }
 }
 
+// A scoped STOP closes the gateway first. The durable stop log bridges
+// crashes before the journaled close. Replay never reads that file to
+// reconstruct an earlier order. A bare tag or PAPER pause has no target.
+fn record_ended_contracts(rt: &mut Runtime) {
+    if rt.scoped_stops.ends.is_empty() || rt.scoped_stops.invalid
+        || rt.core().pending_capital_receipt().is_some() || journal_admission_blocked(rt)
+    { return; }
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    for (owner, (target, command)) in std::mem::take(&mut rt.scoped_stops.ends) {
+        if !rt.stopped_strategies.contains(&owner) || capital_stop_target(rt, &owner) != Some(target) {
+            continue;
+        }
+        let Some(contract) = rt.core().capital().confirmed_contract(&owner) else { continue };
+        let digest = Digest::of_json(&contract.to_json());
+        match rt.core_mut().observe_contract_end(&owner, digest, command, &logical, &mono) {
+            Ok(true) => flush_core_events(rt),
+            Ok(false) => {}
+            Err(error) => {
+                rt.scoped_stops.ends.insert(owner, (target, command));
+                rt.diagnostics.append(rt.config.status_file.with_extension("management.log"),
+                    &protocol::error_message("CONTRACT_END_PENDING", &error.to_string()));
+            }
+        }
+    }
+}
+
 pub(super) fn maintenance(rt: &mut Runtime) {
     if rt.capital_owner.is_none() {
         return;
     }
+    record_ended_contracts(rt);
     expire_usd_m_wallet_scope(rt);
     let now = contract_now_ms(rt);
     retire_expired_desk_workers(rt, now);
@@ -2584,6 +2740,7 @@ pub(super) fn maintenance(rt: &mut Runtime) {
                 .is_some_and(|child| child.try_wait().ok().flatten().is_some())
         {
             worker.child = None;
+            if worker.ready.is_some() { restart::retire(&rt.config, worker.lease); }
             worker.ready = None;
             worker.error = Some("CAPITAL_WORKER_EXITED");
             if !worker.single || worker.receipt.is_none() {
@@ -2592,7 +2749,7 @@ pub(super) fn maintenance(rt: &mut Runtime) {
         }
     }
     poll_ordered_workers(rt);
-    derive_restart_authority(rt);
+    restart::poll(rt);
     schedule_usdm_funding(rt);
 }
 
@@ -2604,7 +2761,14 @@ pub(super) fn requires_dispatch_release(rt: &Runtime) -> bool {
     rt.capital_owner.is_some() && (rt.restore.epoch > 1 || rt.config.product == Product::Perpetual)
 }
 
+pub(super) fn drain_pending(rt: &Runtime) -> bool {
+    rt.capital_owner.as_ref().is_some_and(|owner| owner.usdm_funding_in_flight
+        || owner.verifying || owner.pending_session.is_some() || owner.deferred_revoke.is_some()
+        || !owner.pending_sends.is_empty() || !owner.isolated.is_empty())
+}
+
 fn schedule_usdm_funding(rt: &mut Runtime) {
+    if rt.shutdown.active() { return; }
     let Some(owner) = rt.capital_owner.as_ref() else { return };
     let Some(transport) = owner.usdm_transport.as_ref() else { return };
     if owner.usdm_funding_in_flight || !owner.venue_funding_verified || Instant::now() < owner.next_usdm_funding_poll
@@ -2628,16 +2792,22 @@ fn schedule_usdm_funding(rt: &mut Runtime) {
 pub(super) fn usd_m_funding_result(rt: &mut Runtime, economic_sequence: u64, evidence: Result<Json>) {
     let Some(owner) = rt.capital_owner.as_mut() else { return };
     owner.usdm_funding_in_flight = false;
-    if !owner.venue_funding_verified || journal_admission_blocked(rt) { return; }
+    if !owner.venue_funding_verified || journal_admission_blocked(rt) {
+        if rt.shutdown.active() { rt.shutdown.delivery.reject(); }
+        return;
+    }
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
     match evidence.and_then(|window| rt.core_mut().observe_usdm_funding_window(economic_sequence, window, &logical, &mono)) {
         Ok(()) => {
             flush_core_events(rt);
         }
-        Err(error) => rt.diagnostics.append(rt.config.status_file.with_extension("management.log"), &Json::object()
-            .set("type", Json::str("CAPITAL_USDM_FUNDING_DEFERRED"))
-            .set("reason", Json::str(error.to_string()))),
+        Err(error) => {
+            if rt.shutdown.active() { rt.shutdown.delivery.reject(); }
+            rt.diagnostics.append(rt.config.status_file.with_extension("management.log"), &Json::object()
+                .set("type", Json::str("CAPITAL_USDM_FUNDING_DEFERRED"))
+                .set("reason", Json::str(error.to_string())));
+        }
     }
 }
 
@@ -2719,6 +2889,7 @@ pub(super) fn ready(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
         return false;
     };
     if rt.worker_by_strategy.get(&strategy) != Some(&sid)
+        || !restart::ready(rt, &strategy, msg)
         || msg.str_field("manifest_digest") != Ok(contract.manifest_digest.hex().as_str())
         || msg.uint_field::<u64>("generation").ok() != session.installed_auth_generation
         || !matches!(
@@ -2886,7 +3057,7 @@ fn open_lease(rt: &Runtime, strategy: &StrategyId) {
     {
         return;
     }
-    let expiry = contract.expires_at_ms.min(grant.expires_at_ms);
+    let expiry = grant.expires_at_ms.map_or(contract.expires_at_ms, |end| end.min(contract.expires_at_ms));
     let expires_at_ns = i64::try_from(expiry)
         .ok()
         .and_then(|expiry| expiry.checked_mul(1_000_000));
@@ -2897,6 +3068,11 @@ fn open_lease(rt: &Runtime, strategy: &StrategyId) {
         }
         rt.gateway
             .bind_capital_lease(strategy, worker.send_lease, expiry, qualification.map(|scope| scope.at));
+        if session.writer.shared.restart_input.get().is_some()
+            && rt.gateway.capital_lease_active(strategy)
+            && !restart::record(rt, contract, session.id) {
+            rt.gateway.close_capital_lease(strategy);
+        }
     }
 }
 
@@ -2912,6 +3088,7 @@ pub(super) fn recovery_authorized(
     if generation_changed {
         let previous = generation.checked_sub(1);
         for (id, worker) in &owner.workers {
+            if owner.restarts.contains_key(id) {continue;}
             let Some(sid) = worker.ready.filter(|sid| rt.worker_by_strategy.get(id) == Some(sid)) else {
                 continue;
             };
@@ -2934,168 +3111,46 @@ pub(super) fn recovery_worker_ready(rt: &Runtime, strategy: &StrategyId) {
     }
 }
 
-fn derive_restart_authority(rt: &mut Runtime) {
-    let Some(owner) = rt.capital_owner.as_ref() else {
-        return;
-    };
-    if rt.restore.epoch <= 1
-        || rt.config.has_manual_book()
-        || rt.core().capital().grant_expired()
-        || !wallet_scope_valid(owner)
-        || owner.risk_blocked
-        || owner.deferred_revoke.is_some()
-        || rt.core().pending_capital_receipt().is_some()
-        || !rt.economic_restore_complete
-        || !rt.restore.reconciled_in_memory
-        || rt.restore.previous_writer.is_none()
-        || rt.restore.current_writer.is_none()
-        || rt.restore.previous_writer == rt.restore.current_writer
-        || rt.restore.durable_digest.is_none()
-        || rt.journal.durable_prefix() < rt.restore.correction_end
-        || rt.core().is_stopped()
-        || rt.backpressure
-        || rt.gateway_disconnected
-        || rt.historical_read_pending
-        || !matches!(
-            rt.send_control,
-            "AWAITING_SEND_GRANT" | "SCOPED_RESTART_AUTHORIZED"
-        )
-    {
-        return;
+pub(super) fn placement_lease(rt: &Runtime, strategy: &StrategyId, sid: u64) -> Option<Digest> {
+    let owner = rt.capital_owner.as_ref()?;
+    if owner.restarts.contains_key(strategy) && !restart::allowed(rt, strategy) { return None; }
+    if owner.risk_blocked && !independent_worker(rt, strategy) {
+        return None;
     }
-    let Some(grant) = rt.core().capital().grant().filter(|grant| {
-        grant.contains_time(contract_now_ms(rt)) && owner.credential_binding == Some(grant.credential_binding)
-    }) else {
-        return;
-    };
-    let Some(report) = rt
-        .restore
-        .diagnostics
-        .as_ref()
-        .filter(|report| report.str_field("account_authority") == Ok("EXTERNAL"))
-    else {
-        return;
-    };
-    let Some(account_witness) = report
-        .str_field("account_witness_digest")
-        .ok()
-        .filter(|digest| Digest::parse_hex(digest).is_ok())
-    else {
-        return;
-    };
-    let Some(account_cutoff) = report
-        .get("account_coverage")
-        .and_then(|coverage| coverage.int_field("through_ns").ok())
-        .filter(|cutoff| {
-            report
-                .int_field("prior_durable_logical_ns")
-                .is_ok_and(|prior| *cutoff >= prior)
-        })
-    else {
-        return;
-    };
-    let generation = rt.core().auth_generation();
-    let candidate = owner.workers.iter().find_map(|(strategy, worker)| {
-        if worker.restart_release
-            || !worker.resume_allowed
-            || worker.error.is_some()
-            || rt.stopped_strategies.contains(strategy)
-            || rt.gateway.identity_conflicted(strategy)
-            || rt.restart_grants.contains_key(strategy)
-        {
-            return None;
-        }
-        let sid = worker.ready?;
-        let session = rt.sessions.get(&sid)?;
-        let contract = rt.core().capital().active_contract(strategy, contract_now_ms(rt))?;
-        (rt.worker_by_strategy.get(strategy) == Some(&sid)
-            && session.ready_generation == Some(generation)
-            && session.manifest_digest == Some(contract.manifest_digest)
-            && session.program_digest == Some(contract.program_digest)
-            && fresh_execution_source(rt, session))
-        .then_some((
-            strategy.clone(),
-            contract.manifest_digest,
-            contract.program_digest,
-            sid,
-            worker.child.as_ref().map(|child| child.id()),
-        ))
-    });
-    let Some((strategy, manifest, program, worker_session, worker_pid)) = candidate else {
-        return;
-    };
-    if rt.config.stop_file.try_exists().unwrap_or(true)
-        || journal_admission_blocked(rt)
-        || rt.core().has_unresolved_settlement()
-        || rt.core().metrics().open_orders != 0
-        || rt
-            .gateway
-            .stop_records()
-            .iter()
-            .any(|stop| stop.target == gateway::StopTarget::Lane && stop.reason != "INITIAL_STOP")
-    {
-        return;
-    }
-    let first = rt.send_control == "AWAITING_SEND_GRANT";
-    let next = if first {
-        let Some(next) = generation.checked_add(1) else {
-            return;
-        };
-        next
-    } else {
-        generation
-    };
-    let observation = Json::object()
-        .set("type", Json::str("CAPITAL_RESTART_AUTHORITY_DERIVED"))
-        .set("strategy_id", Json::str(strategy.as_str()))
-        .set("generation", Json::int(next as i64))
-        .set("grant_id", Json::str(&grant.grant_id))
-        .set("grant_generation", Json::int(grant.generation as i64))
-        .set("manifest_digest", Json::str(manifest.hex()))
-        .set("program_digest", Json::str(program.hex()))
-        .set("worker_session", Json::int(worker_session as i64))
-        .set("worker_pid", worker_pid.map_or(Json::Null, |pid| Json::int(i64::from(pid))))
-        .set("account_witness_digest", Json::str(account_witness))
-        .set("account_cutoff_ns", Json::int(account_cutoff))
-        .set(
-            "previous_durable_prefix",
-            Json::int(rt.restore.durable_prefix as i64),
-        )
-        .set(
-            "previous_writer",
-            Json::str(
-                rt.restore
-                    .previous_writer
-                    .as_deref()
-                    .expect("verified previous writer"),
-            ),
-        )
-        .set(
-            "recovery_writer",
-            Json::str(
-                rt.restore
-                    .current_writer
-                    .as_deref()
-                    .expect("verified writer"),
-            ),
-        )
-        .set(
-            "durable_prefix",
-            Json::int(rt.journal.durable_prefix() as i64),
-        );
-    install_scoped_restart(rt, &strategy, manifest, program, next, first);
-    rt.diagnostics.append(
-        rt.config.status_file.with_extension("management.log"),
-        &observation,
-    );
-    write_status(rt);
+    worker_send_lease(rt, owner, strategy, sid)
 }
 
-pub(super) fn placement_lease(rt: &Runtime, strategy: &StrategyId, sid: u64) -> Option<Digest> {
-    rt.core().capital().active_contract(strategy, contract_now_ms(rt))?;
+pub(super) fn independent_worker(rt: &Runtime, strategy: &StrategyId) -> bool {
+    let Some(owner) = rt.capital_owner.as_ref() else {return false;};
+    let Some(grant) = rt.core().capital().confirmed_grant() else {return false;};
+    owner.risk_blocked && !owner.verifying && owner.deferred_revoke.is_none()
+        && owner.credential_binding == Some(grant.credential_binding) && wallet_scope_valid(owner)
+        && (sends_open(rt) || restart::allowed(rt, strategy)) && rt.gateway.capital_lease_active(strategy)
+        && order_isolation::independent_worker(rt, strategy)
+}
+
+pub(super) fn controlled_spot_binding(rt: &Runtime, binding: Digest) -> bool {
+    rt.capital_owner.as_ref().is_some_and(|owner| {
+        owner.risk_blocked && !owner.verifying && owner.credential_binding == Some(binding)
+            && owner.deferred_revoke.is_none() && wallet_scope_valid(owner)
+    })
+}
+
+pub(super) fn controlled_spot_lease(
+    rt: &Runtime, strategy: &StrategyId, sid: u64, binding: Digest,
+) -> Option<Digest> {
     let owner = rt.capital_owner.as_ref()?;
-    if owner.risk_blocked
-        || !wallet_scope_valid(owner)
+    if !(sends_open(rt) || restart::allowed(rt, strategy)) || !owner.risk_blocked || owner.verifying || owner.credential_binding != Some(binding)
+        || rt.core().capital().confirmed_grant()?.credential_binding != binding
+    {
+        return None;
+    }
+    worker_send_lease(rt, owner, strategy, sid)
+}
+
+fn worker_send_lease(rt: &Runtime, owner: &Owner, strategy: &StrategyId, sid: u64) -> Option<Digest> {
+    rt.core().capital().active_contract(strategy, contract_now_ms(rt))?;
+    if !wallet_scope_valid(owner)
         || owner.deferred_revoke.is_some()
         || rt.durable_fences.contains_key(strategy)
     {
@@ -3129,7 +3184,15 @@ pub(super) fn refresh_risk_fence(rt: &mut Runtime) {
         || rt.gateway_disconnected
         || rt.historical_read_pending
         || !rt.economic_restore_complete
-        || rt.core().capital_domain_uncertain();
+        || rt.core().capital_domain_uncertain() || rt.protection.reservations_only();
+    {
+        let incomplete = !rt.economic_restore_complete && !rt.restore.personal_review_ready;
+        #[cfg(all(test, feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        let incomplete = incomplete && !rt.gateway.restricted_only();
+        if rt.backpressure || rt.gateway_disconnected || rt.historical_read_pending || incomplete {
+            rt.gateway.invalidate_independent_spot();
+        }
+    }
     let owner = rt.capital_owner.as_mut().expect("enabled owner");
     if owner.risk_blocked != blocked {
         owner.risk_blocked = blocked;
@@ -3209,6 +3272,7 @@ pub(super) fn stopped(rt: &mut Runtime, id: &StrategyId) {
     };
     owner.offline.remove(id);
     if let Some(worker) = owner.workers.get_mut(id) {
+        if worker.ready.is_some() { restart::retire(&rt.config, worker.lease); }
         worker.ready = None;
         if let Some(child) = worker.child.take() {
             reap(child);
@@ -3283,6 +3347,7 @@ pub(super) fn detached(rt: &mut Runtime, mut session: Session) {
     let Some(worker) = owner.workers.get_mut(&id) else {
         return;
     };
+    if session.writer.shared.restart_input.get().is_some() { restart::retire(&rt.config, worker.lease); }
     if worker.ready.take() != Some(session.id) {
         return;
     }
@@ -3471,8 +3536,24 @@ fn launch_ordered_replacement(rt: &mut Runtime, id: &StrategyId) {
     });
 }
 
+#[cfg(feature = "polymarket-native")]
+pub(super) fn needs_funding_check(rt: &Runtime) -> bool {
+    rt.config.managed_personal_resource_scope()
+        && rt.capital_owner.as_ref().is_some_and(|owner| !owner.venue_funding_verified)
+}
+
+#[cfg(feature = "polymarket-native")]
+pub(super) fn confirm_rechecked_funding(rt: &mut Runtime) {
+    if let Some(owner) = rt.capital_owner.as_mut() {
+        owner.venue_funding_verified = true;
+    }
+}
+
 pub(super) fn personal_ready(rt: &Runtime) -> bool {
-    sends_open(rt) && rt.capital_owner.as_ref().is_some_and(wallet_scope_valid)
+    (sends_open(rt) || (rt.restore.personal_review_ready && !rt.stopped
+        && !rt.core().is_stopped() && !rt.gateway_disconnected && !rt.backpressure
+        && !rt.historical_read_pending && rt.send_control == "AUTHORIZED"))
+        && rt.capital_owner.as_ref().is_some_and(wallet_scope_valid)
 }
 
 #[cfg(test)]
@@ -3480,6 +3561,19 @@ pub(super) fn expire_test_preflights(rt: &mut Runtime) {
     for review in rt.capital_owner.as_mut().unwrap().preflights.values_mut() {
         review.deadline = Instant::now();
     }
+}
+
+#[cfg(test)]
+pub(super) fn simulate_attached_worker(rt: &mut Runtime, id: StrategyId, session: u64) -> Digest {
+    simulate_worker_row(rt, id.clone());
+    let worker = rt.capital_owner.as_mut().unwrap().workers.get_mut(&id).unwrap();
+    worker.ready = Some(session);
+    worker.resume_allowed = true;
+    worker.restart_release = true;
+    worker.single = false;
+    let lease = worker.send_lease;
+    rt.gateway.bind_capital_lease(&id, lease, rt.authority.contract_now_ns() + 60_000_000_000, None);
+    lease
 }
 
 #[cfg(test)]
@@ -3513,4 +3607,42 @@ pub(super) fn simulate_owner_apply(rt: &mut Runtime, row: &Json, preflight: bool
         request: CapitalCommand::from_json(row)?, preflight, review,
         binding: Ok(Digest::of(b"test credential revision")), paper: None, capability: None,
     })
+}
+
+// Stand in for the child process only. A durable continuous contract and the
+// ordinary ready message must still open the writer's lease.
+#[cfg(all(test, feature = "capital-controlled-fixtures"))]
+pub(super) fn stage_rc4_worker(rt: &mut Runtime, id: &StrategyId) {
+    assert_eq!(rt.config.mode, Mode::LiveControlled);
+    assert_eq!(rt.restore.epoch, 1);
+    assert!(sends_open(rt));
+    assert!(rt.core().pending_capital_receipt().is_none());
+    assert_eq!(rt.journal.durable_prefix(), rt.core().seq());
+    let contract = rt.core().capital().active_contract(id, contract_now_ms(rt)).unwrap().clone();
+    assert_eq!(contract.kind, CapitalContractKind::Continuous);
+    let manifest = contract_manifest(&contract).unwrap();
+    assert_eq!(&manifest.strategy_id, id);
+    assert_eq!(manifest.digest(), contract.manifest_digest);
+    let lease = lease_id(&contract);
+    let ticket = format!("controlled-{}", lease.hex());
+    let authorization = ExecutionAuthorization::new(
+        lease.hex(), id.clone(), manifest.strategy_version, contract.manifest_digest,
+        rt.config.order_deadline_ns, rt.core().auth_generation(),
+    ).unwrap();
+    let instrument = InstrumentId::new(contract.definition.str_field("instrument").unwrap()).unwrap();
+    rt.domains.install_strategy_authorization(&rt.risk_domain, StrategyDomainAuthorization {
+        strategy: id.clone(), products: BTreeSet::from([rt.config.product]),
+        instruments: BTreeSet::from([instrument]), can_trade: true,
+    }).unwrap();
+    rt.gateway.close_capital_lease(id);
+    rt.gateway.authorize_strategy(id.as_str());
+    let worker = Worker {
+        callback_root: None, lease, send_lease: Digest::of(ticket.as_bytes()), authorization,
+        ticket, child: None, ready: None, single: false, paper_qty: None, receipt: None,
+        restart_release: true, resume_allowed: true, ordered: false, ordered_ready: false,
+        recovery: None, error: None,
+    };
+    let owner = rt.capital_owner.as_mut().unwrap();
+    assert!(!owner.risk_blocked && wallet_scope_valid(owner));
+    assert!(owner.workers.insert(id.clone(), worker).is_none());
 }

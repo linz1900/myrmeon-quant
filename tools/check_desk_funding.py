@@ -9,11 +9,32 @@ import tempfile
 import time
 import uuid
 
+from check_desk_parallel import (ConflictingTradePeer, DualGapPeer, EqualBidPeer,
+                                 JointSettlementPeer, LostManualReceiptPeer, LostReceiptPeer,
+                                 OutsidePeer, ParallelPeer, ReceiptPeer)
 from check_owner_reuse import Peer
 from check_personal_contract import FixtureProcess
 from check_personal_resume import cold_recovery
 from check_supervised_execution import EXE, cli, database, read, save, supervised, write_feed
 from check_supervised_retirement import Retirement, wait_for
+
+
+LATE_ALLOCATION = ("parallel-receipt-principal", "parallel-receipt-manual", "parallel-receipt-manual-cut",
+                   "parallel-receipt-revoke")
+PARALLEL_PEERS = {
+    "parallel-gtc": ParallelPeer,
+    "parallel-dual": DualGapPeer,
+    "parallel-equal": EqualBidPeer,
+    "parallel-receipts": ReceiptPeer,
+    "parallel-receipt-cut": LostReceiptPeer,
+    "parallel-receipt-principal": ReceiptPeer,
+    "parallel-receipt-manual": ReceiptPeer,
+    "parallel-receipt-manual-cut": LostManualReceiptPeer,
+    "parallel-receipt-revoke": ReceiptPeer,
+    "parallel-external": OutsidePeer,
+    "parallel-joint": JointSettlementPeer,
+    "parallel-conflict": ConflictingTradePeer,
+}
 
 
 def external_worker(out, bins, grant_id, expiry, source, binding):
@@ -47,7 +68,7 @@ def external_worker(out, bins, grant_id, expiry, source, binding):
     return dict(command, action="ACTIVATE_CONTRACT")
 
 
-def activation_command(out, bins, grant_id, expiry, worker_file=None):
+def activation_command(out, bins, grant_id, expiry, worker_file=None, *, strategy="A", grant_generation=1):
     # Compose a real native strategy whose entry condition stays false on the
     # synthetic feed. Use the controlled Reader's existing primary route.
     from check_strategy_paper import fixture
@@ -56,7 +77,12 @@ def activation_command(out, bins, grant_id, expiry, worker_file=None):
     assert scope == dict(venue="binance", product="SPOT", instrument="BTCUSDT")
     if worker_file:
         return external_worker(out, bins, grant_id, expiry, worker_file, binding)
-    spec = cli["compose"]("A", scope, binding, Retirement("flat").rules("SPOT")[:1])
+    return native_activation(bins, grant_id, expiry, strategy, grant_generation, scope, binding,
+                             Retirement("flat").rules("SPOT")[:1], "flat-" + strategy.lower())
+
+
+def native_activation(bins, grant_id, expiry, strategy, grant_generation, scope, binding, rules, contract_id):
+    spec = cli["compose"](strategy, scope, binding, rules)
     with patch.dict(cli["native"].__globals__, binary=lambda name: bins / (name + EXE)):
         composed = cli["native"]("myrmeon-replay", "--research", request=dict(spec, action="compose"))
     assert composed["ok"], composed.get("validation")
@@ -64,15 +90,16 @@ def activation_command(out, bins, grant_id, expiry, worker_file=None):
     digests = {d["name"]: d["sha256"] for d in composed["validation"]["digests"]["values"]}
     definition = dict(instrument=scope["instrument"], manifest=request["manifest"], program=request["program"],
                       desk_limits_v2=dict(max_order="8"))
-    contract = dict(strategy_id="A", allocation_id="a", contract_id="flat-a", generation=1,
+    contract = dict(strategy_id=strategy, allocation_id=strategy.lower(), contract_id=contract_id, generation=1,
                     kind="CONTINUOUS", execution_id=None, expires_at_ms=expiry, definition=definition,
                     manifest_digest=digests["manifest"], program_digest=digests["program"],
                     config_digest=cli["_desk_digest"](definition))
-    return dict(action="ACTIVATE_CONTRACT", command_id="activate-a", grant_id=grant_id,
-                grant_generation=1, contract=contract)
+    return dict(action="ACTIVATE_CONTRACT", command_id="activate-" + strategy.lower(), grant_id=grant_id,
+                grant_generation=grant_generation, contract=contract)
 
 
-def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, worker_file=None):
+def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, worker_file=None, boundary=None, switches=None,
+             concurrent_manual=False, manual_fill=False, manual_restarts=False, transfer_observer=None, transfer_depth=None):
     svc = read(out / "service.json")
     assert svc["mode"] == "LIVE_CONTROLLED" and svc["venue"]["addr"].startswith("127.0.0.1:")
     assert svc["venue"]["adapter"] == "BINANCE_NATIVE_LOOPBACK"
@@ -156,6 +183,9 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, work
     def inactive():
         return wait_for(state, lambda item: item["source_balance"]["exit_evidence_ready"], seconds=16)
 
+    off = {"mode": "OFF"}
+    total_off, deadline_off = switches if scenario == "parallel-equal" and switches else (False, False)
+
     def check(used):
         # A new durable event can invalidate the last matching observation.
         # Wait on a read, never on repeated attempts to move money.
@@ -164,7 +194,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, work
         assert source["book"] == "desk-tickets" and source["asset"] == "USDT"
         assert source["free"] == str(10000 - used) and source["reserved"] == "0", source
         assert row["allocated_principal"] == str(used)
-        assert row["remaining_principal"] == str(3000 - used)
+        assert row["remaining_principal"] == (off if total_off else str(3000 - used))
         assert row["task_remaining"] == {"trend": str(2000 - used)}
         assert sum(int(b["free_cash"]) for b in row["allocations"]) == used
         assert not peer.submitted
@@ -172,20 +202,50 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, work
             verify_risk(call)
         return row
 
+    if scenario == "settlement-cut":
+        from check_desk_mixed_grants import exercise_mixed
+        return exercise_mixed(out, peer, control, db, svc, call, status, approve, *switches,
+                              manual_fill=True, settlement=(proc, bins))
+
+    if scenario == "grant-mixed":
+        from check_desk_mixed_grants import exercise_mixed
+        return exercise_mixed(out, peer, control, db, svc, call, status, approve, *switches,
+                              manual_fill=manual_fill, restarts=(proc, bins) if manual_restarts else None)
+
+    if scenario == "grant-switches":
+        from check_desk_switches import exercise_switches
+        return exercise_switches(out, peer, proc, control, bins, db, svc, call, status, *switches)
+
+    if scenario == "auto-renew":
+        from check_desk_renewal import exercise_renewal
+        return exercise_renewal(out, peer, control, db, svc, member, call, status, approve, must_reject, boundary)
+
+    if scenario == "task-addition":
+        from check_desk_task_addition import exercise_task_addition
+        return exercise_task_addition(out, peer, proc, control, bins, db, svc, call, status, approve, lose_reply)
+
     grant_id = "desk-test"
     can_add = scenario != "late-renewal"
-    strategies = ["A", "B", "C"] if scenario == "split" else ["A", "B"]
+    strategies = ["A", "B", "C"] if scenario in {"split", *LATE_ALLOCATION} else ["A", "B"]
+    if scenario == "parallel-receipt-revoke":
+        strategies.append("D")  # An unused destination for a reviewed post-revocation refusal.
     now = time.time_ns() // 1_000_000
-    expiry = now + (60000 if scenario == "expiry" else 600_000)
+    expiry = now + (60000 if scenario in {"expiry", "extension-cut"} else 600_000)
+    if deadline_off:
+        expiry = off
+    limit = off if total_off else "3000"
+    if scenario == "parallel-equal":
+        print("Equal bids", "total_off", total_off, "deadline_off", deadline_off, flush=True)
     first = cli["desk_authorization_plan"](svc, status(), command_id="first-grant",
-        expires_at_ms=expiry, now_ms=now, terms=dict(grant_id=grant_id, principal_limit="3000",
+        expires_at_ms=expiry, now_ms=now, terms=dict(grant_id=grant_id, principal_limit=limit,
             instruments=["BTCUSDT"], tasks=dict(trend=dict(
                 max_principal="2000", allow_rotation=True, allow_additional_principal=can_add, strategies=strategies))))
     request = first["request"]
     scope = request["principal_source"]
     for wrong in (dict(request, principal_source=dict(scope, account="different-account")),
                   dict(request, principal_source=dict(scope, settlement_asset="BUSD")),
-                  dict(request, task_limits=dict(trend=dict(request["task_limits"]["trend"], max_principal="3001"))),
+                  dict(request, task_limits=dict(trend=dict(request["task_limits"]["trend"],
+                                                           max_principal="10001" if total_off else "3001"))),
                   {k: v for k, v in request.items() if k != "principal_source"}):
         try:
             grant_call(wrong)
@@ -199,6 +259,7 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, work
         grant_receipt = approve(first)
     assert grant_receipt == approve(first)
     empty = check(0)
+    assert empty["grant"]["principal_limit"] == limit and empty["grant"]["expires_at_ms"] == expiry
     assert empty["grant"]["credential_binding"] == first["service_sha256"]
     assert empty["grant"]["task_limits"]["trend"]["allow_additional_principal"] is can_add
     assert "max_reinvest_bps" not in empty["grant"]
@@ -223,6 +284,51 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, work
     assert posted["status"] == "DURABLE", posted
     assert call(draw) == posted
     funded = check(800)
+    if scenario in {"order-overlap", "overlap-cut", *PARALLEL_PEERS}:
+        if scenario in LATE_ALLOCATION:
+            peer.late_plan = plan
+            peer.late_manual = scenario != "parallel-receipt-principal"
+            if scenario == "parallel-receipt-revoke":
+                peer.revoke = lambda request: control("capital", "revoke", data=dict(member, request=request))
+        from check_desk_order_overlap import exercise_overlap
+        return exercise_overlap(out, peer, proc, control, bins, db, svc, call, status, check, plan, native_activation)
+
+    if scenario == "sibling-exit":
+        from check_desk_sibling_exit import exercise_sibling_exit
+        return exercise_sibling_exit(out, peer, proc, control, bins, db, svc, call, status, check, plan,
+                                     lose_reply, native_activation)
+
+    if scenario == "revoked-exit":
+        from check_desk_revoked_exit import exercise_revoked_exit
+        return exercise_revoked_exit(out, peer, proc, control, bins, db, svc, call, status, check, plan, lose_reply)
+
+    if scenario in {"transfer-revoke", "inventory-exit"}:
+        from check_desk_transfer_revoke import exercise_transfer_revoke
+        return exercise_transfer_revoke(
+            out, peer, proc, control, bins, db, svc, call, status, check, funded, lose_reply, must_reject,
+            observer=transfer_observer, transfer_depth=transfer_depth,
+            exit_position=(lambda request: control("capital", "exit-position", data=dict(member, request=request)))
+            if scenario == "inventory-exit" else None,
+            revoke=lambda request: control("capital", "revoke", data=dict(member, request=request)))
+
+    if scenario in {"takeover", "takeover-stale"}:
+        from check_desk_takeover import exercise_takeover
+        return exercise_takeover(out, peer, proc, control, bins, db, svc, call, status, check,
+                                 funded, lose_reply, must_reject, stale_transfer=scenario == "takeover-stale")
+
+    if scenario in {"extension-cut", "extension-proof"}:
+        from check_desk_extension_cut import exercise_cut
+        return exercise_cut(out, peer, proc, control, bins, db, svc, call, status, funded, boundary)
+
+    if scenario == "extension-workers":
+        from check_desk_extension_workers import exercise_workers
+        return exercise_workers(out, peer, proc, control, bins, db, svc, call, status, check,
+                                plan, approve, activation_command, lose_reply, concurrent_manual=concurrent_manual)
+
+    if scenario == "extension":
+        from check_desk_extension import exercise_extension
+        return exercise_extension(out, peer, proc, control, bins, db, svc, call, status, check,
+                                  funded, lose_reply, must_reject)
 
     if scenario == "split":
         from check_desk_split import exercise_split
@@ -643,33 +749,142 @@ def exercise(out, peer, proc, control, bins, scenario, db, split_risk=None, work
     restart(proc, 2)
 
 
+def run_fixture(args, fixture, switches):
+    retirement = Retirement("flat")
+    retirement.peer = Peer
+    if args.scenario == "sibling-exit":
+        retirement.peer = ParallelPeer
+    elif args.scenario in PARALLEL_PEERS:
+        retirement.peer = PARALLEL_PEERS[args.scenario]
+    elif args.scenario in {"settlement-cut", "overlap-cut"}:
+        from check_desk_settlement import OverlapPeer, SettlementPeer
+        retirement.peer = OverlapPeer if args.scenario == "overlap-cut" else SettlementPeer
+    elif args.scenario in {"grant-mixed", "order-overlap"} or args.concurrent_manual:
+        from check_desk_mixed_grants import MixedPeer
+        retirement.peer = MixedPeer
+    observer = args.transfer_observer
+    args.transfer_depth = observer
+    if not observer and args.scenario in {"transfer-revoke", "inventory-exit"}:
+        from spot_transfer_observer import TransferDepth
+        args.transfer_depth = TransferDepth()
+    with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, "Popen", FixtureProcess), (
+        args.transfer_depth.feeds if args.transfer_depth else nullcontext()
+    ):
+        root = Path(folder) / "owner-fixture"
+        root.mkdir()
+        replacement = observer.replacement if observer else None
+        original = replacement.original(root, args.pg_bin) if replacement else database(root, args.pg_bin)
+        with original as db, fixture:
+            with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
+                if isinstance(peer, ReceiptPeer):
+                    peer.custody_dir = Path(folder) / "custody"
+                    peer.custody_dir.mkdir()
+                with patch.dict(os.environ, env):
+                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db, args.split_risk,
+                             args.worker_file, args.renewal_boundary or args.extension_boundary, switches,
+                             concurrent_manual=args.concurrent_manual, manual_fill=args.manual_fill,
+                             manual_restarts=args.manual_restarts, transfer_observer=observer,
+                             transfer_depth=args.transfer_depth)
+                    if isinstance(peer, ReceiptPeer):
+                        from check_desk_receipt_replay import replay
+                        assert proc.poll() is not None
+                        if args.scenario == "parallel-receipt-revoke":
+                            return replay(args, out, peer, env, peer.revoke_witness, "late-revoke")
+                        if args.scenario == "parallel-receipt-manual-cut":
+                            return replay(args, out, peer, env, peer.manual_cut_witness, "without-late-manual")
+                        if args.scenario == "parallel-receipt-manual":
+                            return replay(args, out, peer, env, peer.manual_witness, "late-manual")
+                        if args.scenario == "parallel-receipt-principal":
+                            return replay(args, out, peer, env, peer.late_witness, "late-principal")
+                        witness = peer.interrupted_witness if isinstance(peer, LostReceiptPeer) else peer.early_witness
+                        replay(args, out, peer, env, witness, "without-B")
+                        if args.scenario == "parallel-receipts":
+                            replay(args, out, peer, env, peer.final_witness, "with-B")
+
+
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Controlled desk verification requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("pg_bin", type=Path)
-    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry", "activation", "split"),
+    parser.add_argument("--scenario", choices=("lifecycle", "late-renewal", "expiry", "activation", "split", "extension", "extension-workers", "extension-cut", "extension-proof", "takeover", "takeover-stale", "task-addition", "grant-switches", "grant-mixed", "order-overlap", "overlap-cut", *PARALLEL_PEERS, "settlement-cut", "auto-renew", "revoked-exit", "sibling-exit", "transfer-revoke", "inventory-exit"),
                         default="lifecycle")
+    parser.add_argument("--deferred-receipts", action="store_true",
+                        help="Reveal all four original ACKs after the late fee and lose the durable settlement reply")
+    parser.add_argument("--expect-legacy-principal-block", action="store_true",
+                        help="Verify refusal on a controlled archive reader predating later allocation support")
     parser.add_argument("--split-risk", choices=("statistics", "account"),
                         help="Seed the split fixture with statistics only or active account loss limits")
     parser.set_defaults(personal=True, pool_fixture=True,
                         second_spot=False, supervised_reader=True, full_desk=True)
     parser.add_argument("--worker-file", type=Path)
+    parser.add_argument("--transfer-observer", type=Path)
+    parser.add_argument("--observer-pin")
+    parser.add_argument("--transfer-output", type=Path)
+    parser.add_argument("--replace-transfer-journal", action="store_true",
+                        help="Replace the stopped synthetic Spot database from a parent-held transfer capture")
+    parser.add_argument("--parallel-switches", action="store_true",
+                        help="Run parallel-equal in four separate controlled Grant configurations")
+    parser.add_argument("--concurrent-manual", action="store_true",
+                        help="Hold one synthetic manual GTC across the first extension with two active Workers")
+    parser.add_argument("--manual-restarts", action="store_true",
+                        help="Keep both Tasks funded across two post-fill controlled Service restarts")
+    parser.add_argument("--manual-fill", action="store_true",
+                        help="Fill one synthetic manual Spot IOC while both Tasks are funded")
+    parser.add_argument("--renewal-boundary", choices=("before-ipc", "after-receipt", "cancel-pending", "stop-pending",
+                                                       "two-occurrences", "cancel-after-receipt"))
     args = parser.parse_args()
+    if args.deferred_receipts and (args.scenario != "parallel-receipt-revoke" or args.expect_legacy_principal_block):
+        parser.error("--deferred-receipts requires parallel-receipt-revoke with a current reader")
+    inputs = args.transfer_observer, args.observer_pin, args.transfer_output
+    if any(inputs) or args.replace_transfer_journal:
+        if args.scenario != "transfer-revoke" or not all(inputs):
+            parser.error("Use transfer-revoke with an observer, pin and new output directory")
+        from spot_transfer_observer import TransferObserver
+        args.transfer_observer = TransferObserver(*inputs)
+        if args.replace_transfer_journal:
+            from spot_transfer_journal import JournalReplacement
+            args.transfer_observer.replacement = JournalReplacement(args.transfer_observer)
+    if args.expect_legacy_principal_block and args.scenario not in (
+            "parallel-receipt-principal", "parallel-receipt-manual", "parallel-receipt-revoke"):
+        parser.error("--expect-legacy-principal-block requires a principal, manual ACK or revoke receipt scenario")
+    if args.parallel_switches and args.scenario != "parallel-equal":
+        parser.error("--parallel-switches requires --scenario parallel-equal")
+    if args.manual_restarts and not args.manual_fill:
+        parser.error("--manual-restarts requires --manual-fill")
+    if args.manual_fill and args.scenario != "grant-mixed":
+        parser.error("--manual-fill requires --scenario grant-mixed")
+    if args.concurrent_manual and args.scenario != "extension-workers":
+        parser.error("--concurrent-manual requires --scenario extension-workers")
+    if args.renewal_boundary and args.scenario != "auto-renew":
+        parser.error("--renewal-boundary requires --scenario auto-renew")
+    args.private_desk_operator = args.scenario in {"extension", "extension-workers", "extension-cut", "extension-proof", "takeover", "takeover-stale", "task-addition", "grant-switches", "grant-mixed", "order-overlap", "overlap-cut", *PARALLEL_PEERS, "settlement-cut", "auto-renew", "revoked-exit", "sibling-exit", "transfer-revoke", "inventory-exit"}
+    args.extension_boundary = None
     if args.worker_file and args.scenario != "activation":
         parser.error("--worker-file requires --scenario activation")
     fixture = nullcontext()
+    if args.scenario in {"extension-cut", "extension-proof"}:
+        from contextlib import closing
+        from desk_extension_boundary import ExtensionBoundary
+        args.extension_boundary = ExtensionBoundary(hold_proof=args.scenario == "extension-proof")
+        fixture = closing(args.extension_boundary)
     if args.split_risk:
         if args.scenario != "split":
             parser.error("--split-risk requires --scenario split")
         from check_desk_split import split_fixture
         fixture = split_fixture(args.split_risk)
     args.bin_dir = args.bin_dir.resolve()
-    retirement = Retirement("flat")
-    retirement.peer = Peer
-    with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, "Popen", FixtureProcess):
-        root = Path(folder) / "owner-fixture"
-        root.mkdir()
-        with database(root, args.pg_bin) as db, fixture:
-            with supervised(args, root, "SPOT", "graph", retirement=retirement) as (out, peer, proc, _, _, control, env):
-                with patch.dict(os.environ, env):
-                    exercise(out, peer, proc, control, args.bin_dir, args.scenario, db, args.split_risk, args.worker_file)
+    if (args.bin_dir.parent / "REJECTED.md").exists():
+        parser.error("Rejected controlled snapshot or build target")
+    # A disabled deadline can only be selected at opening. Use a fresh owner,
+    # private operator and database for each independent combination.
+    cases = [None]
+    if args.scenario in {"grant-switches", "grant-mixed", "settlement-cut"} or args.parallel_switches:
+        cases = [(True, True), (True, False), (False, True)]
+        if args.scenario in {"grant-mixed", "settlement-cut"} or args.parallel_switches:
+            cases.append((False, False))
+    for switches in cases:
+        run_fixture(args, fixture, switches)
+    if args.transfer_observer and not args.transfer_observer.replacement:
+        args.transfer_observer.restore()

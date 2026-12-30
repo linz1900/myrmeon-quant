@@ -10,6 +10,8 @@ pub(super) struct LocalRisk {
 }
 
 impl LocalRisk {
+    pub(super) fn drain_pending(&self) -> bool { self.job.is_some() }
+
     pub(super) fn new(enabled: bool) -> Self {
         let mut local = Self::default();
         local.enabled = enabled;
@@ -177,11 +179,11 @@ pub(super) fn recover(config: &ServiceConfig, previous: u64, stream: &str, head:
     let file = jsonutil::load(&path)?;
     if let Some(mut missing) = pending(config, previous, stream, head, &file, socket)? {
         missing.session_started(welcome)?;
-        while let Some(frame) = missing.append_message() {
+        while let Some((frame, through)) = missing.append_with_end() {
             let before = missing.durable_prefix();
             write_frame(socket, &frame).map_err(|_| invalid())?;
             let ack = read_frame(socket).map_err(|_| invalid())?;
-            missing.apply_ack_frame(&ack).map_err(|_| invalid())?;
+            missing.apply_ack_frame_with_header(&ack, through).map_err(|_| invalid())?;
             if missing.durable_prefix() <= before {
                 return Err(invalid());
             }

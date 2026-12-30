@@ -572,6 +572,7 @@ impl E2e {
                 }
                 self.absorb_events();
             }
+            HarnessEvent::Gateway(GatewayEvent::RefusedCancelOpen(_)) => panic!("unexpected cancellation proof"),
             HarnessEvent::Gateway(GatewayEvent::TransportError(detail)) => {
                 self.errors.push(format!("gateway transport error: {detail}"));
             }

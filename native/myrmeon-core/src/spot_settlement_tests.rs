@@ -60,6 +60,7 @@ fn spot_page(reports: &[VenueReport]) -> ObservedVenueState {
     let mut trades: Vec<_> = reports
         .iter()
         .map(|fill| VenueTrade {
+            claim_position: None,
             gross_quote: fill.gross_quote,
             instrument: Some(fill.instrument.clone()),
             fee_asset: Some(fill.fee_asset.clone()),
@@ -408,4 +409,174 @@ fn live_spot_pending_time_evidence_survives_reversed_sources() {
         replay.replay_events(&events).unwrap();
         assert_eq!(replay.to_state_json(), f.core.to_state_json());
     }
+}
+
+#[test]
+fn live_spot_pending_inverted_trade_times_keep_both_reservations() {
+    let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+    let mut rows = spot_pair(&mut f, "100");
+    rows[0].time.ticks_ns = rows[1].time.ticks_ns + 1;
+    let reserved = f.core.ledger().to_state_json();
+    pending_full(&mut f, &rows[0]);
+    for row in rows.iter().rev() {
+        let result = f.core.apply_report(row, &f.logical, &f.mono);
+        assert_eq!(
+            f.core.report_outcome(row, result).unwrap(),
+            ReportOutcome::AwaitingSpotQuote
+        );
+    }
+    assert_eq!(f.core.ledger().to_state_json(), reserved);
+    f.core.drain_events();
+    let mut restored =
+        EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+    let repeated = restored
+        .reconcile(&spot_page(&rows), &f.logical, &f.mono)
+        .unwrap();
+    assert!(!repeated.can_send && repeated.installed_fills.is_empty());
+    assert!(restored.settlement_blocked(&f.strategy));
+    assert_eq!(restored.ledger().to_state_json(), reserved);
+}
+
+#[test]
+fn live_spot_pending_quote_cannot_rewrite_a_witnessed_trade_time() {
+    let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+    f.core.drain_events();
+    let rows = spot_pair(&mut f, "100");
+    let mut unpaid = rows[0].clone();
+    unpaid.provenance = "recovery-observed".into();
+    unpaid.gross_quote = None;
+    assert!(matches!(
+        f.core.apply_report(&unpaid, &f.logical, &f.mono),
+        Err(EconError::NotFound {
+            what: "finalized native consideration"
+        })
+    ));
+    f.core.drain_events();
+    let mut replay = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    let mut changed = rows[0].clone();
+    changed.time.ticks_ns += 1;
+    assert!(matches!(
+        f.core.apply_report(&changed, &f.logical, &f.mono),
+        Err(EconError::Conflict { .. })
+    ));
+    f.core.apply_report(&rows[0], &f.logical, &f.mono).unwrap();
+    let events = f.core.drain_events();
+    let at = events
+        .iter()
+        .position(|e| e.payload.str_field("disposition") == Ok("FILL_PENDING_QUOTE"))
+        .unwrap();
+    replay.replay_events(&events[..at]).unwrap();
+    let mut wrong = events[at].clone();
+    wrong.payload = wrong.payload.set("observed", changed.to_json());
+    wrong.payload_digest = Digest::of_json(&wrong.payload);
+    wrong.event_id = wrong.compute_event_id();
+    let before = replay.semantic_digest();
+    assert!(matches!(
+        replay.replay_event(&wrong),
+        Err(EconError::Conflict {
+            what: "inconsistent native execution time evidence"
+        })
+    ));
+    assert_eq!(replay.semantic_digest(), before);
+    replay.replay_events(&events[at..]).unwrap();
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
+}
+
+#[test]
+fn live_spot_disputed_payment_needs_the_original_amount_on_recovery() {
+    let mut f = fixture_with_inventory(Mode::Live, "binance", Product::Spot, false);
+    let rows = spot_pair(&mut f, "100");
+    f.core.apply_report(&rows[0], &f.logical, &f.mono).unwrap();
+    let posted = f.core.ledger().to_state_json();
+    f.core.drain_events();
+    let mut disputed = f.core.clone();
+    let mut different = rows[0].clone();
+    different.gross_quote = Some(Cash::parse("99.99").unwrap());
+    assert!(matches!(
+        f.core.apply_report(&different, &f.logical, &f.mono),
+        Err(EconError::DuplicateConflict { .. })
+    ));
+    let events = f.core.drain_events();
+    let fact = events
+        .iter()
+        .find(|e| e.payload.str_field("disposition") == Ok("FILL_CONFLICT"))
+        .unwrap();
+    let conflict = Digest::of_json(&fact.payload);
+    let mut replay = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+    let mut page = spot_page(&rows[..1]);
+    let original = replay.trade_observation(&page.trades[0]);
+    let proof = Digest::of(b"independent synthetic account statement");
+
+    // Removing the conflicting amount cannot preserve the old resolution
+    // key even if the outer snapshot digest is recomputed.
+    let mut state = f.core.to_state_json().as_object().unwrap().clone();
+    state.remove("digest");
+    let observations = state.get_mut("account_observations").unwrap();
+    let shortened = fact.payload.clone().set("observed", Json::Null);
+    *observations = observations.clone().set("conflicts", Json::object().set(conflict.hex(), shortened));
+    let body = Json::Object(state);
+    let pin = Digest::of_json(&body);
+    assert!(matches!(
+        EconomicCore::from_state_json(&body.set("digest", Json::str(pin.hex()))),
+        Err(EconError::Conflict { what: "fill conflict snapshot identity" })
+    ));
+
+    let mut altered = fact.clone();
+    altered.payload = altered.payload.set("order", Json::Null);
+    altered.payload_digest = Digest::of_json(&altered.payload);
+    altered.event_id = altered.compute_event_id();
+    assert!(disputed.replay_event(&altered).is_err());
+
+    // A self-consistent conflict with the amounts reversed still blocks.
+    // The confirmation must agree with the actual posted fill.
+    altered.payload = fact.payload.clone()
+        .set("original", fact.payload.get("observed").unwrap().clone())
+        .set("observed", fact.payload.get("original").unwrap().clone());
+    altered.payload_digest = Digest::of_json(&altered.payload);
+    altered.event_id = altered.compute_event_id();
+    disputed.replay_event(&altered).unwrap();
+    let other = original.clone().set("gross_quote", Json::str("99.99"));
+    assert!(matches!(
+        disputed.resolve_fill_conflict(altered.payload_digest, &other, proof, &f.logical, &f.mono),
+        Err(EconError::Conflict { what: "Spot dispute differs from posted execution" })
+    ));
+    assert!(disputed.settlement_blocked(&f.strategy));
+    assert_eq!(disputed.ledger().to_state_json(), posted);
+
+    page.trades[0].gross_quote = None;
+    let incomplete = replay.trade_observation(&page.trades[0]);
+    for (row, pin) in [
+        (incomplete.clone(), proof),
+        (original.clone(), Digest::ZERO),
+        (
+            original
+                .clone()
+                .set("client_order_id", Json::str(&rows[1].client_order_id)),
+            proof,
+        ),
+    ] {
+        assert!(f
+            .core
+            .resolve_fill_conflict(conflict, &row, pin, &f.logical, &f.mono)
+            .is_err());
+        assert!(f.core.settlement_blocked(&f.strategy));
+        assert!(f.core.drain_events().is_empty());
+    }
+    f.core
+        .resolve_fill_conflict(conflict, &original, proof, &f.logical, &f.mono)
+        .unwrap();
+    let events = f.core.drain_events();
+    let [resolved] = events.as_slice() else {
+        panic!("expected one resolution")
+    };
+    let mut missing = resolved.clone();
+    missing.payload = missing.payload.set("confirmation", incomplete);
+    missing.payload_digest = Digest::of_json(&missing.payload);
+    missing.event_id = missing.compute_event_id();
+    assert!(replay.replay_event(&missing).is_err());
+    assert!(replay.settlement_blocked(&f.strategy));
+    replay.replay_event(resolved).unwrap();
+    assert!(!replay.settlement_blocked(&f.strategy));
+    assert_eq!(replay.ledger().to_state_json(), posted);
+    assert_eq!(replay.to_state_json(), f.core.to_state_json());
 }

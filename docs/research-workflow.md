@@ -1,8 +1,16 @@
 # Practical research workflows
 
+## Choose the input before starting a run
+
+For a repeatable comparison, record a public subscription or retain an API export. Select a fixed time interval and one clock convention. Review the coverage and gaps in **Data library**, then follow the instrument link to check readiness. Keep the selected revision and mapping with the run. Reusing a provider name alone does not identify a dataset.
+
+Use [the market data workflow](capabilities/Market-data.md) for the desktop or [the dataset tools](../mcp/README.md#register-a-local-research-dataset) for programmatic validation. A reference feed can supply a signal while the strategy executes on a different approved market.
+
 For a lookup by tool or command, open the [MCP and native command reference](command-reference.md). It lists arguments, scopes and effects.
 
 Start with the local Myrmeon connection in your MCP host. On intentional entry use `get_session_context`. Frame a fresh question independently, then retrieve only relevant evidence. Refer to the [task guide](agent-operations.md) for recording and reporting. Use the host’s existing discovery results. Tool discovery and permission to use a tool are separate. For the server entry point, Python environment and operator-provisioned grants, see [Connect a client](../mcp/README.md#connect-a-client).
+
+The [desktop Custom form](../desktop/README.md#registered-spot-inputs) can reuse a recorded Spot dataset and an exact registered strategy. For a local file, `list_datasets` can return its registered `sha256`. The value identifies the expected bytes. Submission still checks the source. Discovery does not download an archive or verify the contents.
 
 A user can ask, “Which recorded BTC order books cover my study period?” Call `list_datasets`, select the matching venue, product, instrument and channel, then call `get_dataset_quality` with the returned dataset ID. Report the observed interval, available depth and gaps. The user supplies the research question; the MCP client selects the tools and passes structured arguments.
 
@@ -46,9 +54,17 @@ When Polymarket research needs historical order books, these are leads to invest
 | [Marketlens](https://marketlens.trade/polymarket-dataset) | Order books, trades and resolved outcomes. Public samples provide a starting point for schema and coverage checks. |
 | [Vike](https://vike.io/data) | Historical order book and event data, including snapshots, depth changes and trades. Inspect market coverage and the available fields for the selected interval. |
 
-For a prediction market, verify the condition and outcome token mapping for each file. For book replay, verify a usable starting snapshot, depth and continuity of later updates. Keep venue event time, collector receive time and strategy availability time distinct. If receive or availability time is missing, record the limitation and any modeled delay explicitly. Expose outcomes and settlement observations only when they would have been known during the experiment.
+For a prediction market, verify the condition and outcome token mapping for each file. For CTF inspection, keep the registered `negRisk` value and both original token IDs. Two additional collection reads must succeed at the same finalized block. If the mapping fails, check the market definition and provider support before using the result. Keep outcome discovery, share reservations and [finalized redemption receipts](adr/0157-redemption-recovery.md) separate. A determined payout alone does not release reserved shares. For book replay, verify a usable starting snapshot, depth and continuity of later updates. Keep venue event time, collector receive time and strategy availability time distinct. If receive or availability time is missing, record the limitation and any modeled delay explicitly. Expose outcomes and settlement observations only when they would have been known during the experiment.
 
 Use authorized external tools to acquire, inspect or convert data when needed. Retain the source URL or dataset version, exact files and hashes, relevant license terms and the conversion assumptions. Register supported formats through the existing catalog and input bindings, check the decoded sample with `get_dataset_quality` and `read_market_history`, and use the verified inputs for Replay. If a provider's schema or timing cannot support the intended experiment, report the gap and limit the claims to the data that can be verified. [Register, acquire, inspect and replay history](capabilities/Market-data.md#register-acquire-inspect-and-replay-history)
+
+For an isolated component-plan Replay with `mode` set to `PAPER`, a Polymarket `PREDICTION_CLAIM` and pUSD collateral, use a settlement only for the configured outcome. The following `prediction_settlement` value matches the synthetic winning example with an end time of 170 ns.
+
+```json
+{"available_at_ns":170,"evidence":"synthetic binary event 7","instrument":"pm.synthetic.yes","payout_per_share":"1"}
+```
+
+Use the exact base instrument and a payout from zero to one. Omit the observation when the outcome is unknown. A zero payout records a confirmed loss. A late fill report can leave `UNSETTLED_INCOMPLETE_EXECUTION` even with an observation. The `BACKTEST` request keeps the original three fields without `instrument`. This simulation cannot submit a redemption to a venue.
 
 ## Run a research experiment
 
@@ -83,7 +99,7 @@ Choose the assumptions that answer the research question. Zero fees and zero lat
 - Record three sources separately: the venue's instrument and fee rules, the account's actual fee tier or rebates, and the assumptions deliberately supplied for this simulation. A generic fee rate in a replay cannot establish an account's maker or taker rate.
 - Inspect the simulated fills before adding a cost. A marketable buy that sweeps two ask levels already incurs the spread relative to the mid and the price difference across those levels. Charging those same amounts again understates the result. Competing orders, market impact and a maker's queue position require their own evidence or an explicit assumption.
 - When execution matters, compare scenarios suited to the strategy. For example, keep inputs, initial balances and strategy fixed, then vary fees, the order's travel time or the delay before a fill becomes visible. Compare which orders filled, the quantities, fees, cash, open positions and subsequent decisions. Applying a fee or slippage adjustment to a completed P&L series is a sensitivity estimate. Only rerunning execution can show whether cash, margin, liquidity and later decisions still permit the same trades.
-- With perpetuals, distinguish an observed funding rate from an actual signed funding cashflow. Report the model used for margin, the available marks and any first maintenance breach. Document the valuation and liquidation assumptions for remaining inventory or positions.
+- With perpetuals, distinguish an observed funding rate from an actual signed funding cashflow. Report the model used for margin, the available marks and any first maintenance breach. Document the valuation and liquidation assumptions for remaining inventory or positions. In [PAPER perpetual recovery](adr/0156-paper-breach-recovery.md), use the first breach for the execution cutoff. Report later fills as account facts and keep their effect on the current position separate.
 - Keep the effective fees, fee assets, delays, fill model, shared or independent liquidity, valuation basis and data limitations with each result. For a model the installed product does not supply, an Agent may use external code or its own research method. Link those assumptions and results to the native run and identify which outcomes the external calculation produced.
 
 See the [research and execution parameter reference](research-parameters.md) for parameter owners, native defaults, configuration paths, and how to check the observable effect in the installed version.
@@ -106,6 +122,8 @@ Use the validated request and its operator-issued approval in `submit_strategy_p
 Research access, Paper deployment, venue account verification and real sending have separate grants or controls. When one is missing, report the operation, principal, resource and returned reason to the operator. Existing orders, fills, positions and unknown execution outcomes retain their economic responsibilities across a strategy stop or version change.
 
 ## Independent experiments
+
+For a portfolio spanning multiple accounts, see [Cross-account returns for archived simulations](portfolio-returns.md). The examples cover registered local PAPER reports, timestamped transfers, historical pricing and partial coverage.
 
 Use **Strategy center → Backtests & experiments**. All, Native backtest and External simulation share a paginated timeline. A native row opens its task. An external row shows the hypothesis, inputs, parameters, metrics, integrity checks and a link to the pinned Markdown. A report can link several experiments. Only actual task IDs in the report front matter or validated registration link to native receipts.
 
@@ -167,7 +185,9 @@ The MCP aggregate covers the entire selected scenario or order log, independent 
 
 Each of 12 half-open bins takes the last available observation per event. The final pre-event bin supplies the baseline. Events lacking it cannot contribute, even if they have later observations. Missing intervals stay empty and declared gaps block changes across them. Prices show side-adjusted changes in basis points. Book series use midpoints except for next-book cohorts, which use the selected outcome's ask. Indicators and probabilities use differences in original units. Inspect per-bin counts and coverage, since membership can vary. The range is the 25th to 75th percentile. The graph describes observations and does not establish causation or investment returns.
 
-Delay comparisons use the frozen common quote set with identical signal anchors, fee rule and markup. They report shared sampling times and mean fee-inclusive unit cost differences relative to the selected scenario. The capital simulation can skip a quoted opportunity. Inspect that separately from quote availability.
+Delay comparisons use the frozen common quote set with identical signal anchors, fee rule and markup. Each member needs an eligible quote at every delay, strictly before expiry, observable close and the holdout end. The comparisons report shared sampling times and mean fee-inclusive unit cost differences relative to the selected scenario. The capital simulation can skip a quoted opportunity. Inspect `quote_checks` alongside the row's `funding` events to distinguish eligibility from the wallet decision.
+
+For a trade proxy, the estimate uses the first observation at arrival or during the wait. The chart retains independent trades in visible time and, for tied observations, in the supplied trusted sequence when complete. Conflicting tied prices or sizes without that order produce an `AMBIGUOUS_TRADE` skip and a chart gap. The last observation in an aggregate bin can differ from the first observation used for an estimate. Review the [trade input conventions](../tools/research/polymarket/README.md#prepare-once) before supplying identity or sequence fields.
 
 ### Research beyond supported charts
 
@@ -213,3 +233,7 @@ One registered evidence file ending in `.events.json` can provide observations f
 Use BUY or SELL, an entry status of entered, skipped or unknown, and optional result won or lost for entered events. Use unique names. Sort observations by availability time. BOOK rows contain time, bid and ask. PRICE, TRADE, INDICATOR and PROBABILITY rows contain time and value. Optional `gaps` contain pairs of start and end times. File hashes verify bytes. The provider remains responsible for the declared clock and coverage.
 
 The local preview accepts up to 10,000 events, eight custom series in 8 MiB and 128 gaps per custom series. Native reads use up to four supported market sources, 1,000 observations per source across the requested span, six numeric components and eight fill markers. A history limit omits the affected layer rather than computing statistics from a partial page. Individual traces show up to 240 points with counts, and at most 40 gap markers. Batch statistics use the underlying observations before display thinning.
+
+## Reading results in 2.5.0
+
+Older runs may remain listed without a verifiable report. Rerun the backtest to generate a new report. Shadow and Paper results use the run ID. External simulation estimates use a separate, fixed input and do not represent live executions.

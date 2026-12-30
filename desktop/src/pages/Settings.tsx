@@ -5,25 +5,30 @@ import { accountIssue, balanceCurrent, observationIssue, observationMatches } fr
 import { accountSetupStart, accountsObservations, accountsRefresh, accountsStatus, operatorContract, type AccountStatus, type PersonalAccountStatus } from "../api";
 import { REFRESH_OPTIONS, useAutoQuery, useRefreshSettings, useRefreshVisible } from "../refresh";
 import { t, type Language } from "../i18n";
-import { accountStatusLabel, accountStatusTone, databaseNotice, missingEvidenceLabel, usePersonalAccountSelection, usePersonalAccounts } from "../personalAccounts";
+import { serviceQueryNotice, accountStatusLabel, accountStatusTone, databaseNotice, usePersonalAccountSelection, usePersonalAccounts } from "../personalAccounts";
+import { RecoveryLink } from "./lane/ReviewInbox";
+import { AccountRecovery, showServiceCheck } from "./AccountRecovery";
 import antLogo from "../assets/brand/ant-256.png";
 import wordmark from "../assets/brand/myrmeon-quant-wordmark.svg";
 import wordmarkDark from "../assets/brand/myrmeon-quant-wordmark-dark.svg";
 import { AiPermissionsPanel } from "./AiPermissions";
+import { AccountStop } from "./AccountStop";
+import { Icon as MarketIcon } from "./research/LocalMarkets";
+import "./settings.css";
 
 type Section = "general" | "access" | "accounts" | "network" | "storage" | "compute" | "about";
 
 const GITHUB_URL = "https://github.com/linz1900/myrmeon-quant";
 const RELEASES_URL = "https://github.com/linz1900/myrmeon-quant/releases";
 
-const SECTIONS: { id: Section; zh?: string; en?: string; i18n?: string }[] = [
-  { id: "general", zh: "常规", en: "General" },
-  { id: "access", i18n: "aiAccessTab" },
-  { id: "accounts", zh: "交易账户", en: "Accounts" },
-  { id: "network", zh: "网络连接", en: "Network" },
-  { id: "storage", zh: "数据与存储", en: "Data & Storage" },
-  { id: "compute", zh: "计算资源", en: "Computing" },
-  { id: "about", zh: "关于 Myrmeon Quant", en: "About Myrmeon Quant" },
+const SECTIONS: [Section, string, string][] = [
+  ["general", "general", "M3 6h3m4 0h11M3 17h11m4 0h3M6 4h4v4H6zM14 15h4v4h-4z"],
+  ["access", "aiAccessTab", "M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5zM9 12l2 2 4-5"],
+  ["accounts", "accounts", "M20 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h15V8m0 4h-5v4h5"],
+  ["network", "network", "M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4"],
+  ["storage", "storage", "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"],
+  ["compute", "compute", "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"],
+  ["about", "about", "M21 12a9 9 0 1 0-18 0 9 9 0 1 0 18 0M12 11v5m0-9v.5"],
 ];
 
 type Snapshot = {
@@ -61,6 +66,15 @@ function call<T>(method: string, args?: Record<string, unknown>): Promise<T> {
 
 const GB = 1024 ** 3;
 
+function capacity(total: number | null, free: number | null, language: Language, path?: string) {
+  return <div className="settings-capacity">
+    <span>{bytes(free)} {t(language, "free")} / {bytes(total)}</span>
+    {total !== null && total > 0 && free !== null && free >= 0 && free <= total &&
+      <meter min={0} max={total} value={total - free} aria-label={t(language, "storageUsed")} />}
+    {path && <span className="mono muted">{path}</span>}
+  </div>;
+}
+
 function marketLabel(product: string | null, language: Language): string {
   if (product === "SPOT") return language === "zh" ? "现货" : "Spot";
   if (product === "PERP") return language === "zh" ? "U 本位合约" : "USD-M futures";
@@ -77,12 +91,12 @@ function errorText(value: unknown): string {
   return String(value);
 }
 
-const SUPPORTED_WALLETS: [string, string][] = [
-  ["直接 EOA", "EOA"],
-  ["Polymarket Proxy", "POLY_PROXY"],
-  ["Safe 钱包（单所有者）", "GNOSIS_SAFE"],
-  ["UUPS Deposit 钱包", "POLY_1271"],
-  ["Beacon Deposit 钱包", "POLY_1271"],
+const SUPPORTED_WALLETS = [
+  ["直接 EOA", "Direct EOA", "EOA"],
+  ["Polymarket Proxy", "Polymarket Proxy", "POLY_PROXY"],
+  ["Safe（单所有者）", "Safe (single owner)", "GNOSIS_SAFE"],
+  ["UUPS 充值钱包", "UUPS deposit wallet", "POLY_1271"],
+  ["Beacon 充值钱包", "Beacon deposit wallet", "POLY_1271"],
 ];
 
 function utcText(value: string | number | null | undefined): string {
@@ -104,12 +118,13 @@ function bytes(value: number | null | undefined): string {
   return "0 B";
 }
 
-export function SettingsPage({ language, onTheme }: { language: Language; onTheme: (theme: string) => void }) {
-  const [section, setSection] = useState<Section>("general");
+export function SettingsPage({ language, onTheme, initialAccounts }: { initialAccounts?: boolean; language: Language; onTheme: (theme: string) => void }) {
+  const [section, setSection] = useState<Section>(initialAccounts ? "accounts" : "general");
   const [proxyDraft, setProxyDraft] = useState("");
   const [adding, setAdding] = useState(false);
   const [addForm, setAddForm] = useState({ venue: "binance", product: "SPOT", account: "" });
   const [notice, setNotice] = useState<string | null>(null);
+  const [serviceCheck, setServiceCheck] = useState<{ id: string; pending: boolean; failed?: boolean; at?: string }>();
   const [recoveryNotice, setRecoveryNotice] = useState("");
   const [emailCopied, setEmailCopied] = useState(false);
   const queryClient = useQueryClient();
@@ -130,6 +145,12 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
     retry: false, ...accountsAuto,
   });
   const personal = usePersonalAccounts(section === "accounts");
+  async function checkLocalService(id: string) {
+    setServiceCheck({ id, pending: true });
+    const result = await personal.refetch();
+    setServiceCheck({ id, pending: false, failed: result.isError,
+      at: new Date().toLocaleTimeString(language === "zh" ? "zh-CN" : "en-US") });
+  }
   const personalByAccount = new Map((personal.data?.accounts ?? []).map((row) => [row.account_id, row]));
   const serviceLabel = (service: Parameters<typeof accountStatusLabel>[0]) => !service && !personal.isPending
     ? (language === "zh" ? "状态未知" : "Unknown") : accountStatusLabel(service, language);
@@ -177,6 +198,25 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
       queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
     },
   });
+  const request = refresh.data?.account === selectedAccount ? refresh.data?.local : undefined;
+  const latestLocal = selectedAccount && !personal.isError ? personalByAccount.get(selectedAccount) : undefined;
+  const read = latestLocal?.local_read;
+  const bound = request?.state === "queued" && latestLocal?.credential_revision === request.revision
+    && latestLocal.service_control?.writer_instance_id === request.writer
+    && latestLocal.service_control.restore_epoch === request.epoch;
+  const awaitingRead = bound && !!read && read.finished < request.ticket;
+  const [overdue, setOverdue] = useState(false);
+  useEffect(() => {
+    setOverdue(false);
+    if (!awaitingRead || section !== "accounts") return;
+    const poll = window.setInterval(() => {
+      if (!queryClient.isFetching({queryKey: ["personal-accounts"]})) {
+        void queryClient.invalidateQueries({queryKey: ["personal-accounts"]});
+      }
+    }, 1800);
+    const stop = window.setTimeout(() => { window.clearInterval(poll); setOverdue(true); }, 45000);
+    return () => { window.clearInterval(poll); window.clearTimeout(stop); };
+  }, [awaitingRead, request, queryClient, section]);
   const authorization = useMutation({
     mutationFn: (live: PersonalAccountStatus) => operatorContract({
       operation: "ACCOUNT_TRADING",
@@ -200,7 +240,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
       queryClient.invalidateQueries({ queryKey: ["personal-accounts"] });
       queryClient.invalidateQueries({ queryKey: ["accounts"] });
     },
-    onError: (error) => setRecoveryNotice(databaseNotice((error as { code?: string })?.code, language) ?? (language === "zh" ? "无法恢复本机交易服务，请核对服务状态后重试。" : "Check the local trading service before trying to resume it again.")),
+    onError: (error) => setRecoveryNotice(databaseNotice((error as { code?: string })?.code, language) ?? (language === "zh" ? "恢复结果未确认，请重新查询本机交易服务状态。" : "Recovery result unconfirmed. Check local trading service status again.")),
   });
   const saveProxy = useMutation({
     mutationFn: (value: string) => call("settings_proxy_set", { value }),
@@ -250,26 +290,31 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
       {notice ? <p className="ok-text small" role="status">{notice}</p> : null}
       <div className="settings-shell">
         <nav className="settings-nav" aria-label={t(language, "settings")}>
-          {SECTIONS.map((item) => (
-            <button key={item.id} aria-current={section === item.id ? "page" : undefined}
-                    className={section === item.id ? "settings-tab on" : "settings-tab"}
-                    onClick={() => { setSection(item.id); setNotice(null); }}>
-              {item.i18n ? t(language, item.i18n) : language === "zh" ? item.zh : item.en}
+          {SECTIONS.map(([id, label, icon]) => (
+            <button key={id} aria-current={section === id ? "page" : undefined}
+                    className={section === id ? "settings-tab on" : "settings-tab"}
+                    onClick={() => { setSection(id); setNotice(null); }}>
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none"
+                   stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                <path d={icon} />
+              </svg>
+              {t(language, label)}
             </button>
           ))}
         </nav>
         <div className="settings-body">
           {section === "general" ? (
-            <article>
+            <article className="settings-general">
               <h2>{t(language, "general")}</h2>
               {rows([
-                [t(language, "languageRow"), `${language === "zh" ? "中文" : "English"} · ${t(language, "languageHint")}`],
+                [t(language, "languageRow"), <>{language === "zh" ? "中文" : "English"}
+                  <small className="muted">{t(language, "languageHint")}</small></>],
                 [t(language, "theme"), (
                   <div className="segmented" role="radiogroup" aria-label={t(language, "theme")}>
                     {([["dark", t(language, "themeDark")], ["light", t(language, "themeLight")], ["system", t(language, "themeSystem")]] as const).map(([value, label]) => (
                       <button key={value} role="radio" aria-checked={theme === value} className={theme === value ? "on" : ""}
                               onClick={() => { onTheme(value); savePreference.mutate({ theme: value }); }}>
-                        {label}
+                        <span className="theme-preview" data-theme-preview={value} aria-hidden />{label}
                       </button>
                     ))}
                   </div>
@@ -294,6 +339,11 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                   }}>{t(language, "resetLayout")}</button>
                 )],
               ])}
+              <div className="local-instruments">
+                <button type="button" onClick={() => { window.location.hash = "#/capture/local"; }}>
+                  {t(language, "localMarkets")} · {t(language, "capture")}<MarketIcon name="arrow" />
+                </button>
+              </div>
             </article>
           ) : null}
 
@@ -317,7 +367,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                   <p className="muted">{t(language, "addAccountHint")}</p>
                   <div className="field-block">
                     <span className="field-label">{t(language, "exchange")}</span>
-                    <div className="option-cards">
+                    <div className="option-cards" role="radiogroup" aria-label={t(language, "exchange")}>
                       {["binance", "polymarket"].map((value) => (
                         <label key={value} className={addForm.venue === value ? "option-card on" : "option-card"}>
                           <input type="radio" name="venue" checked={addForm.venue === value}
@@ -331,13 +381,13 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                   {addForm.venue === "binance" ? (
                     <div className="field-block">
                       <span className="field-label">{t(language, "marketType")}</span>
-                      <div className="option-rows">
-                        {[["SPOT", "Spot · 现货"], ["PERP", "USD-M · U 本位合约"]].map(([value, label]) => (
+                      <div className="option-rows" role="radiogroup" aria-label={t(language, "marketType")}>
+                        {["SPOT", "PERP"].map(value => (
                           <label key={value} className={addForm.product === value ? "option-row on" : "option-row"}>
                             <input type="radio" name="product" checked={addForm.product === value}
                                    onChange={() => setAddForm({ ...addForm, product: value })} />
                             <span className="option-radio" aria-hidden />
-                            <span>{label}</span>
+                            <span>{marketLabel(value, language)}</span>
                           </label>
                         ))}
                       </div>
@@ -346,7 +396,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     <>
                       <div className="field-block">
                         <span className="field-label">{t(language, "productType")}</span>
-                        <div className="read-only-row">预测市场（Prediction Market）</div>
+                        <div className="read-only-row">{marketLabel("PREDICTION", language)}</div>
                       </div>
                       <div className="field-block">
                         <span className="field-label">{t(language, "walletType")}</span>
@@ -356,15 +406,15 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             <p className="muted small">{t(language, "walletAutoHint")}</p>
                           </div>
                           <button className="ghost" onClick={() => setup.mutate({ venue: "polymarket", product: "PREDICTION", account: addForm.account || undefined })}>
-                            ⌕ {t(language, "autoDetect")}
+                            {t(language, "autoDetect")}
                           </button>
                         </div>
                         <details className="wallet-details" open>
                           <summary>{t(language, "walletSupported")}</summary>
                           <div className="wallet-grid">
-                            {SUPPORTED_WALLETS.map(([name, code]) => (
-                              <div key={code} className="wallet-cell">
-                                <strong>{name}</strong>
+                            {SUPPORTED_WALLETS.map(([zh, en, code]) => (
+                              <div key={en} className="wallet-cell">
+                                <strong>{language === "zh" ? zh : en}</strong>
                                 <span className="mono muted small">{code}</span>
                               </div>
                             ))}
@@ -374,12 +424,14 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     </>
                   )}
                   <div className="field-block">
-                    <span className="field-label">{t(language, "accountName")}</span>
-                    <input className="text-field" value={addForm.account} placeholder={t(language, "accountNamePlaceholder")}
+                    <label className="field-label" htmlFor="settings-account-name">{t(language, "accountName")}</label>
+                    <input id="settings-account-name" className="text-field" value={addForm.account} placeholder={t(language, "accountNamePlaceholder")}
                            onChange={(event) => setAddForm({ ...addForm, account: event.target.value })} />
                   </div>
                   <div className="secure-note">
-                    <span className="secure-icon" aria-hidden>🔒</span>
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                      <rect x="4" y="10" width="16" height="11" rx="2" /><path d="M7 10V8a5 5 0 1 1 10 0v2m-5 4v3" />
+                    </svg>
                     <div>
                       <strong>{t(language, "secureEntry")}</strong>
                       <p>{t(language, addForm.venue === "polymarket" ? "secureEntryHintPoly" : "secureEntryHint")}</p>
@@ -448,11 +500,13 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     const futures = account.product === "PERP";
                     const incomplete = observation?.positions?.complete !== true;
                     const summary = observation && balanceCurrent(account, observation) ? observation.summary : null;
-                    const live = personal.isError ? undefined : personalByAccount.get(account.account_id);
+                    const owner = personalByAccount.get(account.account_id);
+                    const live = personal.isError ? undefined : owner;
                     const failure = refresh.variables === account.account_id && !refresh.isPending
                       ? refresh.error ?? (refresh.data?.ok === false ? refresh.data.error || "unknown" : null) : null;
-                    const issue = (latest && observationIssue(account, latest, language))
-                      ?? (failure ? accountIssue(failure, language) : null);
+                    const issue = failure ? accountIssue(failure, language)
+                      : latest && observationIssue(account, latest, language);
+                    const checked = serviceCheck?.id === account.account_id ? serviceCheck : undefined;
                     return (
                       <section className="account-detail">
                         <div className="page-head">
@@ -461,38 +515,70 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                             <p className="muted small">{account.venue === "binance" ? "Binance" : "Polymarket"} · {marketLabel(account.product, language)}</p>
                           </div>
                           <div className="toolbar">
-                            <button className="ghost" disabled={refresh.isPending}
+                            <button className="ghost" disabled={refresh.isPending || (awaitingRead && !overdue)}
                                     onClick={() => refresh.mutate(account.account_id)}>
-                              ⟳ {t(language, "refreshShort")}
+                              {refresh.isPending && refresh.variables === account.account_id
+                                ? (language === "zh" ? "正在核实连接…" : "Checking connection…") : t(language, "refreshShort")}
                             </button>
                             <button className="ghost" onClick={() => setup.mutate({
                               venue: account.venue === "polymarket" ? "polymarket" : "binance",
                               product: account.product === "PREDICTION_CLAIM" ? "PREDICTION" : (account.product ?? "SPOT"),
                               account: account.account_id,
                             })}>
-                              ⚿ {t(language, "updateCredential")}
+                              {t(language, "updateCredential")}
                             </button>
                           </div>
                         </div>
-                        <div className="secure-note" role="status">
-                          <span className="secure-icon" aria-hidden>●</span>
+                        {owner && owner.credential_revision === account.revision && owner.venue === account.venue
+                          && owner.product === account.product && owner.environment === account.environment &&
+                          <AccountStop language={language} account={owner} unavailable={personal.isError} />}
+                        <div className="settings-service" role="status">
                           <div>
-                            <strong>{language === "zh" ? "本机交易服务" : "Local trading"} · {serviceLabel(live)}</strong>
+                            <strong><span className={`dot ${accountStatusTone(live)}`} aria-hidden /> {language === "zh" ? "本机交易服务" : "Local trading"} · {serviceLabel(live)}</strong>
                             {typeof live?.trading_authorized === "boolean" && (
-                              <p className="muted small">
+                              <p className="settings-authorization secondary small">
                                 <button className={live.trading_authorized ? "ghost" : "primary"}
                                   disabled={authorization.isPending} onClick={() => authorization.mutate(live)}>
                                   {live.trading_authorized
                                     ? (language === "zh" ? "撤销授权" : "Revoke authorization")
                                     : (language === "zh" ? "授权交易" : "Authorize trading")}
                                 </button>
-                                {" "}{language === "zh" ? "仅更改本机授权，不会下单或更改交易所权限。"
-                                  : "This only changes local authorization. It won’t place orders or change exchange permissions."}
+                                <span>{language === "zh" ? "仅更改本机授权，不会下单或更改交易所权限。"
+                                  : "Only local authorization changes. No orders are placed or exchange permissions changed."}</span>
                               </p>
                             )}
                             {authorization.isError && authorization.variables.account_id === account.account_id &&
                               <p role="alert" className="error">{language === "zh" ? "未能确认授权变更，请核对账户状态后重试。"
                                 : "Couldn’t confirm the change. Check the account status and try again."}</p>}
+                            {request && <p className="small" role="status">{language === "zh"
+                              ? live?.service_status === "offline" ? "服务未运行。请先恢复本机交易服务，再刷新账户。"
+                                : !bound || !read ? "未收到当前服务的核验回执。请重新加载本机交易服务状态。"
+                                : awaitingRead ? overdue ? "服务仍未完成核验。请检查连接后再刷新。" : "本机服务已收到请求，正在核对余额…"
+                                : read.trusted && read.matched >= request.ticket ? "本机交易服务已完成本次余额核验。"
+                                : "本次余额核验未通过。请检查下方同步状态。"
+                              : live?.service_status === "offline" ? "Service offline. Resume it before refreshing."
+                                : !bound || !read ? "No confirmation from the current service. Reload its status."
+                                : awaitingRead ? overdue ? "No result yet. Check the connection and refresh." : "Local balance check queued…"
+                                : read.trusted && read.matched >= request.ticket ? "Local balance verified."
+                                : "Balance not verified. Check the sync details below."}</p>}
+                            {!!live?.resumed_strategies?.length &&
+                              <p className="small">{language === "zh" ? "已按原授权独立恢复的策略" : "Resumed under existing authority"} · {live.resumed_strategies.join(", ")}</p>}
+                            {read?.trusted && read.cash && live?.credential_revision === account.revision && !awaitingRead &&
+                              (!request || bound) && !refresh.isPending && observation &&
+                              <div className="secondary small">
+                                <strong>{language === "zh" ? "账户可用余额" : "Available balance"} {read.cash.available} {read.cash.asset}</strong>
+                                {" · "}{language === "zh" ? "订单预占" : "Order reserves"} {read.cash.reserved} {read.cash.asset}
+                                {read.cash.venue_free != null && <>{" · "}{language === "zh" ? "交易所可用" : "Exchange available"} {read.cash.venue_free} {read.cash.asset}</>}
+                                <details>
+                                  <summary>{language === "zh" ? "余额明细" : "Balance details"}</summary>
+                                  {read.cash.desk_free != null && read.cash.shared_free != null && (language === "zh"
+                                    ? <>手动账户闲钱 {read.cash.desk_free} ＋ 策略可共享闲钱 {read.cash.shared_free} ＝ </>
+                                    : <>Desk free {read.cash.desk_free} + Shared from strategies {read.cash.shared_free} = </>)}
+                                  {language === "zh" ? "账本可用" : "Ledger free"} {read.cash.ledger_free} {read.cash.asset}
+                                  <div>{language === "zh" ? "账户可用余额按手动下单口径计算，已扣除预占，交易所冻结的金额不重复扣减。专用策略资金不计入，合同限额另算。"
+                                    : "Available balance reflects manual order capacity. Holds count once. Dedicated strategy funds are excluded. Contract limits still apply."}</div>
+                                </details>
+                              </div>}
                             {live?.last_sync_at_ns && <p className="muted small">{language === "zh" ? "最近同步 " : "Last sync "}{utcText(live.last_sync_at_ns)}</p>}
                             {live?.database_issue && <p role="alert">{databaseNotice(live.database_issue, language)}</p>}
                             {live?.service_status === "needs_repair" && live.detail !== "REINITIALIZE_REQUIRED" && (
@@ -500,35 +586,47 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                                 ? "检测到历史绑定，但不能唯一核对当前账户；未重建账户、未重置余额，请联系维护者核对原记录。"
                                 : "An earlier binding exists, but the current account cannot be uniquely verified. No account was rebuilt and balances were not reset."}</p>
                             )}
-                            {live?.service_status === "needs_review" && (
-                              <p className="muted small">{language === "zh"
-                                ? "账户尚未完成成交或库存核对，不能视为可用。请在交易记录中核对原请求，勿重发旧单。"
-                                : "Trading is unavailable until venue history is reconciled. Check the original request; do not resend it."}
-                                {live.missing_evidence?.length ? ` ${missingEvidenceLabel(live.missing_evidence, language)}` : ""}</p>
-                            )}
+                            {live && <RecoveryLink key={live.account_id} status={live} language={language} open={() => {
+                              chooseAccount(live.account_id);
+                              window.location.hash = "#/orders/pending";
+                            }}/>}
+                            <AccountRecovery account={live} language={language}
+                              before={bound && read && !awaitingRead ? request.review_before : undefined} />
                             {live?.service_status === "emergency_stopped" && (
                               <p role="alert" className="muted small">{language === "zh"
                                 ? "用户紧急停止仍然生效。普通恢复不会解除该停止。"
                                 : "Your emergency stop remains active. Ordinary recovery does not clear it."}</p>
                             )}
-                            {live?.service_status === "control_unavailable" && (
-                              <p role="alert" className="muted small">{language === "zh"
-                                ? "无法确认原账户服务状态，未据此启动任何写入者或恢复。"
-                                : "The original account service state could not be confirmed. No writer or recovery was started from that result."}
-                                {" "}<button className="ghost" disabled={personal.isFetching}
-                                  onClick={() => void queryClient.invalidateQueries({ queryKey: ["personal-accounts"] })}>
-                                  {language === "zh" ? "重试查询" : "Retry query"}
-                                </button></p>
+                            {live?.service_status === "offline" && live.detail && (
+                              <p className="muted small">{language === "zh" ? "上次启动失败。 " : "Last startup failed. "}
+                                {accountIssue(live.detail, language)[1]}</p>
+                            )}
+                            {(live?.service_status === "control_unavailable" || personal.isError) &&
+                              <p className="muted small">{serviceQueryNotice(live?.detail ?? null, language)}</p>}
+                            <div className="service-actions">
+                            {(personal.isError || (live && showServiceCheck(live))) && (
+                              <button className="ghost" disabled={personal.isFetching || resume.isPending} aria-busy={!!checked?.pending}
+                                onClick={() => void checkLocalService(account.account_id)}>
+                                {checked?.pending ? (language === "zh" ? "正在查询…" : "Checking…")
+                                  : (language === "zh" ? "重新查询本机交易服务状态" : "Check local trading service status")}
+                              </button>
                             )}
                             {live?.allowed_actions.includes("resume") && (
-                              <button className="primary" disabled={resume.isPending}
+                              <button className="ghost service-resume" disabled={resume.isPending || !!checked?.pending}
+                                      aria-busy={resume.isPending}
                                       onClick={() => { setRecoveryNotice(""); resume.mutate(live.account_id); }}>
                                 {resume.isPending
                                   ? (language === "zh" ? "正在恢复…" : "Connecting…")
                                   : (language === "zh" ? "恢复本机服务" : "Resume local service")}
                               </button>
                             )}
-                            {recoveryNotice && <p role={resume.isError ? "alert" : "status"} className={resume.isError ? "error" : "ok-text"}>{recoveryNotice}</p>}
+                            {checked?.at && <span className="muted small">{checked.at} {checked.failed
+                              ? (language === "zh" ? "查询失败" : "Check failed")
+                              : (language === "zh" ? "已查询" : "Checked")}</span>}
+                            </div>
+                            {recoveryNotice && resume.variables === account.account_id && live?.service_status !== "needs_review"
+                              && (!resume.isError || (live?.allowed_actions.includes("resume") && !live.database_issue))
+                              && <p role={resume.isError ? "alert" : "status"} className={resume.isError ? "error" : "ok-text"}>{recoveryNotice}</p>}
                           </div>
                         </div>
                         {setup.variables?.account === account.account_id && setup.error && <p role="alert" className="error">{accountIssue(setup.error, language)[1]}</p>}
@@ -609,7 +707,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                               <table>
                                 <thead><tr><th scope="col">{language==="zh"?"资产":"Asset"}</th>
                                   <th scope="col">{futures ? (language==="zh"?"钱包余额":"Wallet balance") : t(language, "free")}</th>
-                                  <th scope="col">{futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "locked")}</th></tr></thead>
+                                  <th scope="col">{futures ? (language==="zh"?"可用余额":"Available balance") : t(language, "settingsLocked")}</th></tr></thead>
                                 <tbody>
                                   {observation.balances.assets.map((row) => (
                                     <tr key={row.asset}><td>{row.asset}</td><td className="mono">{(futures ? row.wallet : row.free) ?? "—"}</td><td className="mono">{(futures ? row.available : row.locked) ?? "—"}</td></tr>
@@ -628,7 +726,7 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                           {observation.positions.observed_at_ns && <small>{utcText(observation.positions.observed_at_ns)}</small>}
                           {observation.positions.rows.length > 0 ? <table>
                             <thead><tr>{(language==="zh"?["合约","持仓方向","持仓量","入场价","标记价","未实现盈亏"]:
-                              ["Contract","Position side","Position amount","Entry price","Mark price","Unrealized P&L"])
+                              ["Contract","Side","Size","Entry price","Mark price","Unrealized P&L"])
                               .map(name=><th key={name} scope="col">{name}</th>)}</tr></thead>
                             <tbody>{observation.positions.rows.map((row,index)=><tr key={index}>
                               <td>{row.symbol ?? "—"}</td><td>{row.side ?? "—"}</td><td>{row.size ?? "—"}</td>
@@ -657,18 +755,25 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
           ) : null}
 
           {section === "network" ? (
-            <article>
+            <article className="settings-network">
               <h2>{t(language, "network")}</h2>
               {snapshot.data ? rows([
-                [t(language, "currentRoute"), `${snapshot.data.proxy.value} · ${snapshot.data.proxy.source === "desktop" ? t(language, "savedHere") : t(language, "fromProcess")}`],
+                [t(language, "currentRoute"), <>
+                  <span className="mono">{snapshot.data.proxy.value}</span>
+                  <small className="muted">{snapshot.data.proxy.source === "desktop" ? t(language, "savedHere") : t(language, "fromProcess")}</small>
+                </>],
               ]) : null}
+              <label htmlFor="settings-proxy">{t(language, "proxyField")}</label>
               <div className="toolbar">
-                <input value={proxyDraft} onChange={(event) => setProxyDraft(event.target.value)}
-                       aria-label={t(language, "proxyField")} className="wide-input" />
-                <button onClick={() => saveProxy.mutate(proxyDraft)} disabled={saveProxy.isPending}>{t(language, "save")}</button>
-                <button className="ghost" onClick={() => probe.refetch()} disabled={probe.isFetching}>{t(language, "testPublic")}</button>
+                <input id="settings-proxy" value={proxyDraft} onChange={(event) => setProxyDraft(event.target.value)}
+                       aria-describedby="settings-proxy-hint" className="wide-input" />
+                <button className="primary" onClick={() => saveProxy.mutate(proxyDraft)} disabled={saveProxy.isPending}>{t(language, "save")}</button>
               </div>
-              <p className="muted small">{t(language, "proxyHint")}</p>
+              <p id="settings-proxy-hint" className="secondary small">{t(language, "proxyHint")}</p>
+              <div className="settings-probe">
+                <button className="ghost" onClick={() => probe.refetch()} disabled={probe.isFetching}>{t(language, "testPublic")}</button>
+                <span className="secondary small">{t(language, "probeScope")}</span>
+              </div>
               {probe.data ? (
                 <p className={probe.data.reachable ? "ok-text" : "error"} role="status">
                   {language === "zh" ? "本次行情测试路径" : "Public test route"} · {probe.data.route}
@@ -678,12 +783,11 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     : `${t(language, "publicUnreachable")} · ${probe.data.error ?? ""} ${probe.data.detail ?? ""}`}
                 </p>
               ) : null}
-              <p className="muted small">{t(language, "probeScope")}</p>
             </article>
           ) : null}
 
           {section === "storage" ? (
-            <article>
+            <article className="settings-storage">
               <h2>{t(language, "storage")}</h2>
               {snapshot.data ? rows([
                 [t(language, "dataRoot"), snapshot.data.data_root ? <span className="mono">{snapshot.data.data_root}</span> : t(language, "installEnvMissing")],
@@ -696,21 +800,26 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
               {storage.data && storage.data.error === "INSTALL_CONFIG_MISSING" ? (
                 <p className="warn-block">{t(language, "installConfigMissingHint")}</p>
               ) : null}
-              {storage.data && storage.data.error !== "INSTALL_CONFIG_MISSING" ? rows([
-                [t(language, "storageConfigPath"), storage.data.config_path
-                  ? <span className="mono">{storage.data.config_path}</span> : t(language, "installEnvMissing")],
-                [t(language, "storageConfigState"), storage.data.config_present ? t(language, "present") : t(language, "missing")],
-                [t(language, "storageRoots"), (() => {
-                  const roots = Object.entries(storage.data?.config?.roots ?? {});
-                  return roots.length
-                    ? <ul className="path-list">{roots.map(([kind, root]) => <li key={kind}><code>{kind}</code> <span className="mono">{root}</span></li>)}</ul>
-                    : t(language, "rootsEmptyAuto");
-                })()],
-                [t(language, "retentionAdmins"), (() => {
-                  const admins = storage.data?.config?.retention_principals ?? [];
-                  return admins.length ? admins.join(" · ") : t(language, "none");
-                })()],
-              ]) : null}
+              {storage.data && storage.data.error !== "INSTALL_CONFIG_MISSING" ? (
+                <details className="account-details">
+                  <summary>{language === "zh" ? "存储配置与清理权限" : "Storage configuration and retention access"}</summary>
+                  {rows([
+                    [t(language, "storageConfigPath"), storage.data.config_path
+                      ? <span className="mono">{storage.data.config_path}</span> : t(language, "installEnvMissing")],
+                    [t(language, "storageConfigState"), storage.data.config_present ? t(language, "present") : t(language, "missing")],
+                    [t(language, "storageRoots"), (() => {
+                      const roots = Object.entries(storage.data?.config?.roots ?? {});
+                      return roots.length
+                        ? <ul className="path-list">{roots.map(([kind, root]) => <li key={kind}><code>{kind}</code> <span className="mono">{root}</span></li>)}</ul>
+                        : t(language, "rootsEmptyAuto");
+                    })()],
+                    [t(language, "retentionAdmins"), (() => {
+                      const admins = storage.data?.config?.retention_principals ?? [];
+                      return admins.length ? admins.join(" · ") : t(language, "none");
+                    })()],
+                  ])}
+                </details>
+              ) : null}
               {storage.data?.categories && storage.data.categories.length ? (
                 <div className="table-wrap">
                   <table>
@@ -756,14 +865,18 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
               {resources.isPending ? <p className="muted">{t(language, "loading")}</p> : null}
               {resources.data ? rows([
                 [t(language, "cpu"), `${resources.data.cpu ?? "—"} · ${resources.data.cores ?? "—"} ${t(language, "threads")}`],
-                [t(language, "memory"), `${bytes(resources.data.memory_total)} · ${bytes(resources.data.memory_available)} ${t(language, "free")}`],
-                [t(language, "disk"), `${bytes(resources.data.disk_free)} ${t(language, "free")} / ${bytes(resources.data.disk_total)} · ${resources.data.disk_path}`],
+                [t(language, "memory"), capacity(resources.data.memory_total, resources.data.memory_available, language)],
+                [t(language, "disk"), capacity(resources.data.disk_total, resources.data.disk_free, language, resources.data.disk_path)],
                 ...(resources.data.capture_disk_path && resources.data.capture_disk_path !== resources.data.disk_path
-                  ? [[t(language, "captureDisk"), `${bytes(resources.data.capture_disk_free)} ${t(language, "free")} / ${bytes(resources.data.capture_disk_total)} · ${resources.data.capture_disk_path}`] as [string, React.ReactNode]]
+                  ? [[t(language, "captureDisk"), capacity(resources.data.capture_disk_total, resources.data.capture_disk_free,
+                    language, resources.data.capture_disk_path)] as [string, React.ReactNode]]
                   : []),
-                [t(language, "gpuDetected"), resources.data.gpu.detected ? t(language, "yes") : t(language, "no")],
-                [t(language, "gpuSupported"), resources.data.gpu.supported ? t(language, "yes") : t(language, "no")],
-                [t(language, "gpuInUse"), resources.data.gpu.in_use ? t(language, "yes") : t(language, "no")],
+              ]) : null}
+              <h3>GPU</h3>
+              {resources.data ? rows([
+                [t(language, "gpuDetected"), resources.data.gpu.detected ? t(language, "settingsYes") : t(language, "settingsNo")],
+                [t(language, "gpuSupported"), resources.data.gpu.supported ? t(language, "settingsYes") : t(language, "settingsNo")],
+                [t(language, "gpuInUse"), resources.data.gpu.in_use ? t(language, "settingsYes") : t(language, "settingsNo")],
               ]) : null}
               <p className="muted small">{t(language, "gpuNoteCpuOnly")}</p>
             </article>
@@ -825,7 +938,6 @@ export function SettingsPage({ language, onTheme }: { language: Language; onThem
                     {t(language, "viewReleases")}
                   </button>
                 </div>
-                <p className="muted small">{t(language, "supportStarHint")}</p>
                 <p className="muted small">{t(language, "supportWatchHint")}</p>
               </section>
               <p className="muted small about-copyright">Copyright © 2026 Linz</p>

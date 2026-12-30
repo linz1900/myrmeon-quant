@@ -84,6 +84,7 @@ fn w3_gateway_restart_without_receipt() {
                         .install_transport_fact(&fact, &live.logical, &live.mono)
                         .unwrap();
                 }
+                GatewayEvent::RefusedCancelOpen(_) => panic!("unexpected cancellation proof"),
                 GatewayEvent::TransportError(_) => failed = true,
             }
         }

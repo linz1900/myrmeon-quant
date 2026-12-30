@@ -587,7 +587,7 @@ impl AsyncHarness {
 
     fn make_durable(&mut self, generation: u64) -> bool {
         let candidate_id = self.candidate_id().expect("prepared candidate identity");
-        self.component.on_candidate_durable(generation, &candidate_id)
+        self.component.managed_learning_mut().unwrap().on_candidate_durable(generation, &candidate_id)
     }
 
     fn snapshot(&self) -> Json {
@@ -655,18 +655,18 @@ fn scoped_adoption(fact: &Json, cursor: u64) -> Json {
 }
 
 fn bind_latest(harness: &mut AsyncHarness, cursor: u64) -> Json {
-    let facts = harness.component.take_adoptions();
+    let facts = harness.component.managed_learning_mut().unwrap().take_adoptions();
     let facts = facts.as_array().unwrap();
     assert_eq!(facts.len(), 1);
     let fact = scoped_adoption(&facts[0], cursor);
-    harness.component.bind_adoption(&fact).unwrap();
+    harness.component.managed_learning_mut().unwrap().bind_adoption(&fact).unwrap();
     fact
 }
 
 fn confirm_latest(harness: &mut AsyncHarness, cursor: u64) {
     let fact = bind_latest(harness, cursor - 1);
     let generation = fact.uint_field::<u64>("payload_generation").unwrap() + 1;
-    harness.component.confirm_adoption(fact.str_field("adoption_id").unwrap(), cursor, generation).unwrap();
+    harness.component.managed_learning_mut().unwrap().confirm_adoption(fact.str_field("adoption_id").unwrap(), cursor, generation).unwrap();
     assert_eq!(harness.number("unconfirmed_adoptions"), 0);
 }
 
@@ -717,10 +717,10 @@ fn round9_final_async_online_no_adoption_before_durable_and_no_sample_loss() {
     assert_eq!(harness.number("model_version"), 0);
     assert_eq!(harness.number("label_rows_trained"), 0);
     assert_eq!(harness.number("unconfirmed_adoptions"), 0);
-    assert!(!harness.component.on_candidate_durable(0, &candidate_id));
-    assert!(!harness.component.on_candidate_durable(3, "00"));
+    assert!(!harness.component.managed_learning_mut().unwrap().on_candidate_durable(0, &candidate_id));
+    assert!(!harness.component.managed_learning_mut().unwrap().on_candidate_durable(3, "00"));
 
-    assert!(harness.component.on_candidate_durable(7, &candidate_id));
+    assert!(harness.component.managed_learning_mut().unwrap().on_candidate_durable(7, &candidate_id));
     assert_eq!(harness.number("candidate_durable_generation"), 7);
     harness.update(&next_event(&sample, &mut n));
     let adopted = harness.diagnostics();
@@ -743,31 +743,31 @@ fn round9_final_async_online_no_adoption_before_durable_and_no_sample_loss() {
 
     // Adoption facts are handed to the Worker once and stay pending until the
     // numbered durable verification assigns the confirmation cursor D.
-    let taken = harness.component.take_adoptions();
+    let taken = harness.component.managed_learning_mut().unwrap().take_adoptions();
     assert_eq!(taken.as_array().unwrap().len(), 1);
     assert_eq!(taken.as_array().unwrap()[0].str_field("instance").unwrap(), "predict");
     assert_eq!(
-        harness.component.take_adoptions().as_array().unwrap().len(),
+        harness.component.managed_learning_mut().unwrap().take_adoptions().as_array().unwrap().len(),
         0,
         "an adoption fact is sealed once"
     );
     assert_eq!(
-        harness.component.pending_adoptions().as_array().unwrap().len(),
+        harness.component.managed_learning().unwrap().pending_adoptions().as_array().unwrap().len(),
         1
     );
     let fact = scoped_adoption(&taken.as_array().unwrap()[0], 100);
     let id = fact.str_field("adoption_id").unwrap();
     assert_eq!(fact.int_field("payload_generation").unwrap(), 7);
-    harness.component.bind_adoption(&fact).unwrap();
-    harness.component.confirm_adoption(id, 105, 9).unwrap();
+    harness.component.managed_learning_mut().unwrap().bind_adoption(&fact).unwrap();
+    harness.component.managed_learning_mut().unwrap().confirm_adoption(id, 105, 9).unwrap();
     assert_eq!(
-        harness.component.pending_adoptions().as_array().unwrap().len(),
+        harness.component.managed_learning().unwrap().pending_adoptions().as_array().unwrap().len(),
         0
     );
-    harness.component.confirm_adoption(id, 110, 12).unwrap();
-    harness.component.confirm_adoption(id, 101, 8).unwrap();
-    harness.component.confirm_adoption("other", 500, 20).unwrap();
-    let state = harness.component.adoption_state().unwrap();
+    harness.component.managed_learning_mut().unwrap().confirm_adoption(id, 110, 12).unwrap();
+    harness.component.managed_learning_mut().unwrap().confirm_adoption(id, 101, 8).unwrap();
+    harness.component.managed_learning_mut().unwrap().confirm_adoption("other", 500, 20).unwrap();
+    let state = harness.component.managed_learning().unwrap().adoption_state().unwrap();
     assert_eq!(state.int_field("consumed_through").unwrap(), 2);
     let adoption = state.get("adoption").unwrap();
     assert_eq!(adoption.int_field("confirmed_input_cursor").unwrap(), 105);
@@ -972,23 +972,89 @@ fn round9_final_async_checkpoint_v3_roundtrip_rejects_v2_and_keeps_old_bytes() {
     }
     let golden = Digest::of_json(&legacy.snapshot()).hex();
     println!("ROUND9_V1_CANDLE_GOLDEN={golden}");
+    // The b28ea5a3 pin in 9b387ff has no matching producer document here.
+    // Compare with the independently frozen Windows 2.4 cut.
+    let fixture = frozen_windows_240();
     assert_eq!(
-        golden, "b28ea5a39854c9153c4c9548e83572c911e1820a66b6f8f0fdfece04bfa6401b",
+        golden,
+        Digest::of_json(fixture.get("six").unwrap()).hex(),
         "version 1 `/2` checkpoint bytes must stay pinned"
     );
 
+    verify_async_checkpoint_compatibility(&sample, legacy);
+}
+
+// The 3bb2401 producer wrote canonical JSON for both complete snapshots.
+// Pin those bytes independently of formatting added by the checkout.
+fn frozen_windows_240() -> Json {
+    let fixture = Json::parse(include_str!("../../../tests/fixtures/candle-240.json")).unwrap();
+    assert_eq!(
+        Digest::of_json(&fixture).hex(),
+        "e2a6ac37a52204bbffcbedfb559f0c8aa8834dbf164db261bccaf51d39c6b4ec",
+        "frozen Windows 2.4 producer snapshots changed"
+    );
+    fixture
+}
+
+#[test]
+fn candle_240_checkpoint_continues_from_frozen_bytes_and_keeps_schema_guards() {
+    let fixture = frozen_windows_240();
+    let six = fixture.get("six").unwrap();
+    let ten = fixture.get("ten").unwrap();
+    let sample = binding("sample");
+    let mut n = 0;
+    let mut running = legacy_component(online_params());
+    for _ in 0..6 {
+        update_component(&mut running, &next_event(&sample, &mut n));
+    }
+    assert_eq!(&running.snapshot(), six);
+    let mut restored = legacy_component(online_params());
+    restored.restore(six).unwrap();
+    assert_eq!(&restored.snapshot(), six);
+    for _ in 0..4 {
+        let next = next_event(&sample, &mut n);
+        assert_eq!(
+            update_component(&mut running, &next),
+            update_component(&mut restored, &next),
+        );
+        assert_eq!(running.snapshot(), restored.snapshot());
+    }
+    assert_eq!(&restored.snapshot(), ten);
+    // Reject both real documents and leave both readers unchanged.
+    let mut reader = AsyncHarness::new(online_params(), true);
+    let fresh = reader.snapshot();
+    for document in [six, ten] {
+        let error = reader.restore(document).unwrap_err();
+        assert!(
+            error.to_string().contains("CANDLE_ASYNC_V2_REQUIRES_STATE_V3"),
+            "{error}"
+        );
+        assert_eq!(reader.snapshot(), fresh);
+    }
+    let error = restored.restore(&fresh).unwrap_err();
+    assert!(
+        error.to_string().contains("checkpoint schema or component configuration does not match"),
+        "{error}"
+    );
+    assert_eq!(&restored.snapshot(), ten);
+}
+
+fn verify_async_checkpoint_compatibility(
+    sample: &SourceBinding,
+    mut legacy: Box<dyn CalculationComponent>,
+) {
     // Deterministic version 2 synchronous boundary: snapshot -> restore -> exact
     // continuation.
     let mut harness = AsyncHarness::new(online_params(), true);
     let mut m = 0u64;
     for _ in 0..4 {
-        harness.update(&next_event(&sample, &mut m));
+        harness.update(&next_event(sample, &mut m));
     }
     let report = harness.diagnostics();
     assert_eq!(report.int_field("model_version").unwrap(), 1);
     assert_eq!(report.int_field("unconfirmed_adoptions").unwrap(), 0);
     assert_eq!(
-        harness.component.take_adoptions().as_array().unwrap().len(),
+        harness.component.managed_learning_mut().unwrap().take_adoptions().as_array().unwrap().len(),
         0,
         "deterministic replay has no durability gate to seal"
     );
@@ -997,7 +1063,7 @@ fn round9_final_async_checkpoint_v3_roundtrip_rejects_v2_and_keeps_old_bytes() {
     restored.restore(&snapshot).unwrap();
     assert_eq!(restored.snapshot(), snapshot);
     for _ in 0..4 {
-        let event = next_event(&sample, &mut m);
+        let event = next_event(sample, &mut m);
         let a = harness.update(&event);
         let b = restored.update(&event);
         assert_eq!(a, b);
@@ -1043,8 +1109,8 @@ fn round9_final_async_restore_discards_candidate_and_keeps_unconfirmed_adoption(
     let report = restored.diagnostics();
     assert_eq!(report.int_field("model_version").unwrap(), 1);
     assert_eq!(report.int_field("unconfirmed_adoptions").unwrap(), 1);
-    assert_eq!(restored.component.pending_adoptions(), Json::array(vec![fact.clone()]));
-    assert!(!restored.component.adoption_publication_needed());
+    assert_eq!(restored.component.managed_learning().unwrap().pending_adoptions(), Json::array(vec![fact.clone()]));
+    assert!(!restored.component.managed_learning().unwrap().adoption_publication_needed());
     assert!(
         !report.bool_field("candidate_ready").unwrap(),
         "a restored candidate is never re-adopted from a file"
@@ -1110,19 +1176,19 @@ fn round9_final_async_restore_discards_candidate_and_keeps_unconfirmed_adoption(
     restored.restore(&older_checkpoint).unwrap();
     assert!(!restored.boolean("candidate_ready"));
     // The executed trade path is still gated: confirmation clears pending state.
-    restored.component.confirm_adoption("other", 404, 43).unwrap();
+    restored.component.managed_learning_mut().unwrap().confirm_adoption("other", 404, 43).unwrap();
     assert_eq!(restored.number("unconfirmed_adoptions"), 1);
     assert_eq!(restored.number("stale_confirmations"), 1);
     let id = fact.str_field("adoption_id").unwrap();
     let generation = fact.uint_field::<u64>("payload_generation").unwrap() + 1;
-    restored.component.confirm_adoption(id, 405, generation).unwrap();
-    assert!(restored.component.adoption_blocks(405));
-    assert!(!restored.component.adoption_blocks(406));
+    restored.component.managed_learning_mut().unwrap().confirm_adoption(id, 405, generation).unwrap();
+    assert!(restored.component.managed_learning().unwrap().adoption_blocks(405));
+    assert!(!restored.component.managed_learning().unwrap().adoption_blocks(406));
     assert_eq!(restored.number("unconfirmed_adoptions"), 0);
     let confirmed = restored.snapshot();
     restored.restore(&confirmed).unwrap();
-    assert!(restored.component.adoption_blocks(405));
-    assert!(!restored.component.adoption_blocks(406));
+    assert!(restored.component.managed_learning().unwrap().adoption_blocks(405));
+    assert!(!restored.component.managed_learning().unwrap().adoption_blocks(406));
 
     // Deserializing a different immutable scope would invalidate the fact hash.
     let mut tampered_state: AsyncState = serde_json::from_str(confirmed.str_field("async").unwrap()).unwrap();
@@ -1142,7 +1208,7 @@ fn round9_final_async_second_candidate_waits_for_confirmation() {
     let first_fact = bind_latest(&mut harness, 200);
     wait_candidate(&mut harness, &sample, &mut n);
     let candidate_id = harness.candidate_id().unwrap();
-    assert!(harness.component.on_candidate_durable(30, &candidate_id));
+    assert!(harness.component.managed_learning_mut().unwrap().on_candidate_durable(30, &candidate_id));
     // One unconfirmed adoption per instance: the prepared candidate must wait.
     harness.update(&next_event(&sample, &mut n));
     assert_eq!(harness.number("model_version"), first_version);
@@ -1150,7 +1216,7 @@ fn round9_final_async_second_candidate_waits_for_confirmation() {
     assert_eq!(harness.number("unconfirmed_adoptions"), 1);
     // D arrives: V_c == V_e, the waiting candidate is adopted.
     let generation = first_fact.uint_field::<u64>("payload_generation").unwrap() + 1;
-    harness.component.confirm_adoption(first_fact.str_field("adoption_id").unwrap(), 205, generation).unwrap();
+    harness.component.managed_learning_mut().unwrap().confirm_adoption(first_fact.str_field("adoption_id").unwrap(), 205, generation).unwrap();
     harness.update(&next_event(&sample, &mut n));
     assert_eq!(harness.number("model_version"), first_version + 1);
     assert_eq!(harness.number("unconfirmed_adoptions"), 1);
@@ -1165,7 +1231,7 @@ fn round9_final_managed_window_preserves_boundaries_and_requires_confirmed_adopt
     let mut legacy_online = legacy_component(opt_in(online_params()));
     let mut unpinned_window = legacy_component(window_params());
     for learner in [&mut legacy_window, &mut legacy_online, &mut unpinned_window] {
-        learner.enable_managed_adoption_training(false);
+        learner.managed_learning_mut().unwrap().enable_managed_adoption_training(false);
     }
     let deterministic = |component: &dyn CalculationComponent| {
         component.diagnostics().unwrap().bool_field("deterministic_replay").unwrap()
@@ -1175,15 +1241,15 @@ fn round9_final_managed_window_preserves_boundaries_and_requires_confirmed_adopt
     assert!(!deterministic(unpinned_window.as_ref()));
 
     let mut window = AsyncHarness::new(opt_in(window_params()), false);
-    window.component.enable_managed_adoption_training(false);
+    window.component.managed_learning_mut().unwrap().enable_managed_adoption_training(false);
     assert!(!deterministic(window.component.as_ref()));
     let mut n = 0;
     for _ in 0..4 {
         window.update(&next_event(&sample, &mut n));
     }
-    assert!(window.component.take_candidate_checkpoint_request());
+    assert!(window.component.managed_learning_mut().unwrap().take_candidate_checkpoint_request());
     assert_eq!(window.number("model_version"), 0);
-    assert!(!window.component.adoption_blocks(99));
+    assert!(!window.component.managed_learning().unwrap().adoption_blocks(99));
     assert!(window.make_durable(17));
     assert_eq!(window.number("model_version"), 0);
     window.update(&next_event(&sample, &mut n));
@@ -1193,11 +1259,11 @@ fn round9_final_managed_window_preserves_boundaries_and_requires_confirmed_adopt
     assert_eq!(fact.int_field("payload_generation").unwrap(), 17);
     assert!(fact.str_field("rng").unwrap().parse::<u64>().is_ok());
     for cursor in 100..=104 {
-        assert!(window.component.adoption_blocks(cursor));
+        assert!(window.component.managed_learning().unwrap().adoption_blocks(cursor));
     }
-    window.component.confirm_adoption(fact.str_field("adoption_id").unwrap(), 105, 18).unwrap();
-    assert!(window.component.adoption_blocks(105));
-    assert!(!window.component.adoption_blocks(106));
+    window.component.managed_learning_mut().unwrap().confirm_adoption(fact.str_field("adoption_id").unwrap(), 105, 18).unwrap();
+    assert!(window.component.managed_learning().unwrap().adoption_blocks(105));
+    assert!(!window.component.managed_learning().unwrap().adoption_blocks(106));
 }
 
 #[test]
@@ -1234,7 +1300,7 @@ fn round9_final_window_adoption_fact_at_poll_boundary() {
         second.diagnostics().get("adoption")
     );
     assert_eq!(
-        first.component.take_adoptions().as_array().unwrap().len(),
+        first.component.managed_learning_mut().unwrap().take_adoptions().as_array().unwrap().len(),
         0,
         "offline/deterministic adoption is implicitly confirmed"
     );
@@ -1371,3 +1437,9 @@ fn round9_final_async_component_plan_adoption_hooks() {
         105
     );
 }
+
+#[path = "s08_tests.rs"]
+mod window_refit;
+
+#[path = "s09_tests.rs"]
+mod gap_checkpoint;

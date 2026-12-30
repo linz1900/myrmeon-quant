@@ -168,6 +168,7 @@ fn f01_unprojectable_late_sale_retains_original_across_recovery() {
     let mut cross_source = EconomicCore::from_state_json(&recovered.to_state_json()).unwrap();
     let mut disputed = EconomicCore::from_state_json(&recovered.to_state_json()).unwrap();
     let conflict = VenueTrade {
+        claim_position: None,
         gross_quote: None,
         instrument: Some(late.instrument.clone()), fee_asset: Some(late.fee_asset.clone()),
         venue_order_id: late.venue_order_id.clone(), client_order_id: late.client_order_id.clone(),

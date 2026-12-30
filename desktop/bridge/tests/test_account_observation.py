@@ -30,6 +30,19 @@ def prediction():
 
 
 class ObservationTests(unittest.TestCase):
+    def test_refresh_forwards_only_known_private_read_reasons(self):
+        for code in ("BINANCE_ACCESS_DENIED_2015", "CLOB_AUTH_REJECTED", "CLOB_AUTH_ACCESS_DENIED", "CLOB_AUTH_RATE_LIMITED",
+                     "CLOB_AUTH_RESPONSE_UNAVAILABLE", "CLOB_SIGNER_KEY_NOT_LISTED",
+                     "CLOB_SIGNER_API_KEY_ASSOCIATION_UNVERIFIED", "POLYMARKET_SIGNER_KEY_MISMATCH",
+                     "POLYMARKET_WALLET_AUTHORITY_UNVERIFIED", "unexpected private text"):
+            receipt = dict(account_id="demo", identity_comparison="UNOBSERVED", last_error=code,
+                           readings={"private":"suppressed"})
+            with patch.object(bridge, "_control", return_value=receipt):
+                reply = bridge.accounts_refresh({"account":"demo"})
+            expected = "ACCOUNT_IDENTITY_UNVERIFIED" if code.startswith("unexpected") else code
+            self.assertEqual(reply, dict(ok=False, account="demo", error=expected))
+
+
     def test_missing_page_keeps_evidence_without_adding_it_to_cash(self):
         record = prediction()
         valid = bridge._project_observation(record)

@@ -13,6 +13,24 @@ use crate::json::Json;
 
 pub const ORDER_STATE_SCHEMA: &str = "myrmeon-order-state/1";
 
+/// Only a validated, fresh-connection controlled Spot placement response.
+/// A query or client alias cannot supply this receipt.
+pub const CONTROLLED_SPOT_PLACEMENT: &str = "binance:controlled-spot-placement/1";
+
+/// A verified native OPEN with a previously booked partial fill. The
+/// distinct provenance preserves replay of older UNKNOWN -> ACKED reports.
+pub const RECOVERED_PARTIAL_OPEN: &str = "recovery-native-open:partial-v1";
+
+/// Reserved for the authenticated Binance order lookup adapter after it
+/// verifies a zero-execution original or an untriggered conditional parent.
+pub const BINANCE_VERIFIED_ZERO_REJECTION: &str = "binance:reject:NONE:VERIFIED_ZERO_ORDER";
+pub const BINANCE_VERIFIED_ALGO_REJECTION: &str = "binance:reject:NONE:VERIFIED_ZERO_PARENT";
+
+pub(crate) fn zero_rejection_provenance(report: &VenueReport) -> bool {
+    matches!(report.provenance.as_str(),
+        BINANCE_VERIFIED_ZERO_REJECTION | BINANCE_VERIFIED_ALGO_REJECTION)
+}
+
 fn cash_json(value: Cash) -> Json {
     Json::str(value.to_canonical())
 }
@@ -151,6 +169,7 @@ impl OrderState {
 /// One venue fill, deduplicated by composite native identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FillRecord {
+    pub claim_position: Option<crate::event::ClaimPosition>,
     pub gross_quote: Option<Cash>,
     pub native_trade_id: String,
     pub fill_digest: Digest,
@@ -171,7 +190,7 @@ impl FillRecord {
         if let Some(amount)=self.gross_quote {body=body.set("gross_quote",cash_json(amount));}
         if let Some(ns) = self.order_transaction_ns { body = body.set("order_transaction_ns", Json::int(ns)); }
         if let Some(ns) = self.trade_occurrence_ns { body = body.set("trade_occurrence_ns", Json::int(ns)); }
-        body
+        crate::event::ClaimPosition::attach(body, self.claim_position)
             .set("native_trade_id", Json::str(self.native_trade_id.clone()))
             .set("fill_digest", digest_json(&self.fill_digest))
             .set("qty", cash_json(self.qty))
@@ -188,6 +207,7 @@ impl FillRecord {
 
     pub fn from_state_json(value: &Json) -> Result<FillRecord> {
         Ok(FillRecord {
+            claim_position: crate::event::ClaimPosition::read(value)?,
             gross_quote: value.get("gross_quote").map(|_|cash_field(value,"gross_quote")).transpose()?,
             native_trade_id: value.str_field("native_trade_id")?.to_string(),
             fill_digest: digest_field(value, "fill_digest")?,
@@ -374,6 +394,24 @@ impl OrderEntry {
         !self.state.is_terminal()
     }
 
+    pub(crate) fn is_resting_prediction(&self) -> bool {
+        self.venue.as_str() == "polymarket" && self.product == Product::PredictionClaim
+            && self.native_order.as_ref().is_some_and(|n| matches!(n.order_type.as_str(), "GTC" | "GTD"))
+    }
+
+    /// Local transport eligibility only. Each attempt still requires fresh authority.
+    pub fn can_start_cancel_attempt(&self) -> bool {
+        self.is_open() && match (self.cancel_attempt, self.cancel_transport) {
+            (None, None) | (Some(_), Some(TransportKind::CancelProvenNotSent)) => true,
+            (Some(_), Some(TransportKind::CancelRefusedOpen)) => {
+                self.is_resting_prediction() && self.terminal_cumulative_qty.is_none()
+                    && matches!(self.state, OrderState::Acked | OrderState::PartiallyFilled)
+                    && self.filled_qty < self.qty
+            }
+            _ => false,
+        }
+    }
+
     pub fn has_fill(&self, native_trade_id: &str) -> Option<&FillRecord> {
         self.fills
             .iter()
@@ -460,6 +498,20 @@ impl OrderEntry {
                 }
             }
             TransportKind::CancelRequested => {}
+            TransportKind::CancelRefusedOpen => {
+                return Err(EconError::Conflict { what: "OPEN after refusal requires verified Core evidence" });
+            }
+            TransportKind::CancelRefused => {
+                if self.cancel_attempt != Some(fact.attempt_id)
+                    || self.cancel_transport != Some(TransportKind::CancelWriterStarted)
+                    || self.venue.as_str() != "polymarket" || self.product != Product::PredictionClaim
+                    || fact.wire_digest != fact.attempt_id.0 || fact.causal_ref.is_some()
+                {
+                    return Err(EconError::Conflict { what: "invalid cancellation refusal" });
+                }
+                // A racing terminal fact keeps its own economic effect.
+                self.cancel_transport = Some(fact.kind);
+            }
             kind @ (TransportKind::CancelWriterStarted
             | TransportKind::CancelHandedOff
             | TransportKind::CancelPossiblySent
@@ -487,6 +539,47 @@ impl OrderEntry {
         Ok(())
     }
 
+    /// Validate the order-local part of a signed Binance rejection. Only the
+    /// native adapter verifies the lookup itself. Core also checks the account,
+    /// native index, settlement currency and pending execution evidence.
+    pub fn accepts_verified_zero_rejection(&self, report: &VenueReport) -> bool {
+        if report.kind != VenueReportKind::Rejected || self.venue.as_str() != "binance"
+            || report.venue != self.venue || report.instrument != self.instrument
+            || report.client_order_id != self.client_order_id.as_str()
+            || report.native_trade_id.is_some() || report.gross_quote.is_some()
+            || !report.qty.is_zero() || !report.price.is_zero() || !report.fee.is_zero()
+            || report.time.ticks_ns <= 0
+            || !self.fills.is_empty() || !self.filled_qty.is_zero() || !self.fees.is_zero()
+            || !self.estimated_fill_notional.is_zero() || !self.spent_principal.is_zero()
+            || self.close_activation_qty.is_some() || self.close_position_discrepancy
+            || self.venue_order_id.as_ref().is_some_and(|id| id != &report.venue_order_id)
+        {
+            return false;
+        }
+        let state_ok = match self.state {
+            OrderState::Sent | OrderState::Unknown => self.terminal_cumulative_qty.is_none(),
+            OrderState::Acked => self.venue_order_id.is_some() && self.terminal_cumulative_qty.is_none(),
+            OrderState::Rejected => self.venue_order_id.is_some() && self.terminal_cumulative_qty == Some(Cash::ZERO),
+            _ => false,
+        };
+        if !state_ok || !self.writer_started || self.attempt_id.is_none()
+            || self.native_order.as_ref().is_some_and(|terms| terms.exchange_order_count() != 1) {
+            return false;
+        }
+        let terms = self.native_order.as_ref().map(|terms| terms.order_type.as_str());
+        let conditional = match (self.product, terms) {
+            (Product::Perpetual, Some("STOP" | "STOP_MARKET" | "TAKE_PROFIT" | "TAKE_PROFIT_MARKET" | "TRAILING_STOP_MARKET")) => true,
+            (Product::Perpetual, None | Some("LIMIT" | "MARKET")) | (Product::Spot, _) => false,
+            _ => return false,
+        };
+        let digits = match (conditional, report.provenance.as_str()) {
+            (true, BINANCE_VERIFIED_ALGO_REJECTION) => report.venue_order_id.strip_prefix("algo:"),
+            (false, BINANCE_VERIFIED_ZERO_REJECTION) => Some(report.venue_order_id.as_str()),
+            _ => None,
+        };
+        digits.is_some_and(|s| s.parse::<i64>().is_ok_and(|id| id > 0 && id.to_string() == s))
+    }
+
     /// Apply a venue report. Returns `false` when the report was an exact duplicate.
     pub fn apply_report(&mut self, report: &VenueReport) -> Result<bool> {
         self.apply_report_counting_fee(report, true)
@@ -510,8 +603,38 @@ impl OrderEntry {
         if self.venue_order_id.as_ref().zip(native).is_some_and(|(prior, observed)| prior != observed) {
             return Err(EconError::Conflict { what: "venue order id mismatch" });
         }
+        if zero_rejection_provenance(report) {
+            if !self.accepts_verified_zero_rejection(report) {
+                return Err(EconError::Conflict { what: "invalid Binance zero-execution rejection" });
+            }
+            if self.state == OrderState::Rejected {
+                return Ok(false);
+            }
+            // ACKED and UNKNOWN never acquire a generic transition to REJECTED.
+            self.state = OrderState::Rejected;
+            self.venue_order_id = native.cloned();
+            self.terminal_cumulative_qty = Some(Cash::ZERO);
+            return Ok(true);
+        }
         match report.kind {
             VenueReportKind::Accepted => {
+                if report.provenance == RECOVERED_PARTIAL_OPEN {
+                    // Correct only the working state. The fills and native
+                    // binding must already be present in the replayed order.
+                    if !matches!(self.state, OrderState::Unknown | OrderState::Acked)
+                        || self.client_order_id.as_str() != report.client_order_id
+                        || self.venue_order_id.as_ref() != native || self.terminal_cumulative_qty.is_some()
+                        || !self.filled_qty.is_positive() || self.filled_qty >= self.qty
+                        || self.fills.iter().any(|f| f.venue_order_id != report.venue_order_id)
+                        || self.fills.iter().try_fold(Cash::ZERO, |sum, f| sum.checked_add(f.qty))? != self.filled_qty
+                        || report.native_trade_id.is_some() || report.gross_quote.is_some()
+                        || !report.qty.is_zero() || !report.price.is_zero() || !report.fee.is_zero()
+                    {
+                        return Err(EconError::Conflict { what: "recovered OPEN differs from booked partial" });
+                    }
+                    self.transition(OrderState::PartiallyFilled)?;
+                    return Ok(true);
+                }
                 if report.provenance == "binance:close-child"
                     && self.native_order.as_ref().is_some_and(|terms| terms.close_position == Some(true)) {
                     let activation_qty = Cash::from(report.qty);
@@ -615,6 +738,7 @@ impl OrderEntry {
                 }
                 self.venue_order_id = Some(report.venue_order_id.clone());
                 self.fills.push(FillRecord {
+                    claim_position: report.claim_position,
                     gross_quote: report.gross_quote,
                     native_trade_id: native_id,
                     fill_digest: report.report_digest(),
@@ -889,8 +1013,13 @@ impl OrderEntry {
                     | TransportKind::CancelHandedOff
                     | TransportKind::CancelPossiblySent
                     | TransportKind::CancelProvenNotSent
+                    | TransportKind::CancelRefused
+                    | TransportKind::CancelRefusedOpen
             )
         }) || (order.cancel_transport.is_some() && order.cancel_attempt.is_none())
+            || (matches!(order.cancel_transport, Some(TransportKind::CancelRefused | TransportKind::CancelRefusedOpen))
+                && (order.venue.as_str() != "polymarket" || order.product != Product::PredictionClaim))
+            || (order.cancel_transport == Some(TransportKind::CancelRefusedOpen) && !order.is_resting_prediction())
         {
             return Err(EconError::InvalidJson(
                 "invalid cancel transport on restored order".into(),
@@ -982,6 +1111,7 @@ mod tests {
 
     fn report(kind: VenueReportKind, qty: &str, trade: Option<&str>) -> VenueReport {
         VenueReport {
+            claim_position: None,
             gross_quote: None,
             venue: VenueId::new("sim").unwrap(),
             account: crate::ids::AccountId::new("acct").unwrap(),
@@ -997,6 +1127,32 @@ mod tests {
             time: LogicalTime::new(TimelineId::new("tl").unwrap(), 20),
             provenance: "venue".into(),
         }
+    }
+
+    #[test]
+    fn claim_position_is_optional_and_bound_to_the_native_log() {
+        use crate::event::ClaimPosition;
+        let tx = "ab".repeat(32);
+        let id = format!("137:0x{tx}:0");
+        let mut fill = report(VenueReportKind::PartiallyFilled, "1", Some(&id));
+        fill.venue = VenueId::new("polymarket").unwrap();
+        let legacy = fill.to_json();
+        assert!(legacy.get("claim_position_v1").is_none());
+        assert_eq!(VenueReport::from_json(&legacy).unwrap().to_json(), legacy);
+        let position = ClaimPosition { height: u64::MAX, log_index: 0, block_hash: Digest::of(b"block") };
+        fill.claim_position = Some(position);
+        let row = fill.to_json();
+        assert_eq!(VenueReport::from_json(&row).unwrap(), fill);
+        for bad in [
+            format!("1:0x{tx}:0"), format!("137:0x{tx}:1"), format!("137:0x{tx}:00"),
+            format!("137:0x{}:0", tx.to_uppercase()), format!("137:0x{}:0", "0".repeat(64)),
+            "137:0xab:0".into(), format!("137:0x{tx}:0:1"),
+        ] {
+            assert!(VenueReport::from_json(&row.clone().set("native_trade_id", Json::str(bad))).is_err());
+        }
+        assert!(ClaimPosition { height: 0, ..position }.validate(&id).is_err());
+        assert!(ClaimPosition { block_hash: Digest::ZERO, ..position }.validate(&id).is_err());
+        assert!(VenueReport::from_json(&row.set("claim_position_v1", Json::Null)).is_err());
     }
 
     #[test]

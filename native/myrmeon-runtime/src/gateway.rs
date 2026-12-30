@@ -22,7 +22,7 @@
 //!   `POSSIBLY_SENT`/`PROVEN_NOT_SENT` are still delivered to the Service sink in strictly
 //!   increasing `writer_sequence` order, but the append-only fact log and the latency
 //!   sample log are produced by an independent logger thread through an unbounded,
-//!   non-blocking channel. The order path performs no file I/O; the log backlog
+//!   non-blocking channel. Fact logging performs no writer file I/O. The log backlog
 //!   (`log_backlog()`), written/failed/not-queued counters are observable and no fact is
 //!   silently dropped.
 //! * **Final-write-boundary checks preserved**: one-shot claim, deadline, auth generation,
@@ -63,6 +63,9 @@
 //!         let tx = tx.clone();
 //!         move |event: gateway::GatewayEvent| match event {
 //!             gateway::GatewayEvent::Fact(fact) => { let _ = tx.send(Event::GatewayFact(fact)); }
+//!             gateway::GatewayEvent::RefusedCancelOpen(proof) => {
+//!                 let _ = tx.send(Event::RefusedCancelOpen(proof));
+//!             }
 //!             gateway::GatewayEvent::TransportError(detail) => {
 //!                 let _ = tx.send(Event::GatewayError(detail));
 //!             }
@@ -106,14 +109,22 @@ use crate::protocol;
 use myrmeon_core::cancel::CancelIntent;
 use myrmeon_core::error::{EconError, Result};
 use myrmeon_core::event::{ApprovedOrderRef, TransportFact, TransportKind};
-use myrmeon_core::ids::{Digest, LogicalOrderId, Mode, RiskDomainId, SendAttemptId, StrategyId};
+use myrmeon_core::ids::{Digest, InstrumentId, LogicalOrderId, Mode, RiskDomainId, SendAttemptId, StrategyId};
 use myrmeon_core::json::Json;
 use myrmeon_core::risk::TokenBucket;
 use myrmeon_core::time::{AuthorityClock, AuthorityClockHandle, MonoTime};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(all(test, feature = "paper-fee-fixtures"))]
+#[path = "gateway_paper_capacity.rs"]
+pub(crate) mod paper_capacity;
+
+#[cfg(all(test, feature = "paper-fee-fixtures"))]
+pub(crate) static PAPER_ZERO_FIRST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -542,6 +553,9 @@ impl StrategyStopRequest {
 pub struct StrategyRevocation {
     pub command_id: String,
     pub strategy_tag: String,
+    /// Service-owned capital contract and command fingerprints. Legacy records
+    /// still close the gate but cannot identify a particular capital contract.
+    pub capital_stop: Option<(Digest, Digest)>,
     pub risk_domain: RiskDomainId,
     pub authenticated_session: String,
     pub auth_generation: u64,
@@ -553,8 +567,13 @@ pub struct StrategyRevocation {
 
 impl StrategyRevocation {
     pub fn to_json(&self) -> Json {
-        Json::object()
-            .set("schema", Json::str(STRATEGY_REVOCATION_SCHEMA))
+        let mut row = Json::object();
+        if let Some((target, command)) = self.capital_stop {
+            row = row.set("capital_stop", Json::object()
+                .set("target_digest", Json::str(target.hex()))
+                .set("command_digest", Json::str(command.hex())));
+        }
+        row.set("schema", Json::str(STRATEGY_REVOCATION_SCHEMA))
             .set("command_id", Json::str(self.command_id.clone()))
             .set("strategy_tag", Json::str(self.strategy_tag.clone()))
             .set("risk_domain", Json::str(self.risk_domain.as_str()))
@@ -576,7 +595,24 @@ impl StrategyRevocation {
         if value.str_field("schema")? != STRATEGY_REVOCATION_SCHEMA {
             return Err(EconError::Unsupported("strategy revocation schema"));
         }
+        let capital_stop = match value.get("capital_stop") {
+            None => None,
+            Some(binding) => {
+                let digest = |key| -> Result<Digest> {
+                    let text = binding.str_field(key)?;
+                    if !text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                        return Err(EconError::Unsupported("invalid capital STOP digest"));
+                    }
+                    Digest::parse_hex(text)
+                };
+                if binding.as_object().map(|fields| fields.len()) != Some(2) {
+                    return Err(EconError::Unsupported("invalid capital STOP identity"));
+                }
+                Some((digest("target_digest")?, digest("command_digest")?))
+            }
+        };
         Ok(StrategyRevocation {
+            capital_stop,
             command_id: value.str_field("command_id")?.to_string(),
             strategy_tag: value.str_field("strategy_tag")?.to_string(),
             risk_domain: RiskDomainId::new(value.str_field("risk_domain")?)?,
@@ -610,6 +646,29 @@ impl StrategyStopControlOutcome {
     }
 }
 
+// A crash can leave the complete final object without its line separator.
+// Never append onto a malformed prefix, even when the caller is retrying.
+fn revocation_writer(path: &Path) -> std::result::Result<std::fs::File, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new().read(true).create(true).append(true).open(path)
+        .map_err(|error| format!("open revocation log: {error}"))?;
+    let end = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if end > 0 {
+        file.seek(SeekFrom::End(-1)).map_err(|e| e.to_string())?;
+        let mut byte = [0];
+        file.read_exact(&mut byte).map_err(|e| e.to_string())?;
+        if byte[0] != b'\n' {
+            load_revocations(path)?;
+            file.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(file)
+}
+
+pub(crate) fn sync_revocations(path: &Path) -> std::result::Result<(), String> {
+    revocation_writer(path)?.sync_all().map_err(|e| e.to_string())
+}
+
 /// Append one revocation record durably: append-only line, flush + `sync_all`, then read
 /// the file back and verify the exact line is observable. Returns `Err` on any I/O or
 /// verification failure. The caller keeps the memory gate closed and reports the durable
@@ -622,11 +681,7 @@ pub fn persist_revocation(
         std::fs::create_dir_all(parent).map_err(|error| format!("create dir: {error}"))?;
     }
     let line = revocation.to_line();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| format!("open revocation log: {error}"))?;
+    let mut file = revocation_writer(path)?;
     file.write_all(line.as_bytes())
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.flush())
@@ -722,6 +777,8 @@ pub trait WriterBarrier: Send + Sync {
 /// One approved order handed to the actual writer.
 #[derive(Debug, Clone)]
 pub struct GatewayOrder {
+    // Volatile, order-bound evidence. Never sent to the venue or reconstructed from replay.
+    personal_permit: Option<Arc<crate::service::personal_gateway::Permit>>,
     #[cfg(feature = "interval")]
     paper_terms: Option<crate::interval_paper::Terms>,
     grant: EnqueueGrant,
@@ -734,11 +791,32 @@ pub struct GatewayOrder {
     pub queued_mono_ns: i64,
 }
 
+/// Result from a single authorized cancellation write. An I/O error after
+/// the first byte remains uncertain. Neither success case releases funds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    HandedOff,
+    Refused,
+}
+
+/// Independent signed lookup supplied after an explicit cancellation refusal.
+/// It cannot issue a command, stand in for an ACK, or settle an execution.
+#[derive(Debug, Clone)]
+pub struct RefusedCancelOpen {
+    pub(crate) domain: RiskDomainId,
+    pub(crate) order: LogicalOrderId,
+    pub(crate) attempt: SendAttemptId,
+    pub(crate) native_id: String,
+    pub(crate) cumulative: myrmeon_core::fixed::Qty,
+}
+
 /// Events produced by the actual writer thread for the Service's single Core turn.
 #[derive(Debug, Clone)]
 pub enum GatewayEvent {
     /// Actual-writer transport fact, in strictly increasing `writer_sequence` order.
     Fact(TransportFact),
+    /// Optional read-only evidence. It is outside the writer sequence.
+    RefusedCancelOpen(RefusedCancelOpen),
     /// The venue transport is unusable (poisoned/dead). The Service should raise
     /// backpressure and take the STOP/recovery path; no economic state is mutated here.
     TransportError(String),
@@ -799,6 +877,12 @@ pub type FirstWrite<'a> =
     dyn FnMut(&mut dyn FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> + 'a;
 
 pub trait VenueTransport: Send + Sync {
+    /// One shutdown-only call after the last writer has published its facts.
+    /// An adapter without a producer boundary cannot certify delivery.
+    fn drain_reports(&self) -> std::io::Result<Vec<String>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     fn send_order(&self, message: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()>;
     fn send_cancel(
         &self,
@@ -806,6 +890,20 @@ pub trait VenueTransport: Send + Sync {
         _first: &mut FirstWrite<'_>,
     ) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn cancel_outcome(
+        &self,
+        intent: &CancelIntent,
+        first: &mut FirstWrite<'_>,
+    ) -> std::io::Result<CancelOutcome> {
+        self.send_cancel(intent, first).map(|()| CancelOutcome::HandedOff)
+    }
+
+    /// A positive result requires a fresh, authenticated, order-specific read.
+    /// Transports without a complete native proof leave the refusal pending.
+    fn refused_cancel_open(&self, _intent: &CancelIntent) -> Option<myrmeon_core::fixed::Qty> {
+        None
     }
 
     /// Stable diagnostic endpoint, e.g. `tcp://127.0.0.1:51101`.
@@ -1191,28 +1289,54 @@ enum Admission {
     Send { clock: MonoTime },
 }
 
+// A controlled proof belongs to one immutable queue item. No lookup by
+// strategy can grant another placement permission to trade while blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpotStamp {
+    epoch: u64,
+    observed_ms: i64,
+    expires_mono_ns: i64,
+}
+
 /// The lane gate state. STOP records are a *set of scoped records*, never one global bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EnqueueGrant {
-    // Only personal placements and their bound cancels carry this stamp.
-    personal_epoch: Option<u64>,
+    independent: Option<SpotStamp>,
+    // Personal and leased placements share the account risk revision.
+    // Personal deadlines and bound cancellations keep their own rules.
+    capital_epoch: u64,
+    personal: bool,
     risk:(u64,u64),
     lane: u64,
     strategy: u64,
+}
+
+// Retain the original release scope while history and Journal I/O are
+// outstanding. A STOP followed by resume cannot revive the earlier request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpotFence(EnqueueGrant, u64);
+
+/// Original writer and grant at personal admission, before Journal acknowledgement.
+/// The reservation itself changes the resource view, so its proof is checked after ACK.
+pub(crate) struct PersonalFence {
+    lane: LaneIdentity,
+    grant: EnqueueGrant,
 }
 
 impl EnqueueGrant {
     fn deadline_expired(self, cancel: bool, now: i64, deadline: i64) -> bool {
         // Personal placements expire at the deadline, just as at journal release.
         // Preserve the existing inclusive window for other writer operations.
-        now > deadline || (now == deadline && !cancel && self.personal_epoch.is_some())
+        now > deadline || (now == deadline && !cancel && self.personal)
     }
 }
 
 #[test]
 fn t08_only_personal_placements_exclude_the_deadline_tick() {
-    let personal = EnqueueGrant { personal_epoch: Some(0), risk: (0, 0), lane: 0, strategy: 0 };
-    let ordinary = EnqueueGrant { personal_epoch: None, ..personal };
+    let personal = EnqueueGrant {
+        independent: None,
+        capital_epoch: 0, personal: true, risk: (0, 0), lane: 0, strategy: 0 };
+    let ordinary = EnqueueGrant { personal: false, ..personal };
     assert!(!personal.deadline_expired(false, 9, 10));
     assert!(personal.deadline_expired(false, 10, 10));
     assert!(!personal.deadline_expired(true, 10, 10));
@@ -1251,7 +1375,174 @@ impl WalletScopeDeadline {
     }
 }
 
+#[path = "gateway_paper_review.rs"]
+mod paper_review;
+pub(crate) use paper_review::{PaperReview, PaperStopAnchor};
+
+pub(crate) struct SharedPaperRelease {
+    /// Original Worker and execution Reader, in that order. EOF is published
+    /// by ingress before the Service can process the queued disconnect.
+    pub(crate) first_sessions: [Arc<std::sync::atomic::AtomicBool>; 2],
+    pub(crate) review: Arc<PaperReview>,
+    pub(crate) approval: Digest,
+    pub(crate) sibling_stops: BTreeMap<String, String>,
+}
+
+struct SharedPaperScope {
+    strategy: StrategyId,
+    generation: u64,
+    lease: StrategyLease,
+    gateway_approval: Digest,
+    first_review: Option<Arc<PaperReview>>,
+    first_sessions: [Arc<std::sync::atomic::AtomicBool>; 2],
+    review_failed: bool,
+}
+
+impl SharedPaperScope {
+    fn review_invalid(&self) -> bool {
+        self.review_failed
+            || (self.first_review.is_some()
+                && self.first_sessions.iter().any(|closed| closed.load(Ordering::Acquire)))
+    }
+}
+
+fn independent_loopback(endpoint: &str) -> bool {
+    #[cfg(test)]
+    if endpoint == "probe://v09-peer" { return true; }
+    endpoint.parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
+}
+
+// The adapter authenticates the account and the endpoint. Pin that endpoint
+// to the actual transport, keeping production and loopback mutually exclusive.
+fn independent_target(mode: Mode, endpoint: &str) -> bool {
+    match mode {
+        Mode::Live => endpoint == crate::native_http::ProductionVenue::BinanceSpot.host(),
+        Mode::LiveControlled => independent_loopback(endpoint),
+        _ => false,
+    }
+}
+
+#[test]
+fn independent_sale_requires_numeric_loopback() {
+    assert!(independent_loopback("127.0.0.1:8000"));
+    assert!(independent_loopback("[::1]:8000"));
+    for invalid in ["localhost:8000", "127.0.0.1:0", "192.0.2.1:8000", "[::]:8000"] {
+        assert!(!independent_loopback(invalid));
+    }
+}
+
+#[test]
+fn independent_sale_pending_controls_survive_only_local_reservation() {
+    let config = GatewayWriterConfig::new("probe", Mode::LiveControlled, "desk_2", "127.0.0.1:8002");
+    let mut gate = LaneGate::new(&config, 0, AuthorityClockHandle::new("independent-gate"));
+    let strategy = StrategyId::new("book").unwrap();
+    let snapshot = |gate: &LaneGate| SpotFence(gate.grant_for(&strategy), gate.independent_controls);
+    let original = snapshot(&gate);
+    // Reservation consumes an old writer stamp without changing authority.
+    gate.invalidate_independent_spot();
+    assert!(snapshot(&gate) == original);
+    // A control change and its reversal must still retire the pending cut.
+    gate.change_independent_controls();
+    gate.change_independent_controls();
+    assert!(snapshot(&gate) != original);
+}
+
+#[test]
+fn independent_sale_separates_native_endpoints() {
+    use crate::native_http::ProductionVenue;
+    let spot = ProductionVenue::BinanceSpot.host();
+    let peer = "127.0.0.1:8443";
+    assert!(independent_target(Mode::Live, spot));
+    assert!(independent_target(Mode::LiveControlled, peer));
+    assert!(!independent_target(Mode::LiveControlled, spot));
+    assert!(!independent_target(Mode::Live, peer));
+    assert!(!independent_target(Mode::Live, ProductionVenue::BinanceUsdM.host()));
+    assert!(!independent_target(Mode::Live, &format!("{spot}.example")));
+    assert!(!independent_target(Mode::Paper, peer));
+}
+
+// Only one first write can be pending for this account. Bind EOF to
+// that exact order so a replacement Worker cannot revive a queued write.
+struct SpotSession {
+    order: LogicalOrderId,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    reports: crate::service::independent_spot::ReportPrefix,
+}
+
+impl SpotSession {
+    fn active(&self, order: LogicalOrderId) -> bool {
+        self.order == order && !self.closed.load(Ordering::Acquire)
+    }
+}
+
+fn independent_risk_ready(
+    fence: &crate::account_watch::Fence, strategy: &StrategyId, generation: u64, now: i64,
+) -> bool {
+    // An exception to the uncertainty fence needs full risk authority.
+    // The ordinary reduction policy for Spot SELLs does not apply here.
+    fence.valid_until.is_some() && fence.proof_generation == Some(generation)
+        && fence.restriction(strategy, false, now, generation).is_none()
+}
+
+#[test]
+fn independent_sale_rechecks_worker_before_first_byte() {
+    let id = LogicalOrderId(Digest::of(b"sale"));
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bound = SpotSession {
+        order: id, closed: closed.clone(),
+        reports: crate::service::independent_spot::ReportPrefix::empty(),
+    };
+    assert!(bound.active(id));
+    assert!(!bound.active(LogicalOrderId(Digest::of(b"other"))));
+    closed.store(true, Ordering::Release);
+    assert!(!bound.active(id));
+}
+
+#[test]
+fn independent_sale_requires_current_loss_marks_even_for_reduction() {
+    let strategy = StrategyId::new("C").unwrap();
+    let mut fence = crate::account_watch::Fence {
+        valid_until: Some(100), proof_generation: Some(1), ..Default::default()
+    };
+    assert!(independent_risk_ready(&fence, &strategy, 1, 9));
+    fence.strategies.insert(strategy.clone());
+    assert!(fence.restriction(&strategy, true, 9, 1).is_none());
+    assert!(!independent_risk_ready(&fence, &strategy, 1, 9));
+    fence.strategies.clear();
+    fence.strategy_expiry.insert(strategy.clone(), 10);
+    assert!(independent_risk_ready(&fence, &strategy, 1, 9));
+    assert!(!independent_risk_ready(&fence, &strategy, 1, 10));
+    fence.strategy_expiry.clear();
+    fence.mark_until = Some(10);
+    assert!(!independent_risk_ready(&fence, &strategy, 1, 10));
+}
+
+#[test]
+fn history_conflict_checks_only_consumed_inventory_and_retires_shared_grants() {
+    use myrmeon_core::ids::Side::{Buy, Sell};
+    let config = GatewayWriterConfig::new("probe", Mode::LiveControlled, "desk_2", "127.0.0.1:8002");
+    let mut gate = LaneGate::new(&config, 0, AuthorityClockHandle::new("history-gate"));
+    let a = InstrumentId::new("A").unwrap();
+    let b = InstrumentId::new("B").unwrap();
+    let strategy = StrategyId::new("book").unwrap();
+    let original = gate.grant_for(&strategy);
+    gate.set_history_conflict(false, BTreeSet::from([a.clone()]));
+    assert!(gate.history_blocks(&a, Sell, false));
+    assert!(!gate.history_blocks(&a, Buy, false));
+    assert!(!gate.history_blocks(&b, Sell, false));
+    assert!(gate.grant_for(&strategy) == original);
+    gate.set_history_conflict(true, BTreeSet::new());
+    assert!(gate.history_blocks(&b, Buy, false));
+    assert!(!gate.history_blocks(&b, Sell, true));
+    gate.set_history_conflict(false, BTreeSet::new());
+    assert!(!gate.history_blocks(&b, Buy, false));
+    assert!(gate.grant_for(&strategy) != original);
+}
+
 struct LaneGate {
+    mode: Mode,
+    shared_paper: Option<SharedPaperScope>,
     clock: AuthorityClockHandle,
     // None only on lanes without a wallet qualification requirement.
     usdm_scope: Option<WalletScopeDeadline>,
@@ -1263,8 +1554,19 @@ struct LaneGate {
     strategy_grants: BTreeMap<String,u64>,
     strategy_leases: BTreeMap<String, StrategyLease>,
     capital_leases: BTreeMap<StrategyId, Option<StrategyLease>>,
-    personal_epoch: u64,
+    // A fresh lease can cover this writer's startup fence only. The lane
+    // remains stopped for personal requests and every other session.
+    restarted_workers: BTreeMap<StrategyId, (Digest, Arc<AtomicBool>)>,
+    capital_epoch: u64,
+    independent_endpoint: Option<String>,
+    independent_session: Option<SpotSession>,
+    independent_epoch: u64,
+    independent_controls: u64,
+    #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    recovered_sale: Option<cold_sale::Scope>,
     capital_risk_blocked: bool,
+    history_shared: bool,
+    history_positions: BTreeSet<InstrumentId>,
     capital_unobserved_attempts: BTreeSet<SendAttemptId>,
     identity_conflicts: BTreeSet<StrategyId>,
     stops: Vec<StopRecord>,
@@ -1289,6 +1591,8 @@ struct LaneGate {
 impl LaneGate {
     fn new(config: &GatewayWriterConfig, now_ns: i64, clock: AuthorityClockHandle) -> LaneGate {
         LaneGate {
+            mode: config.mode,
+            shared_paper: None,
             clock,
             usdm_scope: None, risk:None,risk_epoch:0,risk_strategy_epoch:Default::default(),
             canceled: BTreeSet::new(),
@@ -1296,8 +1600,17 @@ impl LaneGate {
             strategy_grants: BTreeMap::new(),
             strategy_leases: BTreeMap::new(),
             capital_leases: BTreeMap::new(),
-            personal_epoch: 0,
+            restarted_workers: BTreeMap::new(),
+            capital_epoch: 0,
+            independent_endpoint: None,
+            independent_session: None,
+            independent_epoch: 0,
+            independent_controls: 0,
+            #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            recovered_sale: None,
             capital_risk_blocked: false,
+            history_shared: false,
+            history_positions: BTreeSet::new(),
             capital_unobserved_attempts: BTreeSet::new(),
             identity_conflicts: BTreeSet::new(),
             stops: Vec::new(),
@@ -1319,6 +1632,7 @@ impl LaneGate {
     }
 
     fn insert_stop(&mut self, record: StopRecord) {
+        self.restarted_workers.retain(|id, _| !record.target.matches(id));
         // Repeated STOPs for the same scoped target replace the record instead of growing
         // an unbounded list; the latest reason/generation is the observable state.
         if let Some(existing) = self.stops.iter_mut().find(|existing| {
@@ -1333,10 +1647,18 @@ impl LaneGate {
     }
 
     fn grant_for(&self, strategy: &StrategyId) -> EnqueueGrant {
-        EnqueueGrant { personal_epoch:None, risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
+        EnqueueGrant {
+            independent: None,
+            capital_epoch: self.capital_epoch, personal: false,
+            risk:(self.risk_epoch,self.risk_strategy_epoch.get(strategy).copied().unwrap_or_default()), lane: self.lane_grant, strategy: self.strategy_grants.get(strategy.as_str()).copied().unwrap_or(0) }
     }
 
     fn clear_stops(&mut self, lane: &LaneIdentity, target: &StopTarget) -> usize {
+        // This owner has spent the only allowed partial release. A later
+        // generic resume must not erase a sibling fence or a new emergency STOP.
+        if self.shared_paper.is_some() {
+            return 0;
+        }
         let before=self.stops.len();
         self.stops.retain(|record| record.logical_session != lane.logical_session
             || record.writer_capability != lane.writer_capability || &record.target != target);
@@ -1351,13 +1673,16 @@ impl LaneGate {
         cleared
     }
 
-    fn is_blocked(&self, order: &ApprovedOrderRef, lane: &LaneIdentity) -> bool {
-        self.stops
-            .iter()
-            .any(|record| record.blocks(order, lane))
+    fn is_blocked(&self, order: &ApprovedOrderRef, lane: &LaneIdentity, scoped: bool) -> bool {
+        self.stops.iter().any(|record| record.blocks(order, lane)
+            && !(scoped && record.target == StopTarget::Lane
+                && record.auth_generation == order.auth_generation
+                && record.command_id == "startup" && record.reason == "INITIAL_STOP"))
     }
 
     fn lane_stopped(&self, lane: &LaneIdentity) -> bool {
+        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        if self.recovered_sale.is_some() { return true; }
         self.stops.iter().any(|record| {
             record.logical_session == lane.logical_session
                 && record.writer_capability == lane.writer_capability
@@ -1366,6 +1691,11 @@ impl LaneGate {
     }
 
     fn strategy_stopped(&self, lane: &LaneIdentity, strategy: &StrategyId) -> bool {
+        if self.shared_paper.as_ref().is_some_and(|scope| scope.review_invalid() || scope.strategy != *strategy) {
+            return true;
+        }
+        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        if self.recovered_sale.is_some() { return true; }
         self.stops.iter().any(|record| {
             record.logical_session == lane.logical_session
                 && record.writer_capability == lane.writer_capability
@@ -1403,6 +1733,7 @@ impl LaneGate {
         auth_generation: u64,
         grant: EnqueueGrant,
         capital_lease: Option<Digest>,
+        personal_permit: Option<&crate::service::personal_gateway::Permit>,
         clock: MonoTime,
     ) -> Admission {
         // A locally finalized identity can never produce wire bytes: prove it not sent
@@ -1429,7 +1760,7 @@ impl LaneGate {
             return Admission::DuplicateClaim;
         }
         self.admitted += 1;
-        let verdict = if let Some(reason) = self.authority_blocker(order, lane, auth_generation, grant, capital_lease, cancel.is_some(), &clock) {
+        let verdict = if let Some(reason) = self.authority_blocker(order, lane, auth_generation, grant, capital_lease, personal_permit.map(|proof| (proof, false)), cancel.is_some(), &clock) {
             Admission::NotSent { reason, clock }
         } else if !self.rate.try_acquire(1, clock.ticks_ns) {
             Admission::NotSent {
@@ -1451,6 +1782,20 @@ impl LaneGate {
         *self.not_sent.entry(reason.as_str()).or_insert(0) += 1;
     }
 
+    fn history_blocks(&self, instrument: &InstrumentId, side: myrmeon_core::ids::Side, cancel: bool) -> bool {
+        !cancel && (self.history_shared
+            || side == myrmeon_core::ids::Side::Sell && self.history_positions.contains(instrument))
+    }
+
+    fn set_history_conflict(&mut self, shared: bool, positions: BTreeSet<InstrumentId>) {
+        if shared && !self.history_shared {
+            self.invalidate_independent_spot();
+            self.risk_epoch = self.risk_epoch.checked_add(1).expect("risk generation exhausted");
+        }
+        self.history_shared = shared;
+        self.history_positions = positions;
+    }
+
     fn authority_blocker(
         &self,
         order: &ApprovedOrderRef,
@@ -1458,9 +1803,25 @@ impl LaneGate {
         auth_generation: u64,
         grant: EnqueueGrant,
         capital_lease: Option<Digest>,
+        personal_permit: Option<(&crate::service::personal_gateway::Permit, bool)>,
         cancel: bool,
         clock: &MonoTime,
     ) -> Option<NotSentReason> {
+        if self.history_blocks(&order.instrument, order.side, cancel) {
+            return Some(NotSentReason::RiskRestricted);
+        }
+        // A shared restart never confers authority on the rest of the lane,
+        // even if a later generic resume clears an individual STOP record.
+        if let Some(scope) = &self.shared_paper {
+            if scope.review_invalid() || order.mode != Mode::Paper || order.strategy_instance != scope.strategy
+                || order.auth_generation != scope.generation || auth_generation != scope.generation
+                || !self.strategy_leases.get(scope.strategy.as_str())
+                    .is_some_and(|lease| lease.approval == scope.lease.approval)
+                || scope.lease.expired(self.clock.contract_now_ns(), clock.ticks_ns)
+            {
+                return Some(NotSentReason::StopClosed);
+            }
+        }
         #[cfg(feature = "interval")]
         if !cancel {
             if let Some(reason) = self.invalidated_series.get(&order.logical_order_id) {
@@ -1470,25 +1831,78 @@ impl LaneGate {
                 return Some(NotSentReason::IntervalBookInvalidated);
             }
         }
+        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+        if let Some(scope) = &self.recovered_sale {
+            if !scope.permits(order, grant, cancel) || !self.stops.is_empty() {
+                return Some(NotSentReason::StopClosed);
+            }
+            if !scope.current(clock) {
+                return Some(NotSentReason::RiskRestricted);
+            }
+        }
+        if let Some(stamp) = grant.independent {
+            // Invalidation retires both the risk proof and its session pointer.
+            // Report that cause before testing the still-current reader for EOF.
+            if self.independent_epoch != stamp.epoch
+                || self.independent_session.as_ref().is_some_and(|session| !session.reports.current()) {
+                return Some(NotSentReason::RiskRestricted);
+            }
+            let active = self.independent_session.as_ref()
+                .is_some_and(|session| session.active(order.logical_order_id));
+            #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            let active = active || self.recovered_sale.is_some(); // Scope::permits checked both sessions.
+            if !active { return Some(NotSentReason::StrategyAuthorizationExpired); }
+            let proof = self.risk.as_ref();
+            #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+            let proof = self.recovered_sale.as_ref().map(|scope| &scope.fence).or(proof);
+            let age = (crate::jsonutil::now_ns() / 1_000_000).saturating_sub(stamp.observed_ms);
+            if cancel || grant.personal || order.mode != self.mode
+                || self.independent_endpoint.is_none() || capital_lease.is_none()
+                || order.product != myrmeon_core::ids::Product::Spot
+                || !order.price.is_positive() || !order.qty.is_positive()
+                || order.buy_budget.is_some() || order.perp_options.reduce_only
+                || !self.capital_risk_blocked
+                || clock.ticks_ns >= order.deadline_mono_ns
+                || clock.ticks_ns >= stamp.expires_mono_ns || !(0..1000).contains(&age)
+                || proof.is_none_or(|f| !independent_risk_ready(
+                    f, &order.strategy_instance, order.auth_generation, clock.ticks_ns))
+            {
+                return Some(NotSentReason::RiskRestricted);
+            }
+        }
         let current=self.grant_for(&order.strategy_instance);
         if self.identity_conflicts.contains(&order.strategy_instance) {
             Some(NotSentReason::DecisionIdentityConflict)
-        } else if current.lane!=grant.lane || current.strategy!=grant.strategy || self.is_blocked(order, lane) {
+        } else if current.lane!=grant.lane || current.strategy!=grant.strategy
+            || self.is_blocked(order, lane, !cancel && !grant.personal
+                && (grant.independent.is_some() || personal_permit.is_some())
+                && self.restarted_workers.get(&order.strategy_instance).is_some_and(|(lease, closed)|
+                    Some(*lease) == capital_lease && !closed.load(Ordering::Acquire))) {
             Some(NotSentReason::StopClosed)
+        } else if personal_permit.is_some_and(|(permit, started)| {
+            // Only the exact approved placement may use the retained-reserve proof.
+            // Even if the shared block has since cleared, never revive a stale permit.
+            cancel || grant.personal != permit.lease().is_none()
+                || capital_lease != permit.lease() || grant.independent.is_some()
+                || &permit.fence().lane != lane || permit.fence().grant != grant
+                || !permit.current(order, (!started).then_some(self.independent_epoch))
+        }) {
+            Some(NotSentReason::RiskRestricted)
         } else if !cancel && (current.risk!=grant.risk
-            || grant.personal_epoch.is_some_and(|epoch| {
-                epoch != self.personal_epoch || self.capital_risk_blocked
+            || (grant.personal && (grant.capital_epoch != self.capital_epoch
+                    || (self.capital_risk_blocked && personal_permit.is_none())
                     || !self.capital_unobserved_attempts.is_empty()
                     || self.risk.as_ref().is_none_or(|f| f.valid_until.is_none()
                         || f.proof_generation != Some(order.auth_generation)
-                        || f.stale(order.auth_generation, clock.ticks_ns))
-            })
+                        || f.stale(order.auth_generation, clock.ticks_ns))))
             || self.usdm_scope.is_some_and(|scope| !scope.valid())
             || self.risk.as_ref().is_some_and(|r|r.order(order,clock.ticks_ns))) {
             Some(NotSentReason::RiskRestricted)
-        } else if !cancel && !self.capital_lease_matches(&order.strategy_instance, capital_lease, clock.ticks_ns) {
-            Some(NotSentReason::StrategyAuthorizationExpired)
-        } else if !(cancel && grant.personal_epoch.is_some()) && self.strategy_leases.get(order.strategy_instance.as_str())
+        } else if let Some(reason) = self.capital_lease_blocker(
+            &order.strategy_instance, capital_lease, clock.ticks_ns, grant, cancel, personal_permit.is_some(),
+        ) {
+            Some(reason)
+        } else if !(cancel && grant.personal) && self.strategy_leases.get(order.strategy_instance.as_str())
             .is_some_and(|lease| lease.expired(self.clock.contract_now_ns(), clock.ticks_ns)) {
             Some(NotSentReason::StrategyAuthorizationExpired)
         } else if grant.deadline_expired(cancel, clock.ticks_ns, order.deadline_mono_ns) {
@@ -1500,14 +1914,40 @@ impl LaneGate {
         }
     }
 
-    fn capital_lease_matches(&self, strategy: &StrategyId, expected: Option<Digest>, mono_ns: i64) -> bool {
-        match self.capital_leases.get(strategy) {
-            None => expected.is_none(),
-            Some(Some(lease)) => !self.capital_risk_blocked && self.capital_unobserved_attempts.is_empty()
-                && expected == Some(lease.approval)
-                && !lease.expired(self.clock.contract_now_ns(), mono_ns),
-            Some(None) => false,
+    fn capital_lease_blocker(
+        &self,
+        strategy: &StrategyId,
+        expected: Option<Digest>,
+        mono_ns: i64,
+        grant: EnqueueGrant,
+        cancel: bool,
+        isolated: bool,
+    ) -> Option<NotSentReason> {
+        if cancel {
+            return None;
         }
+        match self.capital_leases.get(strategy) {
+            None if expected.is_none() => return None,
+            Some(Some(lease)) if expected == Some(lease.approval)
+                && !lease.expired(self.clock.contract_now_ns(), mono_ns) => {}
+            _ => return Some(NotSentReason::StrategyAuthorizationExpired),
+        }
+        // Clearing a block or accounting for a previously ambiguous write
+        // cannot revive a placement that was already in the queue.
+        let blocked = self.capital_risk_blocked && grant.independent.is_none() && !isolated;
+        (blocked || grant.capital_epoch != self.capital_epoch || !self.capital_unobserved_attempts.is_empty())
+            .then_some(NotSentReason::RiskRestricted)
+    }
+
+    fn change_independent_controls(&mut self) {
+        self.independent_controls = self.independent_controls.checked_add(1)
+            .expect("spot control generation exhausted");
+        self.invalidate_independent_spot();
+    }
+
+    fn invalidate_independent_spot(&mut self) {
+        self.independent_session = None;
+        self.independent_epoch = self.independent_epoch.checked_add(1).expect("spot proof generation exhausted");
     }
 
     fn seal(&mut self, order: LogicalOrderId) -> bool {
@@ -1544,7 +1984,7 @@ pub struct GatewayWriter {
     clock: AuthorityClockHandle,
     logger: Option<AsyncLogger>,
     log_counters: Arc<LogCounters>,
-    join: Option<thread::JoinHandle<()>>,
+    join: Option<thread::JoinHandle<Arc<dyn VenueTransport>>>,
 }
 
 impl GatewayWriter {
@@ -1571,6 +2011,13 @@ impl GatewayWriter {
         };
         let now_ns = clock.now().ticks_ns;
         let mut gate = LaneGate::new(&config, now_ns, clock.clone());
+        // Pin the actual transport target, never a request or configured lane label.
+        if matches!(config.mode, Mode::Live | Mode::LiveControlled) {
+            let endpoint = transport.endpoint();
+            if independent_target(config.mode, &endpoint) {
+                gate.independent_endpoint = Some(endpoint);
+            }
+        }
         if config.initial_stopped {
             gate.insert_stop(StopRecord {
                 target: StopTarget::Lane,
@@ -1607,7 +2054,7 @@ impl GatewayWriter {
             .spawn(move || {
                 writer_loop(
                     config,
-                    transport,
+                    transport.clone(),
                     thread_clock,
                     sink,
                     thread_gate,
@@ -1617,6 +2064,7 @@ impl GatewayWriter {
                     log_client,
                     receiver,
                 );
+                transport
             })
             .expect("gateway writer thread");
 
@@ -1737,6 +2185,7 @@ impl GatewayWriter {
     pub fn submit(&self, order: ApprovedOrderRef, queued_mono_ns: i64) -> bool {
         let Some(tx) = &self.tx else { return false };
         tx.try_send(GatewayOrder {
+            personal_permit: None,
             #[cfg(feature = "interval")]
             paper_terms: None,
             cancel: None,
@@ -1773,6 +2222,49 @@ impl GatewayWriter {
         queued_mono_ns: i64,
     ) -> SubmitAttemptOutcome {
         self.submit_with_capital_lease(order, market, queued_mono_ns, None)
+    }
+
+    pub(crate) fn worker_fence(&self, strategy: &StrategyId) -> PersonalFence {
+        PersonalFence { lane: self.lane(), grant: self.lock_gate().grant_for(strategy) }
+    }
+
+    pub(crate) fn personal_fence(&self, strategy: &StrategyId) -> PersonalFence {
+        PersonalFence {
+            lane: self.lane(),
+            grant: EnqueueGrant { personal: true, ..self.lock_gate().grant_for(strategy) },
+        }
+    }
+
+    /// Capture the post-reservation cut before the Service checks its proof. Economic
+    /// changes, watch updates and journal failures retire this generation under the
+    /// same mutex used to authorize the first byte, even without a capital owner.
+    pub(crate) fn personal_proof_epoch(
+        &self, account: &str, order: &ApprovedOrderRef, original: &PersonalFence,
+    ) -> Option<u64> {
+        let gate = self.lock_gate();
+        let current = EnqueueGrant { personal: original.grant.personal, ..gate.grant_for(&order.strategy_instance) };
+        (self.account == account && self.risk_domain.as_ref() == Some(&order.domain)
+            && gate.mode == order.mode && self.lane() == original.lane
+            && current == original.grant && gate.capital_unobserved_attempts.is_empty())
+            .then_some(gate.independent_epoch)
+    }
+
+    pub(crate) fn submit_isolated_personal(
+        &self, permit: crate::service::personal_gateway::Permit, market: Option<MarketTicket>,
+        queued_mono_ns: i64,
+    ) -> SubmitAttemptOutcome {
+        let order = permit.order().clone();
+        if self.is_sealed(&order.logical_order_id) {
+            return SubmitAttemptOutcome::Sealed;
+        }
+        self.dispatch_order(GatewayOrder {
+            grant: permit.fence().grant,
+            capital_lease: permit.lease(),
+            personal_permit: Some(Arc::new(permit)),
+            #[cfg(feature = "interval")]
+            paper_terms: None,
+            cancel: None, market, order, queued_mono_ns,
+        })
     }
 
     pub(crate) fn submit_personal_order(
@@ -1832,22 +2324,76 @@ impl GatewayWriter {
         capital_lease: Option<Digest>,
         #[cfg(feature = "interval")] paper_terms: Option<crate::interval_paper::Terms>,
     ) -> SubmitAttemptOutcome {
+        let grant = {
+            let gate = self.lock_gate();
+            EnqueueGrant { personal,
+                ..gate.grant_for(&order.strategy_instance) }
+        };
+        self.dispatch_order(GatewayOrder {
+            personal_permit: None,
+            #[cfg(feature = "interval")]
+            paper_terms,
+            cancel, market, capital_lease, grant, order, queued_mono_ns,
+        })
+    }
+
+    pub(crate) fn independent_fence(&self, strategy: &StrategyId) -> SpotFence {
+        let gate = self.lock_gate();
+        SpotFence(gate.grant_for(strategy), gate.independent_controls)
+    }
+
+    // Use the existing writer gate, including the final nonblocking write.
+    // Shared evidence invalidates outstanding grants. A position dispute
+    // affects only sales consuming that instrument, never an unrelated buy.
+    pub(crate) fn set_history_conflict(&self, shared: bool, positions: BTreeSet<InstrumentId>) {
+        self.lock_gate().set_history_conflict(shared, positions);
+    }
+
+    pub(crate) fn invalidate_independent_spot(&self) {
+        self.lock_gate().invalidate_independent_spot();
+    }
+
+    #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+    pub(crate) fn fixture_spot_endpoint(&self) -> Option<String> {
+        let gate = self.lock_gate();
+        if gate.mode != Mode::LiveControlled { return None; }
+        gate.independent_endpoint.clone()
+    }
+
+    pub(crate) fn submit_independent_spot(&self, permit: crate::service::independent_spot::Permit) -> SubmitAttemptOutcome {
+        let (order, lease, observed_ms, expires_mono_ns, closed, target) = permit.into_parts();
+        let grant = {
+            let mut gate = self.lock_gate();
+            if gate.sealed.contains(&order.logical_order_id) {
+                return SubmitAttemptOutcome::Sealed;
+            }
+            // No session is installed for a substituted account, lane or endpoint.
+            // Queue the original identity for an explicit proven-not-sent fact.
+            let current = gate.grant_for(&order.strategy_instance);
+            gate.independent_session = (self.account == target.account
+                && self.risk_domain.as_ref() == Some(&order.domain)
+                && gate.mode == target.mode && order.mode == target.mode
+                && SpotFence(current, gate.independent_controls) == target.fence
+                && gate.independent_endpoint.as_ref() == Some(&target.endpoint))
+                .then_some(SpotSession { order: order.logical_order_id, closed, reports: target.reports });
+            EnqueueGrant {
+                independent: Some(SpotStamp { epoch: gate.independent_epoch, observed_ms, expires_mono_ns }),
+                ..current
+            }
+        };
+        self.dispatch_order(GatewayOrder {
+            personal_permit: None,
+            #[cfg(feature = "interval")]
+            paper_terms: None,
+            cancel: None, market: None, capital_lease: Some(lease),
+            grant, order, queued_mono_ns: self.clock.now().ticks_ns,
+        })
+    }
+
+    fn dispatch_order(&self, queued: GatewayOrder) -> SubmitAttemptOutcome {
         let kind = match &self.tx {
             None => return SubmitAttemptOutcome::NeverEnqueued(SubmitRefused::WriterClosed),
-            Some(tx) => tx.try_send(GatewayOrder {
-                #[cfg(feature = "interval")]
-                paper_terms,
-                cancel,
-                market,
-                capital_lease,
-                grant: {
-                    let gate = self.lock_gate();
-                    EnqueueGrant { personal_epoch: personal.then_some(gate.personal_epoch),
-                        ..gate.grant_for(&order.strategy_instance) }
-                },
-                order,
-                queued_mono_ns,
-            }),
+            Some(tx) => tx.try_send(queued),
         };
         match kind {
             Ok(()) => SubmitAttemptOutcome::PendingHandoff,
@@ -1954,7 +2500,13 @@ impl GatewayWriter {
 
     pub(crate) fn set_risk_fence(&self,next:crate::account_watch::Fence){
         let mut state=self.lock_gate();
-        let old=state.risk.take().unwrap_or_default();
+        // A changed predecessor is checked per order by Fence::order. It is
+        // not itself a revocation of every independent writer's authority.
+        let previous = state.risk.take();
+        let initial = previous.is_none();
+        let mut old = previous.unwrap_or_default();
+        old.predecessors = next.predecessors.clone();
+        if initial || old != next { state.change_independent_controls(); }
         let now=self.clock.now().ticks_ns;
         for (id,expiry) in &old.strategy_expiry{
             if now>=*expiry && next.strategy_expiry.get(id)!=Some(expiry){
@@ -1991,8 +2543,10 @@ impl GatewayWriter {
     }
 
     pub(crate) fn strategy_lease_active(&self, strategy: &StrategyId) -> bool {
-        self.lock_gate().strategy_leases.get(strategy.as_str())
-            .is_some_and(|lease| !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
+        let gate = self.lock_gate();
+        !gate.shared_paper.as_ref().is_some_and(|scope| scope.review_invalid() && scope.strategy == *strategy)
+            && gate.strategy_leases.get(strategy.as_str())
+                .is_some_and(|lease| !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
     }
 
     pub(crate) fn capital_lease_active(&self, strategy: &StrategyId) -> bool {
@@ -2000,14 +2554,42 @@ impl GatewayWriter {
             .is_some_and(|lease| !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
     }
 
+    pub(crate) fn restarted_worker_active(&self, strategy: &StrategyId) -> bool {
+        let gate = self.lock_gate();
+        gate.restarted_workers.get(strategy).is_some_and(|(lease, closed)| !closed.load(Ordering::Acquire)
+            && gate.capital_leases.get(strategy).and_then(Option::as_ref)
+                .is_some_and(|current| current.approval == *lease
+                    && !current.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns)))
+    }
+
+    pub(crate) fn bind_restarted_worker(&self, strategy: &StrategyId, lease: Digest,
+        generation: u64, closed: Arc<AtomicBool>) -> bool {
+        let mut gate = self.lock_gate();
+        if !matches!(gate.mode, Mode::LiveControlled | Mode::Live)
+            || closed.load(Ordering::Acquire) || self.auth_generation() != generation
+            || gate.identity_conflicts.contains(strategy)
+            || !gate.capital_leases.get(strategy).and_then(Option::as_ref).is_some_and(|current|
+                current.approval == lease && !current.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
+            || !gate.stops.iter().any(|r| r.target == StopTarget::Lane
+                && r.reason == "INITIAL_STOP" && r.command_id == "startup" && r.auth_generation == generation)
+            || gate.stops.iter().any(|r| r.target == StopTarget::strategy(strategy))
+        { return false; }
+        gate.restarted_workers.insert(strategy.clone(), (lease, closed));
+        true
+    }
+
     pub(crate) fn close_capital_lease(&self, strategy: &StrategyId) {
-        self.lock_gate().capital_leases.insert(strategy.clone(), None);
+        let mut gate = self.lock_gate();
+        gate.change_independent_controls();
+        gate.restarted_workers.remove(strategy);
+        gate.capital_leases.insert(strategy.clone(), None);
     }
 
     pub(crate) fn set_capital_risk_blocked(&self, blocked: bool) {
         let mut gate = self.lock_gate();
         if gate.capital_risk_blocked != blocked {
-            gate.personal_epoch = gate.personal_epoch.saturating_add(1);
+            gate.change_independent_controls();
+            gate.capital_epoch = gate.capital_epoch.saturating_add(1);
             gate.capital_risk_blocked = blocked;
         }
     }
@@ -2015,7 +2597,7 @@ impl GatewayWriter {
     pub(crate) fn record_capital_attempt_observed(&self, attempt: SendAttemptId) {
         let mut gate = self.lock_gate();
         if gate.capital_unobserved_attempts.remove(&attempt) {
-            gate.personal_epoch = gate.personal_epoch.saturating_add(1);
+            gate.capital_epoch = gate.capital_epoch.saturating_add(1);
         }
     }
 
@@ -2027,6 +2609,7 @@ impl GatewayWriter {
             .is_some_and(|lease| lease.approval == approval && lease.expires_at_ns == expires_at_ns) {
             return;
         }
+        gate.change_independent_controls();
         let mut remaining = expires_at_ns.saturating_sub(contract_now).max(0);
         if let Some(deadline) = scope_deadline {
             let scope_remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_nanos().min(i64::MAX as u128) as i64;
@@ -2168,6 +2751,7 @@ impl GatewayWriter {
             &request.reason,
         );
         let revocation = StrategyRevocation {
+            capital_stop: None,
             command_id: request.command_id.clone(),
             strategy_tag: tag.to_string(),
             risk_domain: request.target_risk_domain.clone(),
@@ -2258,6 +2842,85 @@ impl GatewayWriter {
     pub fn resume(&self) {
         self.lock_gate()
             .clear_stops(&self.lane(), &StopTarget::Lane);
+    }
+
+    /// Compare every fence under the writer lock. Only an independently
+    /// approved shared release can retain sibling STOPs and open one tag.
+    pub(crate) fn release_paper_pause(&self, strategy: &StrategyId, pause: &str,
+        current: u64, next: u64, approval: Digest, shared: Option<&SharedPaperRelease>) -> bool {
+        let mut gate = self.lock_gate();
+        let lane = self.lane();
+        let target = StopTarget::strategy(strategy);
+        if gate.mode != Mode::Paper || gate.shared_paper.is_some()
+            || current.checked_add(1) != Some(next) || self.auth_generation() != current
+            || gate.stops.len() != 2 + shared.map_or(0, |grant| grant.sibling_stops.len())
+            || !gate.stops.iter().all(|record| record.logical_session == lane.logical_session
+                && record.writer_capability == lane.writer_capability && record.auth_generation == current)
+            || !gate.stops.iter().any(|r| r.target == StopTarget::Lane
+                && r.command_id == "startup" && r.reason == "INITIAL_STOP")
+            || !gate.stops.iter().any(|r| r.target == target && r.command_id == pause
+                && r.reason == "DURABLE_REVOCATION:EXPLICIT_PAPER_PAUSE")
+            || !gate.strategy_leases.get(strategy.as_str()).is_some_and(|lease| lease.approval == approval
+                && !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns)) {
+            return false;
+        }
+        let scope = if let Some(grant) = shared {
+            if grant.first_sessions.iter().any(|closed| closed.load(Ordering::Acquire))
+                || grant.sibling_stops.is_empty() || grant.sibling_stops.contains_key(strategy.as_str())
+                || !grant.review.covers(strategy.as_str(), &grant.sibling_stops)
+                || grant.approval == approval || grant.approval == Digest::ZERO
+                || !grant.sibling_stops.iter().all(|(tag, stop)| gate.stops.iter().any(|record|
+                    record.target.strategy_hex() == Some(tag) && record.command_id == *stop
+                        && record.reason.starts_with("DURABLE_REVOCATION:")))
+            {
+                return false;
+            }
+            Some(SharedPaperScope {
+                strategy: strategy.clone(), generation: next,
+                lease: gate.strategy_leases[strategy.as_str()], gateway_approval: grant.approval,
+                first_review: Some(grant.review.clone()), first_sessions: grant.first_sessions.clone(),
+                review_failed: false,
+            })
+        } else {
+            None
+        };
+        self.auth_generation.store(next, Ordering::Release);
+        gate.clear_stops(&lane, &target);
+        gate.clear_stops(&lane, &StopTarget::Lane);
+        gate.shared_paper = scope;
+        true
+    }
+
+    pub(crate) fn failed_paper_review(&self) -> Option<StrategyId> {
+        self.lock_gate().shared_paper.as_ref().filter(|s| s.review_invalid()).map(|s| s.strategy.clone())
+    }
+
+    // A fresh snapshot can support a new decision but cannot validate an
+    // older queued placement. Cancel grants do not depend on the risk epoch.
+    pub(crate) fn invalidate_shared_paper_book(&self) {
+        let mut gate = self.lock_gate();
+        let Some(scope) = gate.shared_paper.as_ref().filter(|s| s.first_review.is_some()) else {
+            return;
+        };
+        let strategy = scope.strategy.clone();
+        let epoch = gate.risk_strategy_epoch.entry(strategy).or_default();
+        *epoch = epoch.checked_add(1).expect("writer risk epoch exhausted");
+    }
+
+    pub(crate) fn shared_paper_wrote(&self, id: &StrategyId) -> bool {
+        self.lock_gate().shared_paper.as_ref().is_some_and(|s|
+            s.strategy == *id && !s.review_invalid() && s.first_review.is_none())
+    }
+
+    pub(crate) fn shared_paper_active(&self, strategy: &StrategyId, worker: Digest, approval: Digest) -> bool {
+        let gate = self.lock_gate();
+        gate.shared_paper.as_ref().is_some_and(|scope| {
+            !scope.review_invalid() && scope.strategy == *strategy && scope.generation == self.auth_generation()
+                && scope.lease.approval == worker && scope.gateway_approval == approval
+                && !scope.lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns)
+                && gate.strategy_leases.get(strategy.as_str()).is_some_and(|l| l.approval == worker)
+                && !gate.strategy_stopped(&self.lane(), strategy)
+        })
     }
 
     /// Re-open exactly one strategy tag, leaving a lane-wide STOP (if any) in force.
@@ -2368,8 +3031,10 @@ impl GatewayWriter {
     /// `ApprovedOrderRef::auth_generation` at the final write boundary and proves
     /// stale-authorization orders not sent without touching the wire.
     pub fn set_auth_generation(&self, generation: u64) {
-        let _gate = self.lock_gate();
-        self.auth_generation.fetch_max(generation, Ordering::AcqRel);
+        let mut gate = self.lock_gate();
+        if self.auth_generation.fetch_max(generation, Ordering::AcqRel) < generation {
+            gate.restarted_workers.clear();
+        }
     }
 
     pub fn auth_generation(&self) -> u64 {
@@ -2407,6 +3072,15 @@ impl GatewayWriter {
         self.log_counters.not_queued.load(Ordering::Relaxed)
     }
 
+    /// Close dispatch after a lane STOP. Joining the returned group includes
+    /// every queued verdict and fact callback, including the tail after
+    /// finish_write(). The Service must continue consuming while it joins.
+    pub(crate) fn begin_drain(&mut self) -> Option<thread::JoinHandle<Arc<dyn VenueTransport>>> {
+        if !self.is_stopped() { return None; }
+        self.tx.take()?.close();
+        self.join.take()
+    }
+
     /// Close the queue, drain the writer thread, then drain and join the background logger.
     /// Idempotent.
     pub fn shutdown(&mut self) {
@@ -2429,6 +3103,10 @@ impl Drop for GatewayWriter {
 // ---------------------------------------------------------------------------------------
 // Writer thread
 // ---------------------------------------------------------------------------------------
+
+#[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+#[path = "gateway_cold_sale.rs"]
+mod cold_sale;
 
 #[path = "gateway_dispatch.rs"]
 mod dispatch;
@@ -2562,6 +3240,7 @@ fn writer_loop(
     let worker = || {
         while let Some((queued, _active)) = receiver.next() {
             let GatewayOrder {
+                personal_permit,
                 #[cfg(feature = "interval")]
                 paper_terms,
                 cancel,
@@ -2578,7 +3257,7 @@ fn writer_loop(
             let dequeued = now.ticks_ns;
             let _ = crate::native_http::take_preparation();
             // ---- short lane-gate critical section: decision only, no I/O of any kind ----
-            let admission = {
+            let (admission, paper_review) = {
                 let mut gate = match gate.lock() {
                     Ok(gate) => gate,
                     Err(_) => {
@@ -2590,7 +3269,7 @@ fn writer_loop(
                     }
                 };
                 let current_generation = auth_generation.load(Ordering::Acquire);
-                gate.decide(
+                let admission = gate.decide(
                     &order,
                     cancel.as_ref().map(CancelIntent::attempt),
                     &config,
@@ -2598,8 +3277,13 @@ fn writer_loop(
                     current_generation,
                     grant,
                     capital_lease,
+                    personal_permit.as_deref(),
                     now,
-                )
+                );
+                let review = gate.shared_paper.as_ref().and_then(|scope|
+                    scope.first_review.as_ref().map(|review|
+                        (review.clone(), scope.lease.approval, scope.gateway_approval)));
+                (admission, review)
             };
             match admission {
                 Admission::Skip => continue,
@@ -2641,6 +3325,7 @@ fn writer_loop(
                                             auth_generation.load(Ordering::Acquire),
                                             grant,
                                             capital_lease,
+                                            personal_permit.as_deref().map(|proof| (proof, false)),
                                             false,
                                             &clock.now(),
                                         )
@@ -2678,9 +3363,35 @@ fn writer_loop(
                                 barrier.reached(WriterBarrierPoint::BeforeFirstWrite, &order);
                             }
                         }
+                        #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
+                        if !started && grant.independent.is_some() {
+                            // Only the disposable recovered writer has an external
+                            // witness. Keep filesystem checks outside the STOP lock.
+                            let files=gate.lock().map_err(|_|std::io::Error::other("poisoned writer gate"))?
+                                .recovered_sale.as_ref().map(|scope|scope.files.clone());
+                            if files.is_some_and(|paths|!paths.current()) {
+                                denied=Some(NotSentReason::StrategyAuthorizationExpired);
+                                return Err(std::io::ErrorKind::PermissionDenied.into());
+                            }
+                        }
+                        #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                        if !started && cancel.is_none() && (paper_review.is_some() || paper_capacity::paired()) {
+                            paper_capacity::observe(&gate, &order, clock.now().ticks_ns);
+                        }
+                        // Read the shared PAPER files outside the STOP lock. A
+                        // would-block retry has no first byte and must read them again.
+                        let invalid_review = !started && cancel.is_none() && paper_review.as_ref()
+                            .is_some_and(|(review, worker, gateway)| !review.current(*worker, *gateway));
                         let mut state = gate
                             .lock()
                             .map_err(|_| std::io::Error::other("poisoned writer gate"))?;
+                        if invalid_review {
+                            if let Some(scope) = state.shared_paper.as_mut() {
+                                scope.review_failed = true;
+                            }
+                            denied = Some(NotSentReason::StrategyAuthorizationExpired);
+                            return Err(std::io::ErrorKind::PermissionDenied.into());
+                        }
                         let now = clock.now();
                         if failed.load(Ordering::Acquire) {
                             denied = Some(NotSentReason::StopClosed);
@@ -2688,23 +3399,35 @@ fn writer_loop(
                         }
                         let result = if let Some(reason) = state.authority_blocker(
                             &order, &lane, auth_generation.load(Ordering::Acquire), grant,
-                            capital_lease, cancel.is_some(), &now,
+                            capital_lease, personal_permit.as_deref().map(|proof| (proof, started)),
+                            cancel.is_some(), &now,
                         ) {
                             denied = Some(reason);
                             Err(std::io::ErrorKind::PermissionDenied.into())
                         } else {
                             // Only a nonblocking syscall may run under the gate.
                             inside_write = true;
+                            #[cfg(all(test, feature = "paper-fee-fixtures"))]
+                            let written = if !started && cancel.is_none() && paper_review.is_some()
+                                && PAPER_ZERO_FIRST.swap(false, Ordering::AcqRel) {
+                                Ok(0)
+                            } else { try_write() };
+                            #[cfg(not(all(test, feature = "paper-fee-fixtures")))]
                             let written = try_write();
                             inside_write = false;
                             written.and_then(|n| if n == 0 {
                                 Err(std::io::ErrorKind::WriteZero.into())
                             } else { Ok(n) })
                         };
+                        if !started && cancel.is_none() && result.is_ok() && paper_review.is_some() {
+                            if let Some(scope) = state.shared_paper.as_mut() {
+                                scope.first_review = None;
+                            }
+                        }
                         // A writer on a different instrument may enter as soon as
                         // this guard drops. Fence known partial failures first,
                         // even when the adapter has yet to return to the gateway.
-                        if started && (grant.personal_epoch.is_some() || !state.capital_leases.is_empty())
+                        if started && (grant.personal || !state.capital_leases.is_empty())
                             && result.as_ref().is_err_and(|e| !matches!(e.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
                         {
@@ -2733,8 +3456,8 @@ fn writer_loop(
                     };
                     let _ = crate::native_http::take_preparation();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &cancel {
-                        Some(intent) => transport.send_cancel(intent, &mut first),
-                        None => transport.send_order(&message, &mut first),
+                        Some(intent) => transport.cancel_outcome(intent, &mut first),
+                        None => transport.send_order(&message, &mut first).map(|()| CancelOutcome::HandedOff),
                     }));
                     let panicked = result.is_err();
                     let write_result = result.unwrap_or_else(|_| {
@@ -2756,7 +3479,7 @@ fn writer_loop(
                     {
                         let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
                         if started && write_result.is_err()
-                            && (grant.personal_epoch.is_some() || !state.capital_leases.is_empty()) {
+                            && (grant.personal || !state.capital_leases.is_empty()) {
                             state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
                         }
                         match (started, denied) {
@@ -2793,7 +3516,9 @@ fn writer_loop(
                         );
                         continue;
                     }
-                    let kind = if write_result.is_ok() {
+                    let kind = if matches!(write_result, Ok(CancelOutcome::Refused)) {
+                        TransportKind::CancelRefused
+                    } else if write_result.is_ok() {
                         if cancel.is_none() {
                             sent.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2818,6 +3543,32 @@ fn writer_loop(
                     );
                     if let Some(barrier) = &barrier {
                         barrier.reached(WriterBarrierPoint::HandoffAfter, &order);
+                    }
+                    // Publish refusal first. A failed read or a lost observation
+                    // leaves the attempt blocked. Never execute another DELETE.
+                    // No gate, fact logger or Core lock is held over this read.
+                    if kind == TransportKind::CancelRefused {
+                        if let Some(intent) = cancel.as_ref() {
+                            if let Some(id) = intent.native_order_id() {
+                                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                                    transport.refused_cancel_open(intent)));
+                                match read {
+                                    Ok(Some(cumulative)) => sink(GatewayEvent::RefusedCancelOpen(RefusedCancelOpen {
+                                        domain: order.domain.clone(),
+                                        order: order.logical_order_id,
+                                        attempt: intent.attempt(),
+                                        native_id: id.to_owned(),
+                                        cumulative,
+                                    })),
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        failed.store(true, Ordering::Release);
+                                        receiver.close();
+                                        sink(GatewayEvent::TransportError("cancel observation panic".into()));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

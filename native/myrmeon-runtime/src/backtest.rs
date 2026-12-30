@@ -805,7 +805,12 @@ impl BacktestConfig {
             }
             Some(filters)
         } else {None};
-        let perp_margin = PerpMarginParams::configured(product,value.get("perp"))?;
+        let perp_margin = crate::perp_config::margin(product, &value, domain)?;
+        if product == Product::Perpetual
+            && domain.config_array("spot_instruments")?.is_some_and(|books| !books.is_empty())
+        {
+            return Err(EconError::Unsupported("perpetual replay requires a single instrument"));
+        }
         if value.get("prediction_settlement").is_some() && component_plan.is_none() {
             return Err(EconError::InvalidInput("prediction settlement requires component-plan Replay".into()));
         }
@@ -2273,14 +2278,27 @@ fn run_plan_inner(
     }
     let mut settlement_at = None;
     if let Some(settlement) = &config.prediction_settlement {
-        settlement.config_fields("prediction_settlement", &["available_at_ns", "payout_per_share", "evidence"])?;
+        if mode == Mode::Paper {
+            // A historical Backtest observation has no outcome identity. Never
+            // reinterpret it as a PAPER instruction when the user changes mode.
+            settlement.config_fields("prediction_settlement", &["available_at_ns", "payout_per_share", "evidence", "instrument"])?;
+            if config.mode != Mode::Paper || boundary != PlanDriverBoundary::PaperPersisted
+                || execution != PlanExecutionModel::SimulatedIoc || config.venue != "polymarket"
+                || config.quote != "pUSD" || config.base != config.instrument
+                || settlement.config_str("instrument")? != Some(config.instrument.as_str())
+            {
+                return Err(EconError::InvalidInput("prediction settlement requires explicit evidence for the exact PAPER Replay outcome".into()));
+            }
+        } else {
+            settlement.config_fields("prediction_settlement", &["available_at_ns", "payout_per_share", "evidence"])?;
+        }
         let payout = Cash::parse(settlement.str_field("payout_per_share")?)?;
-        if mode != Mode::Backtest || config.product != Product::PredictionClaim
+        if !matches!(mode, Mode::Backtest | Mode::Paper) || config.product != Product::PredictionClaim
             || config.research_window.map(|(_, end)| end) != Some(settlement.int_field("available_at_ns")?)
             || payout.is_negative() || payout.raw() > myrmeon_core::fixed::SCALE
             || settlement.str_field("evidence")?.trim().is_empty()
         {
-            return Err(EconError::InvalidInput("prediction settlement requires explicit evidence and a 0–1 payout visible at the Backtest window end".into()));
+            return Err(EconError::InvalidInput("prediction settlement requires explicit evidence and a 0–1 payout visible at the Replay window end".into()));
         }
         settlement_at = Some(settlement.int_field("available_at_ns")?);
     }
@@ -2928,8 +2946,15 @@ fn run_plan_inner(
             let received = myrmeon_core::fixed::scale_ratio(shares, payout.raw(), myrmeon_core::fixed::SCALE, false)?;
             if shares.is_positive() {
                 let at = driver.clock().advance_to(settlement.int_field("available_at_ns")?)?;
-                let fact = Json::object().set("simulated_settlement_id", Json::str(Digest::of_json(settlement).hex()))
-                    .set("resolution_observation", settlement.clone())
+                let observation = if mode == Mode::Paper {
+                    settlement.clone()
+                        .set("logical_run", Json::str(&config.logical_run))
+                        .set("timeline", Json::str(&config.timeline))
+                } else {
+                    settlement.clone()
+                };
+                let fact = Json::object().set("simulated_settlement_id", Json::str(Digest::of_json(&observation).hex()))
+                    .set("resolution_observation", observation)
                     .set("legs", Json::array(vec![Json::object()
                         .set("instrument", Json::str(instrument.as_str()))
                         .set("collateral_asset", Json::str(&config.quote))
@@ -3118,14 +3143,7 @@ fn run_plan_inner(
                                 },
                             )
                             .set("shift_ns", Json::int(source.logical_time_shift_ns))
-                            .set(
-                                "summary",
-                                Json::str(if source.logical_time_shift_ns == 0 {
-                                    "RECORDED_TIMESTAMPS"
-                                } else {
-                                    "UNIFORM_REBASE_TO_DECLARED_ORIGIN"
-                                }),
-                            )
+                            .set("summary", Json::str(source.rebase_summary()))
                     })
                     .collect(),
             ),
@@ -3282,7 +3300,7 @@ fn run_plan_inner(
     let report = report_rows::attach(report, &mut spills, "equity_curve", equity_curve);
     let report = report_rows::attach(report, &mut spills, "orders_log", orders_log);
     let report = report_rows::attach(report, &mut spills, "fills_log", fills_log);
-    let report = if engine.asynchronous_learning_checkpoint() {
+    let report = if engine.has_managed_learning() {
         report.set("component_diagnostics", engine.component_diagnostics())
     } else {
         report
@@ -3442,7 +3460,11 @@ fn run_plan_config(config: &BacktestConfig, capture: Capture,callback:Option<myr
             config,
             config.mode,
             PlanExecutionModel::SimulatedIoc,
-            PlanDriverBoundary::Backtest,
+            if config.mode == Mode::Paper && config.prediction_settlement.is_some() {
+                PlanDriverBoundary::PaperPersisted
+            } else {
+                PlanDriverBoundary::Backtest
+            },
             false,
             capture,
             callback,

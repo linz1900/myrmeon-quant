@@ -1,15 +1,19 @@
 //! Binance Spot and USD-M REST orders. Gateway owns all order writes.
 mod account;
+mod frontier;
 mod watch;
+pub(crate) mod retained;
 pub(crate) use account::CapitalWalletEvidenceError;
 mod order_list;
 mod orders;
 mod precision;
 mod recovery;
 mod reports;
-pub(crate) use recovery::collect_recovery_evidence;
+pub(crate) use recovery::{collect_recovery_report, NativeHistoryOrigin, StartupConstraints};
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "client-range-fixtures"))]
+pub(crate) use tests::rv1_placement_peer::PlacementPeer;
 #[cfg(all(test, feature = "capital-controlled-fixtures"))]
 pub(crate) use tests::t16_spot_peer;
 use crate::native_http as wire;
@@ -54,10 +58,18 @@ fn invalid(message: &'static str) -> EconError {
     EconError::InvalidInput(message.into())
 }
 
+fn conflict(what: &'static str) -> EconError {
+    EconError::Conflict { what }
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeConfig {
     endpoint: Endpoint,
     fixture_credentials: Option<PathBuf>,
+    // Clones in the same Service may borrow its confirmed writer for read-only
+    // history. Never open a second account lease or extend the writer lifetime.
+    history_writer: Arc<Mutex<Option<(std::sync::Weak<Client>, i64, i64)>>>,
+    history_origin: Arc<Mutex<Option<(std::sync::Weak<Client>, Arc<NativeHistoryOrigin>)>>>,
     pub(crate) credential: Option<Reference>,
     timing: NetworkTiming,
 }
@@ -144,9 +156,16 @@ impl NativeConfig {
         Ok(Some(Self {
             endpoint,
             fixture_credentials,
+            history_writer: Default::default(),
+            history_origin: Default::default(),
             credential,
             timing,
         }))
+    }
+
+    pub(crate) fn local_synthetic(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Local(addr, _) if addr.ip().is_loopback())
+            && self.credential.is_none() && self.fixture_credentials.is_some()
     }
 
     pub(crate) fn network_timing(&self) -> NetworkTiming { self.timing }
@@ -155,29 +174,30 @@ impl NativeConfig {
 /// Authenticates only the fixed account-read endpoints, independently of any
 /// Trading Service, allocation, recovery owner, or Gateway write permission.
 pub(crate) fn verify_live_identity(product: Product, key: &str, secret: &str, timing: NetworkTiming) -> Result<String> {
-    with_account_read(product, key, secret, timing, |query| account::account_identity(product, query)).map(|(scope, _, _)| scope)
+    with_account_read(product, key, secret, timing, |query| account::account_identity(product, query)).map(|(scope, _, _, _)| scope)
 }
 
 pub(crate) fn read_live_fees(product: Product, key: &str, secret: &str, scope: &str, symbol: &str) -> Result<i64> {
     with_account_read(product, key, secret, NetworkTiming::default(), |query| {
         account::verified_fee_bps(product, scope, symbol, query)
-    }).map(|(bps, _, _)| bps)
+    }).map(|(bps, _, _, _)| bps)
 }
 
 pub(crate) fn read_live_account(product: Product, key: &str, secret: &str, timing: NetworkTiming) -> Result<Json> {
     use crate::credentials::{read_observed, read_unavailable};
-    let (snapshot, tls, authenticated) =
+    let (snapshot, tls, authenticated, denied) =
         with_account_read(product, key, secret, timing, |query| Ok(account::account_snapshot(product, query)))?;
     Ok(snapshot
         .set("timeout_ms", Json::int(timing.timeout.as_millis() as i64))
         .set("recv_window_ms", Json::int(timing.recv_window_ms))
         .set("network", if tls { read_observed(Json::str("TLS_ESTABLISHED")) }
             else { read_unavailable("VENUE_TLS_NOT_ESTABLISHED") })
-        .set("private_authentication", if authenticated { read_observed(Json::str("SIGNED_READ_ACCEPTED")) }
+        .set("private_authentication", if denied { read_unavailable("BINANCE_ACCESS_DENIED_2015") }
+            else if authenticated { read_observed(Json::str("SIGNED_READ_ACCEPTED")) }
             else { read_unavailable("NO_SIGNED_READ_ACCEPTED") }))
 }
 
-fn with_account_read<T>(product: Product, key: &str, secret: &str, timing: NetworkTiming, read: impl FnOnce(&mut dyn FnMut(RequestSpec) -> Result<Json>) -> Result<T>) -> Result<(T, bool, bool)> {
+fn with_account_read<T>(product: Product, key: &str, secret: &str, timing: NetworkTiming, read: impl FnOnce(&mut dyn FnMut(RequestSpec) -> Result<Json>) -> Result<T>) -> Result<(T, bool, bool, bool)> {
     let venue = match product {
         Product::Spot => wire::ProductionVenue::BinanceSpot,
         Product::Perpetual => wire::ProductionVenue::BinanceUsdM,
@@ -187,6 +207,7 @@ fn with_account_read<T>(product: Product, key: &str, secret: &str, timing: Netwo
         .map_err(|_| invalid("cannot initialize account TLS"))?;
     let mut tls = false;
     let mut authenticated = false;
+    let mut denied = false;
     let value = read(&mut |spec| {
         let session = http.connect().map_err(|_| invalid("account TLS connection failed"))?;
         tls = true;
@@ -194,12 +215,13 @@ fn with_account_read<T>(product: Product, key: &str, secret: &str, timing: Netwo
         let response = http.send(session, spec.method, spec.path, &signed, key, None)
             .and_then(Pending::read).map_err(|_| invalid("account read unavailable"))?;
         if response.status != 200 {
+            denied |= response.body.int_field("code") == Ok(-2015);
             return Err(account_read_refusal(spec.path, response.status, &response.body));
         }
         authenticated = true;
         Ok(response.body)
     })?;
-    Ok((value, tls, authenticated))
+    Ok((value, tls, authenticated, denied))
 }
 
 fn account_read_refusal(path: &str, status: u16, body: &Json) -> EconError {
@@ -242,6 +264,7 @@ struct Scope {
     instruments: BTreeSet<InstrumentId>,
 }
 
+#[derive(Clone)]
 struct NativeOrder {
     client: ClientOrderId,
     instrument: InstrumentId,
@@ -515,6 +538,8 @@ pub fn cancellation_response(
 type Sink = Arc<dyn Fn(VenueAdapterEvent) -> bool + Send + Sync>;
 
 struct Client {
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    receipt_writer: bool,
     credential: Option<Lease>,
     http: Http,
     portfolio_http: Option<Http>,
@@ -531,6 +556,29 @@ struct Client {
 
 struct MonitorPermit(Arc<Client>);
 
+// Only called after the placement response passed Tracker checks. An ACK
+// without full native terms, a list leg or a signed GET is insufficient.
+#[cfg(feature = "client-range-fixtures")]
+fn mark_controlled_placement(scope: &Scope, body: &Json, reports: &mut [myrmeon_core::event::VenueReport]) {
+    let [ack] = reports else { return };
+    if scope.live || scope.product != Product::Spot
+        || ack.time.ticks_ns <= 0
+        || ack.kind != Kind::Accepted || ack.provenance != "binance:order"
+        || body.str_field("status") != Ok("NEW") || body.str_field("type") != Ok("LIMIT")
+        || body.str_field("timeInForce") != Ok("GTC") || body.int_field("orderListId") != Ok(-1)
+        || body.int_field("orderId").ok().is_none_or(|id| id <= 0 || id.to_string() != ack.venue_order_id)
+        || body.int_field("transactTime").ok().and_then(|v| v.checked_mul(1_000_000)) != Some(ack.time.ticks_ns)
+        || body.get("origClientOrderId").is_some() || body.get("cumQty").is_some()
+        || body.get("code").is_some() || body.get("cumQuote").is_some()
+        || body.get("cumulativeQuoteQty").is_some()
+        || body.get("cummulativeQuoteQty").is_some_and(|v| v.as_str().and_then(|s| Cash::parse(s).ok()) != Some(Cash::ZERO))
+        || body.get("fills").is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return;
+    }
+    ack.provenance = myrmeon_core::oms::CONTROLLED_SPOT_PLACEMENT.into();
+}
+
 impl Drop for MonitorPermit {
     fn drop(&mut self) {
         self.0.active_monitors.fetch_sub(1, Ordering::AcqRel);
@@ -538,6 +586,29 @@ impl Drop for MonitorPermit {
 }
 
 impl Client {
+    // A closed local peer has its own complete writer history. Query that
+    // authority once at adoption, never derive a bound from visible orders.
+    fn local_client_bound(&self, account: &str, namespace: &str) -> Result<Json> {
+        if self.scope.live || self.credential.is_some()
+            || !matches!(self.http.target, wire::Target::Controlled(addr) if addr.ip().is_loopback())
+        {
+            return Err(invalid("local client history required"));
+        }
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|_| invalid("client history challenge unavailable"))?;
+        let challenge = myrmeon_core::ids::Digest::of(&nonce).hex();
+        let row = self.read_query(RequestSpec {
+            method: Method::GET,
+            path: "/myrmeon/local/client-bound",
+            fields: vec![("account", account.into()), ("namespace", namespace.into()),
+                         ("challenge", challenge.clone())],
+        })?;
+        if row.str_field("challenge")? != challenge {
+            return Err(invalid("stale client history"));
+        }
+        Ok(row)
+    }
+
     fn reserve_monitor(self: &Arc<Self>) -> io::Result<MonitorPermit> {
         crate::reconciliation::reserve(&self.active_monitors, self.monitor_capacity, false)?;
         Ok(MonitorPermit(Arc::clone(self)))
@@ -551,7 +622,11 @@ impl Client {
         if self.paused() {
             return Err(io::Error::other("Binance retry-after in effect"));
         }
-        let session = if first.is_some() { http.connect_order()? } else { http.connect_read()? };
+        let session = match (first.is_some(), &spec.method) {
+            (true, &Method::POST) => http.connect_order()?,
+            (true, _) => http.connect()?,
+            (false, _) => http.connect_read()?,
+        };
         if self.paused() { return Err(io::Error::other("Binance retry-after in effect")); }
         let timestamp = jsonutil::now_ns() / 1_000_000;
         let query =
@@ -584,10 +659,25 @@ impl Client {
         }
     }
 
+    fn strict_spot_query(&self, request: RequestSpec) -> Result<Json> {
+        if request.method != Method::GET || self.scope.product != Product::Spot {
+            return Err(invalid("Spot history requires a read-only Spot request"));
+        }
+        let response = self.start(&request, None).and_then(Pending::read_native_spot_history)
+            .map_err(|_| invalid("native Spot history unavailable"))?;
+        self.rate_response(&response);
+        if response.status != 200 {
+            return Err(invalid("incomplete Spot history response"));
+        }
+        Ok(response.body)
+    }
+
     fn query_response(&self, request: RequestSpec) -> Result<Response> {
+        let order = request.method == Method::GET
+            && matches!(request.path, "/api/v3/order" | "/fapi/v1/order" | ALGO_PATH);
         let response = self
             .start(&request, None)
-            .and_then(Pending::read)
+            .and_then(if order { Pending::read_binance_order } else { Pending::read })
             .map_err(|_| invalid("native query transport"))?;
         self.rate_response(&response);
         Ok(response)
@@ -603,13 +693,10 @@ impl Client {
 
     fn cancel_algo(&self, tracked: &mut Tracker, first: &mut FirstWrite<'_>) -> io::Result<()> {
         let parent = self.read_query(RequestSpec::algo(Method::GET, &tracked.order.client)).map_err(io::Error::other)?;
-        let (algo, child) = tracked.algo_link(&parent).map_err(io::Error::other)?;
+        let (algo, child) = tracked.cancel_link(&self.scope, &parent).map_err(io::Error::other)?;
         let uncertain = || io::Error::other("Binance conditional cancel unresolved; order reconciliation remains active");
         if let Some(child) = child {
             return self.cancel_algo_child(tracked, child, first);
-        }
-        if parent.str_field("algoStatus").ok() != Some("NEW") || parent.str_field("actualOrderId").ok() != Some("") {
-            return Err(uncertain());
         }
         let response = self.start(&RequestSpec::algo(Method::DELETE, &tracked.order.client), Some(first))?.read()?;
         self.rate_response(&response);
@@ -627,7 +714,7 @@ impl Client {
             return Err(uncertain());
         }
         let fresh = self.read_query(RequestSpec::algo(Method::GET, &tracked.order.client)).map_err(io::Error::other)?;
-        let (fresh_algo, child) = tracked.algo_link(&fresh).map_err(io::Error::other)?;
+        let (fresh_algo, child) = tracked.cancel_link(&self.scope, &fresh).map_err(io::Error::other)?;
         if fresh_algo != algo {
             return Err(uncertain());
         }
@@ -640,9 +727,13 @@ impl Client {
         let read = RequestSpec::by_id(Product::Perpetual, Method::GET, &tracked.order.instrument, child).map_err(io::Error::other)?;
         let current = self.read_query(read).map_err(io::Error::other)?;
         let client = ClientOrderId::from_encoded(current.str_field("clientOrderId").map_err(io::Error::other)?).map_err(io::Error::other)?;
-        tracked.native_id = Some(child);
+        if tracked.native_id != Some(child) {
+            return Err(uncertain());
+        }
         tracked.order_query_response(&self.scope, &current, &mut Vec::new()).map_err(io::Error::other)?;
-        if !matches!(current.str_field("status"), Ok("NEW" | "PARTIALLY_FILLED")) {
+        if !matches!(current.str_field("status"), Ok("NEW" | "PARTIALLY_FILLED"))
+            || tracked.effective_quantity().is_none_or(|qty| qty <= tracked.cumulative)
+        {
             return Err(uncertain());
         }
         let write = RequestSpec::by_id(Product::Perpetual, Method::DELETE, &tracked.order.instrument, child).map_err(io::Error::other)?;
@@ -701,7 +792,7 @@ impl Client {
         }
         if !tracked.terminal && tracked.order.terms.algo && tracked.native_id.is_none() {
             let parent = self.read_query(RequestSpec::algo(Method::GET, &tracked.order.client))?;
-            tracked.algo_response(&self.scope, &parent, reports)?;
+            tracked.algo_response(&self.scope, &parent, reports, true)?;
         }
         if !tracked.terminal && (!tracked.order.terms.algo || tracked.native_id.is_some()) {
             let spec = match tracked.native_id {
@@ -716,12 +807,16 @@ impl Client {
                 && response.body.int_field("code") == Ok(-2013)
             {
                 let alias = ClientOrderId::from_encoded(spot_cancel_id(&tracked.order.client))?;
-                self.read_query(RequestSpec::by_client(
+                let by_alias = self.read_query(RequestSpec::by_client(
                     p,
                     Method::GET,
                     &tracked.order.instrument,
                     &alias,
-                )?)?
+                )?)?;
+                if by_alias.get("status").and_then(Json::as_str) == Some("REJECTED") {
+                    return Err(invalid("cancel alias cannot prove rejection of the original order"));
+                }
+                by_alias
             } else {
                 return Err(invalid("native order query unresolved"));
             };
@@ -754,18 +849,51 @@ impl Client {
     }
 
     fn schedule(pool: &crate::reconciliation::Scheduler, permit: MonitorPermit,
-        mut tracked: Tracker, mut pending: Option<Pending>, mut reply: Option<crate::reconciliation::ResponseSlot>) {
+        mut tracked: Tracker, mut pending: Option<Pending>, mut reply: Option<crate::reconciliation::ResponseSlot>,
+        mut initial_spot_read: Option<Box<recovery::InitialSpotRead>>) {
         let restored = reply.is_none();
         let mut first = !restored;
+        let mut interrupted = None;
+        let mut withheld: Option<Box<myrmeon_core::event::VenueReport>> = None;
         let mut delay = Duration::from_millis(150);
-        pool.submit(restored, move || {
+        pool.submit_monitor(restored, Some(tracked.order.client.as_str().to_owned()), move || {
             let client = &permit.0;
             if client.stopping.load(Ordering::Acquire) { return None; }
+            // A refused singleton has no delivered prefix. Keep its original
+            // identity and timestamp in this monitor, with no order retry.
+            if let Some(report) = withheld.take() {
+                if !(client.sink)(VenueAdapterEvent::Reports(vec![(*report).clone()])) {
+                    withheld = Some(report);
+                    return Some(delay);
+                }
+                return (report.kind != Kind::Rejected).then_some(delay);
+            }
             let mut reports = Vec::new();
             let mut uncertain = true;
             let initial = std::mem::take(&mut first);
             if initial {
-                let result = pending.take().map(Pending::read);
+                #[cfg(feature = "client-range-fixtures")]
+                let controlled_origin = client.credential.is_none();
+                #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                let controlled_origin = controlled_origin || client.receipt_writer;
+                #[cfg(all(test, feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                let controlled_origin = controlled_origin || tests::rv1_placement_peer::verified_fixture_writer(&client);
+                #[cfg(feature = "client-range-fixtures")]
+                let controlled = controlled_origin && !client.scope.live
+                    && client.scope.product == Product::Spot && tracked.order.terms.list_kind().is_none()
+                    && tracked.order.terms.approved.order_type == "LIMIT"
+                    && tracked.order.terms.approved.time_in_force.as_deref() == Some("GTC");
+                let result = pending.take().map(|p| {
+                    #[cfg(feature = "client-range-fixtures")]
+                    if controlled {
+                        return p.read_controlled_spot_placement();
+                    }
+                    if tracked.order.terms.list_kind().is_none() {
+                        p.read_binance_order()
+                    } else {
+                        p.read()
+                    }
+                });
                 drop(reply.take());
                 if let Some(Ok(response)) = result {
                     client.rate_response(&response);
@@ -773,7 +901,14 @@ impl Client {
                         uncertain = tracked
                             .order_response(&client.scope, &response.body, &mut reports)
                             .is_err();
-                    } else if !response.reused && (400..500).contains(&response.status) {
+                        #[cfg(feature = "client-range-fixtures")]
+                        if controlled && !uncertain && !response.reused {
+                            mark_controlled_placement(&client.scope, &response.body, &mut reports);
+                        }
+                    } else if !response.reused && (400..500).contains(&response.status)
+                        && !matches!(response.status, 408 | 418 | 429)
+                        && response.body.as_object().is_some_and(|fields| fields.len() == 2)
+                        && response.body.get("msg").and_then(Json::as_str).is_some_and(|s| !s.is_empty()) {
                         // An error code alone cannot bind a late response on
                         // a reused connection to the current client ID.
                         let code = response.body.int_field("code").unwrap_or(0);
@@ -786,14 +921,44 @@ impl Client {
                                 jsonutil::now_ns(),
                                 &format!("binance:reject:{code}:{reason}"),
                             ));
-                            (client.sink)(VenueAdapterEvent::Reports(reports));
-                            return None;
+                            uncertain = false;
                         }
                     }
                 }
             } else {
                 if client.paused() { return Some(delay); }
-                uncertain = client.poll(&mut tracked, &mut reports).is_err();
+                if let Some(read) = &mut initial_spot_read {
+                    match read.poll(client, &mut tracked) {
+                        Ok(None) => return Some(Duration::ZERO),
+                        Ok(Some(verified)) => {
+                            reports = verified;
+                            initial_spot_read = None;
+                            uncertain = false;
+                        }
+                        Err(_) => {
+                            if read.reset(&client.scope, &mut tracked).is_err() {
+                                (client.sink)(VenueAdapterEvent::Error {
+                                    code: "BINANCE_RECOVERY_PENDING".into(),
+                                    detail: tracked.order.client.as_str().to_owned(),
+                                });
+                                return None;
+                            }
+                        }
+                    }
+                } else if tracked.partial_spot_interrupted(&client.scope) {
+                    let read = interrupted.get_or_insert_with(|| reports::InterruptedSpotRead::new(&tracked));
+                    match read.poll(client, &mut tracked) {
+                        Ok(None) => return Some(Duration::ZERO),
+                        Ok(Some(verified)) => {
+                            reports = verified;
+                            interrupted = None;
+                            uncertain = false;
+                        }
+                        Err(_) => read.reset(),
+                    }
+                } else {
+                    uncertain = client.poll(&mut tracked, &mut reports).is_err();
+                }
                 if !uncertain { tracked.confirm_recovered_status(&client.scope, &mut reports); }
             }
             tracked.flush_confirmed_reports(&client.scope, &mut reports);
@@ -819,16 +984,22 @@ impl Client {
                 ));
                 tracked.unknown_reported = true;
             }
-            if !reports.is_empty()
-                && !(client.sink)(VenueAdapterEvent::Reports(std::mem::take(&mut reports)))
-            {
+            let single = reports.len() == 1 && matches!(reports[0].kind, Kind::Rejected | Kind::Unknown);
+            if single {
+                let report = reports.pop().unwrap();
+                if !(client.sink)(VenueAdapterEvent::Reports(vec![report.clone()])) {
+                    withheld = Some(Box::new(report));
+                    return Some(delay);
+                }
+                if report.kind == Kind::Rejected { return None; }
+            } else if !reports.is_empty() && !(client.sink)(VenueAdapterEvent::Reports(reports)) {
                 return None;
             }
             if tracked.complete() || client.stopping.load(Ordering::Acquire) {
                 return None;
             }
             // Fetch missing trades immediately once. No placement retry.
-            if !client.paused() && (initial && tracked.needs_trade_page() || tracked.trade_cursor.is_some()
+            if interrupted.is_none() && !client.paused() && (initial && tracked.needs_trade_page() || tracked.trade_cursor.is_some()
                 || tracked.allocation_cursor.is_some() || tracked.allocation_scan_done && !uncertain) {
                 return Some(Duration::ZERO);
             }
@@ -848,6 +1019,18 @@ pub struct BinanceTransport {
 }
 
 impl BinanceTransport {
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    pub(crate) fn require_controlled_writer(&self, uid: i64) -> Result<()> {
+        if !self.client.receipt_writer || self.client.scope.live || self.client.scope.product != Product::Spot
+            || self.client.scope.account.as_str() != "synthetic"
+            || !matches!(self.client.http.target, wire::Target::Controlled(addr) if addr.ip().is_loopback()) {
+            return Err(invalid("controlled Spot writer required"));
+        }
+        self.client.credential.as_ref().filter(|lease| lease.can_write)
+            .ok_or_else(|| invalid("controlled Spot writer lease required"))?
+            .require_scope(&uid.to_string())
+    }
+
     /// Build the authenticated HTTP/scope state shared by the writer transport and
     /// the synchronous, read-only restart evidence collector. This constructor
     /// never submits an order or cancel request; `load_rules` only chooses whether
@@ -860,6 +1043,10 @@ impl BinanceTransport {
         load_rules: bool,
     ) -> Result<Arc<Client>> {
         let mut credential = native.credential.as_ref().map(|r| r.load(config)).transpose()?;
+        #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+        if config.recovery.as_ref().is_some_and(|r|r.get("controlled_spot_archive_sha256").is_some()) {
+            credential.as_mut().ok_or_else(|| invalid("controlled recovery requires a lease"))?.can_write = false;
+        }
         let (key, secret) = if let Some(credential) = credential.as_mut() {
             let key = Zeroizing::new(credential.secret("api_key")?.to_owned());
             let secret = Zeroizing::new(credential.secret("hmac_secret")?.to_owned());
@@ -936,6 +1123,10 @@ impl BinanceTransport {
                 .map_err(|_| invalid("official Binance portfolio TLS initialization failed"))?)
         } else { None };
         let mut client = Client {
+                #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+                receipt_writer: load_rules && !recovering && credential.is_some()
+                    && config.recovery.as_ref().and_then(|r|r.get("controlled_spot_receipts"))
+                        .and_then(Json::as_bool) == Some(true),
                 credential,
                 http,
                 portfolio_http,
@@ -949,8 +1140,17 @@ impl BinanceTransport {
                 pause_until: Mutex::new(Instant::now()),
                 sink,
         };
+        let mut history_identity = None;
         if let Some(credential) = &client.credential {
-            credential.confirm(&client.verified_account()?)?;
+            let observed = client.verified_account()?;
+            credential.confirm(&observed)?;
+            if load_rules && credential.can_write && config.product == Product::Spot
+                && native.history_target(config.mode)
+            {
+                let uid = observed.parse::<i64>().map_err(|_| invalid("missing Spot UID"))?;
+                let revision = native.credential.as_ref().ok_or_else(|| invalid("missing Spot reference"))?.revision();
+                history_identity = Some((uid, revision));
+            }
             if load_rules && config.mode == myrmeon_core::ids::Mode::Live && credential.can_write {
                 if let Err(reason) = Self::load_trading_rules(&mut client, config) {
                     if !recovering { return Err(reason); }
@@ -961,7 +1161,16 @@ impl BinanceTransport {
                 }
             }
         }
-        Ok(Arc::new(client))
+        let client = Arc::new(client);
+        if load_rules {
+            native.check_legacy_writer(config, &client)?;
+            if !recovering { recovery::check_unranged_opening(&client, config, native)?; }
+        }
+        if let Some((uid, revision)) = history_identity {
+            *native.history_writer.lock().map_err(|_| invalid("Spot history unavailable"))? =
+                Some((Arc::downgrade(&client), uid, revision));
+        }
+        Ok(client)
     }
 
     pub fn new(config: &ServiceConfig, native: &NativeConfig, sink: Sink, recovering: bool) -> Result<Arc<Self>> {
@@ -1096,22 +1305,28 @@ impl BinanceTransport {
         Ok(())
     }
 
-    fn check_discount(&self,instrument:&InstrumentId)->Result<()> {
-        {
-            let commission = self.client.read_query(RequestSpec {
-                method: Method::GET,
-                path: "/api/v3/account/commission",
-                fields: vec![("symbol", instrument.as_str().to_owned())],
-            })?;
-            if commission.str_field("symbol")? != instrument.as_str() {
-                return Err(invalid("capital Spot commission symbol mismatch"));
-            }
-            let discount = commission.get("discount").ok_or_else(|| invalid("Spot fee debit asset unavailable"))?;
-            let enabled_for_account = discount.bool_field("enabledForAccount")?;
-            let enabled_for_symbol = discount.bool_field("enabledForSymbol")?;
-            if enabled_for_account && enabled_for_symbol {
-                return Err(invalid("capital Spot fees may debit third-asset capital"));
-            }
+    fn check_discount(&self, instrument: &InstrumentId) -> Result<()> {
+        let commission = self.client.read_query(Self::commission_request(instrument))?;
+        Self::check_commission(instrument, &commission)
+    }
+
+    fn commission_request(instrument: &InstrumentId) -> RequestSpec {
+        RequestSpec {
+            method: Method::GET,
+            path: "/api/v3/account/commission",
+            fields: vec![("symbol", instrument.as_str().to_owned())],
+        }
+    }
+
+    fn check_commission(instrument: &InstrumentId, commission: &Json) -> Result<()> {
+        if commission.str_field("symbol")? != instrument.as_str() {
+            return Err(invalid("capital Spot commission symbol mismatch"));
+        }
+        let discount = commission.get("discount").ok_or_else(|| invalid("Spot fee debit asset unavailable"))?;
+        let enabled_for_account = discount.bool_field("enabledForAccount")?;
+        let enabled_for_symbol = discount.bool_field("enabledForSymbol")?;
+        if enabled_for_account && enabled_for_symbol {
+            return Err(invalid("capital Spot fees may debit third-asset capital"));
         }
         Ok(())
     }
@@ -1131,36 +1346,72 @@ impl BinanceTransport {
         self.client.credential.as_ref().ok_or_else(||invalid("missing LIVE account"))?.bind_live_origin(fresh, opening)
     }
 
+    /// Registration gets its own signed reads after the read-only recovery
+    /// client releases its lease. No POST or order permission is obtained here.
+    pub(crate) fn native_client_bound(
+        &self, config: &ServiceConfig, core: &myrmeon_core::core::EconomicCore,
+    ) -> Result<Json> {
+        recovery::client_bound(&self.client, config, core)
+    }
+
     pub(crate) fn credentials_allow_writes(&self) -> bool {
         self.client.credential.as_ref().is_none_or(|key| key.can_write)
     }
 
-    pub(crate) fn resume_observations(&self, core: &myrmeon_core::core::EconomicCore) -> Result<()> {
-        if self.client.credential.is_none() {
-            return Ok(());
-        }
-        for (_, order) in core.orders().filter(|(_, order)| order.is_open() || !order.terminal_fills_complete()) {
-            let mut tracked = Tracker::new(NativeOrder {
-                client: order.client_order_id.clone(), instrument: order.instrument.clone(),
-                side: order.side, price: order.price,
-                qty: myrmeon_core::ledger::cash_to_qty(order.qty)?,
-                reduce_only: order.reduce_only,
-                terms: OrderTerms::new(order.product, order.side, order.reduce_only, order.native_order.clone())?,
-            });
-            if let Some(id) = &order.venue_order_id {
-                tracked.restore_identity(id)?;
+    #[cfg(test)]
+    pub(crate) fn resume_observations(
+        &self,
+        core: &myrmeon_core::core::EconomicCore,
+        startup_conflicts: &BTreeSet<String>,
+    ) -> Result<()> {
+        self.resume_with_constraints(core, startup_conflicts, StartupConstraints::default())
+    }
+
+    pub(crate) fn resume_with_constraints(
+        &self,
+        core: &myrmeon_core::core::EconomicCore,
+        startup_conflicts: &BTreeSet<String>,
+        mut startup: StartupConstraints,
+    ) -> Result<()> {
+        for order in recovery::recovery_orders(core) {
+            // Only a fresh recovery batch can disambiguate competing bindings.
+            // An individual poll must never choose the first responding claimant.
+            if startup_conflicts.contains(order.client_order_id.as_str()) {
+                continue;
             }
-            tracked.unknown_reported = order.state.as_str() == "UNKNOWN";
+            let Ok(mut tracked) = recovery::recovery_tracker(&self.client.scope, order) else {
+                // A malformed binding requires correction. Keep its startup
+                // issue visible and resume every other read-only monitor.
+                (self.client.sink)(VenueAdapterEvent::Error {
+                    code: "BINANCE_RECOVERY_PENDING".into(),
+                    detail: order.client_order_id.as_str().to_owned(),
+                });
+                continue;
+            };
+            tracked.unknown_reported = order.state == myrmeon_core::oms::OrderState::Unknown;
+            tracked.constrain_resumed_rejection(order);
+            let mut initial_spot_read = recovery::InitialSpotRead::for_order(order, &tracked);
+            if startup.apply(&self.client.scope, order, &mut tracked, initial_spot_read.as_deref_mut()).is_err() {
+                (self.client.sink)(VenueAdapterEvent::Error {
+                    code: "BINANCE_RECOVERY_PENDING".into(),
+                    detail: order.client_order_id.as_str().to_owned(),
+                });
+                continue;
+            }
             crate::reconciliation::reserve(&self.client.active_monitors, self.client.monitor_capacity, true)
                 .map_err(|_| invalid("Binance recovery counter overflow"))?;
             let permit = MonitorPermit(self.client.clone());
-            Client::schedule(&self.scheduler, permit, tracked, None, None);
+            Client::schedule(&self.scheduler, permit, tracked, None, None, initial_spot_read);
         }
         Ok(())
     }
 }
 
 impl VenueTransport for BinanceTransport {
+    fn drain_reports(&self) -> std::io::Result<Vec<String>> {
+        self.scheduler.drain_reports()
+    }
+
     fn send_cancel(
         &self,
         intent: &myrmeon_core::cancel::CancelIntent,
@@ -1194,6 +1445,7 @@ impl VenueTransport for BinanceTransport {
             return if tracked.order.terms.list_kind().is_some() {
                 self.client.cancel_order_list(&tracked, first)
             } else {
+                tracked.bind_algo_cancel(intent.execution()).map_err(io::Error::other)?;
                 self.client.cancel_algo(&mut tracked, first)
             };
         }
@@ -1251,6 +1503,7 @@ impl VenueTransport for BinanceTransport {
         // order is already closed. Reserve reconciliation capacity before any order bytes.
         let permit = self.client.reserve_monitor()?;
         if order.terms.close_position() {
+            self.client.http.overlap_order_handshake();
             self.client.verify_close_anchor(&order).map_err(io::Error::other)?;
         }
         let reply = self.scheduler.response_slot()?;
@@ -1268,7 +1521,7 @@ impl VenueTransport for BinanceTransport {
             Err(err) if started => (None, Err(err)),
             Err(err) => return Err(err),
         };
-        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, Some(reply));
+        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, Some(reply), None);
         write_outcome
     }
     fn capability(&self) -> String {

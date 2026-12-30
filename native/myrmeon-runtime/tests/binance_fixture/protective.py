@@ -1,4 +1,5 @@
 """Exchange-side protective orders used only by the signed loopback fixture."""
+import json
 import time
 from decimal import Decimal
 
@@ -6,6 +7,13 @@ from peer import NativePeer
 
 
 class MarketOpeningPeer(NativePeer):
+    execution_observer = None
+
+    def _observe(self, **record):
+        # Publish immutable bytes before adding the accepted rows to the query store.
+        if self.execution_observer is not None:
+            self.execution_observer(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
+
     def __init__(self, credentials, directory):
         super().__init__("PERP", credentials, directory)
 
@@ -24,6 +32,7 @@ class MarketOpeningPeer(NativePeer):
                    reduceOnly=False, status="FILLED", updateTime=now)
         trade = dict(id=12346, time=now, orderId=row["orderId"], symbol="BTCUSDT", qty="2", price="1.2",
                      side="BUY", positionSide="BOTH", commission="0.0002", commissionAsset="USDT")
+        self._observe(order=row, trade=trade)
         self.orders[client] = (row, [trade])
         return 200, row
 
@@ -69,11 +78,13 @@ class ClosePositionPeer(MarketOpeningPeer):
             assert params["positionSide"] == "BOTH" and params["closePosition"] == "true"
             assert "price" not in params and "quantity" not in params and "reduceOnly" not in params
             assert self.algo is None, "duplicate close position placement"
-            self.algo = dict(algoId=88, clientAlgoId=params["clientAlgoId"], algoType="CONDITIONAL",
+            parent = dict(algoId=88, clientAlgoId=params["clientAlgoId"], algoType="CONDITIONAL",
                              orderType="STOP_MARKET", symbol="BTCUSDT", side="SELL", positionSide="BOTH",
                              timeInForce="GTC", quantity="0", algoStatus="NEW", actualOrderId="",
                              triggerPrice=params["triggerPrice"], price="0", closePosition=True, reduceOnly=False,
                              updateTime=time.time_ns() // 1_000_000)
+            self._observe(parent=parent)
+            self.algo = parent
             return 200, dict(self.algo)
         if method == "GET" and path == "/fapi/v1/algoOrder":
             assert self.algo and params.get("clientAlgoId") == self.algo["clientAlgoId"]
@@ -83,14 +94,17 @@ class ClosePositionPeer(MarketOpeningPeer):
     def trigger(self):
         with self.lock:
             now = time.time_ns() // 1_000_000
-            self.algo.update(algoStatus="TRIGGERED", actualOrderId="9241", updateTime=now)
-            self.child = dict(symbol="BTCUSDT", clientOrderId="venue-close-child", orderId=9241,
+            parent = dict(self.algo, algoStatus="TRIGGERED", actualOrderId="9241", updateTime=now)
+            child = dict(symbol="BTCUSDT", clientOrderId="venue-close-child", orderId=9241,
                               price="0", origQty="2", executedQty="2", side="SELL", type="MARKET",
                               timeInForce="GTC", positionSide="BOTH", reduceOnly=True, status="FILLED",
                               updateTime=now)
             trade = dict(id=12347, time=now, orderId=9241, symbol="BTCUSDT", qty="2", price="0.97", side="SELL",
                          positionSide="BOTH", commission="0.0002", commissionAsset="USDT")
-            self.orders[self.child["clientOrderId"]] = (self.child, [trade])
+            self._observe(parent=parent, order=child, trade=trade)
+            self.algo.update(parent)
+            self.child = child
+            self.orders[child["clientOrderId"]] = (child, [trade])
 
 
 class ProtectivePeer(NativePeer):

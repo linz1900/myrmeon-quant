@@ -315,6 +315,9 @@ class Journal:
 class Fixture:
     """One fresh controlled personal lane: isolated PG, temp profile, loopback peer."""
 
+    # The redemption observer needs a V2 condition with a registered module byte.
+    outcome_zero = 512
+
     def __init__(self, root, bins, pg_bin, scenario, label):
         self.root = Path(root)
         self.bins = Path(bins)
@@ -351,11 +354,12 @@ class Fixture:
             action="put", command_id=uuid.uuid4().hex, account_id=self.account, expected_revision=0,
             venue="polymarket", product=PRODUCT, environment=MODE, account_scope=self.signer,
             signature_type="EOA", credentials=self.keys))
-        markets = [dict(id="512", conditionId="0x" + format(512, "064x"), version="v2", negRisk=False,
-                        outcomes='["Yes","No"]', positionIds=["512", "513"])]
-        assets = {"512": markets[0]["conditionId"]}
-        peer_cfg = dict(version="v2", negative_risk=False, asset_id="512", fixture_claims=assets,
-                        condition=assets["512"], managed_credentials=True, case="full",
+        token = str(self.outcome_zero)
+        markets = [dict(id="512", conditionId="0x" + format(self.outcome_zero, "064x"), version="v2", negRisk=False,
+                        outcomes='["Yes","No"]', positionIds=[token, str(self.outcome_zero + 1)])]
+        assets = {token: markets[0]["conditionId"]}
+        peer_cfg = dict(version="v2", negative_risk=False, asset_id=token, fixture_claims=assets,
+                        condition=assets[token], managed_credentials=True, case="full",
                         tif="GTC", **self.scenario)
         save(out / "peer.json", peer_cfg)
         (out / "allow-finality").touch()
@@ -390,14 +394,14 @@ class Fixture:
         mapped = json.loads(subprocess.check_output(
             [str(self.binary("reader")), "--polymarket-claims"],
             input=json.dumps([market]).encode()))[0]
-        claim = next(c for c in mapped["outcomes"] if c["asset_id"] == "512")
+        claim = next(c for c in mapped["outcomes"] if c["asset_id"] == token)
         self.instrument = claim["instrument"]
         binding = next(b for b in claim["source_bindings"] if b["channel"] == "BOOK_DELTA")
         scope = dict(venue="polymarket", product=PRODUCT, instrument=self.instrument)
         self.market, self.scope, self.binding = market, scope, binding
         svc["balances"][self.instrument] = "0"
         svc["market_sources"] = [dict(scope, authorized_scope=binding["authorized_scope"])]
-        venue["claims"].append(dict(market=market, asset_id="512", tick_size="0.01",
+        venue["claims"].append(dict(market=market, asset_id=token, tick_size="0.01",
                                     fee_upper_bps=int(self.scenario.get("fee_upper_bps", 1000))))
         svc["base"] = self.instrument
         svc["domain"].update(scope, account=self.account, spot_instruments=[])
@@ -454,12 +458,12 @@ class Fixture:
                 at = start + i * 200_000_000
                 doc = dict(market=condition, timestamp=str(at // 1_000_000))
                 if not i:
-                    doc.update(event_type="book", asset_id="512",
+                    doc.update(event_type="book", asset_id=str(self.outcome_zero),
                                bids=[dict(price=bid_price, size="100")],
                                asks=[dict(price=ask_price, size="100")])
                 else:
                     doc.update(event_type="price_change",
-                               price_changes=[dict(asset_id="512", side="BUY", price=bid_price, size=str(100 + i))])
+                               price_changes=[dict(asset_id=str(self.outcome_zero), side="BUY", price=bid_price, size=str(100 + i))])
                 print(json.dumps(dict(text=json.dumps(doc), received_at_ns=at, available_at_ns=at)),
                       file=feed)
         reader = dict(read(self.out / "reader.json"), **self.scope, polymarket_market=self.market,

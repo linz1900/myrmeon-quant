@@ -23,13 +23,19 @@ def bind_manual_operator(svc):
                                   sources={key: "EXPLICIT" for key in [*svc["limits"], "capital.cap"]})
 
 
+def fixture_endpoint():
+    """Keep a synthetic Service binding stable across two successive fresh clusters."""
+    return int(address().split(":")[-1]), secrets.token_hex(20)
+
+
 @contextmanager
-def database(root, pg_bin):
+def database(root, pg_bin, *, endpoint=None):
     """Never use an existing database or an ambient PostgreSQL identity."""
     data = root / "cluster"
     passwd = root / "init.pw"
-    params = dict(host="127.0.0.1", port=int(address().split(":")[-1]), user="fixture",
-                  password=secrets.token_hex(20), database="postgres")
+    port, password = endpoint or fixture_endpoint()
+    params = dict(host="127.0.0.1", port=int(port), user="fixture",
+                  password=password, database="postgres")
     passwd.write_text(params["password"] + "\n", encoding="ascii")
     with (root / "pg.log").open("wb") as log:
         opts = dict(stdout=log, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -101,9 +107,22 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
         return args.bin_dir/('myrmeon-'+name+EXE)
     profile=out/'isolated'
     profile.mkdir()
-    env=dict(os.environ,LOCALAPPDATA=str(profile),XDG_DATA_HOME=str(profile),MYRMEON_OPERATOR_ROOT=str(profile))
+    env=dict(os.environ,LOCALAPPDATA=str(profile),XDG_DATA_HOME=str(profile))
+    if getattr(args, "private_desk_operator", False):
+        # A new, isolated local operator must start outside any delegated context.
+        assert args.personal and args.pool_fixture and args.full_desk
+        if any(k in env for k in ("MYRMEON_OPERATOR_ROOT", "MYRMEON_AGENT_CONTROL",
+                                  "MYRMEON_MCP_CAPITAL_CAPABILITY_FILE")):
+            raise RuntimeError("The isolated operator fixture requires a private test process")
+    else:
+        env["MYRMEON_OPERATOR_ROOT"] = str(profile)
     keys=dict(api_key='fixture-'+secrets.token_hex(8),hmac_secret='fixture-'+secrets.token_hex(24))
-    account='fixture-'+uid
+    receipts = getattr(args, "scenario", None) in (
+        "parallel-receipts", "parallel-receipt-cut", "parallel-receipt-principal", "parallel-receipt-manual",
+        "parallel-receipt-manual-cut", "parallel-receipt-revoke")
+    if receipts:
+        assert product == "SPOT" and MODE == "LIVE_CONTROLLED" and args.private_desk_operator
+    account = "synthetic" if receipts else 'fixture-'+uid
     put=dict(action='put',expected_revision=0,command_id=uid,account_id=account,venue='binance',product=product,
              environment=MODE,signature_type='HMAC_SHA256',account_scope='7819' if product=='SPOT' else 'CtrlMargin',credentials=keys)
     def control(*cmd,data=None):
@@ -175,7 +194,8 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
             decision_triggers=['BOOK_DELTA'],source_bindings=m['source_bindings'],component_plan=m['calculation_plan'],
             state_path=str(out/'worker-state.json'),log_path=str(out/'worker.jsonl'),ready_file=str(out/'worker-ready.json'))
         save(out/'worker.json',worker)
-    reader=dict(read(out/'reader.json'),interval_ms=250,publish_depth=2,instrument='BTCUSDT',venue=binding['venue'])
+    period = 1000 if getattr(args, "scenario", None) == "extension-workers" else 250
+    reader=dict(read(out/'reader.json'),interval_ms=period,publish_depth=2,instrument='BTCUSDT',venue=binding['venue'])
     reader.update(product=product,report_path=str(out/'reader-report.json'))
     if product=='PERP':reader['wire_protocol']='binance-usdm-perp'
     save(out/'reader.json',reader)
@@ -238,8 +258,20 @@ def supervised(args,root,product,language,fee_conflict=False,changed_source=Fals
             if not getattr(args, 'supervised_reader', False):
                 components.pop('reader')
             save(out/'supervisor.json',sup)
+        if getattr(args, "extension_boundary", None) is not None:
+            assert personal and args.private_desk_operator and svc["mode"] == "LIVE_CONTROLLED"
+            args.extension_boundary.route(svc)
+        if receipts:
+            assert svc["domain"]["account"] == svc["venue"]["credential_ref"] == "synthetic"
+            svc["allow_auto_recovery"] = False
+            svc["recovery"]["controlled_spot_receipts"] = True
         save(out/'service.json',svc)
-        write_feed(out,product,None,250,lead=8,tail=2400 if getattr(args,"pool_fixture",False) else 220 if retirement else 18 if count==3 else 8)
+        write_feed(out,product,None,period,lead=8,tail=2400 if getattr(args,"pool_fixture",False) else 220 if retirement else 18 if count==3 else 8)
+        if receipts:
+            save(out / "reader.json", peer.start_depth(out, reader))
+        elif getattr(args, "transfer_depth", None):
+            assert args.scenario in {"transfer-revoke", "inventory-exit"} and personal and product == "SPOT"
+            args.transfer_depth.depth(out, reader)
         from unittest.mock import patch
         if getattr(args,'second_spot',False):
             wire=out/'eth.jsonl'

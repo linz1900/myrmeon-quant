@@ -36,6 +36,9 @@ use myrmeon_runtime::recovery::{
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "support/venue_tail.rs"]
+mod venue_tail;
+
 // -----------------------------------------------------------------------------------
 /// Real-PostgreSQL tests in this binary are serialized: schema creation / journal-process
 /// spawning must not race inside one test binary. (The evidence runner also uses
@@ -103,7 +106,6 @@ struct CoreFixture {
 }
 
 fn core_fixture(risk_domain: &str) -> CoreFixture {
-    let timeline = TimelineId::new("tl-core-recovery").unwrap();
     let descriptor = descriptor_for(
         "dom-sim",
         risk_domain,
@@ -136,6 +138,11 @@ fn core_fixture(risk_domain: &str) -> CoreFixture {
         order_deadline_ns: 5_000_000_000,
         risk_contract_version: "risk/1".into(),
     };
+    core_fixture_config(config)
+}
+
+fn core_fixture_config(config: EconomicCoreConfig) -> CoreFixture {
+    let timeline = TimelineId::new("tl-core-recovery").unwrap();
     let mut core = EconomicCore::new(config, timeline.clone()).unwrap();
     core.install_balance(&AssetId::new("USDT").unwrap(), Cash::parse("10000").unwrap())
         .unwrap();
@@ -171,10 +178,12 @@ fn core_proposal(
     price: &str,
     qty: &str,
 ) -> DecisionProposal {
+    let descriptor = &fixture.core.config().descriptor;
+    let scope = format!("{}-BTCUSDT", descriptor.venue);
     let trigger = TriggerKey {
-        mode: Mode::Paper,
+        mode: descriptor.mode,
         logical_run: LogicalRunId::new("run-1").unwrap(),
-        scope: ScopeId::new("sim-BTCUSDT").unwrap(),
+        scope: ScopeId::new(&scope).unwrap(),
         schedule_digest: Digest::of(b"schedule"),
         channel: ChannelId::new("trade").unwrap(),
         canonical_occurrence_key: format!("trade:{slot}"),
@@ -186,7 +195,7 @@ fn core_proposal(
         predecessor_revision: 0,
         decision_slot: DecisionSlot(slot),
     };
-    let cut = cut_ref("sim-BTCUSDT", slot as u64 + 1, &fixture.timeline).unwrap();
+    let cut = cut_ref(&scope, slot as u64 + 1, &fixture.timeline).unwrap();
     proposal_for(
         decision_key,
         trigger,
@@ -196,7 +205,7 @@ fn core_proposal(
         1,
         0,
         vec![Action::PlaceIoc {
-            venue: VenueId::new("sim").unwrap(),
+            venue: descriptor.venue.clone(),
             instrument: InstrumentId::new("BTCUSDT").unwrap(),
             product: Product::Spot,
             side,
@@ -215,8 +224,9 @@ fn core_fill_report(
     fee: &str,
 ) -> VenueReport {
     VenueReport {
+        claim_position: None,
         gross_quote: None,
-        venue: VenueId::new("sim").unwrap(),
+        venue: fixture.core.config().descriptor.venue.clone(),
         account: AccountId::new("acct-sim").unwrap(),
         instrument: InstrumentId::new("BTCUSDT").unwrap(),
         venue_order_id: format!("v-{native_trade_id}"),

@@ -62,6 +62,58 @@ class WorkbenchOpenTests(TestCase):
         environment = {"MYRMEON_INSTALL_PREFIX": str(self.prefix)}
         self.assertEqual(wb.resolve_program(root=self.root / "work" / "r4-min", environ=environment), self.program.resolve())
 
+    def test_pending_selection_blocks_dispatch_and_prefix_fallback(self):
+        marker = self.prefix / "selection.pending.json"
+        marker.write_bytes(b"interrupted")
+        facade = MagicMock(local_workbench=False)
+        environment = {"MYRMEON_DESKTOP_STATE": str(self.state)}
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.multiple(server, ROOT=self.program, DATA_ROOT=self.data, FACADE=facade), \
+                patch.object(wb.subprocess, "Popen") as popen:
+            result = server.dispatch_tool("open_workbench", {})
+        self.assertTrue(result.is_error)
+        popen.assert_not_called()
+        self.assertFalse((self.state / wb.REQUEST_FILE).exists())
+        marker.unlink()
+        first_install = self.root / "first-install"
+        first_install.mkdir()
+        (first_install / marker.name).touch()
+        with self.assertRaisesRegex(BridgeError, "selection is pending"):
+            wb.resolve_program(root=self.program, environ={"MYRMEON_INSTALL_PREFIX": str(first_install)})
+
+    def test_selection_rechecked_before_request_and_spawn(self):
+        def launch():
+            wb.open_workbench(page="home", focus=True, state_dir=self.state, program=self.program,
+                              config_root=self.config, data_root=self.data, principal="test", environ={})
+
+        marker = self.prefix / "selection.pending.json"
+        request = self.state / wb.REQUEST_FILE
+        with patch.object(wb.subprocess, "Popen") as popen:
+            marker.touch()
+            with patch.object(wb, "atomic_write_text") as write, self.assertRaises(BridgeError):
+                launch()
+            write.assert_not_called()
+            marker.unlink()
+
+            def start_selection(**kwargs):
+                self.assertTrue(request.is_file())
+                marker.touch()
+                return {}
+
+            with patch.object(wb, "_desktop_environment", start_selection), self.assertRaises(BridgeError):
+                launch()
+            self.assertFalse(request.exists())
+            marker.unlink()
+            slot = self.program.name + "-g" + "a" * 32
+            newer = self.prefix / "versions" / slot
+            newer.mkdir()
+            self.pointer({"schema": wb.POINTER_SCHEMA, "dir": "versions/" + slot})
+            self.assertEqual(wb.resolve_program(root=self.program, environ={}), newer)
+            with self.assertRaisesRegex(BridgeError, "installation changed"):
+                launch()
+            self.assertFalse(request.exists())
+            popen.assert_not_called()
+
     def test_bad_or_missing_pointer_and_missing_desktop_are_named_errors(self):
         (self.prefix / "current.json").unlink()
         with self.assertRaises(BridgeError) as missing:

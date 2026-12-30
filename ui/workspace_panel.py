@@ -1,4 +1,4 @@
-"""Bounded queries used by the Streamlit workbench."""
+"""Bounded queries used by the desktop workbench."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MCP_DIR = ROOT / "mcp"
 sys.path.insert(0, str(MCP_DIR))
 
+import myrmeon_paper_trace as paper_trace
 from myrmeon_mcp_env import user_dirs
 from myrmeon_mcp_policy import WORKBENCH_READS as MCP_READS
 from myrmeon_mcp_rustbridge import RustBridge, minimal_env
@@ -178,34 +179,29 @@ class Workspace:
         try:
             with registry.open("rb") as handle:
                 raw = handle.read(4 * 1024 * 1024 + 1)
-            envelope = mapping(json.loads(raw)) if len(raw) <= 4 * 1024 * 1024 else {}
+            if len(raw) > 4 * 1024 * 1024:
+                return []
+            envelope = mapping(json.loads(raw, object_pairs_hook=paper_trace.unique_fields))
             installed = mapping(mapping(envelope.get("entries")).get(strategy))
-            binding = ("strategy_id", "strategy_version", "install_id", "manifest_digest", "validation_digest")
+            timeline = mapping(installed.get("order_timeline"))
+            expected_run = timeline.get("logical_run")
+            binding = ("strategy_id", "strategy_version", "install_id", "manifest_digest", "validation_digest",
+                       "order_timeline")
             if (envelope.get("schema") != "myrmeon-paper-registry/1"
                     or envelope.get("scope") != control_scope(self.config.control_path, self.mode)
+                    or timeline.get("scope") != envelope.get("scope")
+                    or row.get("trace_layout") != installed.get("trace_layout")
+                    or not isinstance(expected_run, str) or not expected_run.strip()
                     or not all(row.get(key) and row.get(key) == installed.get(key) for key in binding)):
                 return []
-            workers = registry.with_suffix(".workers").resolve()
-            trace = (workers / digest / "decisions" / "worker-trace.jsonl").resolve()
-            if trace.parent.parent != workers / digest or not trace.is_file():
+            trace = paper_trace.registry_path(registry, envelope, installed)
+            if trace is None or not trace.is_file():
                 return []
-            with trace.open("rb") as handle:
-                length = handle.seek(0, os.SEEK_END)
-                handle.seek(max(0, length - 192 * 1024))
-                tail = handle.read(192 * 1024)
-        except (OSError, ValueError, TypeError) as error:
+            page = paper_trace.read_page(trace, strategy, expected_run, limit=None, tail_bytes=192 * 1024)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
             raise ReadUnavailable("本地学习记录不可读。") from error
-        lines = tail.split(b"\n")
-        if length > len(tail):
-            lines = lines[1:]
-        expected_run = mapping(installed.get("order_timeline")).get("logical_run")
-        for line in reversed(lines[:-1]):
-            try:
-                event = mapping(json.loads(line))
-            except (ValueError, UnicodeError):
-                continue
-            if (event.get("schema") != "myrmeon-worker-trace/1" or event.get("strategy") != strategy
-                    or expected_run is not None and event.get("run") != expected_run):
+        for event in reversed(page["data"]):
+            if event["kind"] not in ("EVENT", "TYPED_EVENT"):
                 continue
             metrics = [{"instance": instance, "as_of": event.get("logical_ns"),
                         **{field: value.get(field) for field in
@@ -238,65 +234,8 @@ class Workspace:
         return [{key: account.get(key) for key in fields} for account in objects(doc["accounts"])]
 
 
-@dataclass(frozen=True)
-class Timeline:
-    records: list[dict[str, Any]]
-    unreadable_rows: bool
-
-
-def runtime_timeline(workspace: Workspace) -> Timeline | None:
-    scope = control_scope(workspace.config.control_path, workspace.mode)
-    configured = os.environ.get(f"MYRMEON_UI_{workspace.mode}_DIAGNOSTICS", "")
-    paths = [Path(item).expanduser().resolve() for item in configured.split(os.pathsep) if item.strip()]
-    if not paths:
-        return None
-    events: dict[str, dict[str, Any]] = {}
-    unreadable_rows = False
-    for path in paths[:8]:
-        try:
-            with path.open("rb") as log:
-                start = max(0, log.seek(0, os.SEEK_END) - 128 * 1024)
-                log.seek(start)
-                data = log.read(128 * 1024)
-        except FileNotFoundError:
-            continue
-        except OSError as cause:
-            raise ReadUnavailable("本地管理诊断暂不可读。") from cause
-        lines = data.split(b"\n")
-        # The first row may have started before the bounded tail. The final row may still be writing.
-        lines = lines[1:-1] if start else lines[:-1]
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                row = mapping(json.loads(line))
-            except ValueError:
-                unreadable_rows = True
-                continue
-            event_id = row.get("event_id")
-            if (
-                row.get("schema") == "myrmeon-fault-observation/1"
-                and row.get("mode") in (None, workspace.mode)
-                and row.get("scope") in (None, scope)
-                and type(row.get("observed_at_ns")) is int
-                and isinstance(event_id, str) and event_id
-            ):
-                events[event_id] = row
-    records = sorted(events.values(), key=lambda row: row["observed_at_ns"], reverse=True)[:30]
-    return Timeline(records, unreadable_rows)
-
-
 def local_workbench() -> bool:
-    if os.environ.get("MYRMEON_DESKTOP_ROOT"):
-        return True
-    try:
-        from streamlit import get_option
-    except ModuleNotFoundError:
-        # Headless callers (the desktop bridge) are local by construction: the
-        # process is spawned by the local window and opens no listener.
-        return True
-
-    return get_option("server.address") in ("127.0.0.1", "::1", "localhost")
+    return bool(os.environ.get("MYRMEON_DESKTOP_ROOT", "").strip())
 
 
 def research_enabled() -> bool:
@@ -307,10 +246,13 @@ def research_enabled() -> bool:
 
 
 def viewer_mcp_env():
-    return {key: value for key, value in os.environ.items()
-            if (key.startswith("MYRMEON_MCP_") and key != "MYRMEON_MCP_APPROVAL_FILE")
-            or key in {"MYRMEON_STORAGE_CONFIG", "MYRMEON_DATA_ROOT"}
-            or key in {"LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"}}
+    env = {key: value for key, value in os.environ.items()
+           if (key.startswith("MYRMEON_MCP_") and key != "MYRMEON_MCP_APPROVAL_FILE")
+           or key in {"MYRMEON_STORAGE_CONFIG", "MYRMEON_DATA_ROOT"}
+           or key in {"LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"}}
+    # The bridge's -B does not propagate to its stdio child. Keep the package read-only.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 def viewer_mcp_parameters():

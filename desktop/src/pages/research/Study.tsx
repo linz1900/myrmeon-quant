@@ -106,12 +106,12 @@ export function Study({language, onSelect}: {language: Language; onSelect: (id: 
     });
   }
   return <details className="panel">
-    <summary>{zh?"外部估算 · 采样、配对与资金路径":"External estimates · Sampling, pairs and capital"}</summary>
+    <summary>{zh?"外部模拟估算":"External simulation estimates"}</summary>
     <fieldset disabled={busy}>
-      <p>{zh?"独立于原生回测。时间单位为秒，未来首帧仅用于报价估算。规则与输入一起冻结。":
-        "Separate from native Replay. Seconds throughout. A later quote is an estimate. Freeze rules and input together."}</p>
+      <p>{zh?"独立于平台回测，时间单位为秒。后续首笔报价仅用于估算。规则与输入数据一起锁定。":
+        "Separate from Myrmeon backtests. Times are in seconds. The next quote is used for estimates only. Rules and data are locked together."}</p>
       <div className="toolbar">
-        <button type="button" onClick={()=>list()}>{zh?"列出样本":"List inputs"}</button>
+        <button type="button" onClick={()=>list()}>{zh?"查看样本":"View samples"}</button>
         <select value={source} onChange={e=>{setSource(e.target.value);reset();}}>
           {inputs.map(x=><option key={x.input_id} value={x.input_id}>{x.input_id} · {x.sha256.slice(0,10)}</option>)}
         </select>
@@ -123,10 +123,10 @@ export function Study({language, onSelect}: {language: Language; onSelect: (id: 
         <button type="button" disabled={!source} onClick={()=>void perform(async()=>{
           const data=await experimentRequest<{run_id:string}>("freeze",{...inputs.find(x=>x.input_id===source),rules:JSON.parse(rules)});
           setId(data.run_id);setPage(undefined);setReason("");
-        })}>{zh?"冻结":"Freeze"}</button>
-        <input placeholder="run_id" value={id} onChange={e=>{reset();setId(e.target.value.trim());}}/>
+        })}>{zh?"锁定输入":"Lock inputs"}</button>
+        <input aria-label={zh?"运行 ID":"Run ID"} placeholder={zh?"运行 ID":"Run ID"} value={id} onChange={e=>{reset();setId(e.target.value.trim());}}/>
         <button type="button" disabled={!id} onClick={()=>read(0,"",0,true)}>{zh?"评估并登记":"Evaluate and register"}</button>
-        <button type="button" disabled={!id} onClick={()=>read()}>{zh?"读回":"Read"}</button>
+        <button type="button" disabled={!id} onClick={()=>read()}>{zh?"查看结果":"View results"}</button>
       </div>
       {error && <p role="alert">{error}</p>}
       {page && <Results {...{page,language,read,reason,offset,onSelect}}/>}

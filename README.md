@@ -19,17 +19,23 @@
   <p><strong>Windows x86-64</strong> · PolyForm Noncommercial License 1.0.0 · Local-first</p>
 </div>
 
+**Myrmeon Quant 2.5.0 for Windows x64** · [Release notes](RELEASE-NOTES.md) · [Start here](START-HERE.md) · [Supported operations](CAPABILITIES.md)
+
+Markets separates support from current conditions. Open Data sources to choose an instrument and start recording. Search recordings and registered imports in Data library. Coverage, integrity and eligibility for replay are separate checks.
+
+**Order recovery** keeps a missing order under its original ID and retains its funds and fee allowance. A different request can use the remaining verified resources, including on the same instrument, when its own permissions and dependencies allow it. [How recovery works](docs/lane-operations.md) · [Order identifiers](docs/controlled-execution.md) · [Python and Rust PAPER recovery](docs/custom-strategies.md#recovering-a-user-defined-paper-strategy)
+
 **Windows x64** · [Compare declarative, Rust and Python strategies in Replay and Paper](docs/custom-strategies.md). [Estimate exit costs](docs/wind-down-design.md), [track linked exits in the Journal](docs/local-order-groups.md) and [simulate coordinated reductions](docs/exit-schedule.md).
 
 Myrmeon also supports [custom observations](docs/custom-observations.md), a [standalone Rust strategy project](examples/custom-strategy/process/src/main.rs) and [desktop order entry and contract import](docs/manual-live.md). Build the strategy separately and bind its executable by digest. The independent process uses the same native risk checks and ledger.
 
-**2.3.0** combines research, Paper and personal Live in one desktop. After account and PostgreSQL setup, open Live trading to enter an order, import a contract or review an Agent proposal. Trade directly without switching Windows accounts or running an Agent. Agent requests for Live orders and changes are drafts. Once you confirm, the native engine runs independently. [Workflow and limits](docs/manual-live.md)
+The desktop combines research, Paper and personal Live. After account and PostgreSQL setup, open Live trading to enter an order, import a contract or review an Agent proposal. Trade directly without switching Windows accounts or running an Agent. Agent requests for Live orders and changes are drafts. Once you confirm, the native engine runs independently. [Workflow and limits](docs/manual-live.md)
 
-Activating a new personal account sends no order. Confirm each ticket separately. Withdraw a waiting request or cancel a working order by its original ID. After a disconnect, check that ID before submitting anything else.
+Activating a new personal account sends no order. Confirm each ticket separately. Withdraw a waiting request or cancel a working order by its original ID. After a disconnect, use that ID to check the original request. Do not resubmit it with a new ID to work around a missing response.
 
 One personal service can host reviewed Binance Spot symbols, Polymarket outcomes or fixed one-way USD-M strategy assignments within a product. Strategies share the account ceiling and track allocations separately. Recovery requires independent venue evidence and preserves consumed tickets. [Account reuse and recovery](docs/manual-live.md#reuse-a-personal-account)
 
-**New in 2.2.0** · [Compare public price feeds and execution costs, follow rolling markets in Shadow or Paper](docs/interval-series.md), and [restart selected components after a crash](docs/lane-operations.md#optional-child-process-restart). Automatic restart is optional and grants no trading permissions.
+**Research and operations** · [Compare public price feeds and execution costs, follow rolling markets in Shadow or Paper](docs/interval-series.md), and [restart selected components after a crash](docs/lane-operations.md#optional-child-process-restart). Automatic restart is optional and grants no trading permissions.
 
 ## Why Myrmeon?
 
@@ -128,7 +134,7 @@ Personal orders and strategies share an account ledger and an overall limit. The
 | **Binance USD-M perpetuals** | Order books, quotes, aggregate trades, mark and index prices, and funding rates |
 | **Polymarket** | Order books, quotes, and trades for individual outcomes, plus public market discovery |
 
-All three markets use the same research and execution infrastructure, with accounting and trading rules appropriate to each market. Data availability and market access depend on the venue and source. See [supported order types](docs/capabilities/Strategy-and-learning.md#venue-native-orders).
+The three execution markets use the same research and execution infrastructure, with accounting and trading rules appropriate to each market. Data availability and market access depend on the venue and source. See [supported order types](docs/capabilities/Strategy-and-learning.md#venue-native-orders).
 
 | | Backtest | Paper | Live |
 | --- | --- | --- | --- |
@@ -140,6 +146,14 @@ All three markets use the same research and execution infrastructure, with accou
 The three modes share core strategy and accounting logic, with different clocks and execution models. View data, strategies, reports, and trading records in the desktop app. Review and confirm Live orders in the desktop app. [More about execution modes](docs/capabilities/Modes-and-operations.md)
 
 ## Market data and reproducible research
+
+| Task | Where to go | What to check |
+| --- | --- | --- |
+| Find a market | **Markets** | Compare feature support and current conditions. Check linked accounts for local service and sync status. |
+| Record a feed | **Data sources** | Choose instrument, channels and depth. Start recording directly. |
+| Review stored data | **Data library** | Search recordings and registered imports. Check coverage and gaps before replay. |
+
+A skill that reads a vendor API can export UTF-8 CSV or JSON Lines for the [local import workflow](docs/capabilities/Market-data.md#bring-data-from-an-api). The [research API](mcp/README.md) can validate a retained source and register its mapping. Continuous streaming requires a supported feed adapter. OKX and Bybit reference feeds supply observations only. They do not create an execution connection.
 
 Collect market data without running a strategy. Browse public market snapshots, recent observations, and historical records. Myrmeon supports compressed raw archives, normalized JSONL and Parquet datasets, and imports of existing local datasets or verified remote files.
 

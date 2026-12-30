@@ -1,4 +1,6 @@
 mod common;
+#[path = "account_observations/perp_lifecycle.rs"]
+mod perp_lifecycle;
 use myrmeon_core::core::{EconomicCore, ObservedVenueState};
 use myrmeon_core::event::{DomainEvent, DomainEventType, VenueReportKind};
 use myrmeon_core::fixed::{Cash, Price, Qty};
@@ -69,6 +71,7 @@ fn external_spot_fill_moves_through_suspense_once_even_after_restart() {
         .order_refs[0]
         .clone();
     let original = VenueTrade {
+        claim_position: None,
         gross_quote: None,
         instrument: Some(order.instrument.clone()),
         fee_asset: Some(usdt.clone()),
@@ -270,6 +273,15 @@ fn verified_wallet_funding_fee_and_transfer_preserve_ledger_on_duplicate_replay(
     // realized P&L. The confirming trade-fee row, deposit and account fee add zero.
     let performance = f.core.realized_performance(&id).unwrap();
     assert_eq!(performance.str_field("funding_cashflow").unwrap(), "-0.3");
+    for core in [&f.core, &replay] {
+        use myrmeon_core::strategy::{EconomicField, EconomicInputs};
+        let symbol = &core.config().descriptor.instrument;
+        let qty = core.perp().signed_qty(&id, symbol);
+        let inputs = EconomicInputs::capture(core, &id, symbol, &quote, (qty, Some(qty))).unwrap();
+        assert_eq!(inputs.read(EconomicField::Realized), Some(0));
+        assert_eq!(inputs.read(EconomicField::SettledFunding), Some(c("-0.3").raw()));
+        assert_eq!(inputs.read(EconomicField::QuoteFeesPaid), Some(c("0.1").raw()));
+    }
     assert_eq!(performance.str_field("realized_fees").unwrap(), "0");
     assert_eq!(performance.str_field("fees_paid").unwrap(), "0.1");
     assert_eq!(performance.str_field("net_realized_pnl").unwrap(), "-0.3");
@@ -305,6 +317,15 @@ fn perp_weighted_cost_survives_restart_without_cash_rounding_corrections() {
     f.core.allocate(&id, &quote, c("1000")).unwrap();
     let opening = f.core.to_state_json();
     let instrument = f.core.config().descriptor.instrument.clone();
+    let realized = |core: &EconomicCore| {
+        use myrmeon_core::strategy::{EconomicField, EconomicInputs};
+        let qty = core.perp().signed_qty(&id, &instrument);
+        let view = EconomicInputs::capture(core, &id, &instrument, &quote, (qty, Some(qty))).unwrap();
+        let value = view.read(EconomicField::Realized).unwrap();
+        let decoded = EconomicInputs::decode(&view.json()).unwrap();
+        assert_eq!(decoded.read(EconomicField::Realized), Some(value));
+        Cash::from_raw(value)
+    };
     let mut history = Vec::new();
     for (slot, side, qty, price) in [
         (1, Side::Buy, "1", "100"),
@@ -317,7 +338,17 @@ fn perp_weighted_cost_survives_restart_without_cash_rounding_corrections() {
             &format!("perp-{slot}"), instrument.as_str());
         f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
         history.extend(f.core.drain_events());
+        let expected = if slot == 3 { c("-2") } else { Cash::ZERO };
+        assert_eq!(realized(&f.core), expected);
+        assert_eq!(
+            myrmeon_core::strategy::CmpOp::Le.eval(realized(&f.core).raw(), c("-1").raw()),
+            slot == 3
+        );
+        let mut at_cut = EconomicCore::from_state_json(&opening).unwrap();
+        at_cut.replay_events(&history).unwrap();
+        assert_eq!(realized(&at_cut), expected);
         f.core = EconomicCore::from_recovery_image(f.core.compact_recovery_image().unwrap()).unwrap();
+        assert_eq!(realized(&f.core), expected);
         if slot == 2 {
             assert_eq!(f.core.perp().position(&id, &instrument).unwrap().entry_notional_raw,
                 Some(302 * 100_000_000i128 * 100_000_000));
@@ -605,6 +636,7 @@ fn compound_orphan_trade_numbers_are_independent_across_accounts_and_symbols() {
     let mut second = EconomicCore::new(config, first.timeline.clone()).unwrap();
     second.install_balance(&asset("USDT"), c("300")).unwrap();
     let trade = VenueTrade {
+        claim_position: None,
         gross_quote: None,
         instrument: Some(first.core.config().descriptor.instrument.clone()),
         fee_asset: Some(asset("USDT")),
@@ -673,6 +705,7 @@ fn terminal_reserve_survives_restart_until_actual_fill_settles_once() {
     assert_eq!(order.reserved_cash, c("200.2"));
     let tape = ObservedVenueState {
         trades: vec![VenueTrade {
+            claim_position: None,
             gross_quote: None,
             instrument: Some(order.instrument.clone()),
             fee_asset: Some(quote.clone()),
@@ -705,3 +738,6 @@ fn terminal_reserve_survives_restart_until_actual_fill_settles_once() {
     assert_eq!(second.ledger().total(&quote).unwrap(), c("9899.9"));
     assert_eq!(second.metrics().fills, 1);
 }
+
+#[path = "account_observations/late_spot_fee.rs"]
+mod late_spot_fee;

@@ -1,5 +1,5 @@
 //! Event-driven, read-only Reader observations. No timer, polling, strategy or order authority.
-//! Counters describe received normalized records (not unique trades or confirmed Raw writes).
+//! In-flight counts describe receipts. Terminal counts come from the Raw session readback.
 use crate::{jsonutil, market_adapter::{RawArchiveReport, RawReadBoundary}};
 use myrmeon_core::{json::Json, market::{NormalizedMarketEvent, QualityStatus}};
 use std::{collections::{BTreeMap, VecDeque}, path::Path, sync::mpsc::{sync_channel, SyncSender}, thread::JoinHandle, time::{Duration, Instant}};
@@ -63,6 +63,7 @@ impl Capture {
             .set("pid", Json::int(std::process::id() as i64))
             .set("started_at_ns", Json::int(now)).set("observed_at_ns", Json::int(now))
             .set("phase", Json::str("STARTING"))
+            .set("counter_source", Json::str("RECEIVED"))
             .set("events", Json::int(0)).set("channels", Json::object())
             .set("source_gaps", Json::int(0)).set("reconnects", Json::int(0));
         let mut capture = Self { state, channels: BTreeMap::new(), events: 0, gaps: 0,
@@ -99,7 +100,6 @@ impl Capture {
             let latest = self.state.int_field("last_market_at_ns").unwrap_or(at).max(at);
             self.state = self.state.clone().set("last_market_at_ns", Json::int(latest));
         }
-        if gap { self.gaps = self.gaps.max(gaps + 1); }
         self.emit(false);
     }
 
@@ -111,6 +111,12 @@ impl Capture {
         self.emit(false);
     }
 
+    pub(super) fn quality(&mut self, execution_ok: bool, dataset_quality: &str) {
+        self.state = self.state.clone()
+            .set("execution_ok", Json::Bool(execution_ok))
+            .set("dataset_quality", Json::str(dataset_quality));
+    }
+
     pub(super) fn finalizing(&mut self) {
         self.state = self.state.clone().set("phase", Json::str("FINALIZING"));
         self.emit(true);
@@ -118,6 +124,13 @@ impl Capture {
 
     pub(super) fn finish(&mut self, archive: &RawArchiveReport, gaps: u64, reconnects: u64, error: Option<String>) {
         self.gaps = gaps;
+        if let Some(readback) = &archive.readback {
+            self.channels.clone_from(&readback.market_channels);
+            self.events = self.channels.values().sum();
+            self.state = self.state.clone()
+                .set("counter_source", Json::str("RAW_READBACK"))
+                .set("data_ready", Json::Bool(archive.complete() && readback.qualifying_events > 0));
+        }
         self.state = self.state.clone()
             .set("phase", Json::str(if error.is_some() { "FAILED" } else { "ENDED" }))
             .set("ended_at_ns", Json::int(jsonutil::now_ns()))

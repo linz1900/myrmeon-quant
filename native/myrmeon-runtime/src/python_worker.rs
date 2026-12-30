@@ -67,6 +67,25 @@ pub(crate) fn state() -> String {
     STATE.with(|slot| slot.borrow().clone())
 }
 
+pub(crate) const OBSERVATION_FIELDS: &[&str] = &[
+    "venue",
+    "instrument",
+    "product",
+    "side",
+    "price",
+    "qty",
+    "fee",
+    "fee_asset",
+    "gross_quote",
+    "kind",
+    "state",
+    "filled_qty",
+    "released",
+    "reduce_only",
+    "close_only",
+    "native_trade_id",
+];
+
 /// The caller filters by strategy instance. Only expose scalars from the
 /// economic record, never a free-form venue payload or account identifiers.
 pub(crate) fn observation(e: &DomainEvent) -> Option<Json> {
@@ -95,24 +114,7 @@ pub(crate) fn observation(e: &DomainEvent) -> Option<Json> {
     }
     let mut report = Json::object();
     for source in std::iter::once(&e.payload).chain(e.payload.get("report")) {
-        for field in [
-            "venue",
-            "instrument",
-            "product",
-            "side",
-            "price",
-            "qty",
-            "fee",
-            "fee_asset",
-            "gross_quote",
-            "kind",
-            "state",
-            "filled_qty",
-            "released",
-            "reduce_only",
-            "close_only",
-            "native_trade_id",
-        ] {
+        for &field in OBSERVATION_FIELDS {
             if let Some(value @ (Json::Str(_) | Json::Bool(_))) = source.get(field) {
                 report = report.set(field, value.clone());
             }
@@ -134,11 +136,13 @@ pub(crate) fn observe(spec: &Spec, paper: bool, memory: &mut Json, event: &Json)
     let previous = (memory.int_field("epoch")?, memory.int_field("sequence")?);
     let next = (event.int_field("epoch")?, event.int_field("sequence")?);
     let digest = Digest::of_json(event);
-    if previous.0 < 0 || previous.1 < 0 || next.1 <= 0 || next < previous {
+    // A Journal epoch change does not restart economic sequence numbers.
+    // Filtering for a strategy permits gaps, never reuse of an old position.
+    if previous.0 < 0 || previous.1 < 0 || next.1 <= 0 || next.0 < previous.0 || next.1 < previous.1 {
         return Err(failed());
     }
-    if next == previous {
-        if memory.str_field("last_event")? != digest.hex() {
+    if next.1 == previous.1 {
+        if next.0 != previous.0 || memory.str_field("last_event")? != digest.hex() {
             return Err(failed());
         }
         return set_state(memory);
@@ -200,6 +204,10 @@ fn invoke(
 }
 
 fn launch(spec: &Spec, paper: bool) -> Result<Host> {
+    launch_bound(spec, paper, false)
+}
+
+fn launch_bound(spec: &Spec, paper: bool, require_history: bool) -> Result<Host> {
     // Even a replacement thread must not silently start another copy.
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     // Test workers have per-thread, isolated roots. Production remains one-shot.
@@ -218,23 +226,27 @@ fn launch(spec: &Spec, paper: bool) -> Result<Host> {
     let root = TEST_ROOT
         .with(|slot| slot.borrow().clone())
         .ok_or_else(failed)?;
-    Host::start_profile(Path::new(&root), spec, paper)
+    Host::start_bound(Path::new(&root), spec, paper, require_history)
 }
 
 // Install and recovery have already validated the program. Keep file I/O,
 // digest verification and process creation out of the first decision.
 // Never send a synthetic step or reset a session advanced during recovery.
 pub(crate) fn prepare(spec: &Spec, paper: bool) -> Result<()> {
+    prepare_bound(spec, paper, false)
+}
+
+pub(crate) fn prepare_bound(spec: &Spec, paper: bool, require_history: bool) -> Result<()> {
     SESSION.with(|slot| {
         let mut session = slot.try_borrow_mut().map_err(|_| failed())?;
         session.require_mode(paper)?;
         match &*session {
-            Session::Running(host) if &host.spec == spec => return Ok(()),
+            Session::Running(host) if !require_history && &host.spec == spec => return Ok(()),
             Session::Fresh => (),
             _ => return Err(failed()),
         }
         *session = Session::Failed;
-        *session = Session::Running(Box::new(launch(spec, paper)?));
+        *session = Session::Running(Box::new(launch_bound(spec, paper, require_history)?));
         Ok(())
     })
 }
@@ -295,6 +307,10 @@ impl Session {
             Step::Observation(event) if spec.events => (Json::object(), Some(event)),
             _ => return Err(failed()),
         };
+        let expected = spec.paper_replay.as_ref().map(|profile| match event {
+            Some(row) => crate::worker::reviewed_events::reduce(profile, &state(), row),
+            None => Ok(state()),
+        }).transpose()?;
         let mut frame = Json::object()
             .set("name", Json::str(&spec.name))
             .set("version", Json::int(spec.version))
@@ -319,13 +335,13 @@ impl Session {
                 EconError::Unsupported("External strategy callback failed under required Windows isolation. Worker must stop")
             }
         })?;
-        let result = decode(&reply, &id, spec, event.is_some()).map_err(|_| failed())?;
+        let result = decode(&reply, &id, spec, event.is_some(), expected.as_deref()).map_err(|_| failed())?;
         *self = Self::Running(host);
         Ok(result)
     }
 }
 
-fn decode(line: &str, id: &str, spec: &Spec, event: bool) -> Result<Outputs> {
+fn decode(line: &str, id: &str, spec: &Spec, event: bool, expected: Option<&str>) -> Result<Outputs> {
     let reply = Json::parse(line)?;
     reply.config_fields(
         "strategy response",
@@ -356,6 +372,11 @@ fn decode(line: &str, id: &str, spec: &Spec, event: bool) -> Result<Outputs> {
         })
         .collect::<Result<Outputs>>()?;
     if spec.events {
+        if let Some(next) = expected {
+            if checked_state(&reply)? != next {
+                return Err(failed());
+            }
+        }
         set_state(&reply)?;
     }
     Ok(outputs)
@@ -412,7 +433,21 @@ impl Host {
         Self::start_profile(root, spec, true)
     }
 
+    #[cfg(test)]
     fn start_profile(root: &Path, spec: &Spec, paper: bool) -> Result<Self> {
+        Self::start_bound(root, spec, paper, false)
+    }
+
+    fn start_bound(root: &Path, spec: &Spec, paper: bool, require_history: bool) -> Result<Self> {
+        let _profile_files = if spec.paper_replay.is_some() {
+            if !paper { return Err(failed()); }
+            Some(crate::worker::reviewed_events::pin_profile(spec)?)
+        } else {
+            None
+        };
+        if require_history && (!paper || !spec.rust_process) {
+            return Err(failed());
+        }
         if !root.is_absolute() || !spec.external() {
             return Err(failed());
         }
@@ -432,28 +467,17 @@ impl Host {
                 file("operator-profile.json")?;
             }
             let exe = file(&format!("strategies/{}.exe", spec.digest.hex()))?;
-            let mut options = std::fs::File::options();
-            options.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                options.share_mode(1); // deny writes and replacement through process creation
-            }
-            let mut pinned = options.open(&exe).map_err(|_| failed())?;
-            const LIMIT: u64 = 64 << 20;
-            if pinned.metadata().map_err(|_| failed())?.len() > LIMIT {
-                return Err(failed());
-            }
-            let mut bytes = Vec::new();
-            (&mut pinned)
-                .take(LIMIT + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| failed())?;
-            if bytes.len() as u64 > LIMIT || Digest::of(&bytes) != spec.digest {
+            let (_pinned, digest) = crate::worker::fill_history::pin(&exe).map_err(|_| failed())?;
+            if digest != spec.digest {
                 return Err(failed());
             }
             let pipes = if paper {
-                Self::spawn(Command::new(&exe), exe.parent().ok_or_else(failed)?)?
+                let cwd = exe.parent().ok_or_else(failed)?;
+                match crate::worker::fill_history::command(spec)? {
+                    Some((command, _worker_pin)) => Self::spawn(command, cwd)?,
+                    None if require_history => return Err(failed()),
+                    None => Self::spawn(Command::new(&exe), cwd)?,
+                }
             } else {
                 #[cfg(not(windows))]
                 return Err(failed());
@@ -616,6 +640,9 @@ impl Host {
 #[cfg(test)]
 #[path = "../tests/mc_support/mod.rs"]
 mod mc_support;
+
+#[cfg(test)]
+mod economic_callback;
 
 #[cfg(test)]
 mod tests {
@@ -1021,12 +1048,21 @@ def on_event(frame):
         for mismatch in [
             event.clone().set("time_ns", Json::int(101)),
             event.clone().set("sequence", Json::int(2)),
+            event.clone().set("epoch", Json::int(2)).set("sequence", Json::int(2)),
+            event.clone().set("epoch", Json::int(2)),
         ] {
             assert!(observe(&spec, true, &mut memory, &mismatch).is_err());
             assert_eq!(memory, saved);
+            assert!(SESSION.with(|slot| matches!(*slot.borrow(), Session::Fresh)));
         }
-        let mut second = event.set("sequence", Json::int(6));
+        let mut second = event.clone().set("epoch", Json::int(2)).set("sequence", Json::int(6));
         observe(&spec, true, &mut memory, &second).unwrap();
+        let advanced = memory.clone();
+        observe(&spec, true, &mut memory, &second).unwrap();
+        assert!(observe(&spec, true, &mut memory, &event.set("sequence", Json::int(7))).is_err());
+        assert_eq!(memory, advanced);
+        assert_eq!(state(), "2");
+        eprintln!("CALLBACK_EPOCH restored=1:3 refused=2:2,2:3,1:7 accepted=2:6 exact_retries=2 fills=2");
         let inputs = spec.inputs.keys().map(|key| (key.clone(), 0)).collect();
         assert_eq!(
             invoke(&spec, &inputs, 101, Digest::ZERO, true).unwrap()["target"],
@@ -1043,7 +1079,8 @@ def on_event(frame):
             r#"{"id":"x","outputs":{"target":"1"},"state":"bad"}"#,
             "x",
             &spec,
-            true
+            true,
+            None
         )
         .is_err());
         assert!(set_state(&Json::object().set("state", Json::str("x".repeat(4097)))).is_err());

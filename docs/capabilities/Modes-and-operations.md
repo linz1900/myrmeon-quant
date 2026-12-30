@@ -1,5 +1,11 @@
 # Execution modes, native services and operations
 
+## What a restart establishes
+
+The original Journal supplies order identities and outstanding reservations. The current observer checks the wallet. A separate historical review looks for missing or conflicting fills. A Service can respond before the history review completes. A stopped gateway still needs the existing authorized resume path. Neither an unverified history nor a successful public subscription grants order authority.
+
+For the scope of a refusal see [execution protection](../execution-protection.md). For deterministic PAPER callbacks use [strategy recovery](../custom-strategies.md#recovering-a-user-defined-paper-strategy). A lost connection is not an approved pause.
+
 | Mode | Execution and entry | Authority and visible result |
 | --- | --- | --- |
 | Backtest/Replay | Native Replay uses recorded point-in-time inputs and virtual scheduling. Call `submit_backtest`, open Research, or run `myrmeon-replay --config FILE --out REPORT`. `--research` takes JSON stdin for `compose`, `history` or `normalize_parquet`. | Isolated simulated financial state. MCP requires `research` and `data`. Task state and `outcome_status` differ. `COMPLETE`, `REFUSED`, `ABORTED` and incomplete data remain visible. [Simulation settings](../research-parameters.md) |
@@ -26,7 +32,7 @@ Use the product CLI in [Operate a Myrmeon lane](../lane-operations.md) for new s
 | `myrmeon-trading-service --config FILE` | Mode, loopback bind, separate IPC/control tokens, boot, `logical_run`, timeline, `client_namespace`, `domain` (IDs, venue, account, product, instrument), base/quote, balances, allocations, optional inventory, `limits`, `capital`, risk contract version, integer fee and order deadline (ns), peer `venue`/`journal`, ready/status/STOP paths, optional `perp`, `market_sources`, `strategy_management` and `recovery`. Amounts are decimal in the bound asset and price bands use bps. Rate capacity/refill default 50 (tokens and tokens/s). `allow_auto_recovery` defaults false and `max_position_notional` defaults zero. |
 | `myrmeon-reader --config FILE` | Imports and publishes exact bound market events. Uses approved scope, peer identity and externally configured Raw directory. [Market data](Market-data.md) |
 | `myrmeon-strategy-worker --config FILE` | Service-managed Paper launches with its own one-use credential. Manual configuration requires exact service, run, input, version and authorized capability bindings with external state/report/log paths. Worker emits decisions and proposals. Native Service admits, executes and settles them. |
-| `myrmeon-control` | Use `--config FILE --action status`. Control config binds `control_addr`, boot, IPC/control tokens, mode, `scope` as `<venue>-<instrument>` and optional principal. Run an authorized `--action stop --strategy STRATEGY --command-id ID`. [All commands](../command-reference.md) |
+| `myrmeon-control` | Use `--config FILE --action status`. Control config binds `control_addr`, boot, IPC/control tokens, mode, `scope` as `<venue>-<instrument>` and optional principal. An authorized `--action stop --strategy STRATEGY --command-id ID` without a request is an emergency stop for the current holder of that tag. A replacement can receive it. For a reviewed capital contract use the [bound desktop operation](../lane-operations.md#scoped-stop-and-order-recovery-in-25-development). [All commands](../command-reference.md) |
 | `myrmeon-supervisor` | Optional supervisor takes named `components`, a `scenario` and report path. Each component has `program`, `config`, `log` and `autostart` (default true). `shutdown` defaults true at end of scenario. The scenario runner can affect children and inject faults. Use it only for the reviewed scenario. |
 
 Paper templates leave capital/approvals blank or zero. Supply hypothetical account balances, strategy allocation and correct scopes explicitly. The file-based recovery configuration can include `recovery.pg`, `recovery.venue_tape`, account witness and approval. Keep the original identity and authoritative records. A Worker checkpoint alone cannot determine a venue result. [Install](../../INSTALL.md) · [Paper lifecycle](../../mcp/LIFECYCLE.md)
@@ -36,6 +42,13 @@ Paper templates leave capital/approvals blank or zero. Supply hypothetical accou
 Inspect the STOP receipt for `memory_gate_closed`, `durable_ack` and `strategy_stopped`/`gateway_stopped`, plus persisted scope and Journal. Save the original command ID and exact install ID. Continue reconciliation for an uncertain acknowledgment, unsettled order, late fill or disk failure. STOP fences new order sending and leaves balances, exposure and obligations in their existing economic state.
 
 The Journal's published/received/durable positions are tied to the continuous stream across epochs. Check account/venue facts, reserved cash, still-open positions, receipt and sequence before restart. `request_recovery` requires a separate authority and does not reopen the sending gate. Recovered Paper activation binds the exact version and generation. Preserve stop fences and retain old versions' responsibility. Closing the UI or MCP leaves separately launched native processes active.
+
+### 2.5 development diagnostics
+
+- Compare the effective STOP command, reason, writer instance, epoch, boot, account, risk domain, authorization generation and economic stop sequence. Local `durable_ack` covers the revocation file. `journal_stop_durable` separately confirms the economic record. A healthy connection alone proves neither.
+- The top-level `durable_prefix` and `restore_durable_prefix` describe the restore point. For current progress use `live_durable_prefix` or `journal.durable_prefix`. Compare it with the produced and received positions, `append_through`, retained copies and `caught_up`. A later connection cannot clear an explicit Journal integrity fault for the current writer. Preserve the original history and resolve the divergence through verified recovery.
+- For a manual ticket compare `journal_sequence` with `required_journal_sequence` and check `journal_barrier` and `withdrawable`. The original deadline and both durability checks still apply. An installed ticket can be exposed even when its reply is missing. Do not submit it again.
+- A shutdown request starts a distinct operation. Observe writer and report completion, obligations and the final durable boundary. An unconfirmed drain requires recovery. The new reservation and close markers remain restricted to controlled fixtures. [Validation scope](../../VALIDATION-2.5.0.md).
 
 ## Data, logs and maintenance
 

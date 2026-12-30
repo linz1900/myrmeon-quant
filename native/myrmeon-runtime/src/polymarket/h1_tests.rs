@@ -105,7 +105,16 @@ struct PeerState {
     finalized_number: u64,
     finalized_hash: B256,
     order_requests: u32,
+    missing_primary: bool,
+    filtered_requests: u32,
+    log_requests: u32,
+    log_error: Option<i64>,
+    log_mixed: bool,
+    changed_wallet_page: Option<u32>,
+    changed_balance_after_reads: Option<u32>,
     trade_requests: u32,
+    trades_unavailable: bool,
+    trade_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     trade_request_times: Vec<Instant>,
     receipt_requests: Vec<B256>,
     /// Rows returned by `/data/wallet-open-orders` (own + any fixture orders).
@@ -128,7 +137,7 @@ struct PeerState {
     receipt_visible: bool,
 }
 
-fn trade_row(trade_id: &str, order_hash: B256, tx: B256) -> Json {
+pub(super) fn trade_row(trade_id: &str, order_hash: B256, tx: B256) -> Json {
     let qty = match trade_id {
         "trade-1" => "4",
         "trade-2" => "6",
@@ -192,7 +201,7 @@ fn trade_frame_for(
         .canonical_string()
 }
 
-fn block_json(number: u64, hash: B256) -> Json {
+pub(super) fn block_json(number: u64, hash: B256) -> Json {
     Json::object()
         .set("number", Json::str(hex_block(number)))
         .set("hash", Json::str(format!("{hash:#x}")))
@@ -302,22 +311,43 @@ fn handle_clob(tcp: TcpStream, state: &Arc<Mutex<PeerState>>) {
         "/data/trades" => {
             state.trade_requests += 1;
             state.trade_request_times.push(Instant::now());
+            if state.trades_unavailable {
+                drop(state);
+                respond(&mut tls, "503 Service Unavailable", r#"{"error":"history unavailable"}"#);
+                return;
+            }
             let cursor = decode_query_cursor(query);
             let page = state
                 .pages
                 .iter()
                 .find(|page| page.after == cursor)
                 .unwrap_or_else(|| panic!("unexpected trades cursor {cursor:?}"));
+            let mut rows = page.rows.clone();
+            if state.changed_wallet_page == Some(state.trade_requests) {
+                rows.push(Json::parse(&trade_frame_for(
+                    &state.claim, &state.wallet, state.order_hash, "trade-1", "4",
+                    "CONFIRMED", Some(state.receipts[0].tx), 10,
+                )).unwrap());
+            }
             let body = Json::object()
-                .set("data", Json::array(page.rows.clone()))
+                .set("limit", Json::int(100))
+                .set("count", Json::int(rows.len() as i64))
+                .set("data", Json::array(rows))
                 .set("next_cursor", Json::str(&page.next));
+            let gate = state.trade_gate.take();
             drop(state);
+            if let Some((arrived, release)) = gate {
+                arrived.send(()).unwrap();
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
             respond(&mut tls, "200 OK", &body.canonical_string());
         }
         "/balance-allowance" => {
             let body = Json::object().set(
                 "balance",
-                Json::str(if query.contains("token_id=") { "0" } else { "20000000" }),
+                Json::str(if query.contains("token_id=") { "0" }
+                    else if state.changed_balance_after_reads == Some(state.trade_requests) { "20000001" }
+                    else { "20000000" }),
             );
             drop(state);
             respond(&mut tls, "200 OK", &body.canonical_string());
@@ -354,8 +384,24 @@ fn handle_clob(tcp: TcpStream, state: &Arc<Mutex<PeerState>>) {
             drop(state);
             respond(&mut tls, "200 OK", &body.canonical_string());
         }
+        "/data/orders" => {
+            assert_eq!(query, format!("id={:#x}", state.order_hash));
+            state.filtered_requests += 1;
+            let body = Json::object()
+                .set("count", Json::int(state.open_orders.len() as i64))
+                .set("limit", Json::int(100))
+                .set("data", Json::array(state.open_orders.clone()))
+                .set("next_cursor", Json::str("LTE="));
+            drop(state);
+            respond(&mut tls, "200 OK", &body.canonical_string());
+        }
         route if route.starts_with("/data/order/") => {
             state.order_requests += 1;
+            if state.missing_primary {
+                drop(state);
+                respond(&mut tls, "200 OK", "null");
+                return;
+            }
             if state.rate_limit_orders > 0 {
                 state.rate_limit_orders -= 1;
                 let body = r#"{"error":"rate limited"}"#;
@@ -412,6 +458,21 @@ fn handle_rpc(mut tcp: TcpStream, state: &Arc<Mutex<PeerState>>) {
     let mut state = state.lock().unwrap();
     let result = match method {
         "eth_chainId" => Json::str("0x89"),
+        "eth_getLogs" => {
+            state.log_requests += 1;
+            if let Some(code) = state.log_error {
+                let mut error = Json::object().set("jsonrpc", Json::str("2.0")).set("id", Json::int(1))
+                    .set("error", Json::object().set("code", Json::int(code)).set("message", Json::str("method unavailable")));
+                if state.log_mixed {
+                    error = error.set("result", Json::array(vec![]));
+                }
+                drop(state);
+                respond(&mut tcp, "200 OK", &error.canonical_string());
+                return;
+            }
+            assert_eq!(params[0].str_field("toBlock").unwrap(), hex_block(state.finalized_number));
+            Json::array(vec![])
+        }
         "eth_getBlockByNumber" => {
             let tag = params.first().and_then(Json::as_str).unwrap_or("");
             if tag == "finalized" {
@@ -456,7 +517,7 @@ fn handle_rpc(mut tcp: TcpStream, state: &Arc<Mutex<PeerState>>) {
         "eth_call" => {
             let to = params.first().and_then(|query| query.str_field("to").ok()).unwrap_or("");
             let units: u64 = if to.eq_ignore_ascii_case(crate::polymarket::route::COLLATERAL) {
-                20_000_000
+                if state.changed_balance_after_reads == Some(state.trade_requests) { 20_000_001 } else { 20_000_000 }
             } else {
                 0
             };
@@ -537,6 +598,10 @@ impl Fixture {
     }
 
     fn start_inner(h1: bool, restored: bool, late_terminal_trade: bool) -> Self {
+        Self::with_scheduler(h1, restored, late_terminal_trade, true)
+    }
+
+    fn with_scheduler(h1: bool, restored: bool, late_terminal_trade: bool, schedule: bool) -> Self {
         let claim = claim();
         let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
         let wallet = Wallet::eoa(eoa_address(&key));
@@ -579,7 +644,16 @@ impl Fixture {
             finalized_number: 120,
             finalized_hash: B256::repeat_byte(0x88),
             order_requests: 0,
+            missing_primary: false,
+            filtered_requests: 0,
+            log_requests: 0,
+            log_error: None,
+            log_mixed: false,
+            changed_wallet_page: None,
+            changed_balance_after_reads: None,
             trade_requests: 0,
+            trades_unavailable: false,
+            trade_gate: None,
             trade_request_times: Vec::new(),
             receipt_requests: Vec::new(),
             open_orders: Vec::new(),
@@ -685,6 +759,7 @@ impl Fixture {
             poll: Duration::from_millis(POLL_MS),
             hints: hub.clone(),
             rate_until: Mutex::new(None),
+            cancel_monitors: Default::default(),
         });
         let scheduler = crate::reconciliation::Scheduler::new().unwrap();
         let tracked = Tracked {
@@ -698,8 +773,10 @@ impl Fixture {
             maker_units: 10_000_000,
             terms: OrderTerms::new(OrderKind::Gtc, None, true).unwrap(),
         };
-        crate::reconciliation::reserve(&client.active, client.capacity, true).unwrap();
-        if restored {
+        if schedule {
+            crate::reconciliation::reserve(&client.active, client.capacity, true).unwrap();
+        }
+        if schedule && restored {
             Client::schedule(
                 &scheduler,
                 Permit(client.clone()),
@@ -708,7 +785,7 @@ impl Fixture {
                 None,
                 true,
             );
-        } else {
+        } else if schedule {
             let reply = scheduler.response_slot().unwrap();
             Client::schedule(
                 &scheduler,
@@ -1481,7 +1558,7 @@ fn t05_delayed_receipt_books_nothing_until_verified_then_one_fill_with_fee() {
 // Pure wake-layer state: versions, coalescing, stale reads, duplicates
 // ---------------------------------------------------------------------------
 
-fn test_hub() -> (Arc<HintHub>, Arc<crate::polymarket::wake::OrderWatch>) {
+pub(super) fn test_hub() -> (Arc<HintHub>, Arc<crate::polymarket::wake::OrderWatch>) {
     let hub = HintHub::new(
         H1Config {
             url: "ws://127.0.0.1:9/ws/user".into(),
@@ -2501,15 +2578,353 @@ fn watch_supplies_balance_cut_and_only_exact_finalized_fill_coverage() {
     drop(fixture);
 }
 
-fn watch_reader(fixture: &Fixture) -> crate::account_watch::Read {
-    Arc::new(Transport {
+fn recovery_fixture() -> (Fixture, Transport, OrderEntry) {
+    use myrmeon_core::ids::{ClientOrderId, LogicalOrderId, StrategyId};
+    let fixture = Fixture::with_scheduler(false, true, false, false);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.pages[0].rows.clear();
+        state.order_qty = "0".into();
+        state.missing_primary = true;
+    }
+    let transport = Transport {
         scheduler: crate::reconciliation::Scheduler::new().unwrap(),
         client: fixture.client.clone(),
         addr: "loopback".into(),
         capability: "test".into(),
         stream: Mutex::new(None),
+    };
+    let mut entry = OrderEntry::install(
+        LogicalOrderId(Digest::from_bytes([0x33; 32])),
+        ClientOrderId::new("desk", 1).unwrap(),
+        StrategyId::new("desk-tickets").unwrap(),
+        fixture.client.venue.clone(), fixture.claim.instrument.clone(),
+        Product::PredictionClaim, Side::Buy, Price::parse("0.5").unwrap(),
+        Cash::parse("10").unwrap(), Cash::parse("5").unwrap(), Cash::ZERO, 0, 1, 1,
+    );
+    entry.native_order = Some(NativeOrder {
+        order_type: "GTC".into(),
+        post_only: Some(true),
+        ..Default::default()
+    });
+    entry.writer_started = true;
+    entry.state = OrderState::Acked;
+    entry.venue_order_id = Some(format!("{:#x}", fixture.order_hash));
+    (fixture, transport, entry)
+}
+
+#[test]
+fn recovery_lookup_missing_primary_still_reads_trades_and_checks_owner() {
+    let (fixture, transport, entry) = recovery_fixture();
+    let check = || transport.verify_restored_orders(std::slice::from_ref(&entry));
+    assert!(check().err().unwrap().to_string().contains("ORDER_LOOKUP_NOT_FOUND"));
+    let row = {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!((state.order_requests, state.filtered_requests, state.trade_requests), (1, 1, 1));
+        order_row(&state)
+    };
+    fixture.state.lock().unwrap().open_orders = vec![row.clone()];
+    assert_eq!(check().unwrap().len(), 1);
+    fixture.state.lock().unwrap().open_orders = vec![row.set("owner", Json::str("wrong"))];
+    assert!(check().is_err());
+    assert_eq!(entry.reserved_cash, Cash::parse("5").unwrap());
+    assert!(fixture.reports.try_recv().is_err());
+}
+
+#[cfg(not(feature = "controlled-claim-custody"))]
+#[test]
+fn recovery_lookup_reserved_uses_independent_inventory_without_order_get() {
+    let (fixture, transport, mut entry) = recovery_fixture();
+    let held = BTreeSet::from([entry.client_order_id.as_str().to_owned()]);
+    let check = |entry: &OrderEntry| transport.verify_reserved_wallet(
+        std::slice::from_ref(entry), recovery_history::Book::default(), &held,
+    );
+    let history = check(&entry).unwrap();
+    assert_eq!(history.str_field("scope"), Ok("REGISTERED_CONDITIONS"));
+    let row = {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!((state.order_requests, state.filtered_requests), (0, 0));
+        assert_eq!((state.wallet_requests, state.trade_requests, state.log_requests), (1, 1, 2));
+        order_row(&state)
+    };
+    fixture.state.lock().unwrap().open_orders = vec![row.clone()];
+    check(&entry).unwrap();
+    for (key, value) in [("owner", "wrong"), ("price", "0.51"), ("size_matched", "1"), ("expiration", "1")] {
+        fixture.state.lock().unwrap().open_orders = vec![row.clone().set(key, Json::str(value))];
+        assert!(check(&entry).is_err());
+        let bounded = transport.review_current(std::slice::from_ref(&entry), &held);
+        assert_eq!(bounded.is_ok(), key == "size_matched", "{key}");
+        assert_eq!(entry.reserved_cash, Cash::parse("5").unwrap());
+    }
+    fixture.state.lock().unwrap().open_orders = vec![row];
+    entry.venue_order_id = None;
+    assert!(check(&entry).is_err());
+    transport.save_recovery_candidate_for_test(&entry, [0x77; 32]).unwrap();
+    check(&entry).unwrap();
+    entry.venue_order_id = Some(format!("{:#x}", B256::repeat_byte(0x66)));
+    assert!(check(&entry).is_err());
+    assert_eq!(entry.reserved_cash, Cash::parse("5").unwrap());
+    assert_eq!(fixture.state.lock().unwrap().order_requests, 0);
+    assert!(fixture.reports.try_recv().is_err());
+}
+
+#[cfg(not(feature = "controlled-claim-custody"))]
+#[test]
+fn recovery_lookup_reserved_unavailable_index_requires_independent_complete_reads() {
+    let (fixture, transport, entry) = recovery_fixture();
+    let held = BTreeSet::from([entry.client_order_id.as_str().to_owned()]);
+    let check = |scope: &BTreeSet<String>| transport.review_wallet(
+        std::slice::from_ref(&entry), recovery_history::Book::default(), scope,
+    ).map_err(|issue| issue.code);
+    fixture.state.lock().unwrap().log_error = Some(-32601);
+    let proof = check(&held).unwrap();
+    assert_eq!(proof.str_field("status"), Ok("RESERVED_REVIEW_ONLY"));
+    assert_eq!(proof.get("chain_check").unwrap().str_field("status"), Ok("LOG_METHOD_UNAVAILABLE"));
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        assert_eq!((peer.wallet_requests, peer.trade_requests, peer.log_requests), (2, 3, 1));
+        assert_eq!(peer.order_requests, 0);
+        peer.changed_wallet_page = Some(peer.trade_requests + 3);
+    }
+    assert_eq!(check(&held), Err("WALLET_EXECUTION_CONFLICT"));
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.changed_balance_after_reads = Some(peer.trade_requests + 3);
+    }
+    assert_eq!(check(&held), Err("FUNDING_INVENTORY_UNVERIFIED"));
+    fixture.state.lock().unwrap().log_mixed = true;
+    assert_eq!(check(&held), Err("WALLET_LOGS_UNVERIFIED"));
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.log_mixed = false;
+        peer.log_error = Some(-32603);
+    }
+    assert_eq!(check(&held), Err("WALLET_LOGS_UNVERIFIED"));
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.log_error = Some(-32601);
+        let row = order_row(&peer);
+        peer.open_orders = vec![row];
+    }
+    assert_eq!(check(&BTreeSet::new()), Err("WALLET_LOGS_UNVERIFIED"));
+    fixture.state.lock().unwrap().open_orders.clear();
+    fixture.state.lock().unwrap().pages[0].next = "REPEATED".into();
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.pages.push(TradePage { after: Some("REPEATED".into()), rows: Vec::new(), next: "REPEATED".into() });
+    }
+    assert_eq!(check(&held), Err("TRADE_PAGES_INCOMPLETE"));
+    assert_eq!(entry.reserved_cash, Cash::parse("5").unwrap());
+    assert!(fixture.reports.try_recv().is_err());
+}
+
+#[cfg(not(feature = "controlled-claim-custody"))]
+#[test]
+fn recovery_lookup_reserved_rechecks_booked_fill_without_releasing_or_hiding_late_fills() {
+    let (fixture, transport, mut entry) = recovery_fixture();
+    let held = BTreeSet::from([entry.client_order_id.as_str().to_owned()]);
+    let tx = fixture.tx1;
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.log_error = Some(-32601);
+        let trade = trade_frame_for(&peer.claim, &peer.wallet, peer.order_hash, "trade-1", "4",
+            "CONFIRMED", Some(tx), 10);
+        peer.pages[0].rows.push(Json::parse(&trade).unwrap());
+    }
+    let check = |entry: &OrderEntry| {
+        let book = recovery_history::Book::from_orders(std::iter::once(entry)).unwrap();
+        transport.review_wallet(std::slice::from_ref(entry), book, &held).map_err(|issue| issue.code)
+    };
+    assert_eq!(check(&entry), Err("WALLET_EXECUTION_CONFLICT"));
+    entry.state = OrderState::PartiallyFilled;
+    entry.filled_qty = Cash::parse("4").unwrap();
+    entry.fees = Cash::parse("0.01").unwrap();
+    entry.reserved_cash = Cash::parse("3").unwrap();
+    entry.fills.push(myrmeon_core::oms::FillRecord {
+        claim_position: Some(ClaimPosition { height: 100, log_index: 5, block_hash: Digest::from_bytes([0x76; 32]) }),
+        gross_quote: Some(Cash::parse("2").unwrap()),
+        native_trade_id: format!("137:{tx:#x}:5"),
+        fill_digest: Digest::from_bytes([0xaa; 32]),
+        qty: entry.filled_qty,
+        price: entry.price,
+        fee: entry.fees,
+        fee_asset: AssetId::new("pUSD").unwrap(),
+        at_ns: 10,
+        order_transaction_ns: None,
+        trade_occurrence_ns: None,
+        venue_order_id: entry.venue_order_id.clone().unwrap(),
+        source_report_digest: Digest::from_bytes([0xbb; 32]),
+    });
+    assert_eq!(check(&entry).unwrap().int_field("fill_count"), Ok(1));
+    entry.fills[0].claim_position = None;
+    entry.fills[0].gross_quote = None;
+    let legacy = check(&entry).unwrap();
+    assert_eq!(legacy.int_field("legacy_missing_position"), Ok(1));
+    assert_eq!(legacy.int_field("legacy_missing_gross"), Ok(1));
+    assert_eq!(entry.fills[0].claim_position, None);
+    assert_eq!(entry.fills[0].gross_quote, None);
+    fixture.state.lock().unwrap().receipts[0].fee += 1;
+    assert_eq!(check(&entry), Err("HISTORY_AMOUNT_CONFLICT"));
+    fixture.state.lock().unwrap().pages[0].rows.clear();
+    assert_eq!(check(&entry), Err("HISTORY_RECEIPT_MISSING"));
+    assert_eq!(entry.reserved_cash, Cash::parse("3").unwrap());
+    assert_eq!(fixture.state.lock().unwrap().order_requests, 0);
+    assert!(fixture.reports.try_recv().is_err());
+}
+
+#[cfg(not(feature = "controlled-claim-custody"))]
+#[test]
+fn recovery_lookup_reserved_three_completed_fills_and_distinct_unknown() {
+    use myrmeon_core::ids::{ClientOrderId, LogicalOrderId};
+    let (fixture, transport, mut completed) = recovery_fixture();
+    let mut unknown = completed.clone();
+    unknown.id = LogicalOrderId(Digest::from_bytes([0x45; 32]));
+    unknown.client_order_id = ClientOrderId::new("desk", 2).unwrap();
+    unknown.venue_order_id = Some(format!("{:#x}", B256::repeat_byte(0x66)));
+    unknown.state = OrderState::Unknown;
+    let held = BTreeSet::from([unknown.client_order_id.as_str().to_owned()]);
+    completed.state = OrderState::Filled;
+    completed.filled_qty = completed.qty;
+    completed.terminal_cumulative_qty = Some(completed.qty);
+    completed.reserved_cash = Cash::ZERO;
+    completed.fees = Cash::parse("0.025").unwrap();
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.log_error = Some(-32601);
+        peer.receipts.clear();
+        for (i, size) in [4u128, 3, 3].into_iter().enumerate() {
+            let tx = B256::repeat_byte(0x5a + i as u8);
+            let block = 100 + i as u64;
+            let byte = 0x70 + i as u8;
+            let trade = trade_frame_for(&peer.claim, &peer.wallet, peer.order_hash, &format!("trade-{i}"),
+                &size.to_string(), "CONFIRMED", Some(tx), 10);
+            peer.pages[0].rows.push(Json::parse(&trade).unwrap());
+            peer.receipts.push(ReceiptSpec {
+                tx, block_number: block, block_hash: B256::repeat_byte(byte), log_index: 5,
+                shares: size * 1_000_000, quote: size * 500_000, fee: size * 2_500,
+            });
+            completed.fills.push(myrmeon_core::oms::FillRecord {
+                claim_position: (i == 2).then_some(ClaimPosition {
+                    height: block, log_index: 5, block_hash: Digest::from_bytes([byte; 32]),
+                }),
+                gross_quote: (i != 0).then_some(Cash::from_raw(size as i128 * 50_000_000)),
+                native_trade_id: format!("137:{tx:#x}:5"),
+                fill_digest: Digest::from_bytes([byte; 32]),
+                qty: Cash::parse(&size.to_string()).unwrap(),
+                price: completed.price,
+                fee: Cash::from_raw(size as i128 * 250_000),
+                fee_asset: AssetId::new("pUSD").unwrap(),
+                at_ns: 10,
+                order_transaction_ns: None,
+                trade_occurrence_ns: None,
+                venue_order_id: completed.venue_order_id.clone().unwrap(),
+                source_report_digest: Digest::from_bytes([byte + 1; 32]),
+            });
+        }
+    }
+    let original = completed.fills.clone();
+    let review = |history: &OrderEntry| {
+        let book = recovery_history::Book::from_orders([history, &unknown].into_iter())?;
+        transport.review_wallet(std::slice::from_ref(&unknown), book, &held)
+    };
+    let mut acknowledged = unknown.clone();
+    acknowledged.id = LogicalOrderId(Digest::from_bytes([0x46; 32]));
+    acknowledged.client_order_id = ClientOrderId::new("desk", 3).unwrap();
+    acknowledged.venue_order_id = Some(format!("{:#x}", B256::repeat_byte(0x67)));
+    acknowledged.state = OrderState::Acked;
+    // Only the current wallet index is available after the original lookup.
+    // Neither the live sibling nor the three completed fills require history.
+    transport.review_current(&[unknown.clone(), acknowledged, completed.clone()], &held).unwrap();
+    assert_eq!(fixture.state.lock().unwrap().order_requests, 0);
+    let current = || transport.review_current(std::slice::from_ref(&unknown), &held);
+    let before = current().unwrap();
+    assert_eq!(before.str_field("status"), Ok("CURRENT_INVENTORY_ONLY"));
+    assert_eq!(fixture.state.lock().unwrap().trade_requests, 0);
+    assert!(fixture.receipt_requests().is_empty());
+    // A wallet fill unrelated to the retained order remains a negative
+    // fact even if both indexes later omit it. Only exact association of
+    // all three original fills plus matching receipts can retire it.
+    let audit = |history: Option<&OrderEntry>, required: &BTreeSet<Digest>| {
+        let book = recovery_history::Book::from_orders(history.into_iter().chain([&unknown])).unwrap();
+        transport.audit_history(book, std::slice::from_ref(&unknown), required)
+    };
+    let outside = audit(None, &BTreeSet::new()).unwrap_err();
+    assert_eq!(outside.code, "EXTERNAL_WALLET_FILL_UNRESOLVED");
+    assert_eq!(outside.external.len(), 3);
+    let rows = std::mem::take(&mut fixture.state.lock().unwrap().pages[0].rows);
+    assert_eq!(audit(None, &outside.external).unwrap_err().code, "HISTORY_RECEIPT_MISSING");
+    fixture.state.lock().unwrap().pages[0].rows = rows;
+    assert!(audit(Some(&completed), &outside.external).is_ok());
+    let proof = review(&completed).unwrap();
+    assert_eq!(proof.int_field("fill_count"), Ok(3));
+    assert_eq!(proof.int_field("legacy_missing_position"), Ok(2));
+    assert_eq!(proof.int_field("legacy_missing_gross"), Ok(1));
+    assert_eq!(proof.str_field("status"), Ok("RESERVED_REVIEW_ONLY"));
+    assert_eq!(completed.fills, original);
+    let mut bad = completed.clone();
+    bad.fills[1].fee_asset = AssetId::new("USD").unwrap();
+    let issue = review(&bad).unwrap_err().project(Json::object());
+    assert_eq!(issue.str_field("stage"), Ok("LOCAL_HISTORY"));
+    assert_eq!(issue.str_field("field"), Ok("fee_asset"));
+    assert_eq!(issue.str_field("local_ref"), Ok("order-1/fill-2"));
+    assert_eq!(issue.bool_field("retryable"), Ok(false));
+    assert!(!issue.canonical_string().contains("0x"));
+    bad = completed.clone();
+    bad.fills[1].native_trade_id = original[0].native_trade_id.clone();
+    assert_eq!(review(&bad).unwrap_err().code, "HISTORY_ID_COLLISION");
+    bad = completed.clone();
+    bad.fills[1].price = Price::parse("0.51").unwrap();
+    assert_eq!(review(&bad).unwrap_err().code, "HISTORY_PRICE_MISMATCH");
+    bad = completed.clone();
+    bad.fills[1].venue_order_id = unknown.venue_order_id.clone().unwrap();
+    assert_eq!(review(&bad).unwrap_err().code, "HISTORY_IDENTITY_CONFLICT");
+    fixture.state.lock().unwrap().receipt_visible = false;
+    assert!(review(&completed).is_err());
+    assert_eq!(current().unwrap(), before);
+    fixture.state.lock().unwrap().receipt_visible = true;
+    fixture.state.lock().unwrap().receipts[0].quote += 1;
+    let issue = review(&completed).unwrap_err().project(Json::object());
+    assert_eq!(issue.str_field("stage"), Ok("CHAIN_RECEIPTS"));
+    assert_eq!(issue.str_field("field"), Ok("gross_quote"));
+    assert_eq!(issue.str_field("local_ref"), Ok("order-1/fill-1"));
+    assert_eq!(unknown.state, OrderState::Unknown);
+    assert_eq!(unknown.reserved_cash, Cash::parse("5").unwrap());
+    assert_eq!(fixture.state.lock().unwrap().order_requests, 0);
+    assert!(fixture.reports.try_recv().is_err());
+}
+
+#[test]
+fn recovery_lookup_closed_market_blocks_only_its_new_placement() {
+    let (fixture, transport, _) = recovery_fixture();
+    let market = Json::object()
+        .set("version", Json::str("v1"))
+        .set("id", Json::str("101"))
+        .set("conditionId", Json::str(format!("0x{:064x}", 512)))
+        .set("negRisk", Json::Bool(false))
+        .set("outcomes", Json::str(r#"["Yes","No"]"#))
+        .set("clobTokenIds", Json::str(r#"["17","18"]"#))
+        .set("acceptingOrders", Json::Bool(true))
+        .set("closed", Json::Bool(false));
+    Transport::require_active_market(&fixture.claim, &market).unwrap();
+    let closed = market.set("closed", Json::Bool(true));
+    assert!(Transport::require_active_market(&fixture.claim, &closed).is_err());
+    transport.verify_funding_inventory().unwrap();
+    assert_eq!(fixture.state.lock().unwrap().order_requests, 0);
+}
+
+fn watch_reader(fixture: &Fixture) -> crate::account_watch::Read {
+    let transport = Arc::new(Transport {
+        scheduler: crate::reconciliation::Scheduler::new().unwrap(),
+        client: fixture.client.clone(),
+        addr: "loopback".into(),
+        capability: "test".into(),
+        stream: Mutex::new(None),
+    });
+    let read = transport.watch();
+    Box::new(move |input| {
+        let _lifetime = &transport;
+        read(input)
     })
-    .watch()
 }
 
 /// R1.3b/T06: the wallet open-order row and `/data/order` both report stale
@@ -2518,7 +2933,7 @@ fn watch_reader(fixture: &Fixture) -> crate::account_watch::Read {
 /// rows catch up, exactly the same receipt must make the six usable.
 #[test]
 fn watch_signals_authoritative_own_fill_while_wallet_and_order_rows_are_stale_zero() {
-    let fixture = Fixture::start(false);
+    let fixture = Fixture::with_scheduler(false, true, false, false);
     let wallet_row = Json::object()
         .set("id", Json::str(format!("{:#x}", fixture.order_hash)))
         .set("owner", Json::str(OWNER))
@@ -2563,24 +2978,142 @@ fn watch_signals_authoritative_own_fill_while_wallet_and_order_rows_are_stale_ze
     );
     assert_eq!(cut.pm_own_verified.get(&key), Some(&None));
     assert!(!cut.pm_consistent(&key));
+    assert!(wait_until(|| {
+        let observed = watch(input()).unwrap();
+        observed.pm_pending_execution.contains(&key) && !observed.pm_consistent(&key)
+            && observed.pm_full_hold.contains(&key)
+    }, Duration::from_secs(3)));
     {
         let mut state = fixture.state.lock().unwrap();
         state.order_qty = "6".into();
         let current = order_row(&state);
         state.open_orders = vec![current];
     }
-    let fresh = watch(input()).unwrap();
-    assert_eq!(fresh.pm_own_verified.get(&key), Some(&Some(Cash::parse("6").unwrap())));
-    assert!(fresh.pm_consistent(&key));
+    assert!(wait_until(|| {
+        let fresh = watch(input()).unwrap();
+        fresh.pm_own_verified.get(&key) == Some(&Some(Cash::parse("6").unwrap())) && fresh.pm_consistent(&key)
+    }, Duration::from_secs(3)));
     drop(fixture);
 }
 
+
+#[test]
+fn watch_signals_first_detail_ahead_survives_503_and_missing_read_without_credit() {
+    let fixture = Fixture::with_scheduler(false, true, false, false);
+    let key = (fixture.claim.instrument.as_str().to_owned(), format!("{:#x}", fixture.order_hash));
+    let input = || WatchInput { managed_pm: BTreeSet::from([key.clone()]), ..Default::default() };
+    let watch = watch_reader(&fixture);
+    let four = Cash::parse("4").unwrap();
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.open_orders = vec![order_row(&peer).set("size_matched", Json::str("0"))];
+        peer.trades_unavailable = true;
+    }
+    let retained = || {
+        let cut = watch(input()).unwrap();
+        cut.pm_filled.get(&key) == Some(&Some(Cash::ZERO))
+            && cut.pm_prior_detail_qty.get(&key) == Some(&four)
+            && cut.pm_pending_execution.contains(&key)
+            && cut.pm_own_verified.get(&key) == Some(&None)
+            && cut.pm_full_hold.contains(&key) && !cut.pm_consistent(&key)
+    };
+    assert!(wait_until(|| retained() && fixture.trade_requests() > 0, Duration::from_secs(3)));
+    let before = {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.missing_primary = true;
+        peer.order_requests
+    };
+    assert!(wait_until(|| retained() && fixture.order_requests() >= before + 2, Duration::from_secs(3)));
+    assert!(retained());
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.missing_primary = false;
+        peer.trades_unavailable = false;
+        peer.open_orders = vec![order_row(&peer)];
+    }
+    assert!(wait_until(|| {
+        let cut = watch(input()).unwrap();
+        cut.pm_own_verified.get(&key) == Some(&Some(four)) && cut.pm_consistent(&key)
+            && !cut.pm_pending_execution.contains(&key)
+    }, Duration::from_secs(3)));
+}
+
+#[test]
+fn watch_signals_prior_detail_survives_balance_change_without_credit() {
+    let fixture = Fixture::with_scheduler(false, true, false, false);
+    let key = (fixture.claim.instrument.as_str().to_owned(), format!("{:#x}", fixture.order_hash));
+    let input = || WatchInput { managed_pm: BTreeSet::from([key.clone()]), ..Default::default() };
+    let watch = watch_reader(&fixture);
+    {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.open_orders = vec![order_row(&peer).set("size_matched", Json::str("0"))];
+    }
+    let four = Cash::parse("4").unwrap();
+    assert!(wait_until(|| watch(input()).unwrap().pm_own_verified.get(&key)
+        == Some(&Some(four)), Duration::from_secs(3)));
+    let before = {
+        let mut peer = fixture.state.lock().unwrap();
+        peer.finalized_number += 1;
+        peer.finalized_hash = B256::repeat_byte(0x97);
+        peer.missing_primary = true;
+        peer.order_requests
+    };
+    assert!(wait_until(|| {
+        let _ = watch(input()).unwrap();
+        fixture.order_requests() >= before + 2
+    }, Duration::from_secs(3)));
+    let cut = watch(input()).unwrap();
+    assert_eq!(cut.pm_prior_detail_qty.get(&key), Some(&four));
+    assert_eq!(cut.pm_own_verified.get(&key), Some(&None));
+    assert!(cut.pm_full_hold.contains(&key));
+    assert!(!cut.pm_consistent(&key));
+}
+
+#[test]
+fn watch_signals_full_hold_before_blocked_history_and_vetoes_only_related_rows() {
+    let fixture = Fixture::with_scheduler(false, true, false, false);
+    let key = (fixture.claim.instrument.as_str().to_owned(), format!("{:#x}", fixture.order_hash));
+    let (arrived, blocked) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.order_qty = "0".into();
+        state.open_orders = vec![order_row(&state)];
+        state.trade_gate = Some((arrived, gate));
+        state.pages[0].next = "again".into();
+        state.pages.push(TradePage { after: Some("again".into()), rows: vec![], next: "again".into() });
+    }
+    let input = WatchInput { managed_pm: BTreeSet::from([key.clone()]), ..Default::default() };
+    let first = input.clone();
+    let watch = watch_reader(&fixture);
+    let (send, receive) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let cut = watch(first).unwrap();
+        send.send((watch, cut)).unwrap();
+    });
+    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (watch, cut) = receive.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(cut.pm_full_hold.contains(&key));
+    assert_eq!(cut.pm_own_verified.get(&key), Some(&None));
+    assert!(!cut.pm_consistent(&key));
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(wait_until(|| {
+        let observed = watch(input.clone()).unwrap();
+        observed.pm_pending_execution.contains(&key) && !observed.pm_consistent(&key)
+            && observed.pm_full_hold.contains(&key)
+    }, Duration::from_secs(3)));
+    let mut state = fixture.state.lock().unwrap();
+    state.open_orders = vec![order_row(&state).set("owner", Json::str("different"))];
+    drop(state);
+    assert!(!watch(input).unwrap().pm_full_hold.contains(&key));
+}
 
 /// The detail endpoint would verify this identity under the same wallet
 /// credential. Only the OMS can upgrade it to a candidate for own reads.
 #[test]
 fn r2_watch_same_credential_is_not_an_oms_binding() {
-    let fixture = Fixture::start(false);
+    let fixture = Fixture::with_scheduler(false, true, false, false);
     let key = (
         fixture.claim.instrument.as_str().to_owned(),
         format!("{:#x}", fixture.order_hash),
@@ -2613,19 +3146,20 @@ fn r2_watch_same_credential_is_not_an_oms_binding() {
     let absent = watch(WatchInput::default()).unwrap();
     assert!(!absent.pm_pending.contains_key(&key));
     fixture.state.lock().unwrap().open_orders.push(row);
-    let bound = watch(WatchInput {
-        managed_pm: std::collections::BTreeSet::from([key.clone()]),
-        ..Default::default()
-    }).unwrap();
-    assert_eq!(bound.pm_own_verified.get(&key), Some(&Some(Cash::parse("4").unwrap())));
-    assert!(bound.pm_consistent(&key));
+    assert!(wait_until(|| {
+        let bound = watch(WatchInput {
+            managed_pm: std::collections::BTreeSet::from([key.clone()]),
+            ..Default::default()
+        }).unwrap();
+        bound.pm_own_verified.get(&key) == Some(&Some(Cash::parse("4").unwrap())) && bound.pm_consistent(&key)
+    }, Duration::from_secs(3)));
 }
 
 /// A confirmed LIVE read may cover one omitted page, never future pages.
 /// A later unknown read must regain pending until a terminal proof arrives.
 #[test]
 fn r2_watch_missing_live_keeps_identity_until_verified_terminal() {
-    let fixture = Fixture::start(false);
+    let fixture = Fixture::with_scheduler(false, true, false, false);
     let key = (
         fixture.claim.instrument.as_str().to_owned(),
         format!("{:#x}", fixture.order_hash),
@@ -2640,15 +3174,16 @@ fn r2_watch_missing_live_keeps_identity_until_verified_terminal() {
         let row = order_row(&state);
         state.open_orders = vec![row];
     }
-    assert!(watch(input()).unwrap().pm_consistent(&key));
+    assert!(wait_until(|| watch(input()).unwrap().pm_consistent(&key), Duration::from_secs(3)));
     fixture.state.lock().unwrap().open_orders.clear();
-    let live = watch(input()).unwrap();
-    assert!(!live.orders.contains(&key));
-    assert!(!live.pm_pending.contains_key(&key));
+    assert!(wait_until(|| {
+        let live = watch(input()).unwrap();
+        !live.orders.contains(&key) && !live.pm_pending.contains_key(&key)
+    }, Duration::from_secs(3)));
     // Detail has regressed below both the previous proof and four shares
     // documented in the fixture receipt. Do not forget the missing row.
     fixture.set_order_qty("0");
-    assert!(watch(input()).unwrap().pm_pending.contains_key(&key));
+    assert!(wait_until(|| watch(input()).unwrap().pm_pending.contains_key(&key), Duration::from_secs(3)));
     // Removing the identity from the next Core sample is not terminal evidence.
     assert!(watch(WatchInput::default()).unwrap().pm_pending.contains_key(&key));
     {
@@ -2656,7 +3191,7 @@ fn r2_watch_missing_live_keeps_identity_until_verified_terminal() {
         state.order_qty = "4".into();
         state.order_status = "CANCELED".into();
     }
-    assert!(!watch(WatchInput::default()).unwrap().pm_pending.contains_key(&key));
+    assert!(wait_until(|| !watch(WatchInput::default()).unwrap().pm_pending.contains_key(&key), Duration::from_secs(3)));
     fixture.set_order_qty("0");
     assert!(!watch(WatchInput::default()).unwrap().pm_pending.contains_key(&key),
             "a verified terminal row must leave the supplemental tracker");

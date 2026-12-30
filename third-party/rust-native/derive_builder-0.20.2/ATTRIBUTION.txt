@@ -6,4 +6,4 @@ Source: https://github.com/colin-kiegel/rust-derive-builder
 Package: https://crates.io/crates/derive_builder/0.20.2
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

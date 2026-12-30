@@ -5,4 +5,4 @@ Source: https://github.com/toml-rs/toml
 Package: https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0
 
 This component is redistributed inside the Myrmeon Quant Windows x64 package.
-Its license text is provided in this directory; the Myrmeon project itself is MIT.
+This directory contains the component license. See the top-level LICENSE for Myrmeon terms.

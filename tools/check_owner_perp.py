@@ -5,7 +5,10 @@ from check_supervised_execution import NativePeer
 class Wallet(NativePeer):
     def executed_quantity(self,ordinal,qty):
         return qty if '--partial' not in sys.argv else super().executed_quantity(ordinal,qty)
+    def exit_symbol(self,ordinal):
+        return 'ETHUSDT' if '--secondary' in sys.argv or '--dynamic' in sys.argv and '--ticket-cap' in sys.argv else 'BTCUSDT'
     def inventory(self):
+        sales=0
         cash=Decimal(10000)
         axes={s:[Decimal(0),Decimal(0)] for s in self.symbols}
         for row,fills in self.orders.values():
@@ -19,7 +22,8 @@ class Wallet(NativePeer):
                     assert size==0
                     axes[sym]=[qty,price]
                 else:
-                    assert row['reduceOnly'] and sym==('ETHUSDT' if '--secondary' in sys.argv or '--dynamic' in sys.argv and '--ticket-cap' in sys.argv else 'BTCUSDT') and qty<=size
+                    sales+=1
+                    assert row['reduceOnly'] and sym==self.exit_symbol(sales) and qty<=size
                     cash+=qty*(price-basis)
                     axes[sym][0]-=qty
         return cash,axes
@@ -48,10 +52,25 @@ class Wallet(NativePeer):
             if path in ['/fapi/v1/openOrders','/fapi/v1/openAlgoOrders','/fapi/v1/income']:return 200,[]
         return super().route(method,path,params)
 
-def exercise(args,root):
+def exercise(args,root,*,funding=None):
     retire=Retirement('full')
-    retire.peer=Wallet
-    with supervised(args,root,'PERP','graph',retirement=retire) as (out,peer,p,result,count,control,env):
+    retire.peer=Wallet if funding is None else funding.wallet
+
+    def fixture_projection(lane, service, **kwargs):
+        # inspect-live accepts LIVE only. Supply the isolated static grant the
+        # same way as the Spot owner probe. Keep the normal component checks.
+        assert lane == root/'PERP-graph' and service == read(lane/'service.json')
+        assert service['mode'] == 'LIVE_CONTROLLED' and service['domain']['product'] == 'PERP'
+        assert service['venue']['adapter'] == 'BINANCE_NATIVE_LOOPBACK'
+        assert service['venue']['addr'].startswith('127.0.0.1:')
+        grant, = service['execution_authorizations']
+        assert grant['strategy_id'] == 's' and grant['authorization_ref'].startswith('operator-')
+        assert 'single_execution' not in grant
+        return cli['review_components'](service, dict(funding_source=None, strategy_grants=[grant],
+            manual_operator=grant['authorization_ref'], required_components=['journal','service','reader','worker']))
+
+    with patch.dict(cli['native'].__globals__,inspect_components=fixture_projection), \
+            supervised(args,root,'PERP','graph',retirement=retire) as (out,peer,p,result,count,control,env):
         print(result['status'],flush=True)
         assert p.poll() is None and result['status']=='SERVICE_AUTHORIZED'
         svc=read(out/'service.json')
@@ -81,6 +100,9 @@ def exercise(args,root):
                 assert {r['symbol'] for r,_ in peer.orders.values()}=={'BTCUSDT','ETHUSDT'}
                 assert len(peer.submitted)==2
                 print('PASS',peer.snapshot(),flush=True)
+                if funding is not None:
+                    funding.verify(out, svc, peer, p, control, preview["contract"] if args.shared_exit else None)
+                    return
                 if args.shared_exit:
                     def call(data):
                         save(out/'probe.json',data)

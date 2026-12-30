@@ -9,6 +9,7 @@ use crate::{
     service::{configured_core, install_opening_state, ServiceConfig},
 };
 use myrmeon_core::{
+    capital::CapitalOrderOwnership,
     core::EconomicCore,
     error::{EconError, Result},
     event::{DecisionProposal, DecisionReceipt, Disposition, DomainEvent, DomainEventType},
@@ -301,9 +302,11 @@ fn installed_orders_and_decisions(
     owner: &StrategyId,
     version: &str,
     expected_mode: Mode,
+    binding: Option<&CapitalOrderOwnership>,
     decision_page: Option<RangeInclusive<usize>>,
 ) -> Result<(Vec<LogicalOrderId>, Vec<Json>)> {
     let mismatch = || unavailable("HISTORY_ORDER_IDENTITY_MISMATCH");
+    let recorded_owner = binding.map(CapitalOrderOwnership::to_json);
     let mut seen_orders = BTreeSet::new();
     let mut order_ids = Vec::new();
     let mut decisions = Vec::new();
@@ -327,6 +330,11 @@ fn installed_orders_and_decisions(
         }
 
         let (proposal, receipt) = checked_receipt(event, owner, version, expected_mode)?;
+        if recorded_owner.is_some() && !receipt.order_refs.is_empty()
+            && event.payload.get("capital_order_owner") != recorded_owner.as_ref()
+        {
+            return Err(mismatch());
+        }
         installed_until = index + 1 + receipt.order_refs.len();
         for (order_index, order_ref) in receipt.order_refs.iter().enumerate() {
             let id = order_ref.logical_order_id;
@@ -395,8 +403,113 @@ fn installed_orders_and_decisions(
 }
 
 mod order_activity;
-fn project_section(
+mod contract_economics;
+
+// Isolate the accounting projection for simulator books without a desktop
+// manifest. The desktop path still verifies the full binding and order set.
+#[cfg(test)]
+pub(crate) fn project_test_inventory(
+    core: &EconomicCore, events: &[DomainEvent], contract: &str,
+) -> Result<Json> {
+    let orders: Vec<_> = core.orders().filter(|(id, _)| {
+        core.capital().order_owner(id).is_some_and(|owner| owner.contract_id == contract)
+    }).collect();
+    let binding = core.capital().order_owner(orders[0].0).unwrap();
+    let events = events.iter().collect::<Vec<_>>();
+    Ok(contract_economics::project(core, binding, &orders, &events, &Default::default())?
+        .get("origin_inventory").unwrap().clone())
+}
+// Exercise the arithmetic on real simulator fills without fabricating a
+// capital contract for a personal or otherwise unbound test order.
+#[cfg(test)]
+pub(crate) fn test_order_movements(core: &EconomicCore, events: &[DomainEvent], owner: &str) -> Result<Json> {
+    let id = myrmeon_core::ids::StrategyId::new(owner)?;
+    let orders = core.orders().filter(|(_, order)| order.strategy == id).collect::<Vec<_>>();
+    contract_economics::project_orders(core, &id, &orders, &events.iter().collect::<Vec<_>>(), None)
+}
+mod contract_orders;
+
+fn finish(response: Json, data: Json, next: Json) -> Json {
+    response
+        .set("data", data)
+        .set("next_offset", next)
+        .set("observed_at_ns", Json::int(jsonutil::now_ns()))
+}
+
+// Recorded transport facts are independent of the economic order state.
+// A missing cancellation after an unclean epoch boundary is never a retry grant.
+pub(crate) fn with_order_facts(row: Json, core: &EconomicCore, order: &OrderEntry) -> Json {
+    let cancel = if core.cancel_tail_uncertain(&order.id) {
+        Json::str("CANCEL_HISTORY_UNVERIFIED")
+    } else if order.cancel_attempt.is_none() {
+        Json::Null
+    } else {
+        Json::str(order.cancel_transport.map_or("PENDING", |kind| kind.as_str()))
+    };
+    row.set("writer_started", Json::Bool(order.writer_started))
+        .set("handed_off", Json::Bool(order.handed_off))
+        .set("cancel_state", cancel)
+        .set("liability", Json::str(core.order_liability(order)))
+}
+
+// Count only the orders whose original IDs were verified for this scope. The
+// state counts describe the current order state, not events in its short timeline.
+pub(crate) fn execution_metrics<'a>(
+    core: &EconomicCore,
+    orders: impl Iterator<Item = &'a OrderEntry>,
+) -> Json {
+    use myrmeon_core::oms::OrderState;
+    let (mut count, mut fills, mut unresolved, mut unknown, mut failed, mut partial) =
+        (0, 0, 0, 0, 0, 0);
+    for order in orders {
+        count += 1;
+        fills += order.fills.len() as i64;
+        unresolved += i64::from(core.order_liability_unresolved(order));
+        match order.state {
+            OrderState::Unknown => unknown += 1,
+            OrderState::Rejected | OrderState::ProvenNotSent => failed += 1,
+            OrderState::PartiallyFilled => partial += 1,
+            _ => {}
+        }
+    }
+    Json::object()
+        .set("orders", Json::int(count))
+        .set("fills", Json::int(fills))
+        .set("unresolved_orders", Json::int(unresolved))
+        .set("unknown_orders", Json::int(unknown))
+        .set("failed_orders", Json::int(failed))
+        .set("partially_filled_orders", Json::int(partial))
+}
+
+fn activity_page(
+    response: Json,
     events: &[&DomainEvent],
+    core: &EconomicCore,
+    orders: &[(&LogicalOrderId, &OrderEntry)],
+    owner: &StrategyId,
+    offset: usize,
+    limit: usize,
+) -> Result<Json> {
+    let totals = execution_metrics(core, orders.iter().map(|(_, order)| *order));
+    let (data, next) = match response.str_field("section")? {
+        "orders" => order_activity::orders_page(core, orders, events, owner, offset, limit),
+        "fills" => page(
+            orders.iter().flat_map(|(id, order)| {
+                order.fills.iter().map(move |fill| {
+                    fill.to_state_json()
+                        .set("order_id", Json::str(id.hex()))
+                        .set("instrument", Json::str(order.instrument.as_str()))
+                })
+            }),
+            offset,
+            limit,
+        ),
+        _ => return Err(unavailable("HISTORY_SECTION_UNAVAILABLE")),
+    };
+    Ok(finish(response.set("execution_metrics", totals), data, next))
+}
+
+fn project_book_section(
     config: &ServiceConfig,
     core: &EconomicCore,
     orders: &[(&LogicalOrderId, &OrderEntry)],
@@ -411,18 +524,6 @@ fn project_section(
             .ok_or_else(|| unavailable("HISTORY_LEDGER_UNAVAILABLE"))
     };
     Ok(match section {
-        "orders" => order_activity::orders_page(orders, events, owner, offset, limit),
-        "fills" => page(
-            orders.iter().flat_map(|(id, order)| {
-                order.fills.iter().map(move |fill| {
-                    fill.to_state_json()
-                        .set("order_id", Json::str(id.hex()))
-                        .set("instrument", Json::str(order.instrument.as_str()))
-                })
-            }),
-            offset,
-            limit,
-        ),
         "positions" => {
             let spot = ledger()?.lots.iter().cloned().map(|lot| {
                 lot.to_state_json()
@@ -465,16 +566,6 @@ fn project_section(
         }
         "performance" => {
             let book = ledger()?;
-            let (fills, unresolved, unknown) =
-                orders
-                    .iter()
-                    .fold((0, 0, 0), |(fills, unresolved, unknown), (_, order)| {
-                        (
-                            fills + order.fills.len() as i64,
-                            unresolved + i64::from(core.order_obligation_open(order)),
-                            unknown + i64::from(order.state.as_str() == "UNKNOWN"),
-                        )
-                    });
             (
                 core.realized_performance(&*owner)?
                     .set(
@@ -487,11 +578,7 @@ fn project_section(
                     )
                     .set(
                         "execution_metrics",
-                        Json::object()
-                            .set("orders", Json::int(orders.len() as i64))
-                            .set("fills", Json::int(fills))
-                            .set("unresolved_orders", Json::int(unresolved))
-                            .set("unknown_orders", Json::int(unknown)),
+                        execution_metrics(core, orders.iter().map(|(_, order)| *order)),
                     ),
                 Json::Null,
             )
@@ -579,7 +666,7 @@ pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -
         .ok_or_else(|| unavailable("HISTORY_INSTALLATION_BOUNDARY_UNAVAILABLE"))?;
     let decision_page = wants_decisions.then_some(offset..=offset + limit);
     let (order_ids, decisions) =
-        installed_orders_and_decisions(interval, &install.owner, install.version, Mode::Paper, decision_page)?;
+        installed_orders_and_decisions(interval, &install.owner, install.version, Mode::Paper, None, decision_page)?;
 
     let response = Json::object()
         .set("status", Json::str("HISTORICAL"))
@@ -595,12 +682,6 @@ pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -
             "financial_revision",
             Json::int(head_event.financial_revision as i64),
         );
-    let finish = |response: Json, data, next| {
-        response
-            .set("data", data)
-            .set("next_offset", next)
-            .set("observed_at_ns", Json::int(jsonutil::now_ns()))
-    };
     if wants_decisions {
         let (data, next) = format_page(decisions, offset, limit);
         return Ok(finish(
@@ -624,7 +705,13 @@ pub fn read(lane: &Path, id: &str, section: &str, offset: usize, limit: usize) -
                 .ok_or_else(|| unavailable("HISTORY_ORDER_IDENTITY_MISMATCH"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let (data, next) = project_section(&events, &config, &core, orders.as_slice(), &install.owner, section, offset, limit)?;
+    if matches!(section, "orders" | "fills") {
+        return activity_page(
+            response.set("order_scope", Json::str("PAPER_INSTALLATION")),
+            &events, &core, &orders, &install.owner, offset, limit,
+        );
+    }
+    let (data, next) = project_book_section(&config, &core, &orders, &install.owner, section, offset, limit)?;
     let data = if section == "performance" && config.product == Product::Perpetual {
         let breach = core.paper_maintenance_breach();
         let source = core.paper_margin_policy_source();
@@ -696,6 +783,17 @@ pub fn read_live(lane: &Path, section: &str, offset: usize, limit: usize) -> Res
 }
 
 pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usize, contract: Option<&str>) -> Result<Json> {
+    read_live_snapshot(lane, LivePage { contract, section, offset, limit, overview: false })
+}
+
+/// Read the visible full-lane trading records and overview from one durable
+/// database snapshot. Contract-specific reads retain their separate selector.
+pub fn read_live_view(lane: &Path, section: &str, offset: usize, limit: usize) -> Result<Json> {
+    read_live_snapshot(lane, LivePage { contract: None, section, offset, limit, overview: true })
+}
+
+fn read_live_snapshot(lane: &Path, page: LivePage<'_>) -> Result<Json> {
+    let LivePage { section, offset, limit, contract, overview } = page;
     if !(1..=100).contains(&limit) || offset > i64::MAX as usize - limit {
         return Err(unavailable("HISTORY_PAGE_INVALID"));
     }
@@ -715,8 +813,7 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
     if !matches!(config.mode, Mode::Live | Mode::LiveControlled) {
         return Err(unavailable("HISTORY_LANE_NOT_LIVE"));
     }
-    let (owner, version) = live_identity(&lane, &config)?;
-    let mismatch = || unavailable("HISTORY_LIVE_WORKER_IDENTITY_MISMATCH");
+    let opening = live_identity(&lane, &config)?;
     let stream_id = RecoveryConfig::stream_id_for_risk_domain(&config.risk_domain);
     let mut pg_config = JournalConfig::load(&lane_file(&lane, &lane.join("journal.json"))?)?.pg;
     pg_config.application_name = "myrmeon-live-history".into();
@@ -740,6 +837,82 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
     let head_event = events
         .last()
         .ok_or_else(|| unavailable("HISTORY_DURABLE_PREFIX_UNAVAILABLE"))?;
+    let response = Json::object()
+        .set("status", Json::str("HISTORICAL"))
+        .set("source", Json::str("journal"))
+        .set("mode", Json::str(config.mode.as_str()))
+        .set("section", Json::str(section))
+        .set(
+            "lane_id",
+            Json::str(lane.file_name().and_then(|name| name.to_str()).unwrap_or("lane")),
+        )
+        .set("logical_run", Json::str(&config.logical_run))
+        .set("risk_domain", Json::str(&config.risk_domain))
+        .set("account", Json::str(&config.account))
+        .set("journal_stream", Json::str(&stream_id))
+        .set("durable_prefix", Json::int(head.durable_prefix as i64))
+        .set("durable_digest", Json::str(head.durable_digest.hex()))
+        .set(
+            "financial_revision",
+            Json::int(head_event.financial_revision as i64),
+        );
+    // Contract decisions expose original order counts too. Validate them against
+    // the same replay as orders and fills, even on a page with no rows.
+    let mut burns = contract_economics::Burns::default();
+    let core = if overview || section != "decisions" || contract.is_some() {
+        let mut core = configured_core(&config, &TimelineId::new(config.timeline.clone())?)?;
+        install_opening_state(&config, &mut core)?;
+        if contract.is_some() && section == "orders" && config.product == Product::PredictionClaim {
+            crate::recovery::replay_durable_epochs_with(&epochs, &mut core, |core, tail| {
+                core.replay_batch_observed(tail, |before, event| burns.observe(before, event))
+            })?;
+        } else {
+            replay_durable_epochs(&epochs, &mut core)?;
+        }
+        Some(core)
+    } else {
+        None
+    };
+    project_live_page(&config, opening, &events, core.as_ref(), response, page, &burns)
+}
+
+#[derive(Clone, Copy)]
+struct LivePage<'a> {
+    overview: bool,
+    contract: Option<&'a str>,
+    section: &'a str,
+    offset: usize,
+    limit: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn project_live_contract(
+    config: &ServiceConfig,
+    events: &[&DomainEvent],
+    core: &EconomicCore,
+    contract: &str,
+    section: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Json> {
+    // In-memory manual opening. Stream metadata is only supplied by the DB reader.
+    assert!(config.has_manual_book());
+    let opening = live_identity(Path::new("."), config)?;
+    project_live_page(config, opening, events, Some(core),
+        Json::object().set("section", Json::str(section)),
+        LivePage { contract: Some(contract), section, offset, limit, overview: false }, &Default::default())
+}
+
+fn project_live_page(
+    config: &ServiceConfig,
+    (owner, version): (StrategyId, Option<String>),
+    events: &[&DomainEvent],
+    core: Option<&EconomicCore>,
+    response: Json,
+    LivePage { contract, section, offset, limit, overview }: LivePage<'_>,
+    burns: &contract_economics::Burns,
+) -> Result<Json> {
+    let mismatch = || unavailable("HISTORY_LIVE_WORKER_IDENTITY_MISMATCH");
     // The account may install multiple strategies. Select the exact durable
     // activation interval, even when successive tickets use the same strategy.
     let mut selected = None;
@@ -758,12 +931,13 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
                     return Err(mismatch());
                 }
                 known.insert(strategy.clone());
-                if selected.as_ref().is_some_and(|(_, id, _)| *id == strategy) {
+                if selected.as_ref().is_some_and(|(_, id, _, _)| *id == strategy) {
                     end = end.min(index);
                 }
                 if contract == Some(row.str_field("contract_id")?) {
                     if selected.is_some() { return Err(mismatch()); }
-                    selected = Some((index, strategy, Some(definition.str_field("strategy_version")?.to_owned())));
+                    let binding = contract_orders::activation(event)?;
+                    selected = Some((index, strategy, Some(definition.str_field("strategy_version")?.to_owned()), Some(binding)));
                 }
             }
         }
@@ -777,20 +951,20 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
             return Err(unavailable("HISTORY_STREAM_IDENTITY_MISMATCH"));
         }
     }
-    let (start, owner, version) = match contract {
+    let (start, owner, version, binding) = match contract {
         Some(_) => selected.ok_or_else(mismatch)?,
-        None => (0, owner, version),
+        None => (0, owner, version, None),
     };
     let wants_decisions = section == "decisions";
     let decision_page = wants_decisions.then_some(offset..=offset + limit);
     let (order_ids, decisions) = if let Some(version) = &version {
-        installed_orders_and_decisions(&events[start..end], &owner, version, config.mode, decision_page)?
+        installed_orders_and_decisions(&events[start..end], &owner, version, config.mode, binding.as_ref(), decision_page)?
     } else {
         if wants_decisions {
             return Err(unavailable("HISTORY_SECTION_UNAVAILABLE"));
         }
         // Manual installations carry a request identity instead of a strategy
-        // decision. Full replay below verifies the request, owner and order.
+        // decision. Full replay verifies the request, owner and order.
         let ids = events.iter().filter(|event| event.event_type == DomainEventType::OrderInstalled
             && event.payload.str_field("personal_book") == Ok(owner.as_str()))
             .map(|event| event.order_ref.ok_or_else(mismatch))
@@ -798,46 +972,35 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
         (ids, Vec::new())
     };
 
-    let response = Json::object()
-        .set("status", Json::str("HISTORICAL"))
-        .set("source", Json::str("journal"))
-        .set("mode", Json::str(config.mode.as_str()))
-        .set("section", Json::str(section))
-        .set(
-            "lane_id",
-            Json::str(lane.file_name().and_then(|name| name.to_str()).unwrap_or("lane")),
-        )
-        .set("logical_run", Json::str(&config.logical_run))
-        .set("risk_domain", Json::str(&config.risk_domain))
-        .set("account", Json::str(&config.account))
-        .set("journal_stream", Json::str(&stream_id))
+    if let Some(binding) = binding.as_ref() {
+        let core = core.ok_or_else(mismatch)?;
+        contract_orders::verify(binding, &order_ids, core.orders().map(|(id, order)| {
+            (id, order, core.capital().order_owner(id))
+        }))?;
+    }
+    let response = response
         .set("strategy_id", Json::str(owner.as_str()))
-        .set("strategy_version", version.map_or(Json::Null, Json::str))
-        .set("durable_prefix", Json::int(head.durable_prefix as i64))
-        .set("durable_digest", Json::str(head.durable_digest.hex()))
-        .set(
-            "financial_revision",
-            Json::int(head_event.financial_revision as i64),
-        );
-    let finish = |response: Json, data, next| {
-        response
-            .set("data", data)
-            .set("next_offset", next)
-            .set("observed_at_ns", Json::int(jsonutil::now_ns()))
+        .set("strategy_version", version.map_or(Json::Null, Json::str));
+    let response = match contract {
+        Some(id) => response.set("contract_id", Json::str(id)),
+        None => response,
     };
-    if wants_decisions {
+    let decision_record = if wants_decisions {
         let (data, next) = format_page(decisions, offset, limit);
-        return Ok(finish(
-            response
-                .set("coverage", Json::str("LANE_JOURNAL_ACCEPTED_REJECTED")),
+        let record = finish(
+            response.clone().set("coverage", Json::str("LANE_JOURNAL_ACCEPTED_REJECTED")),
             data,
             next,
-        ));
-    }
+        );
+        if !overview {
+            return Ok(record);
+        }
+        Some(record)
+    } else {
+        None
+    };
 
-    let mut core = configured_core(&config, &TimelineId::new(config.timeline.clone())?)?;
-    install_opening_state(&config, &mut core)?;
-    replay_durable_epochs(&epochs, &mut core)?;
+    let core = core.ok_or_else(mismatch)?;
     let orders = order_ids
         .iter()
         .map(|id| {
@@ -847,10 +1010,106 @@ pub fn read_live_contract(lane: &Path, section: &str, offset: usize, limit: usiz
                 .ok_or_else(|| unavailable("HISTORY_ORDER_IDENTITY_MISMATCH"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let (data, next) = project_section(&events, &config, &core, orders.as_slice(), &owner, section, offset, limit)?;
-    Ok(finish(
-        response.set("coverage", Json::str("LANE_JOURNAL_STREAM")),
-        data,
-        next,
-    ))
+    let project = |section: &str, offset: usize| -> Result<Json> {
+        let response = response.clone().set("section", Json::str(section)).set("coverage", Json::str("LANE_JOURNAL_STREAM"));
+        if matches!(section, "orders" | "fills") {
+            let response = match (binding.as_ref(), section, config.product) {
+                (Some(owner), "orders", Product::Spot | Product::PredictionClaim | Product::Perpetual)
+                    if core.config().descriptor.product == config.product => response.set(
+                    "contract_economics",
+                    contract_economics::project(core, owner, &orders, events, burns)?,
+                ),
+                _ => response,
+            };
+            let scope = if contract.is_some() {
+                "LIVE_CONTRACT"
+            } else if config.has_manual_book() {
+                "LIVE_MANUAL_BOOK"
+            } else {
+                "LIVE_STRATEGY"
+            };
+            return activity_page(
+                response.set("order_scope", Json::str(scope)),
+                events, core, &orders, &owner, offset, limit,
+            );
+        }
+        let (data, next) = project_book_section(config, core, &orders, &owner, section, offset, limit)?;
+        Ok(finish(response, data, next))
+    };
+    if !overview {
+        return project(section, offset);
+    }
+    live_view_pages(section, offset, limit, decision_record, project)
+}
+
+fn live_view_pages(
+    section: &str,
+    offset: usize,
+    limit: usize,
+    decision_record: Option<Json>,
+    project: impl Fn(&str, usize) -> Result<Json>,
+) -> Result<Json> {
+    // The client asks for one visible page and three summary panels. All
+    // share one verified owner, replay and order set. No cache survives the
+    // call, so an identity change or a new durable head forces a fresh read.
+    let summary = ["performance", "assets", "fills"];
+    let mut pages = Vec::with_capacity(4);
+    let entry = |offset: usize, record: Json| Json::object()
+        .set("offset", Json::int(offset as i64))
+        .set("limit", Json::int(limit as i64))
+        .set("record", record);
+    for name in summary {
+        pages.push(entry(0, project(name, 0)?));
+    }
+    if offset != 0 || !summary.contains(&section) {
+        let selected = match decision_record {
+            Some(record) => record,
+            None => project(section, offset)?,
+        };
+        pages.push(entry(offset, selected));
+    }
+    Ok(Json::object()
+        .set("schema", Json::str("myrmeon-live-history-view/1"))
+        .set("pages", Json::array(pages)))
+}
+
+#[cfg(test)]
+pub(crate) mod order_metrics_tests;
+
+#[test]
+fn history_live_view_projects_distinct_pages_once_and_propagates_errors() {
+    let row = |name: &str, start: usize| Json::str(format!("{name}/{start}"));
+    for (section, offset, extra) in [
+        ("fills", 0, None),
+        ("assets", 0, None),
+        ("performance", 0, None),
+        ("fills", 25, Some("fills/25")),
+        ("orders", 0, Some("orders/0")),
+        ("decisions", 25, Some("verified decision page")),
+    ] {
+        let decisions = (section == "decisions").then(|| Json::str("verified decision page"));
+        let calls = std::cell::Cell::new(0);
+        let view = live_view_pages(section, offset, 25, decisions, |name, start| {
+            calls.set(calls.get() + 1);
+            Ok(row(name, start))
+        }).unwrap();
+        assert_eq!(view.str_field("schema"), Ok("myrmeon-live-history-view/1"));
+        let pages = view.get("pages").unwrap().as_array().unwrap();
+        let mut expected = vec!["performance/0", "assets/0", "fills/0"];
+        expected.extend(extra);
+        assert_eq!(pages.len(), expected.len());
+        assert_eq!(calls.get(), pages.len() - usize::from(section == "decisions"));
+        for (i, (page, name)) in pages.iter().zip(expected).enumerate() {
+            assert_eq!(page.str_field("record"), Ok(name));
+            assert_eq!(page.int_field("offset"), Ok(if i == 3 { offset as i64 } else { 0 }));
+            assert_eq!(page.int_field("limit"), Ok(25));
+        }
+    }
+    assert!(live_view_pages("orders", 0, 1, None, |name, start| {
+        if name == "assets" { Err(unavailable("HISTORY_LEDGER_UNAVAILABLE")) }
+        else { Ok(row(name, start)) }
+    }).is_err());
+    for (section, offset, limit) in [("missing", 0, 25), ("orders", usize::MAX, 1), ("fills", 0, 101)] {
+        assert!(read_live_view(Path::new("."), section, offset, limit).is_err());
+    }
 }

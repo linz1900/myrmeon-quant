@@ -155,6 +155,8 @@ impl ReplayExecution {
         };
         if self.config.product == Product::Perpetual {
             settings.set("perp", self.config.perp_margin.to_json()
+                .set("quantity_unit", Json::str("BASE_ASSET"))
+                .set("contract_multiplier", Json::str("1"))
                 .set("initial_margin_basis", Json::str("CHECK_AT_ADMISSION_AND_EACH_INCREASING_EXECUTION_PRICE"))
                 .set("maintenance_basis", Json::str("POSTED_POSITION_MARGIN_PLUS_UNREALIZED_PNL_AT_FRESH_SAME_MARKET_PERP_MARK"))
                 .set("breach_policy", Json::str("STOP_AT_FIRST_OBSERVED_BREACH"))
@@ -381,6 +383,7 @@ impl ReplayExecution {
     ) -> Result<(Vec<VenueReport>, &'static str)> {
         let quote = AssetId::new(&self.config.quote)?;
         let template = VenueReport {
+            claim_position: None,
             venue: order.venue.clone(),
             account: AccountId::new(&self.config.account)?,
             instrument: order.instrument.clone(),
@@ -447,7 +450,11 @@ impl ReplayExecution {
             }
         }
         let fees = FeeSchedule { taker_bps: self.config.fee_bps };
+        let ordinary_spot = order.product == Product::Spot && order.buy_budget.is_none();
         let outcome = match (order.product, order.buy_budget) {
+            (Product::Spot, None) => self.book.quote_spot_ioc(
+                order.side, order.price, order.qty, &fees, &self.config.spot_fees,
+            )?,
             (Product::PredictionClaim, Some(budget)) => self.book.quote_prediction_budget(
                 order.price, match self.config.prediction_tick {
                     Some(tick) => budget.on_prediction_grid(order.price, tick)?,
@@ -489,8 +496,14 @@ impl ReplayExecution {
                 native_trade_id: Some(format!("replay-t{}", self.venue_fills + 1)),
                 price: fill.price,
                 qty: fill.qty,
-                fee: fees.fill_fee(order.product, &self.config.spot_fees, &fill)?,
-                gross_quote: if order.product == Product::PredictionClaim || order.buy_budget.is_some() {
+                // The ordinary Spot quote already allocated cumulative rounding
+                // to each fill. Repricing these levels separately can create debt.
+                fee: if ordinary_spot {
+                    fill.fee
+                } else {
+                    fees.fill_fee(order.product, &self.config.spot_fees, &fill)?
+                },
+                gross_quote: if ordinary_spot || order.product == Product::PredictionClaim || order.buy_budget.is_some() {
                     Some(fill.principal)
                 } else {
                     None
