@@ -1,5 +1,11 @@
 # Myrmeon Quant 2.5.1 · Windows x64
 
+## Unreleased source change · Backtest diagnostics
+
+Research clients can inspect [observed Backtest stages](mcp/README.md#backtest-diagnostics) without task reconciliation. The supervised worker requests bounded Replay codes and older tasks remain readable. Clients must discover the tool in the live catalogue. No new installer, version tag or desktop control is included. See [development checks](VALIDATION-BACKTEST-DIAGNOSTICS.md).
+
+## Released 2.5.1
+
 Research release. See [Windows validation and limitations](VALIDATION-2.5.1.md) and [migration instructions](docs/MIGRATION.md).
 
 - Order details distinguish a refusal during admission, before gateway handoff, before the first write and at the venue when evidence is available. Unknown outcomes stay pending. Older records may lack a precise reason.

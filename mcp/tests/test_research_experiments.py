@@ -244,10 +244,16 @@ class Experiments(unittest.TestCase):
                 clock[0] += seconds
             def resolve(host, route, params):
                 return {"id": str(int(clock[0])), "slug": route.split("/")[-1]}, {}
-            with (patch.object(segments.time, "time", side_effect=lambda: clock[0]),
+            def capture(command, **kwargs):
+                duration = int(command[command.index("--seconds") + 1])
+                deadline = int(command[command.index("--deadline-ns") + 1])
+                advance(duration)
+                self.assertEqual(int(clock[0] * segments.SECOND), deadline)
+                return SimpleNamespace(returncode=0)
+            with (patch.object(segments.time, "time_ns", side_effect=lambda: int(clock[0] * segments.SECOND)),
                   patch.object(segments.time, "sleep", side_effect=advance),
                   patch("myrmeon_mcp_polymarket.read_public", side_effect=resolve) as public,
-                  patch.object(segments.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as reader):
+                  patch.object(segments.subprocess, "run", side_effect=capture) as reader):
                 segments.record(folder, folder)
                 self.assertEqual([call.args[1].split("/")[-1] for call in public.call_args_list],
                                  [asset + "-updown-15m-0", asset + "-updown-15m-900"])

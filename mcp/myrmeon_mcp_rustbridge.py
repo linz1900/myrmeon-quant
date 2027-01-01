@@ -395,6 +395,7 @@ class RustBridge:
         result_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         env = minimal_env()
+        env["MYRMEON_REPLAY_DIAGNOSTICS"] = "1"
         flags = []
         # Only an explicit local research profile can supply executable code.
         # The request provides a digest. Never accept a path or inherit operator settings.

@@ -1,5 +1,11 @@
 # Myrmeon architecture
 
+## Backtest diagnostics in development
+
+[ADR-0232](docs/adr/0232-backtest-diagnostics.md) records why the task owner stores bounded events with each task and why a separate research read skips recovery. The observer never controls Replay. Only existing outcome and report verification paths establish completion.
+
+## Existing architecture decisions
+
 [ADR 0231](docs/adr/0231-order-reservations-and-recovery.md) binds continuous sends to their originating session and separates previews from authority changes. Service reviews applied cancellation ambiguity and Spot exposure per placement. Durable recovery of an open remainder, operator permissions and rejection provenance each use their own evidence.
 
 [ADR 0230](docs/adr/0230-contract-closure-and-report-review.md) binds historical exits to their original generation. Delivery counts protect the incoming batch while the Service rechecks each installed order against its own reservation, authority and risks before the Gateway writes.

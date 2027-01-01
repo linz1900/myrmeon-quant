@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import myrmeon_mcp_polymarket as polymarket
+import myrmeon_mcp_diagnostics as backtest_diagnostics
 import myrmeon_paper_trace as paper_trace
 import myrmeon_mcp_workbench as workbench
 import myrmeon_mcp_experiments as experiments
@@ -210,6 +211,7 @@ SCHEMAS = {
     "list_backtest_versions": schema({"strategy_id": ID, "strategy_version": ID, "manifest_digest": DIGEST}),
     "list_backtest_runs": schema({"before": schema({"created_at_ns": INT, "task_id": ID}, ("created_at_ns", "task_id")), "strategy_id": ID, "strategy_version": ID, "manifest_digest": DIGEST, "limit": LIMIT}),
     "prepare_backtest_data": schema({"dataset_ids": array(ID, 1)}, ("dataset_ids",)),
+    "read_backtest_diagnostics": schema({"task_id": {"type":"string","pattern":"^task-[0-9a-f]{24}$"}}, ("task_id",)),
     "read_backtest_result": schema({"task_id": {"type":"string","pattern":"task-[0-9a-f]{24}"}, "field": ID, "offset": INT, "limit": {"type":"integer","minimum":1,"maximum":98304}}, ("task_id",)),
 }
 SCOPES = {
@@ -227,6 +229,7 @@ SCOPES = {
     "capital_preflight_contract": ("capital_use",), "capital_activate_contract": ("capital_use",),
     "get_strategy_language": ("research",), "compose_strategy": ("research", "data"), "get_component_plan": ("research",),
     "request_paper_activation": ("deploy",), "get_paper_strategy": ("control",), "get_strategy_versions": ("control",), "read_backtest_result": ("research","data"),
+    "read_backtest_diagnostics": ("research", "data"),
     "list_backtest_versions": ("research", "data"), "list_backtest_runs": ("research", "data"), "prepare_backtest_data": ("data",),
 }
 DESCRIPTIONS = {
@@ -265,6 +268,7 @@ DESCRIPTIONS = {
     "list_backtest_versions": "List locally validated or operator-registered strategy artifacts eligible for Backtest, with exact market and input bindings.",
     "list_backtest_runs": "List recent durable Backtest task IDs for the authenticated research principal.",
     "prepare_backtest_data": "Materialize explicitly selected, operator-registered public archives in the verified local cache. Uses dataset IDs and immutable checksum-pinned sources.",
+    "read_backtest_diagnostics": "Read the current principal's Backtest lifecycle stages and bounded diagnostic codes. No reconciliation, report access or raw logs. A trace never proves completion.",
     "read_backtest_result": "Read a verified Rust report or one top-level field. Compare report_sha256 and report_size_bytes with get_task on every page. Large values use byte-offset base64 pages and a separate sha256 for reassembly.",
 }
 
@@ -995,11 +999,13 @@ class Product:
                                                   "registered_at_ns":time.time_ns()}))
                 data["plan_id"]=plan_id
             return data
-        if name=="read_backtest_result":
+        if name in ("read_backtest_diagnostics", "read_backtest_result"):
             task=ledger.get_task(args["task_id"])
             if (not task or task.get("task_id") != args["task_id"]
                     or task.get("principal") != self.principal or task.get("task_type") != "BACKTEST"):
                 raise BridgeError("TASK_NOT_FOUND",args["task_id"])
+            if name == "read_backtest_diagnostics":
+                return {"diagnostics": backtest_diagnostics.view(task)}
             if task.get("state") not in ("SUCCEEDED","ABORTED","REFUSED"):
                 raise BridgeError("RESULT_NOT_READY",str(task.get("state")))
             path = Path(task["result_path"]) if task.get("result_path") else None

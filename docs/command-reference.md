@@ -136,6 +136,7 @@ Every managed request binds `grant_id` and `grant_generation` on the configured 
 | `cancel_backtest` | Request cancellation of a backtest owned by the current principal · 取消回测 | `task_id`, `command_id` | `reason` | `research`, `data` | Request cancellation |
 | `get_task` | Read your task state and outcome · 查进度与结果状态 | `task_id` | — | Task owner¹ | Read |
 | `list_backtest_runs` | Find your previous runs and task IDs · 找历史实验 | — | `before`, `strategy_id`, `strategy_version`, `manifest_digest`, `limit` | `research`, `data` | Read |
+| `read_backtest_diagnostics` | Inspect observed Backtest stages and fixed error codes | `task_id` | — | `research`, `data` | Read |
 | `read_backtest_result` | Read a saved report, field or page · 读取报告与明细 | `task_id` | `field`, `offset`, `limit` | `research`, `data` | Read |
 
 ## Paper operations · Paper 策略运行

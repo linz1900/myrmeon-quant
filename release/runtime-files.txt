@@ -74,6 +74,7 @@ mcp/POLYMARKET.md
 mcp/requirements.lock.txt
 mcp/myrmeon_mcp_env.py
 mcp/myrmeon_mcp_ledger.py
+mcp/myrmeon_mcp_diagnostics.py
 mcp/myrmeon_worker_checkpoint.py
 mcp/myrmeon_mcp_lifecycle.py
 mcp/myrmeon_mcp_connection.py

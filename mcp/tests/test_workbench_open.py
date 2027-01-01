@@ -37,7 +37,8 @@ class WorkbenchOpenTests(TestCase):
         names = [tool.name for tool in server.TOOL_OBJECTS]
         self.assertNotIn("submit_single_contract", names)
         self.assertIn("generate_contract", names)
-        self.assertEqual(len(names), 66)
+        self.assertCountEqual(names, server.SCHEMAS.keys())
+        self.assertEqual(names.count("read_backtest_diagnostics"), 1)
         self.assertEqual(names.count("open_workbench"), 1)
         self.assertEqual(server.TOOL_SCOPES["open_workbench"], ())
         self.assertNotIn("open_workbench", WORKBENCH_TOOLS)

@@ -1,5 +1,9 @@
 # Myrmeon roadmap
 
+## Backtest observation · 2027-01-01
+
+Implemented a [read-only task timeline](mcp/README.md#backtest-diagnostics) and opt-in Replay codes in source. Isolated Windows MCP and CLI checks passed. Packaging, installed upgrade checks, desktop acceptance and real workload evidence remain open. See [validation](VALIDATION-BACKTEST-DIAGNOSTICS.md).
+
 ## 2.5.1 · Windows x64
 
 [Order review and recovery](docs/adr/0231-order-reservations-and-recovery.md) covers Worker disconnection, preview isolation, uncertain cancellations, Spot limits, verified partial remainders, independent operator actions and refusal provenance. The local UI-KIT-08 archive passed [targeted verification](VALIDATION-2.5.1.md#local-release-archive), including both desktop submission outcomes. The original 07a refusal still lacks evidence for attribution. Preserve historical uncertainty and future diagnostic evidence separately.

@@ -266,6 +266,7 @@ fn main() {
         return;
     }
 
+    let diagnostics = Diagnostics::start(&explicit);
     let mut args = std::env::args().skip(1);
     let mut external=false;
     let mut profile=false;
@@ -277,25 +278,23 @@ fn main() {
             "--strategy-profile" if !external && !profile => profile=true,
             "--config" => config = args.next().map(PathBuf::from),
             "--out" => output = args.next().map(PathBuf::from),
-            other => {
-                eprintln!("unknown argument {other}");
-                std::process::exit(EXIT_USAGE);
-            }
+            other => diagnostics.finish(EXIT_USAGE, "USAGE", || eprintln!("unknown argument {other}")),
         }
     }
     let Some(config) = config else {
-        eprintln!("usage: myrmeon-replay --config <backtest.json> [--out report.json]");
-        std::process::exit(EXIT_USAGE);
+        diagnostics.finish(EXIT_USAGE, "USAGE", || {
+            eprintln!("usage: myrmeon-replay --config <backtest.json> [--out report.json]");
+        });
     };
     let config_identity = config_identity(&config);
     let result = if profile {
         let Some(path)=output.as_deref() else {
-            eprintln!("--strategy-profile requires --out");std::process::exit(EXIT_USAGE)
+            diagnostics.finish(EXIT_USAGE, "USAGE", || eprintln!("--strategy-profile requires --out"));
         };
         myrmeon_runtime::run_profile_replay(&config,path)
     } else if external {
         let Some(path)=output.as_deref() else {
-            eprintln!("--strategy-stdio requires --out");std::process::exit(EXIT_USAGE)
+            diagnostics.finish(EXIT_USAGE, "USAGE", || eprintln!("--strategy-stdio requires --out"));
         };
         backtest::run_external(&config,path,callback)
     } else {
@@ -317,29 +316,26 @@ fn main() {
             match status.as_str() {
                 OUTCOME_COMPLETE => {
                     // Only a real COMPLETE outcome returns success.
-                    std::process::exit(EXIT_COMPLETE);
+                    diagnostics.finish(EXIT_COMPLETE, "COMPLETE", || {});
                 }
-                OUTCOME_ABORTED => {
+                OUTCOME_ABORTED => diagnostics.finish(EXIT_ABORTED, abort_code(&reason), || {
                     eprintln!(
                         "outcome ABORTED ({reason}): the partial result is preserved and was \
                          written to --out; this is not a complete backtest result"
                     );
-                    std::process::exit(EXIT_ABORTED);
-                }
-                OUTCOME_REFUSED => {
+                }),
+                OUTCOME_REFUSED => diagnostics.finish(EXIT_DATA_QUALITY_REFUSED, "REFUSED", || {
                     eprintln!(
                         "outcome REFUSED ({reason}): no complete performance result exists; \
                          refusing to report success"
                     );
-                    std::process::exit(EXIT_DATA_QUALITY_REFUSED);
-                }
-                other => {
+                }),
+                other => diagnostics.finish(EXIT_FAILED, "INVALID_OUTCOME", || {
                     eprintln!(
                         "unrecognized outcome.status {other:?}: completion cannot be proven; \
                          refusing to report success"
                     );
-                    std::process::exit(EXIT_FAILED);
-                }
+                }),
             }
         }
         Err(err) => {
@@ -351,19 +347,93 @@ fn main() {
                 let refusal = refusal_record(&config, &config_identity, &rendered, output.as_deref());
                 if let Some(path) = output.as_deref() {
                     if let Err(save_err) = jsonutil::save(path, &refusal) {
-                        eprintln!("could not write refusal record to {}: {save_err}", path.display());
+                        if !diagnostics.0 {
+                            eprintln!("could not write refusal record to {}: {save_err}", path.display());
+                        }
                     }
                 }
                 if !external {println!("{}", refusal.canonical_string());}
-                eprintln!(
-                    "data-quality refusal ({DATA_QUALITY_PREFIX}): no complete performance \
-                     result exists; refusing to report success"
-                );
-                std::process::exit(EXIT_DATA_QUALITY_REFUSED);
+                diagnostics.finish(EXIT_DATA_QUALITY_REFUSED, "DATA_QUALITY_REFUSED", || {
+                    eprintln!(
+                        "data-quality refusal ({DATA_QUALITY_PREFIX}): no complete performance \
+                         result exists; refusing to report success"
+                    );
+                });
             }
-            eprintln!("backtest failed: {rendered}");
-            std::process::exit(EXIT_FAILED);
+            diagnostics.finish(EXIT_FAILED, failure_code(&err), || eprintln!("backtest failed: {rendered}"));
         }
+    }
+}
+
+/// Configured Replay only. Never copy argument, callback or kernel text into a record.
+struct Diagnostics(bool);
+
+impl Diagnostics {
+    fn start(args: &[std::ffi::OsString]) -> Self {
+        let enabled = args.iter().any(|arg| arg == "--config")
+            && std::env::var_os("MYRMEON_REPLAY_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        if enabled {
+            Self::emit("STARTED", None);
+        }
+        Self(enabled)
+    }
+
+    fn record(code: &'static str, exit: Option<i32>) -> Json {
+        Json::object()
+            .set("schema", Json::str("myrmeon-replay-diagnostic/1"))
+            .set("stage", Json::str(if exit.is_some() { "FINISH" } else { "START" }))
+            .set("code", Json::str(code))
+            .set("exit_code", exit.map_or(Json::Null, |value| Json::int(i64::from(value))))
+    }
+
+    fn emit(code: &'static str, exit: Option<i32>) {
+        use std::io::Write;
+        // A closed diagnostic pipe must not change the backtest outcome.
+        let _ = writeln!(std::io::stderr().lock(), "{}", Self::record(code, exit).canonical_string());
+    }
+
+    fn finish(&self, exit: i32, code: &'static str, legacy: impl FnOnce()) -> ! {
+        if self.0 {
+            Self::emit(code, Some(exit));
+        } else {
+            legacy();
+        }
+        std::process::exit(exit);
+    }
+}
+
+fn abort_code(reason: &str) -> &'static str {
+    match reason {
+        "EVENT_LIMIT" => "EVENT_LIMIT",
+        "DECISION_LIMIT" => "DECISION_LIMIT",
+        "FILL_LIMIT" => "FILL_LIMIT",
+        "NON_DETERMINISTIC" => "NON_DETERMINISTIC",
+        "PERP_MAINTENANCE_MARGIN_BREACH" => "PERP_MAINTENANCE_MARGIN_BREACH",
+        _ => "ABORTED",
+    }
+}
+
+fn failure_code(error: &EconError) -> &'static str {
+    match error {
+        EconError::InvalidInput(_) => "INVALID_INPUT",
+        EconError::InvalidJson(_) => "INVALID_JSON",
+        EconError::InvalidDecimal(_) => "INVALID_DECIMAL",
+        EconError::Unsupported(
+            "incomplete or invalid strategy callback response"
+            | "External strategy callback unavailable or invalid. Worker must stop",
+        ) => "CALLBACK_FAILED",
+        EconError::Unsupported(_) => "UNSUPPORTED",
+        EconError::DeadlineExceeded { .. } => "DEADLINE_EXCEEDED",
+        EconError::LimitExceeded { .. } => "LIMIT_EXCEEDED",
+        EconError::Overflow(_) | EconError::DivisionByZero(_) => "ARITHMETIC_ERROR",
+        EconError::InsufficientFunds { .. } => "INSUFFICIENT_FUNDS",
+        EconError::InsufficientInventory { .. } => "INSUFFICIENT_INVENTORY",
+        EconError::Conflict { .. } | EconError::DuplicateConflict { .. }
+        | EconError::StaleGeneration { .. } => "CONFLICT",
+        EconError::NotFound { .. } | EconError::UnknownOrder { .. } => "NOT_FOUND",
+        EconError::ModeViolation { .. } => "MODE_VIOLATION",
+        EconError::InvalidTransition { .. } | EconError::ClockNamespace { .. } => "RUNTIME_ERROR",
     }
 }
 
@@ -435,4 +505,44 @@ fn refusal_record(
             Json::Bool(false),
         )
         .set("exit_code", Json::int(EXIT_DATA_QUALITY_REFUSED as i64))
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_records_are_compact_and_have_only_four_fields() {
+        for (stage, code, exit) in [
+            ("START", "STARTED", None),
+            ("FINISH", "COMPLETE", Some(EXIT_COMPLETE)),
+            ("FINISH", "CALLBACK_FAILED", Some(EXIT_FAILED)),
+            ("FINISH", "USAGE", Some(EXIT_USAGE)),
+            ("FINISH", "PERP_MAINTENANCE_MARGIN_BREACH", Some(EXIT_ABORTED)),
+            ("FINISH", "DATA_QUALITY_REFUSED", Some(EXIT_DATA_QUALITY_REFUSED)),
+        ] {
+            let line = Diagnostics::record(code, exit).canonical_string();
+            assert!(line.len() < 128 && !line.contains(['\r', '\n']));
+            let value = Json::parse(&line).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 4);
+            assert_eq!(value.str_field("schema").unwrap(), "myrmeon-replay-diagnostic/1");
+            assert_eq!(value.str_field("stage").unwrap(), stage);
+            assert_eq!(value.str_field("code").unwrap(), code);
+            assert_eq!(value.get("exit_code"), Some(&exit.map_or(Json::Null, |v| Json::int(i64::from(v)))));
+        }
+    }
+
+    #[test]
+    fn diagnostic_codes_never_echo_untrusted_reason_or_error_text() {
+        let detail = "EVENT_LIMIT\n{\"code\":\"COMPLETE\"} C:\\private\\config.json".repeat(1000);
+        assert_eq!(abort_code(&detail), "ABORTED");
+        assert_eq!(abort_code("EVENT_LIMIT"), "EVENT_LIMIT");
+        assert_eq!(abort_code("NON_DETERMINISTIC"), "NON_DETERMINISTIC");
+        assert_eq!(failure_code(&EconError::InvalidInput(detail.clone())), "INVALID_INPUT");
+        assert_eq!(failure_code(&EconError::InvalidJson(detail)), "INVALID_JSON");
+        assert_eq!(failure_code(&EconError::Unsupported("private detail")), "UNSUPPORTED");
+        let callback = EconError::Unsupported("External strategy callback unavailable or invalid. Worker must stop");
+        assert_eq!(failure_code(&callback), "CALLBACK_FAILED");
+        assert_eq!(failure_code(&EconError::DeadlineExceeded { kind: "private" }), "DEADLINE_EXCEEDED");
+    }
 }

@@ -233,6 +233,7 @@ Records 0001–0006 were reconstructed on 2026-12-20 from code, commits and test
 | ADR-0225 | [Capacity across a local reservation](0225-reservation-overlap.md) | Which changes invalidate a wallet read before the first write? |
 | ADR-0226 | [Queued placement revalidation](0226-placement-revalidation.md) | When can a queued order survive a wallet refresh during historical review? |
 | ADR-0227 | [Order review and release](0227-order-review-and-release.md) | Which changes retire another placement and what proves non-delivery? |
+| ADR-0232 | [Backtest diagnostics](0232-backtest-diagnostics.md) | How can a client inspect a task without reconciliation? |
 | ADR-0231 | [Order reservations and recovery](0231-order-reservations-and-recovery.md) | Which evidence can retire a queued order or restore one operator action? |
 | ADR-0230 | [Contract closure and order review after venue reports](0230-contract-closure-and-report-review.md) | When can an earlier exit or a separate execution affect a pending order? |
 | ADR-0229 | [Separate local observations, public captures and Paper control](0229-mcp-observation-and-control.md) | Which rights does a connected Agent have? |

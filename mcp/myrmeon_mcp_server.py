@@ -188,6 +188,7 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 
 
 import myrmeon_mcp_product as product
+import myrmeon_mcp_diagnostics as backtest_diagnostics
 
 PRINCIPAL = setting("MYRMEON_MCP_PRINCIPAL").strip() or "local-probe-principal"
 GRANT_FILE = _env_path("MYRMEON_MCP_GRANT_FILE", CONFIG_DIR / "grants.json")
@@ -637,7 +638,7 @@ TOOL_OBJECTS = [
                                      open_world_hint=name in MARKET_RECORDING_TOOLS)
          if name in _OPERATIONS else
          ToolAnnotations(read_only_hint=True, open_world_hint=False)
-         if name in ("market_overview", "local_market_capabilities", "search_local_data", "read_local_fields") else
+         if name in ("market_overview", "local_market_capabilities", "search_local_data", "read_local_fields", "read_backtest_diagnostics") else
          ToolAnnotations(read_only_hint=name != "register_dataset", open_world_hint=False)
          if name in DATASET_TOOLS else None)
     for name in TOOL_ORDER
@@ -2799,10 +2800,11 @@ class BacktestService:
                 self.runner = self.bridge.spawn_backtest(config, result, log)
             except (BridgeError, OSError) as exc:
                 reason = exc.code if isinstance(exc, BridgeError) else "BACKTEST_START_FAILED"
-                self.ledger.update_task(task_id, **_backtest_end(TASK_FAILED, reason, str(exc)))
+                self.ledger.update_task(task_id, _diagnostic_frames=backtest_diagnostics.failure_frames(exc),
+                                        **_backtest_end(TASK_FAILED, reason, str(exc)))
                 self.task = None
                 return
-            self.ledger.update_task(task_id, runner_pid=self.runner.pid)
+            self.ledger.update_task(task_id, runner_pid=self.runner.pid, runner_started_at_ns=time.time_ns())
             self.cancel_exit = None
 
     def finish(self, task: dict[str, Any], exit_code: int | None) -> None:
@@ -2830,7 +2832,10 @@ class BacktestService:
                 state = TASK_FAILED
                 reason = {0: "BACKTEST_REPORT_MISSING", 2: "REPLAY_USAGE_ERROR", 3: "BACKTEST_REPORT_MISSING"}.get(exit_code, "REPLAY_FAILED")
                 detail = f"Replay exited {exit_code} without a usable report"
-            finalized = self.ledger.update_task(task_id, **_backtest_end(state, reason, native_error or detail, exit_code))
+            # A log hint is advisory. Only the process exit and verified report decide the outcome.
+            hint = backtest_diagnostics.replay_hint(native_error, exit_code)
+            finalized = self.ledger.update_task(task_id, _native_code=hint,
+                                                **_backtest_end(state, reason, native_error or detail, exit_code))
         else:
             finalized = self.ledger.finalize_backtest_task(task, report, exit_code)
         _audit({"event": "backtest_finished", "ts_ns": time.time_ns(), "task_id": task_id,
@@ -2930,7 +2935,7 @@ def _dispatch_selected(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _dispatch_operation(instance, name, arguments)
     if name not in ("get_session_context", "read_research_method", "update_research_objective",
                     "generate_contract", "propose_contract", "open_workbench", "market_overview", "local_market_capabilities",
-                    "search_local_data", "read_local_fields", *DATASET_TOOLS):
+                    "search_local_data", "read_local_fields", "read_backtest_diagnostics", *DATASET_TOOLS):
         instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
     # list pages/status) must never wait for a writer, and long external effects

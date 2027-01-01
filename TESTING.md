@@ -1,5 +1,9 @@
 # Testing Myrmeon on Windows
 
+## Backtest diagnostics · development
+
+From `mcp/` run `python -B -X utf8 -m unittest discover -s tests -p test_backtest_diagnostics.py` with the project MCP environment. From `native/` run `cargo test --locked -p myrmeon-runtime --bin myrmeon-replay`. Use a separate build target. See [test procedure and observed scope](VALIDATION-BACKTEST-DIAGNOSTICS.md).
+
 Historical log names and paths under `plans/` refer to the internal verification workspace. The public source tree omits those private records.
 
 ## 2.5.1 candidate

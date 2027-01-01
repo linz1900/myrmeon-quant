@@ -2601,6 +2601,9 @@ class DurableLedger:
         return counts
 
     def _write_task_locked(self, task: dict[str, Any], previous: dict[str, Any] | None) -> None:
+        if task.get("task_type") == "BACKTEST":
+            from myrmeon_mcp_diagnostics import record
+            record(task, previous)
         atomic_write_text(self._task_path(task["task_id"]), canonical_json(task))
         self._upsert_task_summary_locked(task)
         counts = self._task_counts_after(task, previous)

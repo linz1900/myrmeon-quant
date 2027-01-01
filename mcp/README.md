@@ -1,5 +1,13 @@
 # Myrmeon local MCP product
 
+## Backtest diagnostics
+
+Development builds that advertise `read_backtest_diagnostics` support a read for any Backtest state. With research access, call `list_backtest_runs` and copy one full task ID. For example, replace the synthetic ID in `read_backtest_diagnostics {"task_id":"task-aaaaaaaaaaaaaaaaaaaaaaaa"}`. The only argument is `task_id`. Other principals and non-Backtest IDs return `TASK_NOT_FOUND`. No new grant is required.
+
+The `diagnostics` object uses `myrmeon-backtest-diagnostics/1`. Its `state` is the durable task state at read time. `history` is `RECORDED` from queue creation, `PARTIAL` when only later changes were observed or `SNAPSHOT` when there is no usable history. Each event has `stage`, `state`, `at_ns`, `code` and `exit_code`. Unknown timestamps and absent codes may be null. A terminal event may include a matching `native_code`. The `frames` list can contain a Python basename, function and line for a launch failure.
+
+Read the events in stored order. `QUEUED`, `CLAIMED`, `STARTED`, `CANCEL_REQUESTED` and `FINISHED` can be absent when a stage was skipped or never observed. A cancellation request can lose a race with a verified result. An observed start means the owner obtained a process handle. For a failed run, `REPLAY_FAILED` with `INVALID_JSON` is a reason to check the selected input. Use [native report identity](#native-report-identity) for result verification. A diagnostic read performs no recovery. Ordinary connection records or other reads can still write audit entries and recover the ledger.
+
 ## Selecting a public market
 
 The research `market_overview` projection can narrow the view to a source, instrument and period. Inspect capability, current observation, retained coverage and engine mapping separately. A recording supplies observations. Replay requires an exact mapping to the configured input and interval. Missing simulation or private account permissions do not remove public sources. Discovery does not subscribe, record or place orders. See [public Reader operation](../docs/capabilities/Market-data.md#observe-and-record-a-public-feed).

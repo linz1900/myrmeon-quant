@@ -48,7 +48,8 @@ APPROVAL_SCHEMA = "myrmeon-mcp-approvals/1"
 # Task detail and activity also check task type before applying local read access.
 WORKBENCH_RESEARCH_READS = frozenset({"list_research_experiments", "read_research_experiment",
                                       "read_interval_series", "read_prediction_study", "read_event_study", "list_prediction_segments", "list_datasets", "get_dataset_quality", "read_market_history",
-                                      "list_backtest_versions", "list_backtest_runs", "read_backtest_result"})
+                                      "list_backtest_versions", "list_backtest_runs", "read_backtest_result",
+                                      "read_backtest_diagnostics"})
 WORKBENCH_READS = WORKBENCH_RESEARCH_READS | {"get_task", "get_local_activity", "get_storage_usage"}
 # These are exposed UI actions, not a grant: the facade still calls _authorize.
 WORKBENCH_RESEARCH_ACTIONS = frozenset({"freeze_prediction_study", "run_prediction_study", "record_prediction_books", "select_prediction_segment",
@@ -424,7 +425,7 @@ RESEARCH_TOOLS = frozenset({
     "list_market_captures", "read_market_capture", "read_recent_market", *MARKET_RECORDING_TOOLS,
     "get_strategy_language", "compose_strategy", "generate_contract", "get_component_plan",
     "list_backtest_versions", "list_backtest_runs", "prepare_backtest_data",
-    "read_backtest_result", "register_research_experiment", "list_research_experiments",
+    "read_backtest_result", "read_backtest_diagnostics", "register_research_experiment", "list_research_experiments",
     "read_research_experiment", "record_prediction_books", "list_prediction_segments",
     "select_prediction_segment", "read_event_study", "freeze_prediction_study",
     "run_prediction_study", "read_prediction_study", "prepare_backtest_example",
