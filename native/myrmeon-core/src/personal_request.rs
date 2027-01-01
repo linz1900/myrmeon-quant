@@ -339,6 +339,16 @@ impl EconomicCore {
     pub fn account_activity_page(&self, cursor: Option<&str>, limit: usize)
         -> Result<(Vec<(i64, &str, Option<LogicalOrderId>)>, Option<String>)>
     {
+        self.account_activity_matching(cursor, limit, |_, _| true)
+    }
+
+    /// Page the existing activity index without materializing unrelated orders.
+    /// A sparse match can yield a short page with a continuation. Bound the
+    /// work on the writer thread and resume after the last inspected key.
+    pub fn account_activity_matching(&self, cursor: Option<&str>, limit: usize,
+        mut include: impl FnMut(&str, Option<LogicalOrderId>) -> bool)
+        -> Result<(Vec<(i64, &str, Option<LogicalOrderId>)>, Option<String>)>
+    {
         use std::ops::Bound::{Excluded, Unbounded};
         let end = if let Some(cursor) = cursor {
             let key = if let Some(hex) = cursor.strip_prefix('o') {
@@ -354,9 +364,13 @@ impl EconomicCore {
         let mut entries = self.personal_activity.range((Unbounded, end)).rev();
         let mut page = Vec::new();
         let mut last = None;
-        for (&key, request) in entries.by_ref().take(limit) {
-            page.push((key.0, request.as_str(), key.2));
+        if limit == 0 { return Ok((page, None)); }
+        for (&key, request) in entries.by_ref().take(limit.max(1024)) {
             last = Some(key);
+            if include(request, key.2) {
+                page.push((key.0, request.as_str(), key.2));
+                if page.len() == limit { break; }
+            }
         }
         let next = last.filter(|_| entries.next().is_some()).map(|(time, seq, order)| {
             order.map_or_else(|| format!("{time}:{seq}"), |id| format!("o{}", id.hex()))

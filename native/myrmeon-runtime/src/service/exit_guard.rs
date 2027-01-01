@@ -16,7 +16,7 @@ fn invalid() -> EconError {
 
 #[derive(Default)]
 pub(super) struct Guards {
-    queue: std::collections::VecDeque<(u64, ApprovedOrderRef, Option<MarketTicket>, Option<(u64,Digest)>)>,
+    queue: std::collections::VecDeque<(u64, ApprovedOrderRef, Option<MarketTicket>, Option<(u64,Digest)>, Option<gateway::PersonalFence>)>,
     pub(super) active: BTreeMap<LogicalOrderId, String>,
 }
 
@@ -99,6 +99,7 @@ fn save(
 
 /// Never alter or synthesize the order. Verify a full reduction of the exact
 /// position guard after Core admission. Use the same order ID during recovery.
+#[cfg(test)]
 pub(super) fn queue(
     rt: &mut Runtime,
     p: &DecisionProposal,
@@ -106,6 +107,19 @@ pub(super) fn queue(
     marker: &Json,
     ticket: Option<MarketTicket>,
     lease: Option<(u64,Digest)>,
+    logical: &LogicalTime,
+    mono: &MonoTime,
+) -> Result<()> {
+    queue_worker(rt, p, order, marker, ticket, &WorkerPlacement { lease, input: None }, logical, mono)
+}
+
+pub(super) fn queue_worker(
+    rt: &mut Runtime,
+    p: &DecisionProposal,
+    order: &ApprovedOrderRef,
+    marker: &Json,
+    ticket: Option<MarketTicket>,
+    worker: &WorkerPlacement,
     logical: &LogicalTime,
     mono: &MonoTime,
 ) -> Result<()> {
@@ -183,14 +197,8 @@ pub(super) fn queue(
         g
     };
     group.reserve_child(leg, amount)?;
-    let seq = save(
-        rt.core_mut(),
-        &k,
-        &group,
-        order.logical_order_id,
-        logical,
-        mono,
-    )?;
+    let seq = exit_journal::write(rt, &order.strategy_instance, |core|
+        save(core, &k, &group, order.logical_order_id, logical, mono))?;
     rt.protection
         .guards
         .active
@@ -198,7 +206,7 @@ pub(super) fn queue(
     rt.protection
         .guards
         .queue
-        .push_back((seq, order.clone(), ticket, lease));
+        .push_back((seq, order.clone(), ticket, worker.lease, worker.fence(&rt.gateway, order)));
     risk_dispatch::request(rt, seq);
     Ok(())
 }
@@ -268,9 +276,10 @@ pub(super) fn sync(rt: &mut Runtime, id: LogicalOrderId) -> Result<()> {
         },
     )?;
     let k = k.clone();
+    let owner = o.strategy.clone();
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
-    save(rt.core_mut(), &k, &group, id, &logical, &mono)?;
+    exit_journal::write(rt, &owner, |core| save(core, &k, &group, id, &logical, &mono))?;
     if terminal {
         rt.protection.guards.active.remove(&id);
     }
@@ -278,6 +287,7 @@ pub(super) fn sync(rt: &mut Runtime, id: LogicalOrderId) -> Result<()> {
 }
 
 pub(super) fn release(rt: &mut Runtime) {
+    if rt.protection.guards.queue.is_empty() || super::defer_placements(rt) { return; }
     release_with(rt, capital::placement_lease)
 }
 pub(super) fn release_with(rt: &mut Runtime, lookup: impl Fn(&Runtime,&StrategyId,u64)->Option<Digest>) {
@@ -286,10 +296,10 @@ pub(super) fn release_with(rt: &mut Runtime, lookup: impl Fn(&Runtime,&StrategyI
         .guards
         .queue
         .front()
-        .is_some_and(|(seq, order, _, _)| risk_dispatch::covers(rt, *seq)
+        .is_some_and(|(seq, order, ..)| risk_dispatch::covers(rt, *seq)
             || rt.authority.now().ticks_ns >= order.deadline_mono_ns)
     {
-        let (_, order, ticket, lease) = rt.protection.guards.queue.pop_front().unwrap();
+        let (_, order, ticket, lease, fence) = rt.protection.guards.queue.pop_front().unwrap();
         let id = order.logical_order_id;
         let now = rt.authority.now();
         if !rt.stopped
@@ -321,7 +331,7 @@ pub(super) fn release_with(rt: &mut Runtime, lookup: impl Fn(&Runtime,&StrategyI
                         && pos.abs().is_ok_and(|v| v >= Cash::from(order.qty))
                 })
         {
-            submit_placement_with_capital(rt, &order, ticket, now.ticks_ns, lease.map(|(_, hash)|hash));
+            release_placement(rt, &order, ticket, now.ticks_ns, lease.map(|(_, hash)|hash), fence);
         } else {
             seal(rt, id, &now);
         }
@@ -329,21 +339,19 @@ pub(super) fn release_with(rt: &mut Runtime, lookup: impl Fn(&Runtime,&StrategyI
     }
 }
 pub(super) fn seal(rt: &mut Runtime, id: LogicalOrderId, now: &MonoTime) {
+    seal_for(rt, id, now, "PROTECTION_HELD_BEFORE_HANDOFF");
+}
+
+pub(super) fn seal_for(rt: &mut Runtime, id: LogicalOrderId, now: &MonoTime, reason: &'static str) {
     let time = rt.visible_time(now, None);
     let evidence = Json::object()
-        .set("reason", Json::str("PROTECTION_HELD_BEFORE_HANDOFF"))
+        .set("reason", Json::str(reason))
         .set("order", Json::str(id.hex()));
     rt.gateway.seal_order(id);
-    if rt
-        .core_mut()
-        .install_local_not_sent(
-            &id,
-            myrmeon_core::core::LocalNotSentReason::SealedBeforeHandoff,
-            &evidence,
-            &time,
-            now,
-        )
-        .is_ok()
+    if order_isolation::update_core(rt, |core| core.install_local_not_sent(
+        &id, myrmeon_core::core::LocalNotSentReason::SealedBeforeHandoff,
+        &evidence, &time, now,
+    )).is_ok()
     {
         rt.observe_scoped_responsibility(id);
     } else {

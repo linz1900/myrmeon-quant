@@ -233,6 +233,7 @@ mod tests {
         let mut pending = state(&prior);
         pending.pending = Some(PendingCapital {
             command_id: "change".into(),
+            prior_membership: None,
             all_managed: true,
             affected_strategies: Default::default(),
             credits: Default::default(),

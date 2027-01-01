@@ -337,8 +337,19 @@ fn valid_step(step: Option<u32>) -> Result<Option<u32>, BridgeError> {
 }
 
 #[tauri::command]
-fn captures_list(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
-    with_bridge(&state, "captures.list", json!({}), Ok)
+fn captures_list(
+    state: tauri::State<'_, BridgeState>,
+    offset: Option<u32>,
+    revision: Option<String>,
+) -> Result<Value, BridgeError> {
+    let params = match (offset, revision) {
+        (None, None) => json!({}),
+        (Some(offset), Some(revision)) if offset > 0 && revision.len() == 64
+            && revision.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            json!({"offset": offset, "revision": revision}),
+        _ => return Err(BridgeError::new("PARAMS_INVALID", "capture page")),
+    };
+    with_bridge(&state, "captures.list", params, Ok)
 }
 
 #[tauri::command]
@@ -566,8 +577,20 @@ fn bridge_hello(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeErr
 }
 
 #[tauri::command]
-fn research_datasets(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
-    with_bridge(&state, "research.datasets", json!({}), Ok)
+fn research_datasets(
+    state: tauri::State<'_, BridgeState>,
+    query: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+) -> Result<Value, BridgeError> {
+    let query = query.unwrap_or_default();
+    let limit = limit.unwrap_or(50);
+    if query.chars().count() > 160 || !(1..=200).contains(&limit) {
+        return Err(BridgeError::new("PARAMS_INVALID", ""));
+    }
+    with_bridge(&state, "research.datasets", json!({
+        "query": query, "offset": offset.unwrap_or_default(), "limit": limit,
+    }), Ok)
 }
 
 #[tauri::command]
@@ -658,6 +681,17 @@ fn research_target_register(
     )
 }
 
+// This remains readable while a selection marker blocks the Python dispatcher.
+#[tauri::command]
+async fn settings_build() -> Value {
+    let mut status = json!({"running":env!("CARGO_PKG_VERSION"), "selection":"unknown"});
+    #[cfg(windows)]
+    if let Ok(Some(details)) = tauri::async_runtime::spawn_blocking(installed_selection::build_info).await {
+        status.as_object_mut().unwrap().extend(details);
+    }
+    status
+}
+
 #[tauri::command]
 fn settings_snapshot(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
     with_bridge(&state, "settings.snapshot", json!({}), Ok)
@@ -707,6 +741,11 @@ fn settings_probe(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeE
 #[tauri::command]
 fn ai_permissions_get(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
     with_bridge(&state, "settings.ai_permissions", json!({}), Ok)
+}
+
+#[tauri::command]
+fn ai_connection_get(state: tauri::State<'_, BridgeState>) -> Result<Value, BridgeError> {
+    with_bridge(&state, "settings.ai_connection", json!({}), Ok)
 }
 
 #[tauri::command]
@@ -1304,13 +1343,20 @@ async fn manual_live_contract(request: Option<Value>) -> Result<Value, BridgeErr
 }
 
 #[tauri::command]
-async fn manual_live_review(intent: Value, account: Option<String>, language: String) -> Result<Value, BridgeError> {
+async fn manual_live_review(intent: Value, account: Option<String>, language: String, proposal_id: Option<String>) -> Result<Value, BridgeError> {
     if !intent.is_object() || intent.to_string().len() > 500_000 {
         return Err(BridgeError::new("CONTRACT_INVALID", "Expected contract JSON under 500 KB"));
     }
     tauri::async_runtime::spawn_blocking(move || {
         let mut bridge = spawn_bridge().map_err(|detail| BridgeError::new("BRIDGE_UNAVAILABLE", detail))?;
-        bridge.call("manual_live.review", json!({"intent": intent, "account": account, "language": language}))
+        let mut params = json!({"intent": intent, "account": account, "language": language});
+        if let Some(id) = proposal_id {
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(BridgeError::new("INVALID_PROPOSAL", "Invalid proposal identity"));
+            }
+            params["proposal_id"] = json!(id);
+        }
+        bridge.call("manual_live.review", params)
     }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
 }
 
@@ -1377,6 +1423,16 @@ async fn market_overview(input: Option<Value>) -> Result<Value, BridgeError> {
 }
 
 #[tauri::command]
+async fn capture_trash() -> Result<Value, BridgeError> {
+    market_request("capture.trash", json!({})).await
+}
+
+#[tauri::command]
+async fn capture_manage(input: Value) -> Result<Value, BridgeError> {
+    market_request("capture.manage", input).await
+}
+
+#[tauri::command]
 async fn market_subscription(input: Value) -> Result<Value, BridgeError> {
     market_request("market.subscription", input).await
 }
@@ -1406,7 +1462,7 @@ async fn personal_account_stop(account: String, target: String, command_id: Stri
 }
 
 #[tauri::command]
-async fn personal_activity(account: String, cursor: Option<String>, limit: Option<u32>) -> Result<Value, BridgeError> {
+async fn personal_activity(account: String, cursor: Option<String>, limit: Option<u32>, pending_only: Option<bool>) -> Result<Value, BridgeError> {
     if account.is_empty() || account.len() > 64
         || !account.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
         return Err(BridgeError::new("ACCOUNT_ID_INVALID", "lowercase letters, digits, - and _"));
@@ -1422,6 +1478,7 @@ async fn personal_activity(account: String, cursor: Option<String>, limit: Optio
         let mut params = json!({"account": account});
         if let Some(cursor) = cursor { params["cursor"] = json!(cursor); }
         if let Some(limit) = limit { params["limit"] = json!(limit); }
+        if pending_only == Some(true) { params["pending_only"] = json!(true); }
         bridge.call("personal.activity", params)
     }).await.map_err(|e| BridgeError::new("OPERATOR_FAILED", e.to_string()))?
 }
@@ -1672,6 +1729,8 @@ pub fn run() {
             captures_history,
             market_overview,
             market_subscription,
+            capture_trash,
+            capture_manage,
             research_local_markets,
             research_local_study,
             market_imports,
@@ -1714,6 +1773,7 @@ pub fn run() {
             research_targets,
             research_target_register,
             settings_snapshot,
+            settings_build,
             settings_proxy_set,
             settings_resources,
             settings_activity,
@@ -1722,6 +1782,7 @@ pub fn run() {
             settings_preferences,
             settings_probe,
             ai_permissions_get,
+            ai_connection_get,
             ai_permissions_set,
             accounts_status,
             accounts_observations,

@@ -135,6 +135,10 @@ from myrmeon_mcp_policy import (
     BASE_TOOLS,
     CAPABILITIES,
     PAPER_TOOLS,
+    PAPER_LIFECYCLE_TOOLS,
+    MARKET_RECORDING_TOOLS,
+    LIVE_READ_TOOLS,
+    WRITE_TOOLS as POLICY_WRITE_TOOLS,
     PUBLIC_TOOLS,
     RETIRED_TOOLS,
     TOOL_CAPABILITIES,
@@ -151,7 +155,7 @@ from myrmeon_mcp_rustbridge import BridgeError, RustBridge, sha256_file
 from myrmeon_mcp_schema import SchemaViolation, validate as validate_schema
 
 MCP_SERVER_NAME = "myrmeon"
-MCP_SERVER_VERSION = "2.5.0"
+MCP_SERVER_VERSION = "2.5.1"
 TOOL_RESULT_SCHEMA = "myrmeon-mcp-tool-result/2"
 REQUEST_SCHEMA = "myrmeon-manifest-validation-request/1"
 
@@ -538,6 +542,10 @@ DESCRIPTIONS: dict[str, str] = {
 
 import myrmeon_storage
 import myrmeon_mcp_workbench_open as workbench_open
+import myrmeon_mcp_connection as connection
+import myrmeon_mcp_recording as recording
+import myrmeon_mcp_paper_lifecycle as paper_lifecycle
+import myrmeon_mcp_live_read as live_read
 SCHEMAS["get_storage_usage"] = myrmeon_storage.SCHEMA
 DESCRIPTIONS["get_storage_usage"] = "Read local storage usage by data type, sampled net growth, free space and configured retention."
 TOOL_SCOPES["get_storage_usage"] = ("data",)
@@ -608,21 +616,37 @@ SCHEMAS["submit_backtest"]["properties"].update({
 })
 DESCRIPTIONS["submit_backtest"] += " Submit a preset or a strategy and target_id. Use datasets to choose between multiple registered inputs for an alias or pin a checksum."
 DESCRIPTIONS["submit_strategy_plan"] = "Install a Paper strategy in the trusted Service. Requires the AI capability paper (which includes research); no approval_ref is needed from the caller. The native Service still validates the exact manifest and all PAPER-only execution, risk, STOP and idempotency checks."
+# Publish exactly the handlers checked against the capability policy.
+_OPERATIONS = {}
+for _module, _expected in ((recording, MARKET_RECORDING_TOOLS),
+                           (paper_lifecycle, PAPER_LIFECYCLE_TOOLS),
+                           (live_read, LIVE_READ_TOOLS)):
+    if {item["name"] for item in _module.TOOLS} != set(_expected):
+        raise RuntimeError("MCP capability catalog mismatch")
+    for _item in _module.TOOLS:
+        _name = _item["name"]
+        if _name in SCHEMAS or _name not in PUBLIC_TOOLS or _name in WORKBENCH_TOOLS:
+            raise RuntimeError("MCP tool identity conflict")
+        _OPERATIONS[_name] = _module
+        SCHEMAS[_name] = _item["inputSchema"]
+        DESCRIPTIONS[_name] = _item["description"]
+TOOL_ORDER = (*TOOL_ORDER, *_OPERATIONS)
 TOOL_OBJECTS = [
     Tool(name=name, description=DESCRIPTIONS[name], input_schema=SCHEMAS[name],
-         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False)
+         annotations=ToolAnnotations(read_only_hint=name not in POLICY_WRITE_TOOLS,
+                                     open_world_hint=name in MARKET_RECORDING_TOOLS)
+         if name in _OPERATIONS else
+         ToolAnnotations(read_only_hint=True, open_world_hint=False)
          if name in ("market_overview", "local_market_capabilities", "search_local_data", "read_local_fields") else
          ToolAnnotations(read_only_hint=name != "register_dataset", open_world_hint=False)
          if name in DATASET_TOOLS else None)
     for name in TOOL_ORDER
 ]
-# Ordinary AI clients only ever see the three-capability surface and base helpers.
+# Ordinary clients see only capability tools and base helpers.
 # The local workbench still uses the older read-only projections from TOOL_OBJECTS.
 PUBLIC_TOOL_OBJECTS = tuple(tool for tool in TOOL_OBJECTS if tool.name in PUBLIC_TOOLS)
 
-WRITE_TOOLS = frozenset(
-    ("submit_strategy_plan", "submit_backtest", "cancel_backtest", "request_stop", "request_recovery")
-)
+WRITE_TOOLS = frozenset(POLICY_WRITE_TOOLS)
 
 
 # --------------------------------------------------------------------------------------
@@ -2899,7 +2923,11 @@ def _dispatch_selected(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _tool_error(name, "PERMISSION_DENIED", "Tool is unavailable in the local workbench")
     if name in RETIRED_TOOLS or (not instance.local_workbench and name not in PUBLIC_TOOLS):
         return _tool_error(name, "CAPABILITY_RETIRED",
-                           "This tool is not part of the AI capability model. Use research, paper or live_proposal.")
+                           "This tool is not part of the AI capability model. Use research, paper, live_proposal or live_read.")
+    if name in _OPERATIONS:
+        # These tools use their own bounded read or per-request state. Never
+        # trigger unrelated deployment recovery to inspect a private account.
+        return _dispatch_operation(instance, name, arguments)
     if name not in ("get_session_context", "read_research_method", "update_research_objective",
                     "generate_contract", "propose_contract", "open_workbench", "market_overview", "local_market_capabilities",
                     "search_local_data", "read_local_fields", *DATASET_TOOLS):
@@ -2911,6 +2939,37 @@ def _dispatch_selected(name: str, arguments: dict[str, Any]) -> CallToolResult:
     # for its own trusted atomic section (claim/intent, receipt+locator commit, intent
     # removal last) and the durable claim prevents a duplicate side effect.
     return _dispatch(instance,name,arguments)
+
+
+def _dispatch_operation(instance, name, arguments):
+    try:
+        validate_schema(SCHEMAS[name], arguments)
+        instance._authorize(name)
+        if name in PAPER_LIFECYCLE_TOOLS and not instance._paper_lane()[0]:
+            return _tool_error(name, "PAPER_ONLY")
+        result = _OPERATIONS[name].call(sys.modules[__name__], name, arguments)
+        if not isinstance(result, dict):
+            return _tool_error(name, "INVALID_OPERATION_RESULT")
+        # A read may overlap a desktop revocation. Never return a private
+        # snapshot based only on the grant that existed at request start.
+        if name in LIVE_READ_TOOLS:
+            instance._authorize(name)
+        if session_entry.installation_alert():
+            return _tool_error(name, "RECONNECT_AFTER_UPGRADE", session_entry.RECONNECT)
+        return _result(name, {"ok": True, **_public_control(result)}, is_error=result.get("ok") is False)
+    except SchemaViolation:
+        return _tool_error(name, "INVALID_ARGUMENTS")
+    except PolicyError as exc:
+        return _tool_error(name, exc.code, "Check the Agent permissions in Settings.")
+    except ValueError as exc:
+        code = str(exc)
+        if name == "resume_paper_strategy" and code in ("RESUME_RECONCILED_EXCLUSIVE_LANE_REQUIRED", "RESUME_RECOVERY_REQUIRED"):
+            return _tool_error(name, code, "The Paper service has not verified recovery for this paused strategy. "
+                               "Check its recovery status and any unresolved simulated orders before requesting approval.")
+        return _tool_error(name, code if re.fullmatch(r"[A-Z][A-Z_0-9]{2,79}", code) else "OPERATION_UNAVAILABLE")
+    except Exception:
+        # Paths, grant contents, account records and raw control errors are private.
+        return _tool_error(name, "OPERATION_UNAVAILABLE")
 
 
 def _capital_tool(instance, name, arguments):
@@ -3352,9 +3411,19 @@ _FORBIDDEN_NAME = re.compile(
 )
 
 
+def _observe_connection():
+    if FACADE is not None and not FACADE.local_workbench:
+        try:
+            connection.record_connection(root=ROOT, data_root=DATA_ROOT, version=MCP_SERVER_VERSION,
+                                         grant_file=GRANT_FILE, principal=PRINCIPAL)
+        except Exception:
+            LOG.debug("MCP connection observation unavailable")
+
+
 async def on_list_tools(
     ctx: ServerRequestContext, params: PaginatedRequestParams | None
 ) -> ListToolsResult:
+    _observe_connection()
     if FACADE is not None and FACADE.local_workbench:
         tools = [tool for tool in TOOL_OBJECTS if tool.name in WORKBENCH_TOOLS]
     else:
@@ -3365,10 +3434,11 @@ async def on_list_tools(
 async def on_call_tool(
     ctx: ServerRequestContext, params: CallToolRequestParams
 ) -> CallToolResult:
+    _observe_connection()
     name = params.name
     if name in RETIRED_TOOLS:
         return _tool_error(name, "CAPABILITY_RETIRED",
-                           "This tool is not part of the AI capability model. Use research, paper or live_proposal.")
+                           "This tool is not part of the AI capability model. Use research, paper, live_proposal or live_read.")
     if name not in SCHEMAS:
         if _FORBIDDEN_NAME.search(name):
             raise MCPError(
@@ -3396,7 +3466,7 @@ async def on_call_tool(
         )
         return _tool_error(name, "INVALID_ARGUMENTS", str(violation))
     try:
-        if (name in ("get_session_context", "update_research_objective", "generate_contract") or name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
+        if (name in _OPERATIONS or name in ("get_session_context", "update_research_objective", "generate_contract") or name in product.experiments.SCHEMAS or name in product.segments.SCHEMAS or name in product.studies.SCHEMAS
                 or name in product.CAPITAL_ACTIONS or name in ("discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
                     "list_market_captures", "read_market_capture", "read_recent_market",
                     "open_workbench", "market_overview", "local_market_capabilities",

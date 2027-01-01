@@ -636,86 +636,6 @@ impl Proof {
 }
 
 impl EconomicCore {
-    // A zero-prefix writer denial has a real Gateway sequence. The local
-    // channel-refusal id is valid only for the separate Core disposition.
-    fn independent_unsent_identity(order: &OrderEntry, fact: &TransportFact) -> bool {
-        if fact.kind != crate::event::TransportKind::ProvenNotSent
-            || fact.logical_order_id != order.id
-            || fact.attempt_id != SendAttemptId::derive(order.id, order.auth_generation, 0)
-            || fact.writer_id.trim().is_empty()
-            || !(1..=i64::MAX as u64).contains(&fact.writer_sequence)
-            || fact.clock.boot_namespace.trim().is_empty()
-            || fact.clock.ticks_ns < 0
-            || fact.wire_digest == Digest::ZERO
-        {
-            return false;
-        }
-        if fact.writer_id.ends_with(LOCAL_NOT_SENT_WRITER_SUFFIX) {
-            fact.writer_id == local_not_sent_writer_id(&order.id)
-                && fact.writer_sequence == 1
-                && fact.causal_ref.is_some_and(|d| d != Digest::ZERO)
-                && [
-                    LocalNotSentReason::WriterQueueFull,
-                    LocalNotSentReason::WriterChannelClosed,
-                    LocalNotSentReason::SealedBeforeHandoff,
-                ]
-                .iter()
-                .any(|reason| reason.wire_digest() == fact.wire_digest)
-        } else {
-            fact.causal_ref.is_none()
-        }
-    }
-
-    fn independent_unsent_event(
-        order: &OrderEntry,
-        fact: &TransportFact,
-        event: &DomainEvent,
-    ) -> bool {
-        event.order_ref == Some(order.id)
-            && event.attempt_ref == Some(fact.attempt_id)
-            && event.strategy_instance.as_ref() == Some(&order.strategy)
-            && event.fill_ref.is_none()
-            && event.provenance == "economic-core"
-            && event.causal_refs.is_empty()
-            && event.payload == fact.to_json()
-    }
-
-    // Validate a fresh managed Spot disposition before OMS or ledger mutation.
-    // A repeat under the original writer key has already returned upstream.
-    pub(super) fn check_independent_unsent(
-        &self,
-        order: &OrderEntry,
-        fact: &TransportFact,
-        replay: Option<&DomainEvent>,
-    ) -> Result<()> {
-        if fact.kind == crate::event::TransportKind::ProvenNotSent
-            && order.product == Product::Spot
-            && order.venue.as_str() == "binance"
-            && matches!(
-                self.config.descriptor.mode,
-                Mode::Live | Mode::LiveControlled
-            )
-            && self.capital.order_owner(&order.id).is_some()
-            && (order.state != OrderState::Installed
-                || order.writer_started
-                || order.handed_off
-                || order.attempt_id.is_some()
-                || order.venue_order_id.is_some()
-                || !order.fills.is_empty()
-                || order.cancel_attempt.is_some()
-                || order.cancel_transport.is_some()
-                || order.terminal_cumulative_qty.is_some()
-                || !order.filled_qty.is_zero()
-                || !order.fees.is_zero()
-                || !order.released.is_zero()
-                || !Self::independent_unsent_identity(order, fact)
-                || replay.is_some_and(|event| !Self::independent_unsent_event(order, fact, event)))
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
     fn independent_unsent_fact(&self, order: &OrderEntry, fact: &TransportFact) -> bool {
         order.state == OrderState::ProvenNotSent
             && !order.writer_started
@@ -729,7 +649,7 @@ impl EconomicCore {
                 self.config.descriptor.mode,
                 Mode::Live | Mode::LiveControlled
             )
-            && Self::independent_unsent_identity(order, fact)
+            && order.unsent_identity(fact)
             && self
                 .writer_sequences
                 .get(&fact.writer_id)
@@ -748,7 +668,7 @@ impl EconomicCore {
     ) {
         if fact.kind == crate::event::TransportKind::ProvenNotSent
             && self.independent_unsent_fact(order, fact)
-            && Self::independent_unsent_event(order, fact, event)
+            && Self::unsent_event(order, fact, event)
         {
             self.independent_unsent
                 .entry(order.id)
@@ -1397,6 +1317,7 @@ impl EconomicCore {
         if e.identity.is_some() && e.recovery.is_none() {
             return self.independent_portfolio(
                 &proposal.strategy_instance,
+                &proposal.decision_key.as_string(),
                 instrument,
                 side,
                 price,

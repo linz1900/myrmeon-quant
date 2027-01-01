@@ -1497,7 +1497,7 @@ def _position_transfer_terms(value):
     return dict(sources=rows)
 
 
-def _continuous_permissions(intent, zh):
+def _continuous_permissions(intent, zh, *, shared_cash=True):
     shared = ("可在授权、预占和风控限额内使用账户可用资金。" if zh else
               "Use free account funds within the approved limits after reservations and risk checks.")
     if intent.get("restart_policy_v1") == "RESUME_IF_RUNNING":
@@ -1505,10 +1505,13 @@ def _continuous_permissions(intent, zh):
                    "Allow this strategy to resume automatically after a Service restart if running before and verified again.")
     else:
         restart = "服务重启后本策略保持停止。" if zh else "Keep this strategy stopped after a Service restart."
+    if not shared_cash:
+        shared = ("仅可使用本分账内的资金。" if zh else "Cash is limited to this strategy book.")
     return shared + "\n" + restart
 
 
-def capital_contract(request, mode, *, desk_limits=None):
+def capital_contract(request, mode, *, desk_limits=None, account_task=None, legacy_shared=False,
+                     add_strategy_grant_sha256=None):
     identity = {"grant_id", "grant_generation", "command_id", "allocation_id", "contract_id", "generation", "expires_at_ms", "kind"}
     if set(request) - identity - {"strategy_request", "execution_id", "wind_down", "personal_symbol_v1", "position_transfer", "restart_policy_v1"} or not identity <= set(request):
         raise ValueError("Provide the grant, command, allocation and contract identity, expiry and composed strategy request")
@@ -1522,7 +1525,17 @@ def capital_contract(request, mode, *, desk_limits=None):
     digests = {entry["name"]: entry["sha256"] for entry in validation["digests"]["values"]}
     manifest = strategy["manifest"]
     definition = {"instrument": strategy["execution_scope"]["instrument"], "manifest": manifest, "program": strategy["program"]}
-    if kind == "CONTINUOUS":
+    if account_task is not None:
+        if desk_limits is None or kind != "CONTINUOUS":
+            raise ValueError("Account funds require a reviewed continuous desk strategy")
+        definition["account_task_v1"] = _desk_label(account_task)
+    if add_strategy_grant_sha256 is not None:
+        if (account_task is None or request["generation"] != 1 or "position_transfer" in request
+                or not re.fullmatch("[0-9a-f]{64}", add_strategy_grant_sha256)):
+            raise ValueError("Only a new account-funded strategy can join a reviewed task")
+        definition["add_strategy_v1"] = dict(grant_sha256=add_strategy_grant_sha256,
+                                             task_id=account_task, strategy_id=manifest["strategy_id"])
+    if kind == "CONTINUOUS" and (desk_limits is None or account_task is not None or legacy_shared):
         definition["shared_quote_v1"] = "ACCOUNT_FREE"
     if "restart_policy_v1" in request:
         if kind != "CONTINUOUS" or request["restart_policy_v1"] != "RESUME_IF_RUNNING":
@@ -1860,7 +1873,7 @@ def check_personal_payment_cap(intent):
 
 def _cash_terms(intent):
     if {"capital", "reinvest_bps", "opening_budget"} & intent.keys():
-        raise ValueError("现金策略合同只复用已有分账。 / Remove legacy capital or profit settings. Manage funds in Funding.")
+        raise ValueError("请移除旧版本金或收益设置。 / Remove legacy capital or profit settings. Manage funds in Funding.")
 
 
 def _cash_strategy(intent):
@@ -2028,7 +2041,8 @@ def connection_plan(intent, account, expires, reuse=False):
         return _manual_market(intent, account, reuse=reuse), None
     if intent["kind"] != "CONTINUOUS":
         raise ValueError("Unknown contract kind")
-    request, _ = validated_live_request(intent["strategy"], operator=True)
+    mode = "LIVE_CONTROLLED" if reuse and account.get("environment") == "LIVE_CONTROLLED" else "LIVE"
+    request, _ = validated_live_request(intent["strategy"], mode, operator=True)
     spec = _market_book(intent, account, request["manifest"]["strategy_id"], reuse)
     service = spec["service"]
     if not reuse and decimal_cash(service["balances"].get(service["quote"], "0")) < decimal_cash(service["capital"]["cap"]):
@@ -2349,9 +2363,14 @@ def _desk_source(svc):
     adapter = "POLYMARKET_NATIVE" if prediction else "BINANCE_NATIVE"
     specific = {"claims", "polygon_rpc_url", "reconciliation_poll_ms"} if prediction else {"recv_window_ms"}
     if svc["mode"] == "LIVE_CONTROLLED":
-        if venue["adapter"] != adapter + "_LOOPBACK" or not svc.get("capital_fixture_authority_dir"):
-            raise ValueError("Expected a controlled desk fixture")
+        if venue["adapter"] != adapter + "_LOOPBACK":
+            raise ValueError("Expected a native loopback desk")
         local_addr(venue["addr"])
+        if "capital_fixture_authority_dir" not in svc:
+            if "fixture_credentials" in venue or "polygon_rpc_url" in venue:
+                raise ValueError("Expected registered controlled credentials and local endpoints")
+            if prediction:
+                local_addr(venue["polygon_rpc_addr"])
     elif (svc["mode"] != "LIVE" or venue["adapter"] != adapter + "_LIVE"
           or "capital_fixture_authority_dir" in svc
           or venue.keys() - {"adapter", "credential_ref", "credential_revision", "timeout_ms"} - specific):
@@ -2372,7 +2391,15 @@ def _desk_source(svc):
 def _desk_binding(svc, status):
     """Only the private native owner can attest the approved Live credential and opening."""
     if svc["mode"] == "LIVE_CONTROLLED" and "desk_binding" not in status:
-        return _desk_digest(svc)
+        if svc.get("capital_fixture_authority_dir") and "controlled_desk_binding" not in status:
+            return _desk_digest(svc)
+        binding = status.get("controlled_desk_binding")
+        if (status.get("type") != "CAPITAL_RESULT" or "capital_fixture_authority_dir" in svc
+                or not isinstance(binding, str) or not re.fullmatch(r"[0-9a-f]{64}", binding)
+                or binding in ("0" * 64, _desk_digest(svc))
+                or status.get("controlled_service_sha256") != _desk_digest(svc)):
+            raise ValueError("Missing verified controlled desk binding")
+        return binding
     binding = status.get("desk_binding")
     if (svc["mode"] != "LIVE" or status.get("type") != "CAPITAL_RESULT"
             or not isinstance(binding, str) or not re.fullmatch(r"[0-9a-f]{64}", binding)
@@ -2501,8 +2528,11 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
             if limit is not None or task_limits is not None:
                 raise ValueError("Specify opening limits once in grant terms")
             fields = {"type", "status"}
-            if svc["mode"] == "LIVE":
-                fields.update(("desk_binding", "source_balance"))
+            if svc["mode"] == "LIVE" or "controlled_desk_binding" in status:
+                if svc["mode"] == "LIVE":
+                    fields.update(("desk_binding", "source_balance"))
+                else:
+                    fields.update(("controlled_desk_binding", "controlled_service_sha256", "source_balance"))
                 balance = status["source_balance"]
                 if (balance["funding_evidence_ready"] is not True or balance["exit_evidence_ready"] is not False
                         or balance["book"] != source["book"] or balance["asset"] != source["settlement_asset"]
@@ -2557,7 +2587,7 @@ def desk_authorization_plan(svc, status, *, command_id, expires_at_ms, now_ms, t
         request.update(action="AUTHORIZE", command_id=_desk_label(command_id), expires_at_ms=expires_at_ms)
         plan = dict(operation=operation, principal="private-operator", service_sha256=_desk_digest(svc),
                     credential_revision=svc["venue"]["credential_revision"], request=request)
-        if svc["mode"] == "LIVE":
+        if svc["mode"] == "LIVE" or "controlled_desk_binding" in status:
             plan["desk_binding"] = binding
         return dict(plan, review_sha256=_desk_digest(plan))
     except (KeyError, TypeError, AttributeError) as error:
@@ -3113,6 +3143,17 @@ def _desk_attempt(lane, ref, stage):
         attempt += 1
 
 
+def _addition_receipt_matches(command, receipt):
+    contract = command["contract"]
+    addition = contract["definition"]["add_strategy_v1"]
+    effect = receipt.get("effect")
+    return (receipt.get("command_digest") == _desk_digest(command) and isinstance(effect, dict)
+            and effect.get("add_strategy_v1") == addition
+            and type(effect.get("grant_generation")) is int
+            and effect["grant_generation"] == command["grant_generation"]
+            and effect.get("contract_id") == contract["contract_id"])
+
+
 def book_status(lane, svc, book, digest):
     """Called after the bridge verifies the review and current lane binding."""
     ref = book["contract"]
@@ -3156,6 +3197,10 @@ def book_status(lane, svc, book, digest):
     for name, command in commands.items():
         found = next((r for r in response["receipts"] if r["receipt"]["command_id"]==command["command_id"]),None)
         if found:
+            if (name == "activate" and "add_strategy_v1" in book["funding"]
+                    and found.get("status") == "DURABLE"
+                    and not _addition_receipt_matches(command, found["receipt"])):
+                raise ValueError("Strategy addition receipt differs from the reviewed command")
             stages[name].update(found)
         elif stages[name].get("status")=="DURABLE":
             raise ValueError("Recorded receipt missing from the original service")
@@ -3336,10 +3381,63 @@ class DeskFundingPending(ValueError):
     """A capital posting can outpace the next owner account observation."""
 
 
+def _account_book_id(owner, grant, task, strategy):
+    # Stable across reviews, financial revisions and renewals of the same grant.
+    return "book-" + _desk_digest(["account-book/1", owner, grant["grant_id"], task, strategy])[:32]
+
+
+def _desk_strategy_rows(capital, strategy):
+    if capital.get("truncated", False) is not False or "task_id" in capital:
+        raise ValueError("Complete desk status required for contract review")
+    try:
+        rows = []
+        for key in ("allocations", "contracts"):
+            if not isinstance(capital[key], list):
+                raise ValueError("Incomplete desk projection")
+            rows.append([row for row in capital[key] if row["strategy_id"] == strategy])
+        books, previous = rows
+        if len(books) > 1 or len(previous) > 1 or previous and not books:
+            raise ValueError("Ambiguous strategy book")
+        return books, previous
+    except (KeyError, TypeError) as error:
+        raise ValueError("Incomplete desk projection") from error
+
+
+def _desk_book_mode(book, previous):
+    # Cash and P&L cannot identify a book's funding policy. The durable
+    # contract, including a closed predecessor, supplies the permission.
+    definition = previous[0].get("definition") if previous else {}
+    account_task = book.get("account_task_v1")
+    if (not isinstance(definition, dict)
+            or previous and previous[0]["allocation_id"] != book["allocation_id"]
+            or "shared_quote_v1" in definition and definition["shared_quote_v1"] != "ACCOUNT_FREE"
+            or book["revolving"].get("account_free_v1", False) is not (account_task is not None)
+            or definition.get("account_task_v1") != account_task
+            or account_task is not None and (account_task != book["task_id"]
+                or definition.get("shared_quote_v1") != "ACCOUNT_FREE" or decimal_cash(book["managed_principal"]))):
+        raise ValueError("Unverified strategy book funding mode")
+    return account_task, account_task is None and definition.get("shared_quote_v1") == "ACCOUNT_FREE"
+
+
+def _desk_idle_start(snapshot, revision):
+    """Only the private writer can attest an uninterrupted interval ending at revision."""
+    if type(revision) is not int or not 0 <= revision < 2**63:
+        raise ValueError("Invalid desk financial revision")
+    if "idle_from_revision" not in snapshot:
+        return revision
+    start = snapshot["idle_from_revision"]
+    if type(start) is not int or not 0 <= start < revision:
+        raise ValueError("Invalid desk idle decision interval")
+    return start
+
+
 def _desk_contract(args, lane, svc, intent, request, expires):
-    """Activate under a funded allocation. Only Funding can change principal."""
+    """Activate an attribution book or reuse an existing book under its own mandate."""
     scope = {k:svc["domain"][k] for k in ("venue","product","instrument")}
-    if scope["product"] == "PREDICTION_CLAIM":
+    # additional_contract verifies the selected static route or registered
+    # claim. The grant must independently include this exact instrument.
+    if (scope["product"] == "PREDICTION_CLAIM"
+            or request["execution_scope"]["instrument"] in desk_routes(svc)):
         scope["instrument"] = request["execution_scope"]["instrument"]
     instrument = scope["instrument"]
     strategy = _desk_id(request["manifest"]["strategy_id"])
@@ -3354,7 +3452,8 @@ def _desk_contract(args, lane, svc, intent, request, expires):
         action = rules[0]["action"] if rules else {}
         if action.get("kind") == "CUSTOM_STRATEGY" and action.get("language") in ("PYTHON", "RUST_PROCESS"):
             args.callback_profile(action, lane=lane)
-    flow = getattr(args, "initial_flow", None)
+    # Controlled desktops may activate only under an existing grant.
+    flow = getattr(args, "initial_flow", None) if svc["mode"] == "LIVE" else None
     if flow:
         result = flow(args, lane, svc, intent, request, expires, status, owner, binding)
         if result is not None:
@@ -3365,45 +3464,74 @@ def _desk_contract(args, lane, svc, intent, request, expires):
     _desk_check_terms(svc, _desk_source(svc), grant)
     capital = status["capital"]
     balance = capital["source_balance"]
-    tasks = [k for k, ids in grant["principal_source"]["strategies_by_task"].items() if strategy in ids]
+    groups = grant["principal_source"]["strategies_by_task"]
+    tasks = [k for k, ids in groups.items() if strategy in ids]
     expiry = expires // 1_000_000
-    if (capital.get("grant_expired") is not False or len(tasks) != 1 or instrument not in grant["instruments"]
-            or expiry > grant["expires_at_ms"]
+    adding = not tasks
+    if adding:
+        # A transfer, an existing book or a follow-up to an earlier capital
+        # review must never acquire another permission through activation.
+        if (len(groups) != 1 or intent.get("position_transfer") is not None
+                or getattr(args, "initial_amount", None) is not None or hasattr(args, "require_existing_book")):
+            raise ValueError(f"策略 {strategy} 不在当前授权内。仅可在任务唯一时通过新策略合同增补，不可同时划拨。"
+                             f" / Strategy {strategy} is outside this grant. Check Funding. "
+                             "Adding a strategy requires a single existing task and no transfer.")
+        tasks = list(groups)
+    if (capital.get("grant_expired") is not False or instrument not in grant["instruments"]
+            or not _desk_off(grant["expires_at_ms"]) and expiry > grant["expires_at_ms"]
             or expiry <= time.time_ns() // 1_000_000):
         raise ValueError("策略、市场或期限超出本金授权。 / Strategy, instrument or expiry outside the principal grant.")
     task = tasks[0]
     transfer = intent.get("position_transfer")
     if transfer is not None:
         transfer = _position_transfer_terms(transfer)
-    books = [b for b in capital["allocations"] if b["strategy_id"] == strategy]
-    previous = [c for c in capital["contracts"] if c["strategy_id"] == strategy]
+    books, previous = _desk_strategy_rows(capital, strategy)
+    if adding and books:
+        raise ValueError("策略已有分账，请核对原授权。 / Check the existing strategy book and its grant.")
     if balance.get("funding_evidence_ready") is False:
         raise DeskFundingPending("请等待资金核对完成。 / Wait for the owner to verify funding.")
     if (capital["pending"] is not None or decimal_cash(capital["pending_return_principal"])
             or balance["funding_evidence_ready"] is not True or balance["book"] != "desk-tickets"
-            or balance["asset"] != svc["quote"] or len(books)>1 or len(previous)>1
-            or previous and (not books or previous[0].get("grant_id") != grant["grant_id"]
+            or balance["asset"] != svc["quote"] or status.get("truncated", False) is not False
+            or previous and (previous[0].get("grant_id") != grant["grant_id"]
                              or type(previous[0].get("grant_generation")) is not int
                              or not 0 < previous[0]["grant_generation"] <= grant["grant_generation"]
                              or desk_contract_bound(books[0], previous[0], time.time_ns()//1_000_000))
             or any(w["strategy_id"] == strategy for w in status["workers"])):
         raise ValueError("账户未就绪或策略已有合同，请核对原记录。 / Account pending or strategy in use. Check the original receipt.")
-    if not books:
-        if flow:
-            return flow(args, lane, svc, intent, request, expires, status, owner, binding, task)
-        raise ValueError(f"请先在资金页为策略 {strategy} 分账。 / Fund {strategy} in Funding before activation.")
-    book = books[0]
-    takeover = decimal_cash(book.get("deployed_capital") or "0") > 0
-    if (book["task_id"] != task or book.get("instrument",instrument) != instrument
-            or book["financial_revision"] != balance["financial_revision"]
-            or book.get("financial_view_unavailable_reason") or decimal_cash(book["revolving"]["deficit"])
-            or decimal_cash(book["trading_limit"]) <= 0 and not takeover):
-        raise ValueError("分账归属、余额或结算不符。 / Check allocation, balance and reconciliation.")
+    book = books[0] if books else None
+    if book is None and flow:
+        result = flow(args, lane, svc, intent, request, expires, status, owner, binding, task)
+        if result is not None:
+            return result
+    if book is None:
+        if transfer is not None or getattr(args, "require_existing_book", False):
+            raise ValueError("Expected the original funded book")
+        allocation = _account_book_id(owner, grant, task, strategy)
+        if any(b["allocation_id"] == allocation for b in capital["allocations"]):
+            raise ValueError("Account book identity conflict")
+        account_task, legacy_shared = task, False
+    else:
+        allocation = book["allocation_id"]
+        account_task, legacy_shared = _desk_book_mode(book, previous)
+        takeover = decimal_cash(book.get("deployed_capital") or "0") > 0
+        if (book["task_id"] != task or book.get("instrument",instrument) != instrument
+                or type(book.get("financial_revision")) is not int
+                or book["financial_revision"] != balance.get("financial_revision")
+                or book.get("financial_view_unavailable_reason") or decimal_cash(book["revolving"]["deficit"])
+                or (account_task is not None or legacy_shared) and getattr(args, "initial_amount", None) is not None
+                or account_task is None and decimal_cash(book["trading_limit"]) <= 0 and not takeover):
+            raise ValueError("分账归属、余额或结算不符。 / Check allocation, balance and reconciliation.")
     cap = intent["max_order"]
     generation = previous[0]["generation"]+1 if previous else 1
-    allocation = book["allocation_id"]
+    current = balance.get("financial_revision")
+    start = _desk_idle_start(capital, current)
+    reviewed = args.reviewed_book.get("funding", {}).get("financial_revision") if args.confirm else current
+    if type(reviewed) is not int or not start <= reviewed <= current:
+        raise ValueError("账户资金记录已变化，请重新预览合同。 / Account changed. Review the contract again.")
+    # Keep the attempt identity stable even if an idle tick follows a lost reply.
     ref = "desk-"+_desk_digest([binding, owner, grant["grant_id"], grant["grant_generation"],
-                                allocation, generation, balance["financial_revision"]])[:32]
+                                allocation, generation, start])[:32]
     payload = dict(grant_id=grant["grant_id"], grant_generation=grant["grant_generation"],
                    command_id=ref, allocation_id=allocation, contract_id=ref, generation=generation,
                    kind="CONTINUOUS", expires_at_ms=expiry, strategy_request=request)
@@ -3413,13 +3541,26 @@ def _desk_contract(args, lane, svc, intent, request, expires):
         payload["restart_policy_v1"] = intent["restart_policy_v1"]
     if transfer is not None:
         payload["position_transfer"] = transfer
-    exact = capital_contract(payload, svc["mode"], desk_limits=dict(max_order=cap))
+    exact = capital_contract(payload, svc["mode"], desk_limits=dict(max_order=cap),
+                             account_task=account_task, legacy_shared=legacy_shared,
+                             add_strategy_grant_sha256=_desk_digest(grant) if adding else None)
     contract = exact["contract"]
     funding = dict(action="DESK_REUSE", task_id=task, allocation_id=allocation,
                    grant_id=grant["grant_id"], asset=svc["quote"], manual_free=balance["free"],
-                   financial_revision=balance["financial_revision"], grant_sha256=_desk_digest(grant),
-                   managed=book["managed_principal"], loss=book["revolving"]["principal_loss"],
-                   surplus=book["surplus"], free=book["free_cash"], book_sha256=_desk_digest(book))
+                   financial_revision=reviewed, grant_sha256=_desk_digest(grant),
+                   balance_sha256=_desk_digest(dict(balance, financial_revision=reviewed)),
+                   book_sha256=_desk_digest(dict(book, financial_revision=reviewed) if book is not None else None))
+    if adding:
+        funding["add_strategy_v1"] = contract["definition"]["add_strategy_v1"]
+    if book is not None:
+        funding.update(managed=book["managed_principal"], loss=book["revolving"]["principal_loss"],
+                       surplus=book["surplus"], free=book["free_cash"])
+    if legacy_shared:
+        funding["shared_quote_v1"] = "ACCOUNT_FREE"
+    if account_task is not None:
+        funding.update(account_task_v1=account_task, config_digest=contract["config_digest"],
+                       principal_limit=grant["principal_limit"],
+                       task_limit=grant["task_limits"][task]["max_principal"])
     preview = dict(contract=ref, strategy=strategy, generation=generation, grant=grant["grant_generation"],
                    allocate=False, renew=False, funding=funding, instrument=instrument,
                    activation_sha256=sha256(json.dumps(exact,sort_keys=True).encode()).hexdigest())
@@ -3431,32 +3572,60 @@ def _desk_contract(args, lane, svc, intent, request, expires):
         pre = args.reviewed_book.get("preflight", {})
     else:
         pre = _desk_control(lane, dict(action="PREFLIGHT", command=command))
-    if (pre.get("status")!="PREFLIGHTED" or pre["command_id"]!=ref
-            or pre["command_digest"]!=_desk_digest(command)
-            or pre["financial_revision"]!=balance["financial_revision"]
-            or not re.fullmatch("[0-9a-f]{64}",pre["review_sha256"])
+    # STATUS and PREFLIGHT are separate reads. Keep both original revisions
+    # and the exact nonce-bound challenge. Never preflight again on confirmation.
+    revision = pre.get("financial_revision")
+    if (pre.get("status") != "PREFLIGHTED" or pre.get("command_id") != ref
+            or pre.get("command_digest") != _desk_digest(command)
+            or not _desk_idle_start(pre, revision) <= reviewed <= revision
+            or args.confirm and revision > current
+            or not isinstance(pre.get("review_sha256"), str)
+            or not re.fullmatch("[0-9a-f]{64}", pre["review_sha256"])
+            or type(pre.get("expires_at_ms")) is not int
             or not time.time_ns()//1_000_000 < pre["expires_at_ms"] <= expiry):
         raise ValueError("合同预检未通过或已过期。 / Contract preflight unavailable, changed or expired. "+str(pre.get("reason","")))
     preview["preflight"] = pre
     dispatch = dict(action="CONFIRM_CONTRACT", command=command, review_sha256=pre["review_sha256"])
     title = ("确认后允许该策略交易，复用原账本，不补亏、不扣款。" if zh else
              "Authorize this strategy to trade using its existing book. No top-up or new debit.")
-    detail = (f"在管本金 {funding['managed']} · 本金损失 {funding['loss']} · 账内盈余 {funding['surplus']} · 空闲现金 {funding['free']}" if zh else
-              f"Managed principal {funding['managed']} · Loss {funding['loss']} · Surplus {funding['surplus']} · Free cash {funding['free']}")
+    if account_task is not None:
+        title = ("按订单预占账户可用资金，保留策略分账，不预划本金。" if zh else
+                 "Reserve available account cash per order. Keep a separate strategy ledger without prefunding.")
+        total = "OFF" if _desk_off(grant["principal_limit"]) else grant["principal_limit"]
+        detail = (f"授权上限 {total} · 任务 {task} 上限 {funding['task_limit']}" if zh else
+                  f"Grant cap {total} · Task {task} cap {funding['task_limit']}") + " " + svc["quote"]
+    else:
+        detail = (f"在管本金 {funding['managed']} · 本金损失 {funding['loss']} · 账内盈余 {funding['surplus']} · 空闲现金 {funding['free']}" if zh else
+                  f"Managed principal {funding['managed']} · Loss {funding['loss']} · Surplus {funding['surplus']} · Free cash {funding['free']}")
     digest = sha256(json.dumps([binding,preview],sort_keys=True).encode()).hexdigest()
     result = dict(lane=str(lane), review_sha256=digest, book=preview, strategy=strategy, desk_activation=True)
     if not args.confirm:
         lines = [title, f"{svc['domain']['account']} · {scope['venue']} · {scope['product']} · {instrument}",
                  f"{strategy} · {request['manifest']['strategy_version']}",
-                 ("本次从 Manual 划拨 0 " if zh else "Transfer from Manual: 0 ")+svc["quote"],
+                 *([] if account_task is not None else
+                   [("本次从 Manual 划拨 0 " if zh else "Transfer from Manual: 0 ")+svc["quote"]]),
                  (f"单笔上限 {cap}" if zh else f"Order cap {cap}")+" "+svc["quote"],
-                 detail, ("可使用账内现有及后续可用盈余，受资金及风险限额约束。" if zh else
-                          "Current and future available surplus can be traded within funding and risk limits."),
-                 _continuous_permissions(intent, zh),
+                 detail, _continuous_permissions(intent, zh, shared_cash=account_task is not None or legacy_shared),
                  ("合同截止 " if zh else "Contract expiry ")+intent["expires_at"],
                  ticket_risk_summary(svc,zh).strip(),
                  "Manifest SHA-256 "+contract["manifest_digest"], "Program SHA-256 "+contract["program_digest"],
                  "Config SHA-256 "+contract["config_digest"]]
+        if adding:
+            end = grant["expires_at_ms"]
+            until = "OFF" if _desk_off(end) else datetime.fromtimestamp(
+                end / 1000, timezone.utc).astimezone().isoformat(timespec="milliseconds")
+            lines[:0] = [
+                (f"将策略 {strategy} 加入任务 {task}，并激活本合同。" if zh else
+                 f"Add strategy {strategy} to task {task} and activate this contract."),
+                (f"当前授权 {grant['grant_id']} · 第 {grant['grant_generation']} 代 · 截止 {until}" if zh else
+                 f"Current grant {grant['grant_id']} · Generation {grant['grant_generation']} · Expires {until}"),
+                ("授权期限和额度不变。新策略与原策略共用任务额度，原合同、订单和预占不变。" if zh else
+                 "Grant limits and expiry stay unchanged. Strategies share the task cap. "
+                 "Existing contracts, orders and reservations stay in place."),
+            ]
+        if account_task is None:
+            lines.append("可使用账内现有及后续可用盈余，受资金及风险限额约束。" if zh else
+                         "Current and future available surplus can be traded within funding and risk limits.")
         if "fee_upper_bps" in intent:
             lines.append(("合同费率上限 " if zh else "Contract fee limit ") + str(intent["fee_upper_bps"]) + " bps")
         deadline = datetime.fromtimestamp(pre["expires_at_ms"]/1000,timezone.utc).astimezone()
@@ -3471,7 +3640,7 @@ def _desk_contract(args, lane, svc, intent, request, expires):
                          + " -> " + strategy)
         return dict(result,status="REVIEW_REQUIRED",summary="\n".join(lines+[digest]))
     if args.confirm!=digest or args.reviewed_book!=preview or binding!=desk_contract_binding(lane,intent):
-        raise ValueError("Reviewed desk or contract changed. Refresh before submission.")
+        raise ValueError("账户或合同条款已变化，请重新预览。 / Reviewed desk or contract changed. Refresh before submission.")
     folder = _book_folder(lane,ref,preview["attempt"])
     try:
         folder.mkdir()
@@ -3487,7 +3656,8 @@ def _desk_contract(args, lane, svc, intent, request, expires):
     except (OSError,ValueError,subprocess.SubprocessError) as exc:
         raise BookSubmissionError(stage,ref,"Check original receipt") from exc
     book_record(folder,stage+"-reply",reply)
-    if reply.get("status")!="DURABLE" or (reply.get("receipt") or {}).get("command_id")!=dispatch["command"]["command_id"]:
+    if (reply.get("status") != "DURABLE" or (reply.get("receipt") or {}).get("command_id") != ref
+            or adding and not _addition_receipt_matches(command, reply["receipt"])):
         raise BookSubmissionError(stage,ref,reply.get("reason","Check original receipt"))
     return dict(result, status="CONTRACT_COMMITTED", contract=ref, receipt=reply["receipt"])
 
@@ -3512,7 +3682,16 @@ def additional_contract(args, lane, intent, account, expires):
             static_operator_grant(svc)
         except ValueError as exc:
             raise ValueError(f"Original account identity could not be confirmed. {exc}") from exc
-    if (svc["mode"]!="LIVE" or svc["domain"]["account"]!=account["account_id"]
+    mode = account.get("environment", "LIVE")
+    if mode == "LIVE_CONTROLLED":
+        resolve = getattr(args, "controlled_desk", None)
+        market = {key: svc["domain"][key] for key in ("venue", "product")}
+        if (not desk or not resolve or svc["mode"] != mode or "capital_fixture_authority_dir" in svc
+                or getattr(args, "initial_amount", None) is not None or "position_transfer" in intent
+                or account.get("controlled_service_sha256") != _desk_digest(svc)
+                or resolve(args.account, market) != (lane, account)):
+            raise ValueError("Expected the original authorized controlled desk without a transfer")
+    if (mode not in NATIVE_MODE or svc["mode"] != mode or svc["domain"]["account"]!=account["account_id"]
             or svc["venue"]["credential_revision"]!=account["revision"]
             or document(lane/"control.json")["principal"]!="private-operator"):
         raise ValueError("Original account identity or credential revision differs")
@@ -3562,7 +3741,7 @@ def additional_contract(args, lane, intent, account, expires):
     if desk:
         limits = svc["limits"]
         cap = decimal_cash(intent["max_order"])
-        if (route != (proposed["domain"]["instrument"] if registered else svc["domain"]["instrument"])
+        if (route != proposed["domain"]["instrument"] or route not in routes
                 or proposed["quote"] != svc["quote"]
                 or proposed["domain"]["product"] != svc["domain"]["product"]
                 or (not claims and proposed["fee_bps"] != svc["fee_bps"])
@@ -4936,7 +5115,7 @@ def connect_live(args):
     if _cash_strategy(intent):
         common.remove("capital")
         if not getattr(args,"manual_operator",False):
-            raise ValueError("Review cash strategies on the private desktop with an existing allocation")
+            raise ValueError("Review cash strategies on the private desktop")
         if getattr(args,"personal_desktop",False):
             _cash_terms(intent)
             if "position_transfer" in intent:
@@ -4961,7 +5140,16 @@ def connect_live(args):
     market = {"venue": "polymarket", "product": "PREDICTION_CLAIM"}
     if "execution" in intent:
         market = {"venue":"binance","product":intent["execution"]["product"]}
-    account = live_account(market, args.account)
+    resolve = getattr(args, "controlled_desk", None)
+    controlled = (resolve(args.account, market) if resolve and getattr(args, "personal_desktop", False)
+                  and intent["kind"] == "CONTINUOUS" else None)
+    if controlled is None:
+        account = live_account(market, args.account)
+    else:
+        selected_lane, account = controlled
+        if (account.get("environment") != "LIVE_CONTROLLED" or account.get("account_id") != args.account
+                or any(account.get(k) != v for k, v in market.items())):
+            raise ValueError("Controlled desk selection changed")
     owner = account["account_id"]
     if not re.fullmatch(r"[a-z0-9_-]{1,64}", owner):
         raise ValueError("Invalid configured account")
@@ -4970,7 +5158,7 @@ def connect_live(args):
     # Separate abandoned proposals without ever replacing a live owner.
     proposal = sha256(json.dumps(intent, sort_keys=True, allow_nan=False).encode()).hexdigest()[:24]
     lane = base / ("owner-" + owner) / proposal
-    if not account["live_enabled"] and market["venue"] == "binance":
+    if controlled is None and not account["live_enabled"] and market["venue"] == "binance":
         intent = binance_fee_basis(account, intent)
     if market["venue"] == "polymarket" and intent["kind"] == "SINGLE_EXECUTION" and "fee_upper_bps" not in intent:
         intent = polymarket_fee_basis(intent)
@@ -4984,6 +5172,8 @@ def connect_live(args):
     with file_lock(base / f"{owner}.lock", wait=False) as acquired:
         if not acquired:
             raise ValueError("ACCOUNT_BUSY: 账户正在处理另一项操作。 / Another account operation is in progress.")
+        if controlled is not None:
+            return additional_contract(args, selected_lane, intent, account, expiry)
         if intent["kind"] == "SINGLE_EXECUTION" or (
                 getattr(args, "personal_desktop", False) and market["product"] in ("SPOT", "PREDICTION_CLAIM")):
             return desktop_contract(args, root, lane, intent, account, expiry)

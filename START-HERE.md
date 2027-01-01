@@ -2,8 +2,9 @@
 
 ## Choose a first task
 
-- To explore prices, open **Market data → Markets**. Choose a market and an instrument. Use **Data sources** to subscribe and optionally record. No trading account is required for supported standalone public feeds.
-- To test an idea, open **Captures** or **Imports** and inspect the available interval. [Check data readiness](docs/capabilities/Market-data.md) before choosing a backtest period.
+- To try the software without a trading account, open **Strategies → Backtests → New backtest → Packaged example**. Review the example and select **Run synthetic example**. The empty strategy library also opens this setup. Opening it does not start a run. Find individual results under **Backtests** and saved research reports under **Reports**.
+- To record prices, open **Market data → Data sources**. Choose a supported source, instrument and channel, then select **Start recording**. The recorder manages the connection. Supported standalone public feeds need no trading account.
+- To inspect recorded or imported data, open **Market data → Data library**. Filter by capture or import and [check data readiness](docs/capabilities/Market-data.md) before choosing a backtest period.
 - To check a trade, use its original request in order history. Open **Settings → Accounts** for exchange connectivity, current resources and local Service status. [Interpret a pending order](TROUBLESHOOTING.md#when-an-order-result-is-unknown) before considering a new request.
 
 Use the Windows x64 ZIP and its matching SHA-256 from the [latest release](https://github.com/linz1900/myrmeon-quant/releases/latest). Follow the instructions in that ZIP for your installed version. GitHub shows the last change to each file in the repository listing. The release tag and the package manifest identify the build.

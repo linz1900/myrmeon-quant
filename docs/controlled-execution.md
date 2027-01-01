@@ -2,6 +2,12 @@
 
 These are native Service options in 2.5.0 rebuild 5. They do not enable trading, change the approved adapter or grant credentials. The local verification environment uses numeric loopback endpoints, separate synthetic accounts, a private Journal and disposable PostgreSQL. Its peer, operators and sample evidence are excluded from the distribution. No production account or venue was used for acceptance.
 
+## Private strategy grants in the follow-up candidate
+
+A registered synthetic Spot UID or prediction wallet can identify the original private desk on loopback. A private capital STATUS returns the writer's owner proof and service digest. The CLI requires both before a review on an ordinary controlled lane. Use the same registered instrument and private operator throughout. The historical fixture directory is unnecessary for these paths. The development repository documents the ownership checks in ADR 0222.
+
+For a configured private controlled desk with a current grant, choose the account explicitly in Live trading. Open Import Strategy, supply the contract, review the additional strategy and confirm once. Use My orders to check the service's delivery record. The desktop reuses the original registered loopback writer. This route cannot perform an initial cash transfer or switch to LIVE. The development repository documents review continuity in ADR 0224.
+
 ## Preserve the original account
 
 Use the existing account, namespace, opening, stream and historical records. Bind the inventory **before** approving a generated Service configuration. A new run with a different namespace cannot replace the original. Changing an approved LIVE configuration requires the existing credential revision workflow with the same ownership and binding. Do not edit the old approval. The desktop does not supply a trusted inventory.

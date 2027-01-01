@@ -560,6 +560,50 @@ pub(super) struct Records {
     values: BTreeMap<String, Json>,
     receipts: BTreeMap<String, Json>,
 }
+#[test]
+fn local_exit_receipts_require_the_latest_bound_command() {
+    let mut r = Records::default();
+    let scope = format!("manual-reducing-{}", Digest::of(b"contract").hex());
+    let row = |state| Json::object()
+        .set("contract", Json::str("contract")).set("strategy", Json::str("A"))
+        .set("venue", Json::str("sim")).set("instrument", Json::str("instrument"))
+        .set("product", Json::str("SPOT")).set("started_ns", Json::int(1))
+        .set("state", Json::str(state));
+    let receipt = |i, state| Json::object().set("scope", Json::str(&scope))
+        .set("sequence", Json::int(i)).set("after", row(state))
+        .set("request", Json::str(Digest::of(b"request").hex()));
+    r.values.insert(scope.clone(), Json::object().set("sequence", Json::int(3))
+        .set("value", row("DRAINING")));
+    let operator = |id| format!("operator-{id:032x}");
+    r.receipts.insert(operator(1), receipt(1, "REDUCING"));
+    assert_eq!(r.bound_policy_receipts(), None);
+    r.receipts.insert(operator(2), receipt(3, "DRAINING"));
+    assert_eq!(r.bound_policy_receipts(), Some(true));
+    r.receipts.insert(operator(3), receipt(2, "REDUCING"));
+    assert_eq!(r.bound_policy_receipts(), None);
+    r.receipts.remove(&operator(3));
+    r.receipts.insert(operator(2), receipt(3, "REDUCING"));
+    assert_eq!(r.bound_policy_receipts(), None);
+    r.receipts.remove(&operator(2));
+    r.receipts.insert("foreign".into(), receipt(3, "DRAINING"));
+    assert_eq!(r.bound_policy_receipts(), None);
+}
+
+fn exit_tag(id: &str, owner: &str, generation: u64) -> String {
+    Digest::of_json(&Json::array(vec![Json::str(id), Json::str(owner),
+        Json::int(generation as i64)])).hex()
+}
+
+fn recorded_exit_tag(value: &Json) -> Option<String> {
+    let id = value.str_field("contract").ok()?;
+    if value.get("generation").is_none() {
+        return Some(Digest::of(id.as_bytes()).hex());
+    }
+    let generation = value.uint_field::<u64>("generation").ok()?;
+    let owner = value.str_field("strategy").ok()?;
+    (generation > 0).then(|| exit_tag(id, owner, generation))
+}
+
 impl Records {
     pub(super) fn snapshot(&self) -> Json {
         Json::object()
@@ -604,6 +648,8 @@ impl Records {
     }
 
     fn bound_policy_receipts(&self) -> Option<bool> {
+        let mut latest_exits = BTreeSet::new();
+        let mut earlier_exits = BTreeSet::new();
         for (command, receipt) in &self.receipts {
             let scope = receipt.str_field("scope").ok()?;
             if scope.starts_with(CANCEL_SCOPE) {continue;}
@@ -613,6 +659,28 @@ impl Records {
             let latest = current.uint_field::<u64>("sequence").ok()?;
             if receipt.as_object()?.len() != 4 || current.as_object()?.len() != 2 || seq > latest {
                 return None;
+            }
+            if let Some(tag) = scope.strip_prefix("manual-reducing-") {
+                let key = command.strip_prefix("operator-")?;
+                let value = current.get("value")?;
+                if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+                    || Digest::parse_hex(receipt.str_field("request").ok()?).is_err()
+                    || recorded_exit_tag(after)? != tag
+                { return None; }
+                if seq == latest {
+                    if after != value || !latest_exits.insert(scope) { return None; }
+                } else {
+                    // A single REDUCING can be superseded by DRAINING.
+                    if !earlier_exits.insert(scope) || after.str_field("state").ok()? != "REDUCING"
+                        || value.str_field("state").ok()? != "DRAINING"
+                        || after.as_object()?.len() != 7 + usize::from(after.get("generation").is_some())
+                        || after.get("generation") != value.get("generation")
+                        || after.int_field("started_ns").ok()? <= 0
+                        || ["contract", "strategy", "venue", "product", "instrument"].iter()
+                            .any(|k| after.get(k) != value.get(k))
+                    { return None; }
+                }
+                continue;
             }
             if loss_scope(scope) {
                 // Risk control commands have their own durable receipts. They
@@ -624,6 +692,8 @@ impl Records {
             }
             return None;
         }
+        if self.values.keys().any(|key| key.starts_with("manual-reducing-")
+            && !latest_exits.contains(key.as_str())) { return None; }
         Some(true)
     }
 
@@ -675,6 +745,9 @@ impl Records {
                 .set("sequence", Json::int(seq as i64))
                 .set("value", after.clone()),
         );
+        if scope.starts_with("manual-reducing-") && self.bound_policy_receipts() != Some(true) {
+            self.desk.invalid_binding = true;
+        }
         Ok(())
     }
 }
@@ -954,11 +1027,127 @@ impl EconomicCore {
     // Installation/replay bind each distinct scope to its exact OMS attempt.
     // Restore verifies that same join before this constant-time coverage check.
     pub(super) fn desk_risk_clear(&self) -> bool {
+        self.desk_risk_for(None)
+    }
+
+    // Admission and replay use the same original decision identity. A local
+    // exit journal is not a loss policy or an account-wide risk veto. Count
+    // only verified records, so a stray child or unrecognized row still blocks.
+    pub(super) fn desk_placement_clear(&self, owner: &StrategyId, decision: &str, reducing: bool) -> bool {
+        self.desk_risk_for(Some((owner, decision, reducing)))
+    }
+
+    /// A legacy exit remains writable only within its original activation
+    /// window. The scope, attempt and group must switch generations together.
+    pub fn contract_exit_key(&self, owner: &StrategyId, base: &str) -> String {
+        let Some(c) = self.capital.contract(owner) else { return base.to_owned() };
+        let old = Digest::of(c.contract_id.as_bytes()).hex();
+        let legacy = self.risk_record(&format!("manual-reducing-{old}"))
+            .and_then(|row| row.uint_field::<u64>("sequence").ok())
+            .zip(self.capital.activations.get(owner).and_then(|m| m.last_key_value()))
+            .is_some_and(|(seq, (start, _))| seq > *start);
+        let tag = if legacy { old } else { exit_tag(&c.contract_id, owner.as_str(), c.generation) };
+        format!("{base}-{tag}")
+    }
+
+    fn local_exit_records(&self, r: &Records, placement: Option<(&StrategyId, &str, bool)>) -> Option<usize> {
+        let domain = &self.config.descriptor;
+        let mut count = 0;
+        for (key, row) in r.values.range("manual-reducing-".to_owned()..)
+            .take_while(|(key, _)| key.starts_with("manual-reducing-"))
+        {
+            let value = row.get("value")?;
+            let id = value.str_field("contract").ok()?;
+            let tag = recorded_exit_tag(value)?;
+            let strategy = StrategyId::new(value.str_field("strategy").ok()?).ok()?;
+            let state = value.str_field("state").ok()?;
+            let symbol = InstrumentId::new(value.str_field("instrument").ok()?).ok()?;
+            if id.is_empty() || self.capital.contract_books.get(id) != Some(&strategy)
+                || key.strip_prefix("manual-reducing-")? != tag
+                || value.str_field("product").ok()? != domain.product.as_str()
+                || value.str_field("venue").ok()? != domain.venue.as_str()
+                || value.int_field("started_ns").ok()? <= 0
+                || !matches!(state, "REDUCING" | "DRAINING")
+                || value.config_fields("reduction", &["contract", "generation", "strategy", "venue", "instrument",
+                    "product", "started_ns", "state", "protection_orders"]).is_err()
+            { return None; }
+            // ID reuse is legal. Join the command to the activation in force
+            // at its journal sequence, including for pre-generation receipts.
+            let contract = self.capital.contract(&strategy)?;
+            let book = self.capital.allocation_for_strategy(&strategy)?;
+            let closed = book.revolving.as_ref()?.closed_contract_generation;
+            let history = self.capital.activations.get(&strategy)?;
+            let seq = row.uint_field::<u64>("sequence").ok()?;
+            let (start, command) = history.range(..seq).next_back()?;
+            let activation = &self.capital.receipt(command)?.effect;
+            let generation = activation.uint_field::<u64>("contract_generation").ok()?;
+            let [original] = activation.get("affected_allocations")?.as_array()?.as_slice() else { return None; };
+            let current = generation == contract.generation;
+            if *start == 0 || generation == 0 || generation > contract.generation
+                || activation.str_field("contract_id").ok()? != id
+                || original.str_field("strategy_id").ok()? != strategy.as_str()
+                || original.str_field("allocation_id").ok()? != book.allocation_id
+                || original.str_field("task_id").ok()? != book.task_id
+                || original.str_field("instrument").ok()? != symbol.as_str()
+                || value.get("generation").is_some() && value.uint_field::<u64>("generation").ok()? != generation
+                || current != (history.last_key_value()?.0 == start)
+                || current && (contract.contract_id != id
+                    || contract.definition.str_field("instrument").ok()? != symbol.as_str()
+                    || key != &self.contract_exit_key(&strategy, "manual-reducing")
+                    || state == "DRAINING" && contract.definition.get("manual_exit").is_none())
+                || (!current || placement.is_none()) && closed < generation
+            { return None; }
+            let own = placement.filter(|(owner, _, _)| current && *owner == &strategy);
+            if own.is_some_and(|(_, _, reducing)| !reducing) { return None; }
+            let child_in_window = |child: &Json| {
+                child.uint_field::<u64>("sequence").is_ok_and(|child_seq|
+                    child_seq > seq && history.range(..child_seq).next_back().is_some_and(|(s, _)| s == start))
+            };
+            count += 1;
+            if state != "DRAINING" { continue; }
+            let attempt = r.values.get(&format!("manual-exit-attempts-{tag}"));
+            if let Some(a) = attempt {
+                let v = a.get("value")?;
+                let k = v.str_field("decision").ok()?;
+                if v.as_object()?.len() != 3 || v.int_field("count").ok()? <= 0
+                    || v.int_field("last_ns").ok()? <= 0 || Digest::parse_hex(k).is_err()
+                    || !child_in_window(a) || own.is_some_and(|(_, decision, _)| k != decision)
+                { return None; }
+                count += 1;
+            } else if own.is_some() { return None; }
+            if let Some(g) = r.values.get(&format!("operator-exit-group-{tag}")) {
+                let v = g.get("value")?;
+                let snap = v.get("snapshot")?;
+                let identity = Digest::of_json(&Json::object()
+                    .set("drain", row.clone()).set("owner", Json::str(strategy.as_str()))
+                    .set("account", Json::str(domain.account.as_str())));
+                let order = LogicalOrderId(Digest::parse_hex(v.str_field("order").ok()?).ok()?);
+                let bound = self.capital.order_owner(&order)?;
+                if attempt.is_none() || !child_in_window(g) || v.as_object()?.len() != 3
+                    || bound.strategy != strategy || bound.contract_id != id || bound.generation != generation
+                    || bound.allocation_id != book.allocation_id
+                    || v.str_field("digest").ok()? != Digest::of_json(snap).hex()
+                    || snap.str_field("schema").ok()? != "myrmeon-local-exit/1"
+                    || snap.str_field("identity").ok()? != identity.hex()
+                    || snap.str_field("instrument").ok()? != symbol.as_str()
+                    || snap.str_field("product").ok()? != domain.product.as_str()
+                    || snap.str_field("venue").ok()? != domain.venue.as_str()
+                    || snap.str_field("link").ok()? != "OTO_STOP"
+                    || (placement.is_none() || !current) && snap.get("pending")? != &Json::Null
+                { return None; }
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
+    fn desk_risk_for(&self, placement: Option<(&StrategyId, &str, bool)>) -> bool {
         let index = &self.orders.changes;
         let attempts = index.desk_cancel_attempts;
         if attempts != index.desk_cancel_settled { return false; }
         let Some(r) = &self.risk_records else { return attempts == 0; };
-        if r.desk.invalid_binding || r.desk.cancels != attempts || r.desk.blocked != 0 {
+        if r.desk.invalid_binding || r.desk.cancels != attempts { return false; }
+        if r.desk.blocked > 0 && self.local_exit_records(r, placement) != Some(r.desk.blocked) {
             return false;
         }
         // Statistics alone do not publish completion markers. An enabled

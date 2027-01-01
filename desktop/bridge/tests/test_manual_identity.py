@@ -87,6 +87,80 @@ class ManualIdentity(unittest.TestCase):
         self.active = result["id"]
         return result["id"], result["review_sha256"]
 
+    def test_proposal_link_survives_lost_reply_without_a_retry_or_a_label_match(self):
+        import myrmeon_proposals as inbox
+        self.enterContext(patch.dict(os.environ, MYRMEON_DATA_ROOT=str(self.root)))
+        draft = dict(schema="myrmeon-manual-contract/1", account="demo",
+                     limits=dict(inherit_account_limits=True, fee_upper_bps=10),
+                     validity=dict(expires_at=datetime.fromtimestamp(self.deadline // 1_000_000_000,
+                                                                    timezone.utc).isoformat()),
+                     execution=dict(venue="binance", product="SPOT", base="BTC", quote="USDT", instrument="BTCUSDT"),
+                     single_execution=dict(id="ticket-A", order=dict(side="BUY", order_type="LIMIT",
+                                                                time_in_force="GTC", price="100", quantity="1")))
+        key = inbox.push(self.root, "research", draft)["proposal_id"]
+        lookup = lambda: inbox.resolve_receipt(self.root, self.root, "research", "demo", key)
+        for review in (self.reopen().review(draft, "demo"),
+                       self.reopen().review(dict(draft, limits=dict(draft["limits"], fee_upper_bps=11)),
+                                            "demo", proposal_id=key)):
+            self.assertNotIn("proposal_link", cli.document(self.folder / (review["id"] + ".review.json")))
+        row = self.reopen().review(draft, "demo", proposal_id=key)
+        self.active = row["id"]
+        self.assertIsNone(lookup())
+        with self.assertRaisesRegex(ValueError, "Synthetic reply lost"):
+            self.reopen().confirm(self.active, row["review_sha256"])
+        self.assertEqual(lookup(), self.active)
+        from types import SimpleNamespace
+        import operator_live
+        import myrmeon_mcp_live_read as live
+        server = SimpleNamespace(DATA_ROOT=self.root, PRINCIPAL="research")
+        op = self.reopen()
+        ctx = SimpleNamespace(account="demo", config=self.root, lane=self.lane, operator=op,
+                              desktop=operator_live)
+        status = dict(request_id="ticket-A", review_sha256="f"*64, order_id="1"*64, state="ACKED",
+                      orders=[dict(id="1"*64, state="ACKED", instrument="BTCUSDT")])
+        with patch.object(op, "_current_lane", return_value=self.lane), patch.object(
+                cli, "personal_control", return_value=status) as read:
+            result = live._contract(server, ctx, dict(proposal_id=key))
+            self.assertEqual(result["receipt_id"], self.active)
+            self.assertEqual(result["request"]["order_id"], result["orders"][0]["id"])
+            self.assertTrue(result["complete"])
+            read.assert_called_once_with(self.lane, "STATUS", "ticket-A")
+            status["order_id"] = "2"*64
+            with self.assertRaisesRegex(ValueError, "LIVE_CONTRACT_UNVERIFIED"):
+                live._contract(server, ctx, dict(proposal_id=key))
+        with self.assertRaisesRegex(ValueError, "Already submitted"):
+            self.reopen().confirm(self.active, row["review_sha256"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("proposal_link", self.sent[0])
+        attempt = self.folder / (self.active + ".submitted.json")
+        marker = cli.document(attempt)
+        marker.pop("proposal_link")
+        import json
+        attempt.write_text(json.dumps(marker), encoding="utf8")
+        self.assertIsNone(lookup())
+
+    def test_admission_failure_is_read_only_and_bound_to_the_original_request(self):
+        self.active, digest = self.review("ticket-A")
+        with self.assertRaisesRegex(ValueError, "Synthetic reply lost"):
+            self.reopen().confirm(self.active, digest)
+        op = self.reopen()
+        status = dict(request_id="ticket-A", review_sha256="f"*64, state="REJECTED",
+                      request="REJECTED", reason="FEE_LIMIT", orders=[], order_id=None)
+        failure = dict(source="local", stage="ADMISSION", category="FEE_LIMIT")
+        query = dict(id=self.active, operation="STATUS")
+        with patch.object(op, "_current_lane", return_value=self.lane), patch.object(
+                cli, "personal_control", return_value=status):
+            original = op.manage(query)
+            status["failure"] = dict(failure, detail="private text")
+            result = op.manage(query)
+            self.assertEqual(result["personal"]["failure"], failure)
+            self.assertEqual(result["revision"], original["revision"])
+            status["state"] = "UNKNOWN"
+            self.assertNotIn("failure", op.manage(query)["personal"])
+            status.update(state="REJECTED", order_id="1"*64)
+            self.assertNotIn("failure", op.manage(query)["personal"])
+        self.assertEqual(len(self.sent), 1)
+
     def test_unanswered_request_does_not_lock_another_ticket(self):
         self.status.update(economic_restore_complete=False, recovery_basis="ORDER_RESERVES_RETAINED",
                            personal_review_ready=True, gateway_auth_generation=5)

@@ -1022,20 +1022,17 @@ impl Limits {
         let mut sample = |k: &str, b: &mut Book| -> Result<()> {
             let previous = b.state.latched.is_some();
             if b.observe(at).unwrap_or(false) {
+                // A new breach closes its scope immediately. A valuation
+                // checkpoint by itself grants or withdraws no authority.
                 let reason = if !previous && b.state.latched.is_some() {
+                    rt.gateway.review_placements(|order, _|
+                        b.owner.as_ref().is_some_and(|owner| owner != &order.strategy_instance));
                     "threshold reached"
                 } else {
                     "valuation boundary"
                 };
-                let state = b.recorded();
-                b.sequence = post(
-                    rt,
-                    &format!("{PREFIX}{k}"),
-                    b.sequence,
-                    "economic-owner",
-                    reason,
-                    None,
-                    state,
+                b.sequence = rt.record_observation_as(
+                    &format!("{PREFIX}{k}"), b.sequence, "economic-owner", reason, b.recorded(),
                 )?;
                 self.dirty = true;
             }
@@ -1075,13 +1072,8 @@ impl Limits {
         {
             return Ok(());
         }
-        post(
-            rt,
-            "valuation-complete",
-            cursor,
-            "economic-owner",
-            "all enabled scopes valued",
-            None,
+        rt.record_observation_as(
+            "valuation-complete", cursor, "economic-owner", "all enabled scopes valued",
             Json::object().set("cut", Json::int(cut as i64)),
         )?;
         self.dirty = true;
@@ -1445,8 +1437,14 @@ pub(in crate::service) fn position_priced(
 pub(in crate::service) fn funding_allowed(rt: &Runtime, source: &StrategyId) -> bool {
     let p = &rt.protection;
     let now = Cut::here(rt);
+    // Funding must still pass every loss, mark, resource and freshness
+    // check. Only a closed book's verified local exit is no longer active.
+    let retired = p.fence.manual_reducing.as_ref() != Some(source)
+        && p.fence.reducing_books.contains(source)
+        && rt.core().risk_record(&rt.core().contract_exit_key(source, "manual-reducing")).is_some()
+        && rt.core().desk_evidence_clear();
     if p.blocked || (p.watch.is_some() && p.account_sync_reason(rt).is_some())
-        || p.fence.restriction(source, false, now.start, now.generation).is_some() {
+        || p.fence.worker_lease_restriction(source, retired, now.start, now.generation).is_some() {
         return false;
     }
     let durable = rt.journal.durable_prefix();

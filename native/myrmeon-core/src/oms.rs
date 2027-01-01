@@ -432,6 +432,63 @@ impl OrderEntry {
         Ok(())
     }
 
+    // A zero-prefix writer denial has a real Gateway sequence. The local
+    // channel-refusal id is valid only for the separate Core disposition.
+    pub(crate) fn unsent_identity(&self, fact: &TransportFact) -> bool {
+        fact.kind == TransportKind::ProvenNotSent && self.unsent_writer(fact)
+    }
+
+    fn unsent_writer(&self, fact: &TransportFact) -> bool {
+        use crate::core::{local_not_sent_writer_id, LocalNotSentReason, LOCAL_NOT_SENT_WRITER_SUFFIX};
+        if fact.logical_order_id != self.id
+            || fact.attempt_id != SendAttemptId::derive(self.id, self.auth_generation, 0)
+            || fact.writer_id.trim().is_empty()
+            || !(1..=i64::MAX as u64).contains(&fact.writer_sequence)
+            || fact.clock.boot_namespace.trim().is_empty()
+            || fact.clock.ticks_ns < 0
+            || fact.wire_digest == Digest::ZERO
+        {
+            return false;
+        }
+        if fact.writer_id.ends_with(LOCAL_NOT_SENT_WRITER_SUFFIX) {
+            fact.kind == TransportKind::ProvenNotSent
+                && fact.writer_id == local_not_sent_writer_id(&self.id)
+                && fact.writer_sequence == 1
+                && fact.causal_ref.is_some_and(|d| d != Digest::ZERO)
+                && [
+                    LocalNotSentReason::WriterQueueFull,
+                    LocalNotSentReason::WriterChannelClosed,
+                    LocalNotSentReason::SealedBeforeHandoff,
+                ]
+                .iter()
+                .any(|reason| reason.wire_digest() == fact.wire_digest)
+        } else {
+            fact.causal_ref.is_none()
+        }
+    }
+
+    // Only the first placement attempt can establish non-delivery. The order
+    // retains the generation it was approved under even after a grant changes.
+    pub(crate) fn check_unsent(&self, fact: &TransportFact) -> Result<()> {
+        if self.state != OrderState::Installed
+            || self.writer_started
+            || self.handed_off
+            || self.attempt_id.is_some()
+            || self.venue_order_id.is_some()
+            || !self.fills.is_empty()
+            || self.cancel_attempt.is_some()
+            || self.cancel_transport.is_some()
+            || self.terminal_cumulative_qty.is_some()
+            || !self.filled_qty.is_zero()
+            || !self.fees.is_zero()
+            || !self.released.is_zero()
+            || !self.unsent_writer(fact)
+        {
+            return Err(EconError::Conflict { what: "unverified placement non-delivery" });
+        }
+        Ok(())
+    }
+
     /// Install an actual-writer transport fact. One-shot: a second `WRITER_STARTED`
     /// for the same logical order is rejected.
     pub fn install_transport(&mut self, fact: &TransportFact) -> Result<()> {
@@ -471,14 +528,8 @@ impl OrderEntry {
                 self.handed_off = true;
             }
             TransportKind::ProvenNotSent => {
-                if self.writer_started || self.handed_off {
-                    return Err(EconError::InvalidInput(
-                        "cannot prove not sent after writer start".into(),
-                    ));
-                }
-                if !self.state.is_terminal() {
-                    self.transition(OrderState::ProvenNotSent)?;
-                }
+                self.check_unsent(fact)?;
+                self.transition(OrderState::ProvenNotSent)?;
             }
             TransportKind::PossiblySent => {
                 if !self.writer_started {
@@ -492,6 +543,7 @@ impl OrderEntry {
             }
             TransportKind::WriteFailed | TransportKind::StopClosed => {
                 if !self.writer_started {
+                    self.check_unsent(fact)?;
                     self.transition(OrderState::ProvenNotSent)?;
                 } else {
                     self.transition(OrderState::Unknown)?;

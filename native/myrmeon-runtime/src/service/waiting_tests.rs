@@ -105,6 +105,70 @@ mod waiting {
         }
     }
 
+    fn assert_activity(rt: &mut Runtime, submit: &Json, state: &str) {
+        let activity = command("activity", "ACCOUNT_ACTIVITY")
+            .set("account_id", Json::str(&rt.config.account));
+        let page = dispatch(rt, activity).unwrap();
+        let rows = page.get("requests").unwrap().as_array().unwrap();
+        let row = rows.iter().find(|r| r.get("request_id") == submit.get("request_id")).unwrap();
+        assert_eq!(row.str_field("state"), Ok(state));
+        assert_eq!(row.get("review_sha256"), submit.get("review_sha256"));
+        let display = row.get("original_terms").unwrap();
+        let terms = submit.get("terms").unwrap();
+        let order = terms.get("order").unwrap();
+        for field in ["instrument", "side", "price", "order_type", "time_in_force", "quantity",
+                      "quantity_kind", "max_order", "reduce_only", "fee_upper_bps"] {
+            assert_eq!(display.get(field), order.get(field), "{field}");
+        }
+        assert_eq!(display.get("deadline_ns"), terms.get("deadline_ns"));
+        assert_eq!(display.get("wait_policy"), terms.get("wait_policy"));
+        assert!(display.get("market_spec").is_none());
+        assert!(display.get("authorization_generation").is_none());
+        assert_eq!(row.get("available_actions").unwrap().as_array().unwrap()
+            .contains(&Json::str("WITHDRAW")), state == "WAITING");
+    }
+
+    #[test]
+    fn two_waiting_requests_keep_their_own_terms_and_only_the_survivor_sends_once() {
+        for product in PRODUCTS {
+            let mut sim = owner(product);
+            personal::bootstrap(&mut sim.rt).unwrap();
+            let first = submission(product, ID, WALL + TTL);
+            let second = submission(product, OTHER, WALL + TTL + 1);
+            let terms = first.get("terms").unwrap().clone();
+            let order = terms.get("order").unwrap().clone()
+                .set("quantity", Json::str(if product == Product::Spot { "0.5" } else { "5" }))
+                .set("price", Json::str(if product == Product::Spot { "9" } else { "0.4" }));
+            let terms = terms.set("order", order);
+            let first = first.set("review_sha256", Json::str(Digest::of_json(&terms).hex()))
+                .set("terms", terms);
+            for submit in [&first, &second] {
+                dispatch(&mut sim.rt, submit.clone()).unwrap();
+                assert_activity(&mut sim.rt, submit, "AWAITING_JOURNAL");
+                sim.ack_events();
+            }
+            for submit in [&first, &second] {
+                assert_activity(&mut sim.rt, submit, "WAITING");
+            }
+            assert_eq!(sim.rt.gateway.attempted_count(), 0);
+            dispatch(&mut sim.rt, command(ID, "WITHDRAW")).unwrap();
+            sim.ack_events();
+            assert_activity(&mut sim.rt, &first, "WITHDRAWN");
+            assert_activity(&mut sim.rt, &second, "WAITING");
+            personal::advance(&mut sim.rt);
+            assert!(sim.rt.core().personal_order_ref(ID).is_none());
+            assert!(sim.rt.core().personal_order_ref(OTHER).is_some());
+            assert_eq!(sim.rt.gateway.attempted_count(), 0);
+            sim.ack_events();
+            assert_eq!(sim.cancels.recv_timeout(Duration::from_secs(3)).unwrap(), "simulated-placement");
+            dispatch(&mut sim.rt, second).unwrap();
+            dispatch(&mut sim.rt, first).unwrap();
+            personal::advance(&mut sim.rt);
+            assert_eq!(sim.rt.gateway.attempted_count(), 1);
+            assert!(sim.cancels.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn e4_restart_review_is_owned_even_when_recovery_finishes_late() {
         compare(|product, count| {
@@ -142,6 +206,7 @@ mod waiting {
             reads(rt, count, ID, 5);
             log.extend(sim.ack_events());
             reads(&mut sim.rt, count, ID, 6);
+            assert_activity(&mut sim.rt, &submit, "REJECTED");
             let replay = dispatch(&mut sim.rt, submit).unwrap();
             assert_eq!(replay.str_field("state"), Ok("REJECTED"));
             assert_eq!(replay.str_field("reason"), Ok("RESTART_REVIEW_REQUIRED"));

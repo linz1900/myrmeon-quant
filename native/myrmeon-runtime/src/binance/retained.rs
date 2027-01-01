@@ -434,6 +434,13 @@ impl Proof {
             })
             .map(|o| o.client_order_id.as_str())
     }
+    /// Missing rows can be fully reserved, but cannot prove a working order.
+    pub(crate) fn confirms_open(&self, order: &OrderEntry) -> bool {
+        self.original.get(&order.id) == Some(order)
+            && self.snapshot.binance.as_ref().is_some_and(|obs|
+                obs.product == order.product && matches!(obs.observed(order), Ok(Some(_))))
+    }
+
     pub(crate) fn still_funded(&self, core: &EconomicCore) -> bool {
         self.original
             .iter()

@@ -35,6 +35,7 @@ class ContractFunding(unittest.TestCase):
         self.lost = None
         self.renewal_delta = 1
         self.receipts = {}
+        self.connect_live = cli.connect_live
         self.enterContext(patch.object(cli, "connect_live", side_effect=self.connect))
         self.enterContext(patch.object(funding_bridge, "_resolve", side_effect=self.context))
         self.enterContext(patch.object(funding_actions, "submit", side_effect=self.submit))
@@ -119,6 +120,12 @@ class ContractFunding(unittest.TestCase):
         return self.op.confirm(review["id"], review["review_sha256"])["status"]
 
     def test_registered_prediction_claim_funds_only_reviewed_outcome(self):
+        self.registered_prediction_claim(dedicated=True)
+
+    def test_registered_prediction_claim_uses_verified_account_limit(self):
+        self.registered_prediction_claim(dedicated=False)
+
+    def registered_prediction_claim(self, dedicated):
         d = self.d
         instrument = "pm." + "7" * 64
         claim = dict(market=dict(id="42", version="v2", positionIds=["512", "513"]),
@@ -147,16 +154,284 @@ class ContractFunding(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not registered"):
                 self.preview()
             with patch.object(cli, "_desk_control", side_effect=control):
-                review = self.preview()
+                review = self.preview() if dedicated else self.op.review(d.intent, "acct-sim")
                 self.assertIn(instrument, review["summary"])
                 self.assertFalse(self.sent)
                 self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
                 self.assertEqual(self.sent[0]["instruments"], [instrument])
                 self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
-                self.assertEqual(len(self.sent), 2)
+                self.assertEqual(len(self.sent), 2 if dedicated else 1)
+                if not dedicated:
+                    self.assertTrue(review["account_funded"])
+                    self.assertEqual(self.sent[0]["principal_limit"], "1000")
+                    self.assertIn("1000 pUSD", review["summary"])
+                    d.status["workers"] = [dict(strategy_id="A")]
+                    d.request["manifest"]["strategy_id"] = "B"
+                    addition = self.op.review(d.intent, "acct-sim")
+                    self.assertTrue(addition["adds_strategy"])
+                    self.assertEqual(self.confirm(addition), "CONTRACT_COMMITTED")
+                    self.assertEqual(len(self.sent), 1)
+                    self.assertEqual(d.calls[-1]["command"]["contract"]["definition"]["instrument"], instrument)
+
+    def catalogue(self, account):
+        def lookup(*command, **kwargs):
+            self.assertEqual(command, ("myrmeon-control", "credentials", "status"))
+            return dict(ok=True, accounts=[account])
+        return lookup
+
+    def test_versioned_contract_through_desktop_and_connect_live(self):
+        d = self.d
+        d.expiry = d.expiry // 1_000_000_000 * 1_000_000_000
+        draft = dict(schema="myrmeon-manual-contract/1", account="acct-sim", strategy=d.request,
+                     execution=dict(venue="binance", product="SPOT", base="BTC", quote="USDT", instrument="BTCUSDT"),
+                     limits=dict(max_order="25", max_position_notional="1000", fee_upper_bps=10),
+                     validity=dict(expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(d.expiry//1_000_000_000))))
+        account = dict(account_id="acct-sim", revision=1, live_enabled=True, environment="LIVE",
+                       venue="binance", product="SPOT", state="CONFIGURED")
+        with (patch.object(cli, "connect_live", new=self.connect_live),
+              patch.object(cli, "native", side_effect=self.catalogue(account)),
+              patch.object(cli, "registered_lane", return_value=d.lane)):
+            review = self.op.review(draft, None)
+            self.assertTrue(review["account_funded"])
+            self.assertFalse(self.sent)
+            self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+            d.status["workers"] = [dict(strategy_id="A")]
+            d.request["manifest"]["strategy_id"] = "B"
+            addition = self.op.review(draft, None)
+            self.assertTrue(addition["adds_strategy"])
+            self.assertEqual(self.confirm(addition), "CONTRACT_COMMITTED")
+        self.assertEqual([c["action"] for c in self.sent], ["AUTHORIZE"])
+        commands = [c["command"] for c in d.calls if c["action"] == "CONFIRM_CONTRACT"]
+        self.assertEqual([c["contract"]["strategy_id"] for c in commands], ["A", "B"])
+        self.assertEqual(commands[1]["grant_id"], commands[0]["grant_id"])
+        self.assertEqual(commands[1]["contract"]["definition"]["account_task_v1"],
+                         commands[0]["contract"]["definition"]["account_task_v1"])
+
+    def test_account_grant_and_activation_without_transfer(self):
+        self.d.svc["capital"]["cap"] = cli.PERSONAL_UNBOUNDED
+        (self.d.lane/"service.json").write_text(cli.json.dumps(self.d.svc), encoding="utf8")
+        self.d.status["source_balance"].update(free="100", funding_limit="73.00")
+        self.d.intent["restart_policy_v1"] = "RESUME_IF_RUNNING"
+        review = self.op.review(self.d.intent, "acct-sim")
+        self.assertTrue(review["initial_funding"] and review["account_funded"])
+        self.assertIn("Grant and task cap 73 USDT", review["summary"])
+        self.assertIn("add another strategy when confirming its own contract", review["summary"])
+        self.assertIn("resume automatically", review["summary"])
+        self.assertFalse(self.sent)
+        self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+        self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+        grant, = self.sent
+        self.assertEqual((grant["action"], grant["principal_limit"]), ("AUTHORIZE", "73"))
+        task, = grant["task_limits"]
+        self.assertEqual(grant["task_limits"][task], dict(max_principal="73", allow_additional_principal=False))
+        self.assertEqual(grant["principal_source"]["strategies_by_task"], {task:["A"]})
+        contract, = [m["command"]["contract"] for m in self.d.calls if m["action"]=="CONFIRM_CONTRACT"]
+        self.assertEqual(contract["definition"]["account_task_v1"], task)
+        self.assertEqual(contract["definition"]["shared_quote_v1"], "ACCOUNT_FREE")
+        self.assertEqual(contract["definition"]["restart_policy_v1"], "RESUME_IF_RUNNING")
+        self.assertEqual(contract["definition"]["desk_limits_v2"], {"max_order":"25"})
+        self.assertIn(contract["config_digest"], review["summary"])
+        self.assertFalse((self.d.lane/"manual-contracts"/(review["id"]+".transfer.json")).exists())
+
+    def test_account_unavailable_no_authorization(self):
+        for update in (dict(free="0"), dict(funding_evidence_ready=False), dict(funding_limit="0")):
+            with patch.dict(self.d.status["source_balance"], update), self.assertRaises(ValueError):
+                self.op.review(self.d.intent, "acct-sim")
+        self.assertFalse(self.sent)
+
+    def test_account_balance_changed_before_initial_grant(self):
+        self.d.status["source_balance"].update(free="3500")
+        self.d.svc["capital"]["cap"] = "1000"
+        (self.d.lane/"service.json").write_text(cli.json.dumps(self.d.svc), encoding="utf8")
+        review = self.op.review(self.d.intent, "acct-sim", "zh")
+        self.assertIn("授权和任务上限均为 1000 USDT", review["summary"])
+        self.d.status["source_balance"]["free"] = "500"
+        self.assertEqual(self.confirm(review), "FUNDING_REVIEW_REQUIRED")
+        self.assertFalse(self.sent)
+
+    def test_account_lost_first_grant_is_observed(self):
+        self.lost = "AUTHORIZE"
+        review = self.op.review(self.d.intent, "acct-sim")
+        self.assertEqual(self.confirm(review), "FUNDING_PENDING")
+        recovery = self.op.review(self.d.intent, "acct-sim")
+        self.assertEqual(review["id"], recovery["id"])
+        self.assertTrue(recovery["account_funded"] and recovery["funding_pending"])
+        self.assertEqual(self.confirm(recovery), "CONTRACT_COMMITTED")
+        self.assertEqual([cmd["action"] for cmd in self.sent], ["AUTHORIZE"])
+        self.assertEqual(sum(m["action"]=="CONFIRM_CONTRACT" for m in self.d.calls), 1)
+
+    def test_account_lost_activation_never_resubmits(self):
+        self.d.outcome = "UNKNOWN"
+        review = self.op.review(self.d.intent, "acct-sim")
+        self.assertEqual(self.confirm(review), "FUNDING_PENDING")
+        cmd, = [m["command"] for m in self.d.calls if m["action"] == "CONFIRM_CONTRACT"]
+        self.bound.update(current_contracts=[], receipts=[dict(status="DURABLE", receipt=dict(command_id=cmd["command_id"]))])
+        recovered = self.op.review(self.d.intent, "acct-sim")
+        self.assertTrue(recovered["account_funded"])
+        self.assertEqual(self.confirm(recovered), "CONTRACT_COMMITTED")
+        self.assertEqual([c["action"] for c in self.sent], ["AUTHORIZE"])
+        self.assertEqual(sum(m["action"] == "CONFIRM_CONTRACT" for m in self.d.calls), 1)
+
+    def test_account_superseded_before_activation(self):
+        self.lost = "AUTHORIZE"
+        review = self.op.review(self.d.intent, "acct-sim")
+        self.assertEqual(self.confirm(review), "FUNDING_PENDING")
+        self.bound["capital"]["grant"]["grant_generation"] += 1
+        self.assertEqual(self.confirm(review), "FUNDING_REVIEW_REQUIRED")
+        self.assertFalse(any(m["action"]=="CONFIRM_CONTRACT" for m in self.d.calls))
+
+    def test_account_direct_grant_unique_task_only(self):
+        self.d.status = self.bound
+        grant = self.bound["capital"]["grant"]
+        grant["task_limits"]["other"] = dict(max_principal="100", allow_additional_principal=False)
+        owners = grant["principal_source"]["strategies_by_task"]
+        owners.update(trend=["B"], other=["A"])
+        review = self.op.review(self.d.intent, "acct-sim")
+        self.assertTrue(review["account_funded"])
+        self.assertNotIn("initial_funding", review)
+        self.assertIn("Task other cap 100", review["summary"])
+        with patch.dict(owners, other=["C"]), self.assertRaisesRegex(ValueError, "Funding"):
+            self.op.review(self.d.intent, "acct-sim")
+        with patch.dict(owners, trend=["A", "B"]), self.assertRaises(ValueError):
+            self.op.review(self.d.intent, "acct-sim")
+        self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+        self.assertFalse(self.sent)
+        self.assertEqual(self.d.calls[-1]["command"]["contract"]["definition"]["account_task_v1"], "other")
+
+    def test_account_second_strategy_review_adds_only_on_confirm(self):
+        d = self.d
+        d.status = self.bound
+        d.request["manifest"]["strategy_id"] = "B"
+        d.fixture.fixture.book()
+        cap = self.bound["capital"]
+        self.bound["workers"] = [dict(strategy_id="A")]
+        cap["source_balance"].update(free="0", reserved="9200")
+        grant = cap["grant"]
+        groups = grant["principal_source"]["strategies_by_task"]
+        groups["trend"] = ["A"]
+        original = deepcopy(self.bound)
+        with self.assertRaisesRegex(ValueError, "no transfer"):
+            self.preview()
+        review = self.op.review(d.intent, "acct-sim")
+        self.assertTrue(review["account_funded"] and review["adds_strategy"])
+        self.assertNotIn("initial_funding", review)
+        self.assertIn("Add strategy B to task trend", review["summary"])
+        self.assertIn("Current grant reviewed · Generation 3", review["summary"])
+        self.assertIn("Grant cap 3000 · Task trend cap 2000 USDT", review["summary"])
+        proposal = d.calls[-1]["command"]
+        definition = proposal["contract"]["definition"]
+        self.assertEqual(definition["add_strategy_v1"], dict(grant_sha256=cli._desk_digest(grant),
+                                                            task_id="trend", strategy_id="B"))
+        self.assertEqual(proposal["contract"]["config_digest"], cli._desk_digest(definition))
+        self.assertEqual(self.bound, original)
+        cap["source_balance"]["financial_revision"] += 3
+        with self.assertRaisesRegex(ValueError, "PREFLIGHT_NOT_SUBMITTED"):
+            self.confirm(review)
+        self.assertFalse((d.lane / "manual-contracts" / (review["id"] + ".submitted.json")).exists())
+        cap["idle_from_revision"] = original["capital"]["source_balance"]["financial_revision"]
+        for row, changes in ((grant, dict(grant_generation=4)), (grant, dict(revoked=True)),
+                             (grant, dict(expires_at_ms=grant["expires_at_ms"]+1)),
+                             (groups, dict(trend=["A", "B"])), (groups, dict(trend=["A", "C"])),
+                             (cap, dict(grant_expired=True)), (cap, dict(allocations=[dict(strategy_id="B")]))):
+            with self.subTest(changes=changes), patch.dict(row, changes), self.assertRaises(ValueError):
+                self.confirm(review)
+        self.assertFalse(any(m["action"] == "CONFIRM_CONTRACT" for m in d.calls))
+        self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+        with self.assertRaisesRegex(ValueError, "Already submitted"):
+            self.confirm(review)
+        self.assertEqual([m["command"] for m in d.calls if m["action"] == "CONFIRM_CONTRACT"], [proposal])
+        self.assertFalse(self.sent)
+
+    def test_controlled_second_strategy_uses_original_review_only(self):
+        d = self.d
+        d.status = self.bound
+        d.fixture.fixture.book()
+        d.svc.update(mode="LIVE_CONTROLLED")
+        d.svc["venue"].update(adapter="BINANCE_NATIVE_LOOPBACK", addr="127.0.0.1:18443")
+        (d.lane / "service.json").write_text(cli.json.dumps(d.svc), encoding="utf8")
+        service_digest = cli._desk_digest(d.svc)
+        d.status.update(controlled_desk_binding=d.status.pop("desk_binding"),
+                        controlled_service_sha256=service_digest, workers=[dict(strategy_id="A")])
+        capital = d.status["capital"]
+        source = capital["grant"]["principal_source"]
+        source.update(mode="LIVE_CONTROLLED", strategies_by_task={"trend":["A"]})
+        d.request["manifest"]["strategy_id"] = "B"
+        market = dict(venue="binance", product="SPOT")
+        draft = dict(schema="myrmeon-manual-contract/1", account="acct-sim", strategy=d.request,
+                     execution=dict(market, base="BTC", quote="USDT", instrument="BTCUSDT"),
+                     limits=dict(max_order="25", max_position_notional="1000", fee_upper_bps=10),
+                     validity=dict(expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(d.expiry//1_000_000_000))))
+        account = dict(market, environment="LIVE_CONTROLLED", account_id="acct-sim", revision=1)
+        selected = (d.lane, d.svc, (d.status, d.fixture.binding))
+        with (patch.object(cli, "connect_live", new=self.connect_live),
+              patch.object(cli, "live_account", side_effect=AssertionError("No Live lookup")),
+              patch.object(cli, "native", side_effect=self.catalogue(account)),
+              patch.object(self.op, "_controlled_owner", return_value=selected)):
+            review = self.op.review(draft, None)
+            self.assertTrue(review["adds_strategy"])
+            path = d.lane / "manual-contracts" / (review["id"] + ".review.json")
+            record = cli.document(path)
+            proposal = d.calls[-1]["command"]
+            capital["idle_from_revision"] = capital["source_balance"]["financial_revision"]
+            capital["source_balance"]["financial_revision"] += 3
+            with patch.dict(d.svc, fee_bps=11), self.assertRaises(ValueError):
+                self.confirm(review)
+            with patch.dict(capital["source_balance"], reserved="2"), self.assertRaisesRegex(
+                    ValueError, "PREFLIGHT_NOT_SUBMITTED"):
+                self.confirm(review)
+            self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+            with self.assertRaisesRegex(ValueError, "Already submitted"):
+                self.confirm(review)
+            self.assertEqual(cli.document(path), record)
+            self.assertEqual([m for m in d.calls if m["action"] == "CONFIRM_CONTRACT"], [
+                dict(action="CONFIRM_CONTRACT", command=proposal,
+                     review_sha256=record["book"]["preflight"]["review_sha256"])])
+            self.assertEqual(sum(m["action"] == "PREFLIGHT" for m in d.calls), 1)
+            self.assertFalse(self.sent)
+
+    def test_add_strategy_requires_both_static_route_and_existing_grant_instrument(self):
+        d = self.d
+        d.status = self.bound
+        d.fixture.fixture.book()
+        d.status["workers"] = [dict(strategy_id="A")]
+        grant = d.status["capital"]["grant"]
+        grant["principal_source"]["strategies_by_task"]["trend"] = ["A"]
+        d.request["manifest"]["strategy_id"] = "B"
+        d.request["execution_scope"]["instrument"] = "ETHUSDT"
+        proposed = deepcopy(d.svc)
+        proposed["domain"]["instrument"] = "ETHUSDT"
+        proposed["base"] = "ETH"
+        with patch.object(cli, "connection_plan", return_value=(dict(service=proposed), d.request)):
+            with self.assertRaises(ValueError):
+                self.op.review(d.intent, "acct-sim")
+            d.svc["domain"]["spot_instruments"] = [dict(instrument="ETHUSDT", base="ETH", quote="USDT")]
+            (d.lane / "service.json").write_text(cli.json.dumps(d.svc), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "outside the principal grant"):
+                self.op.review(d.intent, "acct-sim")
+            self.assertFalse(any(m["action"] == "PREFLIGHT" for m in d.calls))
+            grant["instruments"].append("ETHUSDT")
+            review = self.op.review(d.intent, "acct-sim", "zh")
+            self.assertIn("将策略 B 加入任务 trend", review["summary"])
+            self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+            self.assertEqual(d.calls[-1]["command"]["contract"]["definition"]["instrument"], "ETHUSDT")
+            self.assertFalse(self.sent)
+
+    def test_account_second_strategy_already_authorized(self):
+        self.d.status = self.bound
+        self.d.request["manifest"]["strategy_id"] = "B"
+        self.d.fixture.fixture.book()
+        self.bound["capital"]["source_balance"]["free"] = "0"
+        review = self.op.review(self.d.intent, "acct-sim")
+        self.assertTrue(review["account_funded"])
+        self.assertNotIn("adds_strategy", review)
+        self.assertNotIn("add_strategy_v1", self.d.calls[-1]["command"]["contract"]["definition"])
+        self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
+        contract = self.d.calls[-1]["command"]["contract"]
+        self.assertEqual((contract["strategy_id"], contract["definition"]["account_task_v1"]), ("B","trend"))
+        self.assertNotEqual(contract["allocation_id"], "book-A")
+        self.assertFalse(self.sent)
 
     def test_first_and_duplicate(self):
-        self.assertTrue(self.op.review(self.d.intent, "acct-sim")["funding_required"])
         review = self.preview()
         self.assertTrue(review["initial_funding"])
         self.assertFalse(self.sent)
@@ -166,6 +441,10 @@ class ContractFunding(unittest.TestCase):
         self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
         self.assertEqual(self.confirm(review), "CONTRACT_COMMITTED")
         self.assertEqual([c["action"] for c in self.sent], ["AUTHORIZE","ALLOCATE"])
+        self.assertNotIn("account_funded", review)
+        definition = self.d.calls[-1]["command"]["contract"]["definition"]
+        self.assertNotIn("shared_quote_v1", definition)
+        self.assertNotIn("account_task_v1", definition)
         self.assertEqual(sum(m["action"]=="CONFIRM_CONTRACT" for m in self.d.calls), 1)
 
     def position_review(self, expired=False, existing=False, extend=False, language="en",
@@ -225,7 +504,8 @@ class ContractFunding(unittest.TestCase):
     def current_contract(self):
         self.d.fixture.fixture.book()
         contract = dict(strategy_id="A", allocation_id="book-A", kind="CONTINUOUS", grant_id="reviewed", grant_generation=3,
-                        contract_id="contract-A", generation=2, expires_at_ms=self.d.expiry // 1000000 - 90000)
+                        contract_id="contract-A", generation=2, expires_at_ms=self.d.expiry // 1000000 - 90000,
+                        definition={})
         self.bound["capital"]["contracts"] = [contract]
         return contract
 

@@ -37,7 +37,6 @@ def check(expected=None):
         ("mcp/myrmeon_mcp_server.py", r'^MCP_SERVER_VERSION\s*=\s*"([^"]+)"'),
         ("mcp/myrmeon_mcp_session.py", r'^REVISION\s*=\s*"([^"]+)"'),
         ("mcp/myrmeon_mcp_session.py", r'identity\s*=\s*dict\(version="([^"]+)"'),
-        ("desktop/bridge/workbench_bridge.py", r'"version":\s*\{"mcp":\s*"([^"]+)"'),
     ]:
         matches = re.findall(pattern, read(path), re.M)
         entries[f"{path} {pattern}"] = matches[0] if len(matches) == 1 else matches

@@ -24,6 +24,7 @@ export function SeriesResult({zh}: {zh: boolean}) {
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const report = data?.summary;
+  const validId = /^[0-9a-f]{64}$/.test(id);
   async function load() {
     setBusy(true); setError(""); setData(undefined);
     try { setData(await experimentRequest<Result>("series",{run_id:id})); }
@@ -33,13 +34,15 @@ export function SeriesResult({zh}: {zh: boolean}) {
   const counts = (rows?: Record<string,number>) =>
     Object.entries(rows ?? {}).map(([k,v]) => [k,v].join(" ")).join(" · ") || "—";
   return <details className="panel">
-    <summary>{zh?"影子交易与模拟交易结果":"Shadow and paper trading results"}</summary>
+    <summary>{zh?"查询已有的影子交易或模拟交易结果":"Look up a shadow or paper run"}</summary>
+    <p>{zh?"粘贴已有的运行 ID。查询只读取结果，不会启动新任务。":"Paste an existing run ID. Looking it up won’t start a new run."}</p>
     <div className="toolbar">
-      <input aria-label={zh?"运行 ID":"Run ID"} placeholder={zh?"输入运行 ID":"Run ID"} disabled={busy}
+      <input className="run-lookup" aria-label={zh?"运行 ID":"Run ID"} placeholder={zh?"输入运行 ID":"Run ID"} disabled={busy}
         value={id} onChange={e=>{setId(e.target.value.trim());setData(undefined);setError("");}}/>
-      <button type="button" disabled={busy || !/^[0-9a-f]{64}$/.test(id)} onClick={load}>
+      <button type="button" disabled={busy || !validId} onClick={load}>
         {zh?"查看结果":"View results"}</button>
     </div>
+    {id && !validId && <p role="status">{zh?"运行 ID 应为 64 位，仅含数字和小写字母 a–f。":"Use all 64 characters (0–9 and a–f)."}</p>}
     {error && <p role="alert">{error}</p>}
     {data && <p>{data.status}</p>}
     {report && <div style={{overflowX:"auto"}}>
@@ -64,7 +67,8 @@ export function SeriesResult({zh}: {zh: boolean}) {
           <td>{r.slippage_ticks}</td><td>{counts(r.counts)}</td><td>{r.paid_including_fee}</td><td>{r.fee}</td>
           <td>{r.paired_cost.paired_fills}</td><td>{r.paired_cost.mean_paid_per_share_delta??"—"}</td></tr>)}
       </tbody></table>}
-      {report.paper!=null && <pre>{JSON.stringify(report.paper,null,2)}</pre>}
+      {report.paper!=null && <details><summary>{zh?"模拟交易原始数据":"Raw paper trading data"}</summary>
+        <pre>{JSON.stringify(report.paper,null,2)}</pre></details>}
     </div>}
   </details>;
 }

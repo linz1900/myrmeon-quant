@@ -1216,18 +1216,87 @@ fn append_line(path: &Path, line: &str) -> bool {
     }
 }
 
-// Decode the existing digest only on the background logger. Never
+/// These are local placement checks, never venue responses or cancel results.
+/// Accept only a typed refusal from the adapter, never its diagnostic text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacementRefusal {
+    ExchangeAllowanceInsufficient,
+    AdapterAllowanceInsufficient,
+    AllowancePolicyUnmet,
+    OutcomeOperatorNotApproved,
+}
+
+impl PlacementRefusal {
+    const ALL: [Self; 4] = [
+        Self::ExchangeAllowanceInsufficient,
+        Self::AdapterAllowanceInsufficient,
+        Self::AllowancePolicyUnmet,
+        Self::OutcomeOperatorNotApproved,
+    ];
+
+    fn evidence(self) -> (Digest, &'static str) {
+        let (wire, name) = match self {
+            Self::ExchangeAllowanceInsufficient => ("exchange-allowance-insufficient", "EXCHANGE_ALLOWANCE_INSUFFICIENT"),
+            Self::AdapterAllowanceInsufficient => ("adapter-allowance-insufficient", "ADAPTER_ALLOWANCE_INSUFFICIENT"),
+            Self::AllowancePolicyUnmet => ("allowance-policy-unmet", "ALLOWANCE_POLICY_UNMET"),
+            Self::OutcomeOperatorNotApproved => ("outcome-operator-not-approved", "OUTCOME_OPERATOR_NOT_APPROVED"),
+        };
+        (Digest::of(wire.as_bytes()), name)
+    }
+}
+
+impl std::fmt::Display for PlacementRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.evidence().1)
+    }
+}
+impl std::error::Error for PlacementRefusal {}
+
+fn zero_prefix_digest(cause: Option<&std::io::Error>, cancelling: bool) -> Digest {
+    use std::io::ErrorKind;
+    let label: &[u8] = match cause {
+        Some(e) if e.get_ref().is_some_and(|inner| inner.is::<crate::reconciliation::Exhausted>()) =>
+            b"reconciliation-capacity-exhausted",
+        Some(e) if e.kind() == ErrorKind::TimedOut => b"transport-timeout-before-prefix",
+        Some(e) if e.kind() == ErrorKind::PermissionDenied => b"transport-permission-before-prefix",
+        Some(e) if e.kind() == ErrorKind::InvalidInput => b"transport-validation-before-prefix",
+        Some(e) if !cancelling => {
+            if let Some(reason) = e.get_ref().and_then(|inner| inner.downcast_ref::<PlacementRefusal>()) {
+                return reason.evidence().0;
+            }
+            b"transport-zero-prefix"
+        }
+        _ => b"transport-zero-prefix",
+    };
+    Digest::of(label)
+}
+
+// Shared by the background logger and read-only order projections. Never
 // classify an ambiguous send as a refusal or change the canonical fact.
-fn diagnostic_not_sent(kind: TransportKind, digest: Digest) -> Option<&'static str> {
+pub(crate) fn diagnostic_not_sent(kind: TransportKind, digest: Digest) -> Option<&'static str> {
     if !matches!(kind, TransportKind::ProvenNotSent | TransportKind::CancelProvenNotSent) {
         return None;
     }
+    if kind == TransportKind::ProvenNotSent {
+        static PLACEMENT: std::sync::OnceLock<BTreeMap<Digest, &'static str>> = std::sync::OnceLock::new();
+        let labels = PLACEMENT.get_or_init(|| PlacementRefusal::ALL.into_iter().map(PlacementRefusal::evidence).collect());
+        if let Some(label) = labels.get(&digest) {
+            return Some(*label);
+        }
+    }
     static LABELS: std::sync::OnceLock<BTreeMap<Digest, &'static str>> = std::sync::OnceLock::new();
     let labels = LABELS.get_or_init(|| {
+        use myrmeon_core::core::LocalNotSentReason::*;
         use NotSentReason::*;
         let mut map: BTreeMap<_, _> = [StopClosed, DecisionIdentityConflict, DeadlineExpired,
             RiskRestricted, StrategyAuthorizationExpired, StaleAuthGeneration, RateLimited, ModeMismatch,
-            DuplicateClaim, MarketNotWritten].into_iter().map(|r| (r.wire_digest(), r.as_str())).collect();
+            DuplicateClaim, MarketNotWritten,
+            #[cfg(feature = "interval")]
+            IntervalBookInvalidated,
+        ].into_iter().map(|r| (r.wire_digest(), r.as_str())).collect();
+        for cause in [WriterQueueFull, WriterChannelClosed, SealedBeforeHandoff] {
+            map.insert(cause.wire_digest(), cause.as_str());
+        }
         for (wire, name) in [
             ("reconciliation-capacity-exhausted", "RECONCILIATION_CAPACITY_EXHAUSTED"),
             ("transport-timeout-before-prefix", "TRANSPORT_TIMEOUT_BEFORE_PREFIX"),
@@ -1243,11 +1312,35 @@ fn diagnostic_not_sent(kind: TransportKind, digest: Digest) -> Option<&'static s
 }
 
 #[test]
+fn placement_refusal_requires_a_typed_unsent_order() {
+    let generic = Digest::of(b"transport-zero-prefix");
+    for refusal in PlacementRefusal::ALL {
+        let error = std::io::Error::other(refusal);
+        let digest = zero_prefix_digest(Some(&error), false);
+        assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent, digest), Some(refusal.evidence().1));
+        assert_eq!(diagnostic_not_sent(TransportKind::CancelProvenNotSent, digest), Some("UNCLASSIFIED"));
+        assert_eq!(diagnostic_not_sent(TransportKind::PossiblySent, digest), None);
+        assert_eq!(diagnostic_not_sent(TransportKind::HandedOff, digest), None);
+        assert_eq!(zero_prefix_digest(Some(&error), true), generic);
+        let text = std::io::Error::other(refusal.to_string());
+        assert_eq!(zero_prefix_digest(Some(&text), false), generic);
+    }
+    assert_eq!(zero_prefix_digest(None, false), generic);
+    let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+    assert_eq!(zero_prefix_digest(Some(&timeout), false), Digest::of(b"transport-timeout-before-prefix"));
+}
+
+#[test]
 fn diagnostic_not_sent_decodes_only_proven_unsent_facts() {
     let limit = NotSentReason::RateLimited.wire_digest();
     assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent, limit), Some("RATE_LIMITED"));
     assert_eq!(diagnostic_not_sent(TransportKind::CancelProvenNotSent,
         Digest::of(b"reconciliation-capacity-exhausted")), Some("RECONCILIATION_CAPACITY_EXHAUSTED"));
+    assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent,
+        myrmeon_core::core::LocalNotSentReason::SealedBeforeHandoff.wire_digest()), Some("SEALED_BEFORE_HANDOFF"));
+    #[cfg(feature = "interval")]
+    assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent,
+        NotSentReason::IntervalBookInvalidated.wire_digest()), Some("INTERVAL_BOOK_INVALIDATED"));
     assert_eq!(diagnostic_not_sent(TransportKind::PossiblySent, limit), None);
     assert_eq!(diagnostic_not_sent(TransportKind::HandedOff, limit), None);
     assert_eq!(diagnostic_not_sent(TransportKind::ProvenNotSent, Digest::ZERO), Some("UNCLASSIFIED"));
@@ -1318,9 +1411,130 @@ pub(crate) struct SpotFence(EnqueueGrant, u64);
 
 /// Original writer and grant at personal admission, before Journal acknowledgement.
 /// The reservation itself changes the resource view, so its proof is checked after ACK.
+#[derive(Clone)]
 pub(crate) struct PersonalFence {
+    // Shared integrity failures also retire a placement awaiting Journal ACK.
+    epoch: u64,
     lane: LaneIdentity,
     grant: EnqueueGrant,
+    review: Arc<PlacementReview>,
+    // The original native Worker session. A replacement has a different
+    // input flag, even when its strategy and approval are unchanged.
+    worker_input: Option<Arc<AtomicBool>>,
+}
+
+impl PersonalFence {
+    pub(crate) fn with_worker_input(mut self, input: Option<Arc<AtomicBool>>) -> Self {
+        self.worker_input = input;
+        self
+    }
+
+    fn worker_closed(&self) -> bool {
+        self.worker_input.as_ref().is_some_and(|closed| closed.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn resolved_hold(&self) -> bool {
+        self.review.resolved_hold.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn follows_hold(&self) -> bool {
+        self.review.entered_hold.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn leased_source(&self) -> Option<(u64, Digest)> {
+        match self.review.source {
+            PlacementSource::Leased(sid, lease) => Some((sid, lease)),
+            _ => None,
+        }
+    }
+
+    // The original grant is immutable. Each consecutive, economically
+    // verified hold transition may advance only this review's risk cut.
+    fn reviewed_grant(&self) -> EnqueueGrant {
+        let mut grant = self.grant;
+        grant.capital_epoch = self.review.capital_epoch.load(Ordering::Acquire);
+        grant
+    }
+
+    pub(crate) fn reviewed_reports(&self) -> u64 {
+        self.review.reviewed_reports.load(Ordering::Acquire)
+    }
+}
+
+// The original authority decides which dependencies get reviewed. Only
+// a worker-bound exit can carry a capital lease against retained reserves.
+#[derive(Clone)]
+pub(crate) enum PlacementSource {
+    Personal { retained: bool, request: Arc<str> },
+    // A normal Worker retains all ordinary gates. Reviewing an outstanding
+    // report never supplies a restart or independent-reserve permission.
+    Ordinary,
+    Leased(u64, Digest),
+    Worker(u64, Digest),
+    Exit { through: u64, worker: Option<(u64, Digest)> },
+}
+
+// The queue owns this review from admission through the last write fragment.
+// An intervening failure retires just the dependent order, even if the next
+// observation would allow a new request. The gate owns no queue entries.
+struct PlacementReview {
+    epoch: u64,
+    reviewed_reports: AtomicU64,
+    order: ApprovedOrderRef,
+    source: PlacementSource,
+    // Retain the stricter pre-decision proof for independent capital orders.
+    scoped_worker: bool,
+    capital_epoch: AtomicU64,
+    entered_hold: AtomicBool,
+    resolved_hold: AtomicBool,
+    // Local reservation changes concern only an order with no positive byte.
+    // STOP, lease and observation checks still apply to all fragments.
+    first_write_retired: AtomicBool,
+    revoked: AtomicBool,
+}
+
+impl PlacementReview {
+    fn proof_active(&self, proof: &crate::account_watch::Fence, now: i64) -> bool {
+        let order = &self.order;
+        if matches!(self.source, PlacementSource::Ordinary | PlacementSource::Leased(..))
+            && !self.entered_hold.load(Ordering::Acquire) {
+            return !proof.stale(order.auth_generation, now);
+        }
+        proof.valid_until.is_some()
+            && proof.proof_generation == Some(order.auth_generation)
+            && !proof.stale(order.auth_generation, now)
+            && (!(self.scoped_worker || self.entered_hold.load(Ordering::Acquire)
+                && matches!(self.source, PlacementSource::Leased(..) | PlacementSource::Exit { worker: Some(_), .. }))
+                || proof.worker_lease_restriction(
+                &order.strategy_instance, matches!(self.source, PlacementSource::Exit { .. }),
+                now, order.auth_generation,
+            ).is_none())
+    }
+
+    fn continuous(&self, old: &crate::account_watch::Fence, next: &crate::account_watch::Fence, now: i64) -> bool {
+        let instrument = &self.order.instrument;
+        if !self.proof_active(next, now) || next.order(&self.order, now)
+            || old.inventory.is_some() != next.inventory.is_some()
+            || old.inventory_quote != next.inventory_quote
+            || old.inventory_bases.get(instrument) != next.inventory_bases.get(instrument)
+        {
+            return false;
+        }
+        match (&old.resources, &next.resources) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                // An overlap must be continuous. Observation times, block heights
+                // and audit sequences can advance without changing the wallet.
+                a.stamp.fresh(self.order.auth_generation, now)
+                    && a.stamp.epoch == b.stamp.epoch
+                    && a.stamp.observed_ns <= b.stamp.observed_ns
+                    && old.inventory_bases.get(instrument).into_iter()
+                        .chain(old.inventory_quote.as_ref().filter(|_| self.order.side == myrmeon_core::ids::Side::Buy))
+                        .all(|asset| a.continuous_asset(b, asset))
+            }
+            _ => false,
+        }
+    }
 }
 
 impl EnqueueGrant {
@@ -1349,6 +1563,20 @@ struct StrategyLease {
     approval: Digest,
     expires_at_ns: i64,
     expires_mono_ns: i64,
+}
+
+// A continuous grant belongs to the exact ready session. A consumed
+// one-shot is handed off by the Service and outlives its Worker.
+struct CapitalLease {
+    grant: StrategyLease,
+    worker: Option<(u64, Arc<AtomicBool>)>,
+}
+
+impl CapitalLease {
+    fn active(&self, utc_ns: i64, mono_ns: i64) -> bool {
+        !self.grant.expired(utc_ns, mono_ns)
+            && self.worker.as_ref().is_none_or(|(_, closed)| !closed.load(Ordering::Acquire))
+    }
 }
 
 impl StrategyLease {
@@ -1553,11 +1781,13 @@ struct LaneGate {
     lane_grant: u64,
     strategy_grants: BTreeMap<String,u64>,
     strategy_leases: BTreeMap<String, StrategyLease>,
-    capital_leases: BTreeMap<StrategyId, Option<StrategyLease>>,
+    capital_leases: BTreeMap<StrategyId, Option<CapitalLease>>,
     // A fresh lease can cover this writer's startup fence only. The lane
     // remains stopped for personal requests and every other session.
     restarted_workers: BTreeMap<StrategyId, (Digest, Arc<AtomicBool>)>,
     capital_epoch: u64,
+    placement_epoch: u64,
+    placement_reviews: Vec<std::sync::Weak<PlacementReview>>,
     independent_endpoint: Option<String>,
     independent_session: Option<SpotSession>,
     independent_epoch: u64,
@@ -1602,6 +1832,8 @@ impl LaneGate {
             capital_leases: BTreeMap::new(),
             restarted_workers: BTreeMap::new(),
             capital_epoch: 0,
+            placement_epoch: 0,
+            placement_reviews: Vec::new(),
             independent_endpoint: None,
             independent_session: None,
             independent_epoch: 0,
@@ -1792,6 +2024,10 @@ impl LaneGate {
             self.invalidate_independent_spot();
             self.risk_epoch = self.risk_epoch.checked_add(1).expect("risk generation exhausted");
         }
+        if !positions.is_empty() {
+            self.revoke_reviews(|review| review.order.side == myrmeon_core::ids::Side::Sell
+                && positions.contains(&review.order.instrument));
+        }
         self.history_shared = shared;
         self.history_positions = positions;
     }
@@ -1871,35 +2107,68 @@ impl LaneGate {
             }
         }
         let current=self.grant_for(&order.strategy_instance);
+        let reviewed = personal_permit.map_or(grant, |(p, _)| p.fence().reviewed_grant());
+        let isolated = personal_permit.is_some_and(|(p, _)| match p.fence().review.source {
+            PlacementSource::Exit { worker, .. } =>
+                worker.is_some_and(|(_, lease)| p.lease() == Some(lease)),
+            PlacementSource::Ordinary => false,
+            PlacementSource::Personal { retained, .. } => retained || p.fence().follows_hold(),
+            PlacementSource::Leased(_, lease) => p.fence().follows_hold() && p.lease() == Some(lease),
+            PlacementSource::Worker(..) => true,
+        });
+        // A reviewed, zero-prefix placement can prepare while the Service
+        // accounts for an earlier write. Only the first-byte gate may wait.
+        let can_wait = matches!(personal_permit, Some((_, false)));
         if self.identity_conflicts.contains(&order.strategy_instance) {
             Some(NotSentReason::DecisionIdentityConflict)
         } else if current.lane!=grant.lane || current.strategy!=grant.strategy
             || self.is_blocked(order, lane, !cancel && !grant.personal
-                && (grant.independent.is_some() || personal_permit.is_some())
+                && (grant.independent.is_some() || isolated)
                 && self.restarted_workers.get(&order.strategy_instance).is_some_and(|(lease, closed)|
                     Some(*lease) == capital_lease && !closed.load(Ordering::Acquire))) {
             Some(NotSentReason::StopClosed)
+        } else if personal_permit.is_some_and(|(permit, _)| permit.fence().worker_closed()) {
+            Some(NotSentReason::StrategyAuthorizationExpired)
         } else if personal_permit.is_some_and(|(permit, started)| {
             // Only the exact approved placement may use the retained-reserve proof.
             // Even if the shared block has since cleared, never revive a stale permit.
-            cancel || grant.personal != permit.lease().is_none()
+            cancel || grant.personal != matches!(permit.fence().review.source, PlacementSource::Personal { .. })
+                || grant.personal && permit.lease().is_some()
                 || capital_lease != permit.lease() || grant.independent.is_some()
+                || match permit.fence().review.source {
+                    PlacementSource::Leased(sid, lease) | PlacementSource::Worker(sid, lease)
+                    | PlacementSource::Exit { worker: Some((sid, lease)), .. } =>
+                        capital_lease != Some(lease) || self.capital_leases.get(&order.strategy_instance)
+                            .and_then(Option::as_ref).and_then(|current| current.worker.as_ref())
+                            .is_some_and(|(bound, _)| *bound != sid),
+                    _ => false,
+                }
                 || &permit.fence().lane != lane || permit.fence().grant != grant
-                || !permit.current(order, (!started).then_some(self.independent_epoch))
+                || permit.fence().review.revoked.load(Ordering::Acquire)
+                || !started && permit.fence().review.first_write_retired.load(Ordering::Acquire)
+                || self.risk.as_ref().map_or(
+                    !matches!(permit.fence().review.source, PlacementSource::Ordinary | PlacementSource::Leased(..))
+                        || permit.fence().follows_hold(),
+                    |f| !permit.fence().review.proof_active(f, clock.ticks_ns))
+                // Preparing a request can overlap a registered batch. The
+                // nonblocking write below still requires an exact reviewed cut.
+                || !(permit.current(order, (!started).then_some(self.placement_epoch))
+                    || !started && permit.pending(order, self.placement_epoch))
         }) {
             Some(NotSentReason::RiskRestricted)
         } else if !cancel && (current.risk!=grant.risk
-            || (grant.personal && (grant.capital_epoch != self.capital_epoch
-                    || (self.capital_risk_blocked && personal_permit.is_none())
-                    || !self.capital_unobserved_attempts.is_empty()
+            || (grant.personal && (reviewed.capital_epoch != self.capital_epoch
+                    || (self.capital_risk_blocked && !isolated)
                     || self.risk.as_ref().is_none_or(|f| f.valid_until.is_none()
                         || f.proof_generation != Some(order.auth_generation)
                         || f.stale(order.auth_generation, clock.ticks_ns))))
+            || (!can_wait && !self.capital_unobserved_attempts.is_empty()
+                && (grant.personal || personal_permit.is_some() || capital_lease.is_some()))
             || self.usdm_scope.is_some_and(|scope| !scope.valid())
             || self.risk.as_ref().is_some_and(|r|r.order(order,clock.ticks_ns))) {
             Some(NotSentReason::RiskRestricted)
         } else if let Some(reason) = self.capital_lease_blocker(
-            &order.strategy_instance, capital_lease, clock.ticks_ns, grant, cancel, personal_permit.is_some(),
+            &order.strategy_instance, capital_lease, clock.ticks_ns, reviewed, cancel, isolated,
         ) {
             Some(reason)
         } else if !(cancel && grant.personal) && self.strategy_leases.get(order.strategy_instance.as_str())
@@ -1928,15 +2197,26 @@ impl LaneGate {
         }
         match self.capital_leases.get(strategy) {
             None if expected.is_none() => return None,
-            Some(Some(lease)) if expected == Some(lease.approval)
-                && !lease.expired(self.clock.contract_now_ns(), mono_ns) => {}
+            Some(Some(lease)) if expected == Some(lease.grant.approval)
+                && lease.active(self.clock.contract_now_ns(), mono_ns) => {}
             _ => return Some(NotSentReason::StrategyAuthorizationExpired),
         }
         // Clearing a block or accounting for a previously ambiguous write
         // cannot revive a placement that was already in the queue.
         let blocked = self.capital_risk_blocked && grant.independent.is_none() && !isolated;
-        (blocked || grant.capital_epoch != self.capital_epoch || !self.capital_unobserved_attempts.is_empty())
+        (blocked || grant.capital_epoch != self.capital_epoch)
             .then_some(NotSentReason::RiskRestricted)
+    }
+
+    fn revoke_reviews(&mut self, mut invalid: impl FnMut(&PlacementReview) -> bool) {
+        self.placement_reviews.retain(|weak| {
+            let Some(review) = weak.upgrade() else { return false; };
+            if invalid(&review) {
+                review.revoked.store(true, Ordering::Release);
+                return false;
+            }
+            true
+        });
     }
 
     fn change_independent_controls(&mut self) {
@@ -1965,6 +2245,48 @@ impl LaneGate {
 
 /// In-process handle to the Gateway actual writer.
 ///
+// Create the actual lane gate before starting any adapter producer. The
+// writer consumes this handle once. Report producers cannot retain a writer
+// or its sessions, even if a session itself carries a delivery proof.
+pub(crate) struct PreparedGate(Arc<Mutex<LaneGate>>);
+#[derive(Clone)]
+pub(crate) struct ReportGate(std::sync::Weak<Mutex<LaneGate>>);
+
+impl PreparedGate {
+    pub(crate) fn new(config: &GatewayWriterConfig, clock: &AuthorityClockHandle) -> Self {
+        Self(Arc::new(Mutex::new(LaneGate::new(config, clock.now().ticks_ns, clock.clone()))))
+    }
+
+    pub(crate) fn reports(&self) -> ReportGate {
+        ReportGate(Arc::downgrade(&self.0))
+    }
+}
+
+impl ReportGate {
+    // Publish Worker EOF in the same order as a nonblocking write. Never
+    // queue SessionClosed or do socket I/O while holding the writer gate.
+    pub(crate) fn worker_eof(&self, closed: &AtomicBool) {
+        let gate = self.0.upgrade();
+        let _guard = gate.as_ref().map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+        closed.store(true, Ordering::Release);
+    }
+
+    // Atomic counter update only. No queue, transport or Service callback
+    // may run here. A dropped or poisoned writer cannot accept new input.
+    pub(crate) fn register(&self, accepted: &AtomicU64, count: u64) -> bool {
+        let Some(gate) = self.0.upgrade() else { return false; };
+        let Ok(_guard) = gate.lock() else { return false; };
+        accepted.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(count)).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contended(&self) -> bool {
+        let gate = self.0.upgrade().expect("live lane");
+        let busy = matches!(gate.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        busy
+    }
+}
+
 /// The writer thread owns the wire. Callers only see linearised, scoped gate transitions
 /// (`stop`, `stop_strategy`, `stop_with_authority`, `resume`, `set_auth_generation`) and
 /// the non-blocking `submit`; none of them ever waits for a network write.
@@ -1994,6 +2316,17 @@ impl GatewayWriter {
     /// loop). `clock` is the Service authority clock: all transport fact timestamps come
     /// from it, never from the writer thread's wall clock.
     pub fn spawn(
+        config: GatewayWriterConfig,
+        transport: Arc<dyn VenueTransport>,
+        clock: AuthorityClockHandle,
+        sink: Box<dyn Fn(GatewayEvent) + Send>,
+    ) -> GatewayWriter {
+        let prepared = PreparedGate::new(&config, &clock);
+        Self::spawn_on(prepared, config, transport, clock, sink)
+    }
+
+    pub(crate) fn spawn_on(
+        prepared: PreparedGate,
         mut config: GatewayWriterConfig,
         transport: Arc<dyn VenueTransport>,
         clock: AuthorityClockHandle,
@@ -2010,16 +2343,16 @@ impl GatewayWriter {
             writer_capability: config.writer_capability.clone(),
         };
         let now_ns = clock.now().ticks_ns;
-        let mut gate = LaneGate::new(&config, now_ns, clock.clone());
-        // Pin the actual transport target, never a request or configured lane label.
+        let gate = prepared.0;
+        // Resolve the actual transport target outside the gate.
         if matches!(config.mode, Mode::Live | Mode::LiveControlled) {
             let endpoint = transport.endpoint();
             if independent_target(config.mode, &endpoint) {
-                gate.independent_endpoint = Some(endpoint);
+                gate.lock().expect("new writer gate").independent_endpoint = Some(endpoint);
             }
         }
         if config.initial_stopped {
-            gate.insert_stop(StopRecord {
+            gate.lock().expect("new writer gate").insert_stop(StopRecord {
                 target: StopTarget::Lane,
                 logical_session: lane.logical_session.clone(),
                 auth_generation: config.initial_auth_generation,
@@ -2029,7 +2362,6 @@ impl GatewayWriter {
                 mono_ns: now_ns,
             });
         }
-        let gate = Arc::new(Mutex::new(gate));
         let sender = Arc::new(dispatch::Dispatch::new(config.queue_capacity.max(1)));
         let receiver = sender.clone();
         let auth_generation = Arc::new(AtomicU64::new(config.initial_auth_generation));
@@ -2224,20 +2556,36 @@ impl GatewayWriter {
         self.submit_with_capital_lease(order, market, queued_mono_ns, None)
     }
 
-    pub(crate) fn worker_fence(&self, strategy: &StrategyId) -> PersonalFence {
-        PersonalFence { lane: self.lane(), grant: self.lock_gate().grant_for(strategy) }
+    pub(crate) fn placement_fence(&self, order: &ApprovedOrderRef, worker: Option<(u64, Digest)>) -> PersonalFence {
+        let source = worker.map_or(PlacementSource::Ordinary, |(sid, lease)| PlacementSource::Worker(sid, lease));
+        self.review_fence(order, source)
     }
 
-    pub(crate) fn personal_fence(&self, strategy: &StrategyId) -> PersonalFence {
+    pub(crate) fn review_fence(&self, order: &ApprovedOrderRef, source: PlacementSource) -> PersonalFence {
+        let mut gate = self.lock_gate();
+        let review = Arc::new(PlacementReview {
+            epoch: gate.placement_epoch, reviewed_reports: AtomicU64::new(0),
+            capital_epoch: AtomicU64::new(gate.capital_epoch), entered_hold: AtomicBool::new(false),
+            resolved_hold: AtomicBool::new(false),
+            scoped_worker: matches!(source, PlacementSource::Worker(..))
+                || gate.capital_risk_blocked && matches!(source, PlacementSource::Exit { worker: Some(_), .. }),
+            order: order.clone(), source, first_write_retired: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+        });
+        gate.placement_reviews.retain(|r| r.strong_count() > 0);
+        gate.placement_reviews.push(Arc::downgrade(&review));
         PersonalFence {
+            worker_input: None,
+            epoch: gate.placement_epoch,
             lane: self.lane(),
-            grant: EnqueueGrant { personal: true, ..self.lock_gate().grant_for(strategy) },
+            grant: EnqueueGrant { personal: matches!(review.source, PlacementSource::Personal { .. }), ..gate.grant_for(&order.strategy_instance) },
+            review,
         }
     }
 
-    /// Capture the post-reservation cut before the Service checks its proof. Economic
-    /// changes, watch updates and journal failures retire this generation under the
-    /// same mutex used to authorize the first byte, even without a capital owner.
+    /// Capture the post-reservation cut before the Service checks its proof.
+    /// A watch renewal is separately revalidated for this placement under
+    /// the same gate used to authorize every nonblocking write.
     pub(crate) fn personal_proof_epoch(
         &self, account: &str, order: &ApprovedOrderRef, original: &PersonalFence,
     ) -> Option<u64> {
@@ -2245,11 +2593,14 @@ impl GatewayWriter {
         let current = EnqueueGrant { personal: original.grant.personal, ..gate.grant_for(&order.strategy_instance) };
         (self.account == account && self.risk_domain.as_ref() == Some(&order.domain)
             && gate.mode == order.mode && self.lane() == original.lane
-            && current == original.grant && gate.capital_unobserved_attempts.is_empty())
-            .then_some(gate.independent_epoch)
+            && original.epoch == gate.placement_epoch && !original.worker_closed()
+            && original.review.order == *order && !original.review.revoked.load(Ordering::Acquire)
+            && !original.review.first_write_retired.load(Ordering::Acquire)
+            && current == original.reviewed_grant())
+            .then_some(gate.placement_epoch)
     }
 
-    pub(crate) fn submit_isolated_personal(
+    pub(crate) fn submit_reviewed_placement(
         &self, permit: crate::service::personal_gateway::Permit, market: Option<MarketTicket>,
         queued_mono_ns: i64,
     ) -> SubmitAttemptOutcome {
@@ -2267,6 +2618,7 @@ impl GatewayWriter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn submit_personal_order(
         &self, order: ApprovedOrderRef, market: Option<MarketTicket>, queued_mono_ns: i64,
     ) -> SubmitAttemptOutcome {
@@ -2351,6 +2703,84 @@ impl GatewayWriter {
 
     pub(crate) fn invalidate_independent_spot(&self) {
         self.lock_gate().invalidate_independent_spot();
+    }
+
+    // The history-based Spot permit binds the exact Journal cut. The
+    // post-reservation permit binds the original order and its dependencies.
+    pub(crate) fn begin_order_update(&self) -> bool {
+        let mut gate = self.lock_gate();
+        gate.invalidate_independent_spot();
+        gate.placement_reviews.retain(|r| r.strong_count() > 0);
+        !gate.placement_reviews.is_empty()
+    }
+
+    // Evaluate Core dependencies outside the first-write gate. Only the
+    // publication of a negative result is serialized with a nonblocking byte.
+    // A writer that wins the race precedes the new local reservation, which
+    // the Service has not yet released to the Journal or Gateway.
+    pub(crate) fn review_placements(&self, mut valid: impl FnMut(&ApprovedOrderRef, PlacementSource) -> bool) {
+        self.publish_reviews(None, |order, source, _| valid(order, source));
+    }
+
+    // A received report already blocks writers through Delivery. Advance only
+    // each fully rechecked order, under the same gate as the first positive byte.
+    // A concurrent new batch still has a higher accepted count.
+    pub(crate) fn publish_reviews(&self, reports: Option<u64>,
+        valid: impl FnMut(&ApprovedOrderRef, PlacementSource, bool) -> bool) {
+        self.publish_cut(reports, None, valid);
+    }
+
+    pub(crate) fn awaiting_attempt(&self, attempt: SendAttemptId) -> bool {
+        self.lock_gate().capital_unobserved_attempts.contains(&attempt)
+    }
+
+    pub(crate) fn publish_attempt(&self, attempt: SendAttemptId,
+        valid: impl FnMut(&ApprovedOrderRef, PlacementSource, bool) -> bool) {
+        self.publish_cut(None, Some(attempt), valid);
+    }
+
+    fn publish_cut(&self, reports: Option<u64>, attempt: Option<SendAttemptId>,
+        mut valid: impl FnMut(&ApprovedOrderRef, PlacementSource, bool) -> bool) {
+        let reviews: Vec<_> = self.lock_gate().placement_reviews.iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|review| !review.first_write_retired.load(Ordering::Acquire))
+            .collect();
+        let decisions: Vec<_> = reviews.into_iter().filter_map(|r| {
+            let keep = valid(&r.order, r.source.clone(), r.resolved_hold.load(Ordering::Acquire));
+            (!keep || reports.is_some() || attempt.is_some()).then_some((r, keep))
+        }).collect();
+        if decisions.is_empty() && attempt.is_none() { return; }
+        let mut gate = self.lock_gate();
+        // One atomic publication with the first byte. Never renew an
+        // unreviewed grant or skip an intervening capital restriction.
+        let previous = gate.capital_epoch;
+        if let Some(id) = attempt {
+            if !gate.capital_unobserved_attempts.remove(&id) { return; }
+            gate.capital_epoch = previous.checked_add(1).expect("capital revision exhausted");
+        }
+        for (review, keep) in decisions {
+            if !keep {
+                review.first_write_retired.store(true, Ordering::Release);
+            } else if review.epoch == gate.placement_epoch && !review.revoked.load(Ordering::Acquire)
+                && !review.first_write_retired.load(Ordering::Acquire)
+            {
+                if let Some(through) = reports {
+                    review.reviewed_reports.store(through, Ordering::Release);
+                }
+                if attempt.is_some() && review.capital_epoch.load(Ordering::Acquire) == previous {
+                    review.capital_epoch.store(gate.capital_epoch, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    // Unbounded shared mutations and lost integrity retire every unstarted proof.
+    // The independent Spot history also binds observation and journal cuts
+    // that do not change the obligations of a fully reserved order.
+    pub(crate) fn invalidate_placement_proofs(&self) {
+        let mut gate = self.lock_gate();
+        gate.invalidate_independent_spot();
+        gate.placement_epoch = gate.placement_epoch.checked_add(1).expect("placement generation exhausted");
     }
 
     #[cfg(all(feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
@@ -2505,9 +2935,10 @@ impl GatewayWriter {
         let previous = state.risk.take();
         let initial = previous.is_none();
         let mut old = previous.unwrap_or_default();
+        let now=self.clock.now().ticks_ns;
+        state.revoke_reviews(|review| !review.continuous(&old, &next, now));
         old.predecessors = next.predecessors.clone();
         if initial || old != next { state.change_independent_controls(); }
-        let now=self.clock.now().ticks_ns;
         for (id,expiry) in &old.strategy_expiry{
             if now>=*expiry && next.strategy_expiry.get(id)!=Some(expiry){
                 let epoch=state.risk_strategy_epoch.entry(id.clone()).or_default();
@@ -2551,15 +2982,15 @@ impl GatewayWriter {
 
     pub(crate) fn capital_lease_active(&self, strategy: &StrategyId) -> bool {
         self.lock_gate().capital_leases.get(strategy).and_then(Option::as_ref)
-            .is_some_and(|lease| !lease.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
+            .is_some_and(|lease| lease.active(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
     }
 
     pub(crate) fn restarted_worker_active(&self, strategy: &StrategyId) -> bool {
         let gate = self.lock_gate();
         gate.restarted_workers.get(strategy).is_some_and(|(lease, closed)| !closed.load(Ordering::Acquire)
             && gate.capital_leases.get(strategy).and_then(Option::as_ref)
-                .is_some_and(|current| current.approval == *lease
-                    && !current.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns)))
+                .is_some_and(|current| current.grant.approval == *lease
+                    && current.active(self.clock.contract_now_ns(), self.clock.now().ticks_ns)))
     }
 
     pub(crate) fn bind_restarted_worker(&self, strategy: &StrategyId, lease: Digest,
@@ -2569,7 +3000,8 @@ impl GatewayWriter {
             || closed.load(Ordering::Acquire) || self.auth_generation() != generation
             || gate.identity_conflicts.contains(strategy)
             || !gate.capital_leases.get(strategy).and_then(Option::as_ref).is_some_and(|current|
-                current.approval == lease && !current.expired(self.clock.contract_now_ns(), self.clock.now().ticks_ns))
+                current.grant.approval == lease && current.active(self.clock.contract_now_ns(), self.clock.now().ticks_ns)
+                && current.worker.as_ref().is_some_and(|(_, input)| Arc::ptr_eq(input, &closed)))
             || !gate.stops.iter().any(|r| r.target == StopTarget::Lane
                 && r.reason == "INITIAL_STOP" && r.command_id == "startup" && r.auth_generation == generation)
             || gate.stops.iter().any(|r| r.target == StopTarget::strategy(strategy))
@@ -2580,45 +3012,87 @@ impl GatewayWriter {
 
     pub(crate) fn close_capital_lease(&self, strategy: &StrategyId) {
         let mut gate = self.lock_gate();
+        gate.revoke_reviews(|review| &review.order.strategy_instance == strategy);
         gate.change_independent_controls();
         gate.restarted_workers.remove(strategy);
         gate.capital_leases.insert(strategy.clone(), None);
     }
 
     pub(crate) fn set_capital_risk_blocked(&self, blocked: bool) {
+        self.change_capital_risk(blocked, false);
+    }
+
+    pub(crate) fn review_reported_hold(&self, blocked: bool) {
+        self.change_capital_risk(blocked, true);
+    }
+
+    fn change_capital_risk(&self, blocked: bool, reported: bool) {
         let mut gate = self.lock_gate();
         if gate.capital_risk_blocked != blocked {
             gate.change_independent_controls();
-            gate.capital_epoch = gate.capital_epoch.saturating_add(1);
+            let previous = gate.capital_epoch;
+            gate.capital_epoch = previous.checked_add(1).expect("capital revision exhausted");
             gate.capital_risk_blocked = blocked;
+            // Delivery or a writer attempt is still outstanding. Mark only the original retained
+            // reviews for full Service revalidation. No report count advances
+            // here and no STOP, risk failure or superseded grant is cleared.
+            if reported {
+                for review in gate.placement_reviews.iter().filter_map(std::sync::Weak::upgrade) {
+                    let eligible = match review.source {
+                        PlacementSource::Personal { retained, .. } => retained || blocked,
+                        PlacementSource::Leased(..) | PlacementSource::Exit { worker: Some(_), .. } =>
+                            review.scoped_worker || blocked,
+                        PlacementSource::Worker(..) => true,
+                        _ => false,
+                    };
+                    if review.capital_epoch.load(Ordering::Acquire) == previous && review.epoch == gate.placement_epoch
+                        && !review.first_write_retired.load(Ordering::Acquire)
+                        && !review.revoked.load(Ordering::Acquire)
+                        && (eligible || review.entered_hold.load(Ordering::Acquire))
+                    {
+                        if blocked { review.entered_hold.store(true, Ordering::Release); }
+                        review.resolved_hold.store(!blocked, Ordering::Release);
+                        review.capital_epoch.store(gate.capital_epoch, Ordering::Release);
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn record_capital_attempt_observed(&self, attempt: SendAttemptId) {
-        let mut gate = self.lock_gate();
-        if gate.capital_unobserved_attempts.remove(&attempt) {
-            gate.capital_epoch = gate.capital_epoch.saturating_add(1);
-        }
+        self.publish_attempt(attempt, |_, _, _| false);
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_capital_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64, scope_deadline: Option<std::time::Instant>) {
+        self.bind_worker_lease(strategy, approval, expires_at_ns, scope_deadline, None);
+    }
+
+    pub(crate) fn bind_worker_lease(&self, strategy: &StrategyId, approval: Digest, expires_at_ns: i64,
+        scope_deadline: Option<std::time::Instant>, worker: Option<(u64, Arc<AtomicBool>)>) {
         let mut gate = self.lock_gate();
         let mono = self.clock.now().ticks_ns;
         let contract_now = self.clock.contract_now_ns();
-        if gate.capital_leases.get(strategy).and_then(Option::as_ref)
-            .is_some_and(|lease| lease.approval == approval && lease.expires_at_ns == expires_at_ns) {
-            return;
+        if let Some(previous) = gate.capital_leases.get(strategy).and_then(Option::as_ref)
+            .filter(|lease| lease.grant.approval == approval) {
+            // Refreshing a deadline cannot transfer this lease to a replacement.
+            let same_session = match (&previous.worker, &worker) {
+                (Some((a, old)), Some((b, new))) => a == b && Arc::ptr_eq(old, new),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_session || previous.grant.expires_at_ns == expires_at_ns { return; }
         }
+        gate.revoke_reviews(|review| &review.order.strategy_instance == strategy);
         gate.change_independent_controls();
         let mut remaining = expires_at_ns.saturating_sub(contract_now).max(0);
         if let Some(deadline) = scope_deadline {
             let scope_remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_nanos().min(i64::MAX as u128) as i64;
             remaining = remaining.min(scope_remaining);
         }
-        gate.capital_leases.insert(strategy.clone(), Some(StrategyLease {
-            approval,
-            expires_at_ns,
-            expires_mono_ns: mono.saturating_add(remaining),
+        gate.capital_leases.insert(strategy.clone(), Some(CapitalLease {
+            grant: StrategyLease { approval, expires_at_ns, expires_mono_ns: mono.saturating_add(remaining) },
+            worker,
         }));
     }
 
@@ -2927,6 +3401,22 @@ impl GatewayWriter {
     pub fn resume_strategy(&self, strategy: &StrategyId) -> usize {
         self.lock_gate()
             .clear_stops(&self.lane(), &StopTarget::strategy(strategy))
+    }
+
+    /// A new reviewed contract can supersede only its proven predecessor stops.
+    /// Compare and release under the existing writer gate so a concurrent STOP wins.
+    pub(crate) fn resume_ended_contracts(&self, strategy: &StrategyId, expected: &BTreeSet<String>) -> bool {
+        let lane = self.lane();
+        let target = StopTarget::strategy(strategy);
+        let mut gate = self.lock_gate();
+        let mut found = false;
+        for record in gate.lane_records(&lane).iter().filter(|r| r.target == target) {
+            if !expected.contains(&record.command_id) {
+                return false;
+            }
+            found = true;
+        }
+        found && gate.clear_stops(&lane, &target) > 0
     }
 
     /// Validate and clear records for one scoped target (see [`Self::resume`] semantics).
@@ -3404,8 +3894,26 @@ fn writer_loop(
                         ) {
                             denied = Some(reason);
                             Err(std::io::ErrorKind::PermissionDenied.into())
+                        } else if !started && personal_permit.as_deref().is_some_and(|proof|
+                            !state.capital_unobserved_attempts.is_empty()
+                                || !proof.current(&order, Some(state.placement_epoch))) {
+                            // No byte has been attempted. Native transports can wait
+                            // on the same ciphertext and deadline, without replaying
+                            // an order, claiming it twice or holding the lane gate.
+                            if !state.capital_unobserved_attempts.is_empty()
+                                || personal_permit.as_deref().is_some_and(|p| p.pending(&order, state.placement_epoch)) {
+                                // A transport that cannot retry the same buffer
+                                // must report the actual zero-prefix reason.
+                                denied = Some(NotSentReason::RiskRestricted);
+                                drop(state);
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                return Err(std::io::ErrorKind::WouldBlock.into());
+                            }
+                            denied = Some(NotSentReason::RiskRestricted);
+                            Err(std::io::ErrorKind::PermissionDenied.into())
                         } else {
                             // Only a nonblocking syscall may run under the gate.
+                            denied = None;
                             inside_write = true;
                             #[cfg(all(test, feature = "paper-fee-fixtures"))]
                             let written = if !started && cancel.is_none() && paper_review.is_some()
@@ -3419,6 +3927,13 @@ fn writer_loop(
                                 Err(std::io::ErrorKind::WriteZero.into())
                             } else { Ok(n) })
                         };
+                        if !started && result.is_ok() {
+                            // WriterStarted can reach the Service later. Stop advancing
+                            // this review now, while the first-write gate is still held.
+                            if let Some(proof) = &personal_permit {
+                                proof.fence().review.first_write_retired.store(true, Ordering::Release);
+                            }
+                        }
                         if !started && cancel.is_none() && result.is_ok() && paper_review.is_some() {
                             if let Some(scope) = state.shared_paper.as_mut() {
                                 scope.first_review = None;
@@ -3427,7 +3942,7 @@ fn writer_loop(
                         // A writer on a different instrument may enter as soon as
                         // this guard drops. Fence known partial failures first,
                         // even when the adapter has yet to return to the gateway.
-                        if started && (grant.personal || !state.capital_leases.is_empty())
+                        if started && (order.mode.uses_native_venue() || grant.personal || !state.capital_leases.is_empty())
                             && result.as_ref().is_err_and(|e| !matches!(e.kind(),
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
                         {
@@ -3479,7 +3994,7 @@ fn writer_loop(
                     {
                         let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
                         if started && write_result.is_err()
-                            && (grant.personal || !state.capital_leases.is_empty()) {
+                            && (order.mode.uses_native_venue() || grant.personal || !state.capital_leases.is_empty()) {
                             state.capital_unobserved_attempts.insert(cancel.as_ref().map_or(attempt, CancelIntent::attempt));
                         }
                         match (started, denied) {
@@ -3491,18 +4006,7 @@ fn writer_loop(
                     if !started {
                         let digest = denied
                             .map(|reason| reason.wire_digest())
-                            .unwrap_or_else(|| {
-                                let cause = write_result.as_ref().err();
-                                let label: &[u8] = match cause {
-                                    Some(e) if e.get_ref().is_some_and(|inner| inner.is::<crate::reconciliation::Exhausted>()) =>
-                                        b"reconciliation-capacity-exhausted",
-                                    Some(e) if e.kind() == std::io::ErrorKind::TimedOut => b"transport-timeout-before-prefix",
-                                    Some(e) if e.kind() == std::io::ErrorKind::PermissionDenied => b"transport-permission-before-prefix",
-                                    Some(e) if e.kind() == std::io::ErrorKind::InvalidInput => b"transport-validation-before-prefix",
-                                    _ => b"transport-zero-prefix",
-                                };
-                                Digest::of(label)
-                            });
+                            .unwrap_or_else(|| zero_prefix_digest(write_result.as_ref().err(), cancel.is_some()));
                         if cancel.is_none() {
                             facts.lock().unwrap().latency(&order,queued_mono_ns,dequeued,write_done.ticks_ns,write_done.ticks_ns,TransportKind::ProvenNotSent,attempt);
                         }

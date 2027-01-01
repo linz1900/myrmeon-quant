@@ -58,6 +58,27 @@ class ProbeRoute(unittest.TestCase):
                 self.assertEqual(bridge.settings_probe({})["error"], "PROXY_INVALID")
                 connect.assert_not_called()
 
+    def test_source_and_finish_time_apply_to_success_and_failure(self):
+        with patch.object(bridge, "effective_proxy", return_value=("direct", "desktop")), \
+                patch("http.client.HTTPSConnection") as client, \
+                patch("time.time_ns", side_effect=[12_345_678, 45_678_912]):
+            connection = client.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"symbol":"BTCUSDT","bidPrice":"1","askPrice":"2"}'
+            success = bridge.settings_probe({"symbol": "IGNORED"})
+            self.assertTrue(success["reachable"])
+            client.assert_called_once_with("api.binance.com", timeout=8)
+            connection.request.assert_called_once_with("GET", "/api/v3/ticker/bookTicker?symbol=BTCUSDT",
+                                                       headers={"User-Agent": "myrmeon-desktop"})
+            response.read.return_value = b'{"symbol":"BTCUSDT","bidPrice":true,"askPrice":"0.00"}'
+            failed = bridge.settings_probe({})
+            self.assertFalse(failed["reachable"])
+            self.assertEqual(failed["error"], "INVALID_BOOK_TICKER")
+            for result, at in [(success, 12), (failed, 45)]:
+                self.assertEqual((result["source"], result["product"], result["symbol"], result["checked_at_ms"]),
+                                 ("api.binance.com", "SPOT", "BTCUSDT", at))
+
     def test_proxy_tunnels_to_the_public_host_and_does_not_follow_redirects(self):
         with patch.object(bridge, "effective_proxy", return_value=("http://saved.invalid:8888", "desktop")), \
                 patch("http.client.HTTPSConnection") as client:

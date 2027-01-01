@@ -1,11 +1,17 @@
 # Market and recorded data
 
+## Read market status in the local candidate
+
+Open **Data sources** for the account, reader, instrument and channel. The reader's last activity can come from another instrument. Each binding shows its own reception time, age and gaps. A complete quote or book observed in the last five seconds is local evidence of reception. The venue may have changed since then. A trade by itself, missing binding evidence, a future time or a gap cannot establish a current quote. The Markets overview does not require an instrument.
+
+Under **Settings → Network**, **Test Binance Spot** checks only the public BTCUSDT bid and ask on the effective route when clicked. It cannot verify credentials, trading permissions or other feeds. Under **Settings → About**, compare the running version, verified installation selection and short desktop and manifest digests. Standalone builds have no selected installation. A pending switch leaves the selection unverified. The installed ZIP digest requires matching installation history. The manifest identifier is distinct from a ZIP digest.
+
 ## Observe and record a public feed
 
 1. Open **Market data → Markets**. Review support and current conditions. Select an instrument in Data sources when recording.
 2. Open **Data sources**. Select the instrument, channels and depth, then **Start recording**. The recorder connects on demand.
 3. Check the last valid event and gaps. **Stop recording** releases the recorder. Other consumers remain independent. Existing desktop observations retain a stop control.
-4. In **Data library**, search by symbol or source and filter to captures or imports. Review the recorded interval and continuity. Follow the instrument link to check engine readiness. The imports trash and restore actions apply only to registered imports.
+4. In **Data library**, search by symbol or source and filter to captures or imports. Review the recorded interval and continuity. Follow the instrument link to check engine readiness. For a finished public recording, expand its instrument and choose **Move to Trash**. It continues to use disk space. Set Source to **Trash** to restore it or explicitly confirm **Delete permanently**. Permanent deletion removes the selected archived events and their local metadata. Copies and independently registered imports are unaffected. Any saved reference that needs those bytes may become unusable. Active recordings, historical Reader sessions and trading journals cannot be removed with this action. Imported datasets retain their separate trash and restore workflow.
 
 Matching public consumers can share one upstream connection. Detaching a consumer preserves the other subscriptions. Standalone public observation does not need a Paper lane or a funded account. A strategy's execution book is a separate source.
 

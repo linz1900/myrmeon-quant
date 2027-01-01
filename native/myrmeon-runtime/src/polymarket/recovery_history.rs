@@ -64,7 +64,7 @@ impl Fill {
 /// The historical cash movement is a comparison constraint. It does not
 /// supply native consideration. A finalized receipt must independently
 /// give the exact same amount and execution price.
-pub(super) fn posted_amount(side: Side, fill: &myrmeon_core::oms::FillRecord) -> Result<Cash> {
+pub(crate) fn posted_amount(side: Side, fill: &myrmeon_core::oms::FillRecord) -> Result<Cash> {
     match fill.gross_quote {
         Some(amount) => Ok(amount),
         None => match side {

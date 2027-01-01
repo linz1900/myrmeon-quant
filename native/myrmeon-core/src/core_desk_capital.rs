@@ -110,6 +110,15 @@ impl EconomicCore {
             && !self.has_unresolved_settlement()
     }
 
+    /// Confirmed orders can survive several handoffs. Resolve their original
+    /// owner, including when the intervening contract used a different ID.
+    pub(super) fn desk_contract_id_held(&self, contract: &CapitalContract) -> bool {
+        self.recovery_obligations().any(|order| {
+            order.strategy == contract.strategy && self.capital.order_owner(&order.id)
+                .is_none_or(|bound| bound.contract_id == contract.contract_id)
+        })
+    }
+
     pub(super) fn check_desk_command(&self, command: &CapitalCommand) -> Result<()> {
         let grant = match &command.action {
             CapitalAction::Authorize(g) => g,
@@ -120,11 +129,9 @@ impl EconomicCore {
         if let CapitalAction::ActivateContract { contract, .. } = &command.action {
             if live || contract.definition.get("desk_limits_v2").is_some() {
                 let cap = contract.desk_order_cap()?;
-                let allocation = self.capital_allocation(&contract.allocation_id)?;
                 let id = InstrumentId::new(contract.definition.str_field("instrument")?)?;
                 if !self.desk_instrument_allowed(grant, &id)
-                    || allocation.strategy != contract.strategy
-                    || allocation.revolving.as_ref().is_none_or(|r| !r.deficit.is_zero())
+                    || !self.capital.desk_contract_book_ready(contract)
                     || cap > self.config.limits.max_order_notional || cap < self.config.limits.min_order_notional
                     || cap > self.config.limits.max_in_flight_notional
                 {
@@ -186,7 +193,7 @@ impl EconomicCore {
         // A final sale can exhaust the budget without any capital command.
         // Keep the original order history, but never revive this generation
         // when an operator later makes a new deposit.
-        if flat && !a.net_inflow()?.checked_add(r.net)?.is_positive() {
+        if flat && !r.account_free && !a.net_inflow()?.checked_add(r.net)?.is_positive() {
             r.closed_contract_generation = self.capital.contract(&a.strategy)
                 .map_or(0, |c| c.generation);
         }
@@ -307,15 +314,15 @@ impl EconomicCore {
         let scope = grant.desk_source.as_ref().expect("verified desk scope");
         for a in posting.allocations.values_mut() {
             let new_strategy = self.capital.allocation_for_strategy(&a.strategy).is_none();
-            // A zero-principal destination opened by an explicit position
-            // transfer adds no principal budget, so it does not recycle a
-            // closed task's funding through the rotation rule.
+            // A transfer of inventory or a new account attribution book
+            // consumes no principal budget and cannot recycle a prior draw.
             let transferred_destination = posting
                 .position
                 .as_ref()
                 .is_some_and(|p| p.record.destination_strategy == a.strategy);
             if !scope.allows(&a.task_id, &a.strategy)
                 || new_strategy && !transferred_destination
+                    && !a.revolving.as_ref().is_some_and(|r| r.account_free)
                     && self.capital.task_committed.contains_key(&a.task_id)
                     && posting.position.is_none()
                     && !scope.rotation_tasks.contains(&a.task_id)
@@ -671,7 +678,12 @@ impl EconomicCore {
                     .checked_sub(buy_fees)?
                     .checked_add(flows.cost_in)?
                     .checked_sub(flows.cost_out)?;
+                let account_task = self.capital.contract(&a.strategy).and_then(CapitalContract::account_task);
                 if !scope.allows(&a.task_id, &a.strategy)
+                    || r.account_free != account_task.is_some()
+                    || account_task.is_some_and(|task| task != a.task_id
+                        || a.allow_additional_principal || *s != CapitalPrincipalSources::default()
+                        || !r.returned.is_zero() || !r.other_in.is_zero())
                     || !self.capital.task_commitment_covered(&a.task_id)
                     || a.managed_principal()?.is_negative()
                     || r.transferred_basis_out != refunded_basis.get(a.allocation_id.as_str()).copied().unwrap_or_default()

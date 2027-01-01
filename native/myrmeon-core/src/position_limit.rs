@@ -254,7 +254,8 @@ impl EconomicCore {
             inv.spot_marks.insert(instrument.clone(), mark);
         }
     }
-    pub(super) fn spot_position_mark(&self, instrument: &InstrumentId) -> Option<Price> {
+    /// The current trusted valuation used by the position limits for this instrument.
+    pub fn spot_position_mark(&self, instrument: &InstrumentId) -> Option<Price> {
         self.position_inventory
             .as_ref()?
             .spot_marks
@@ -306,11 +307,93 @@ impl EconomicCore {
             }
         }
     }
+    pub(super) fn perp_pending_exposure(
+        &self, book_key: &StrategyId, instrument: &InstrumentId, position_side: PositionSide,
+        side: Side, pending: &[PendingOrder], exclude: Option<LogicalOrderId>,
+    ) -> Result<(Cash, Cash, Cash, bool)> {
+        let mut same_qty = Cash::ZERO;
+        let mut same_notional = Cash::ZERO;
+        let mut opposite = false;
+        let mut other_hedge_notional = Cash::ZERO;
+        for order in self
+            .orders
+            .obligations()
+            .chain(pending.iter().map(|p| &p.entry))
+            .filter(|o| {
+                Some(o.id) != exclude && o.strategy == *book_key && &o.instrument == instrument
+            })
+        {
+            let qty_left = order.outstanding_qty()?;
+            if qty_left.is_zero() {
+                continue;
+            }
+            if order.perp_position_side()? != position_side {
+                if !order.reduce_only {
+                    other_hedge_notional = other_hedge_notional.checked_add(order.confirmed_working_price.unwrap_or(order.price).mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
+                }
+                continue;
+            }
+            if order.side == side {
+                same_qty = same_qty.checked_add(qty_left)?;
+                same_notional = same_notional
+                    .checked_add(order.confirmed_working_price.unwrap_or(order.price).mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
+            } else {
+                opposite = true;
+            }
+        }
+        Ok((same_qty, same_notional, other_hedge_notional, opposite))
+    }
+
+    /// Check a reserved order after a report. Its exposure is already in the
+    /// outstanding index. Exclude it before reapplying the admission formula.
+    pub fn installed_position_block(&self, id: &LogicalOrderId) -> Option<&'static str> {
+        if self.orders.exposure.is_none() {
+            return None;
+        }
+        let Some(o) = self.order(id) else { return Some("POSITION_LIMIT_UNPROVEN"); };
+        if !o.is_open() || o.writer_started {
+            return Some("POSITION_LIMIT_UNPROVEN");
+        }
+        self.installed_position_result(o, self.spot_position_mark(&o.instrument))
+    }
+
+    /// Preview a replacement Spot mark while the old mark is still installed.
+    /// The writer must retire a failed review before publishing the new mark.
+    pub fn installed_spot_position_block_at(
+        &self, id: &LogicalOrderId, mark: Price,
+    ) -> Option<&'static str> {
+        let Some(o) = self.order(id) else { return Some("POSITION_LIMIT_UNPROVEN"); };
+        if o.product != Product::Spot || !o.is_open() || o.writer_started
+            || self.orders.exposure.is_none() || self.position_inventory.is_none()
+        {
+            return Some("POSITION_LIMIT_UNPROVEN");
+        }
+        self.installed_position_result(o, Some(mark))
+    }
+
+    fn installed_position_result(&self, o: &OrderEntry, reference: Option<Price>) -> Option<&'static str> {
+        match self.position_check(o, reference, &[], true) {
+            Ok(reason) => reason.map(|(code, _)| code),
+            Err(_) => Some("POSITION_LIMIT_UNPROVEN"),
+        }
+    }
+
     pub(super) fn check_position_v2(
         &self,
         o: &OrderEntry,
         reference: Option<Price>,
         batch: &[PendingOrder],
+    ) -> Result<Option<(&'static str, String)>> {
+        let reference = self.spot_position_mark(&o.instrument).or(reference);
+        self.position_check(o, reference, batch, false)
+    }
+
+    fn position_check(
+        &self,
+        o: &OrderEntry,
+        reference: Option<Price>,
+        batch: &[PendingOrder],
+        installed: bool,
     ) -> Result<Option<(&'static str, String)>> {
         let Some(index) = self.orders.exposure.as_deref() else {
             return Ok(None);
@@ -318,7 +401,6 @@ impl EconomicCore {
         if o.reduce_only || o.product != Product::Perpetual && o.side == Side::Sell {
             return Ok(None);
         }
-        let reference = self.spot_position_mark(&o.instrument).or(reference);
         let basis = match o.product {
             Product::Spot => "spot_reference",
             Product::Perpetual => "gross_margin_notional",
@@ -378,7 +460,8 @@ impl EconomicCore {
                 ),
             )));
         }
-        let delta = index.exposure(o)?.cash;
+        let own = index.exposure(o)?;
+        let delta = own.cash;
         let mut provisional = Exposure::default();
         for order in batch.iter().map(|p| &p.entry).filter(|v| {
             v.instrument == o.instrument
@@ -396,6 +479,19 @@ impl EconomicCore {
             }
             // Preserve the established USD-M strategy algorithm (including hedge-side checks).
             if !aggregate && o.product == Product::Perpetual {
+                if installed {
+                    let (qty, cash, hedge, _) = self.perp_pending_exposure(
+                        &o.strategy, &o.instrument, o.perp_position_side()?, o.side, &[], Some(o.id),
+                    )?;
+                    let occupied = self.perp.open_positions()
+                        .filter(|(owner, p)| *owner == &o.strategy && p.instrument == o.instrument)
+                        .try_fold(Cash::ZERO, |sum, (_, p)| sum.checked_add(perp_axis_notional(p, o.price)?))?;
+                    let increase = cash.max(o.price.mul_qty_ceil(cash_to_qty(qty)?)?)
+                        .checked_add(hedge)?.checked_add(delta)?;
+                    if limits.check_position(occupied, increase).is_err() {
+                        return Ok(Some(("POSITION_LIMIT", "scope=strategy basis=gross_margin_notional".into())));
+                    }
+                }
                 continue;
             }
             let lookup = |(all, owners): &(Exposure, BTreeMap<StrategyId, Exposure>)| {
@@ -410,7 +506,7 @@ impl EconomicCore {
                 .get(&o.instrument)
                 .map(lookup)
                 .unwrap_or_default();
-            pending.change(Exposure::default(), provisional)?;
+            pending.change(if installed { own } else { Exposure::default() }, provisional)?;
             let mut held = self
                 .position_inventory
                 .as_ref()

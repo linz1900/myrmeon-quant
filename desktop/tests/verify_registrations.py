@@ -73,6 +73,12 @@ def check(root):
         assert [r["sha256"] for r in listing] == [item["sha256"], None, None, item["sha256"]]
         assert [r["availability"] for r in listing] == ["LOCAL_AVAILABLE"] * 3 + ["MISSING"]
         assert all(r["alias"] == "book" and "path" not in r for r in listing)
+        catalog.extend(dict(item, id=f"item-{i}") for i in range(5, 202))
+        tail = bridge.research_datasets(dict(offset=200, limit=50))
+        assert tail["total"] == 201 and [row["dataset_id"] for row in tail["datasets"]] == ["item-201"]
+        match = bridge.research_datasets(dict(query="ITEM-201 book"))
+        assert match["total"] == 1 and match["datasets"] == tail["datasets"]
+        print("PASS Product catalog -> desktop bridge, item 201 by page and search")
         try:
             service._available_source(item)
         except BridgeError as exc:

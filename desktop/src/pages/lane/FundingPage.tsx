@@ -6,6 +6,7 @@ import {
 import type { Language } from "../../i18n";
 import { databaseNotice, faultMessage, serviceStatusLabel } from "../../personalAccounts";
 import { useEconomicRefresh, useAutoQuery, useRefreshSettings } from "../../refresh";
+import { AccountBalance, useBalanceCurrent } from "../AccountBalance";
 import { FundingFlow } from "./FundingFlow";
 import { allocationTotal, positionExit } from "./FundingForm";
 import { FundingPerformance } from "./FundingPerformance";
@@ -17,6 +18,7 @@ type Props = {
   language: Language;
   controlled?: boolean;
   tradingAuthorized?: boolean;
+  credentialRevision?: number | null;
   strategyId?: string;
   onActivity?: () => void;
   onManage?: () => void;
@@ -98,14 +100,14 @@ function reasons(codes: string[], t: Translate) {
 
 export function FundingPage(props: Props) {
   const { environment, account_id } = props.scope;
-  return <AccountFunds key={JSON.stringify([environment, account_id, props.controlled, props.strategyId])} {...props}/>;
+  return <AccountFunds key={JSON.stringify([environment, account_id, props.controlled, props.credentialRevision, props.strategyId])} {...props}/>;
 }
 
 function pendingId(operation?: FundingOperation | null) {
   return operation && ["PENDING", "UNKNOWN", "PARTIAL"].includes(operation.stage) ? operation.operation_id : undefined;
 }
 
-function AccountFunds({ scope, language, controlled, tradingAuthorized, strategyId, onManage, onActivity }: Props) {
+function AccountFunds({ scope, language, controlled, credentialRevision, tradingAuthorized, strategyId, onManage, onActivity }: Props) {
   const t: Translate = (zh, en) => language === "zh" ? zh : en;
   const paper = scope.environment === "paper";
   const [selected, select] = useState<string>();
@@ -113,9 +115,9 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
   const auto = useAutoQuery(true);
   const client = useQueryClient();
   const refreshEconomic = useEconomicRefresh();
-  const fundsKey = useMemo(() => ["funding", {environment: scope.environment, account_id: scope.account_id}, controlled],
-    [scope.environment, scope.account_id, controlled]);
-  const receiptKey = ["funding-operation", scope, controlled];
+  const fundsKey = useMemo(() => ["funding", {environment: scope.environment, account_id: scope.account_id}, controlled, credentialRevision],
+    [scope.environment, scope.account_id, controlled, credentialRevision]);
+  const receiptKey = ["funding-operation", scope, controlled, credentialRevision];
   const query = useQuery({
     queryKey: fundsKey, retry: false, gcTime: 0, ...auto, meta: {...auto.meta, economic: true},
     queryFn: async ({ client, queryKey }) => {
@@ -256,6 +258,15 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
   }, [awaiting, unresolved, separateReceipt, suspended, readFunds, readReceipt, operation?.stage, refreshEconomic, paper, fundsKey]);
   const stale = query.isError || view?.stage === "STALE";
   const verified = !stale && view?.stage === "READY";
+  const current = useBalanceCurrent(view?.account_available_until_ms);
+  const cashAccount = live && (personal?.product === "SPOT" || isClaim || view?.account_available != null);
+  // The read-only fallback carries the credential revision. A full capital
+  // view uses its financial revision instead, matched against cash by the bridge.
+  const boundRead = !readOnly || (Number.isSafeInteger(credentialRevision) && credentialRevision != null &&
+    credentialRevision > 0 && view?.revision === String(credentialRevision) && personal?.connected === true &&
+    personal.credential_state === "CONFIGURED" && view.stage === "BLOCKED" &&
+    (personal.stopped === true || personal.service_status === "needs_review"));
+  const balanceReady = current && boundRead && !stale && !latest.isError && !unresolved && !reconciling;
   const realized = verified ? strategyProfit(books) : null;
   const labels: Record<FundingAction, string> = {
     authorize: t("设置授权", "Set up grant"), renew: grant?.principal_limit_disabled
@@ -304,8 +315,18 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
         {onManage && <button className="danger" onClick={onManage}>{t("前往紧急停止", "Go to emergency stop")}</button>}
       </div>
     </div>
+    {cashAccount && <div className="panel account-balance">
+      <AccountBalance language={language} available={balanceReady ? view?.account_available : null}
+        asset={view?.asset} details={balanceReady ? view?.account_cash : undefined}/>
+      {readOnly && balanceReady && view?.account_available != null
+        ? <p className="muted">{personal?.stopped
+          ? t("停止仍生效。余额仅供核对，不能下单或划拨。", "STOP is active. This balance is for reference only. Orders and transfers are blocked.")
+          : t("账户仍在核对，资金页仅供查看。每笔订单仍需单独核验。", "Account checks are in progress. Funds are read-only. Each order still requires its own checks.")}</p>
+        : <p className="muted">{t("手动下单与普通新策略共用余额，按订单预占。专用资金不计入，授权和风控限额另算。",
+          "Manual orders and new standard strategies share this balance. Orders reserve funds as needed. Dedicated funds are excluded. Grant and risk limits apply.")}</p>}
+    </div>}
     {controlled && <p className="muted">{t("上方状态仅指下单权限。资金操作按当前账户和分账授权分别核验。", "The order status above applies to trading. Funding permissions are checked separately for the account and each book.")}</p>}
-    {live && view && !setupPending && (!readOnly || !snapshot) && (readOnly
+    {live && view && !setupPending && (readOnly ? !snapshot && !balanceReady : !cashAccount) && (readOnly
       ? <p className="fund-warning">{t("此账户的资金权限尚未核实或账户类型暂不支持，当前仅可核对状态。", "Status only. Funding permissions are unverified or this account type is unsupported.")}</p>
       : <p className="muted">{t("划拨仅在本账户的分账间移动现金。不会启动策略或下单。", "Transfers move cash between balances on this account. They never start a strategy or place an order.")}</p>)}
     {query.isPending && <p role="status">{t("正在核对资金…", "Checking funds…")}</p>}
@@ -337,13 +358,15 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
       </summary>
       <p className="muted">{readOnly
         ? t("当前服务仅提供账户核对，暂不能分账。", "This service currently allows account checks only. Strategy allocations are unavailable.")
-        : t("账户余额包含策略资金。请按账户概览中的可分金额操作。", "The wallet includes strategy funds. Check Allocatable now in Account overview before transferring principal.")}</p>
+        : t("交易所快照包含专用资金。内部预占和分账请查看账户概览。", "The exchange snapshot includes dedicated funds. See the account overview for internal reserves and books.")}</p>
       {!stale && snapshot.observed_at_ms ? <>
+        {!current && <p className="muted">{t("仅供核对上次快照，当前可用余额待确认。", "Historical snapshot only. The current balance is unverified.")}</p>}
         <Numbers rows={[
-          [t("账户可用", "Available balance"), amount(snapshot.available)],
+          [t("交易所可用", "Exchange available"), current ? amount(snapshot.available) : "—"],
           [t("冻结", "Locked"), amount(snapshot.locked)],
           [t("总额", "Total"), amount(snapshot.total)],
-          [t("外部订单占用", "External holds"), amount(snapshot.external_hold)],
+          [t("外部挂单本金", "External order principal"), current ? amount(snapshot.external_hold) : "—"],
+          [t("外部挂单手续费上限", "External order fee cap"), current ? amount(snapshot.external_fee_bound) : "—"],
           [t("挂单", "Open orders"), snapshot.open_orders],
           [t("外部订单", "External orders"), snapshot.external_count],
           [t("待结算", "Settlement pending"), yesNo(snapshot.settlement_pending)],
@@ -353,8 +376,10 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
           {snapshot.other_assets?.map(row => <div key={row.asset}>
             <strong style={{overflowWrap:"anywhere"}}>{row.asset}</strong>
             <Numbers rows={[
-              [t("可用", "Available"), amount(row.available)], [t("冻结", "Locked"), amount(row.locked)],
-              [t("总量", "Total"), amount(row.total)], [t("外部订单占用", "External holds"), amount(row.external_hold)],
+              [t("可用", "Available"), current ? amount(row.available) : "—"], [t("冻结", "Locked"), amount(row.locked)],
+              [t("总量", "Total"), amount(row.total)],
+              [t("外部挂单占用", "External order holds"), current ? amount(row.external_hold) : "—"],
+              [t("外部挂单手续费上限", "External order fee cap"), current ? amount(row.external_fee_bound) : "—"],
             ]}/>
           </div>)}
         </details>
@@ -398,8 +423,8 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
           <h3>{t("账户概览", "Account overview")}</h3>
           <div className="toolbar">
             {strategyId && <span>{t("预选策略", "Selected strategy")} · {strategyId}</span>}
-            {action("authorize", undefined, true, t("给策略分配资金", "Set up strategy funding"))}
-            {action("allocate", undefined, true, operation?.action === "return" && operation.stage === "DURABLE"
+            {action("authorize", undefined, !cashAccount, cashAccount ? labels.authorize : t("给策略分配资金", "Set up strategy funding"))}
+            {action("allocate", undefined, !cashAccount, operation?.action === "return" && operation.stage === "DURABLE"
               ? t("分配给其他策略", "Allocate to another strategy") : undefined)}
             {paper && !readOnly && view.approvals?.length === 0
               ? <button className="ghost" disabled>{labels.paper_recovery} · {t("无匹配审批", "No matching approval")}</button>
@@ -410,20 +435,23 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
         {fixedPaper ? <p>{t("模拟本金上限", "Simulation capital limit")} · {view.paper_fixed_cap} {view.asset}
           <br/>{t("此合同使用固定模拟本金，不适用分账和追加额度。余额和成交请查看下方交易记录。",
             "This contract uses fixed simulation capital. Allocations and top-ups do not apply. See trading records below for balances and fills.")}</p> : <>
-        <div className={stale ? "fund-kpi stale" : "fund-kpi"}>
+        {(!cashAccount || books.length > 0 || grant || view.risk?.day_return_bps != null) && <div className={stale ? "fund-kpi stale" : "fund-kpi"}>
           <Numbers rows={[
-            [t("Manual 可用", "Manual free"), amount(view.manual_free)],
-            [inactiveGrant ? t("未用额度（不可用）", "Unused grant (inactive)") : t("授权余量", "Grant remaining"),
-              grant?.principal_limit_disabled ? t("总额上限已关闭","Total cap off") : amount(grant?.remaining)],
-            [t("策略在管本金", "Managed principal"), amount(view.managed_principal)],
+            ...(!cashAccount ? [[t("Manual 可用", "Manual free"), verified ? amount(view.manual_free) : "—"] as Row] : []),
+            ...(!cashAccount ? [
+              [inactiveGrant ? t("未用额度（不可用）", "Unused grant (inactive)") : t("授权余量", "Grant remaining"),
+                grant?.principal_limit_disabled ? t("总额上限已关闭","Total cap off") : amount(grant?.remaining)],
+              [t("策略在管本金", "Managed principal"), amount(view.managed_principal)],
+            ] as Row[] : []),
             [t("策略合计已实现净收益", "Strategy net realized P&L"), <Profit value={realized}/>],
             [t("组合日收益率 · UTC 暂估", "Portfolio daily return · UTC estimate"), stale ? "—" : rate(view.risk?.day_return_bps ?? undefined)],
-            [t("符合条件的任务合计可分配", "Total allocatable across eligible Tasks"), stale ? "—" : amount(allocationTotal(view))],
+            ...(!cashAccount ? [[t("符合条件的任务合计可分配", "Total allocatable across eligible Tasks"), verified ? amount(allocationTotal(view)) : "—"] as Row] : []),
           ]}/>
-        </div>
+        </div>}
         {grant && <Numbers rows={[
-          [t("投入预算", "Funding budget"), grant.principal_limit_disabled ? t("总额上限已关闭","Total cap off") : amount(grant.principal_limit)],
-          [t("已占额度（含历史亏损）", "Committed, including historical losses"), amount(grant.committed)],
+          [cashAccount ? t("策略授权上限", "Strategy grant limit") : t("投入预算", "Funding budget"),
+            grant.principal_limit_disabled ? t("总额上限已关闭","Total cap off") : amount(grant.principal_limit)],
+          ...(!cashAccount ? [[t("已占额度（含历史亏损）", "Committed, including historical losses"), amount(grant.committed)] as Row] : []),
           [t("到期时间", "Grant expiry"), grant.deadline_disabled ? t("授权不设期限","No grant deadline") : localTime(grant.expires_at_ms)],
           [t("交易范围", "Markets"), grant.instruments?.join(", ")],
           [t("策略范围", "Strategies"), view.strategies.join(", ") || null],
@@ -438,12 +466,17 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
         <details>
           <summary>{t("额度明细与授权", "Limits and grant")} {grant?.revoked ? t(" · 已撤销", " · Revoked") : grant?.expired && t(" · 已到期", " · Expired")}</summary>
           <Numbers rows={[
-            [t("资金来源", "Funding source"), view.manual_free == null ? null : "Manual"],
+            ...(cashAccount ? [
+              [t("已划拨本金（含历史亏损）", "Allocated principal including historical losses"), amount(grant?.committed)],
+              [t("策略在管本金", "Managed principal"), amount(view.managed_principal)],
+              [t("手动分账余额", "Manual book balance"), verified && balanceReady ? amount(view.manual_free) : "—"],
+              [t("可划拨至策略分账", "Transferable to strategy books"), verified && balanceReady ? amount(allocationTotal(view)) : "—"],
+            ] as Row[] : [[t("资金来源", "Funding source"), view.manual_free == null ? null : "Manual"] as Row]),
             [t("已预留", "Reserved"), amount(view.reserved)],
             [t("待结算", "Settlement due"), amount(view.settlement_due)],
           ]}/>
           {Object.entries(grant?.groups ?? {}).map(([task, group])=><div key={task}>
-            {!grant?.shared_budget && <strong>{group.strategies.join(", ")} · {t("分组上限","Group limit")} {group.max_principal} {view.asset} · {t("已占额度","Committed")} {group.committed ?? "—"} {view.asset}</strong>}
+            {!grant?.shared_budget && <strong>{group.strategies.join(", ")} · {t("分组上限","Group limit")} {group.max_principal} {view.asset} · {cashAccount ? t("已划拨本金","Allocated principal") : t("已占额度","Committed")} {group.committed ?? "—"} {view.asset}</strong>}
             <Numbers rows={[
               [t("允许追加及向已有分账划入","Allow top-ups and transfers into existing books"), yesNo(group.allow_additional_principal)],
               [t("允许在本组名单内调配","Transfers within this group"), yesNo(group.allow_rotation)],
@@ -471,12 +504,15 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
           <h3>{t("策略分账", "Strategy books")} · {view.books.length}</h3>
           {view.books.map(b => <button key={b.allocation_id} aria-pressed={b === book} onClick={() => select(b.allocation_id)}>
             <strong>{b.strategy_id}</strong><small>{strategyProtection(b.risk, view.risk, t)}</small>
-            <span>{t("本金", "Principal")}</span><b>{amount(b.principal)}</b>
-            <span>{t("分账盈余", "Surplus")}</span><b>{amount(b.surplus)}</b>
-            <span>{t("实际占用", "Committed")}</span><b>{amount(b.committed)}</b>
-            <span>{t("账内可用", "Book free")}</span><b>{amount(b.free)}</b>
+            {!b.account_task_v1 && <>
+              <span>{t("本金", "Principal")}</span><b>{amount(b.principal)}</b>
+              <span>{t("分账盈余", "Surplus")}</span><b>{amount(b.surplus)}</b>
+            </>}
+            <span>{t("实际占用", "Deployed")}</span><b>{verified ? amount(b.deployed) : "—"}</b>
+            {b.account_task_v1 ? <><span>{t("资金来源", "Funding source")}</span><b>{t("账户余额", "Account balance")}</b></>
+              : <><span>{t("账内可用", "Book free")}</span><b>{verified && (!cashAccount || balanceReady) ? amount(b.free) : "—"}</b></>}
             <span>{t("已实现净收益", "Realized net P&L")}</span><b><Profit value={verified ? b.profit : null}/></b>
-            <span>{t("初始本金收益率", "Return on initial principal")}</span><b>{verified ? percent(b.profit, b.initial_principal) : "—"}</b>
+            {!b.account_task_v1 && <><span>{t("初始本金收益率", "Return on initial principal")}</span><b>{verified ? percent(b.profit, b.initial_principal) : "—"}</b></>}
           </button>)}
         </section>
         {book ? <section className="panel" key={book.allocation_id}>
@@ -487,6 +523,15 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
             </div>
           </div>
           {book.blocked_reasons.length > 0 && <p className="fund-warning">{reasons(book.blocked_reasons, t)}</p>}
+          {book.account_task_v1 ? <>
+            <p className="muted">{t("下单时从账户余额预占。实际占用包括订单预占和持仓成本。",
+              "Orders reserve account funds when placed. Deployed funds include order reserves and the cost of open positions.")}</p>
+            <Numbers rows={[
+              [t("实际占用", "Deployed"), verified ? amount(book.deployed) : "—"],
+              [t("已实现净收益", "Realized net P&L"), <Profit value={verified ? book.profit : null}/>],
+              [t("未实现损益 · 未扣退出费", "Unrealized P&L before exit fees"), verified ? amount(book.unrealized_profit) : "—"],
+            ]}/>
+          </> : <>
           <Numbers rows={[
             [t("最多可追加", "Top-up limit"), amount(book.top_up_limit)],
             [t("可转出总额", "Transferable cash"), amount(book.returnable)],
@@ -500,6 +545,7 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
             [t("分账交易上限", "Book trading limit"), amount(book.trading_limit)],
           ]}/>
           <FundingPerformance book={book} view={stale ? {...view,stage:"STALE"} : view} zh={language === "zh"}/>
+          </>}
           <details>
             <summary>{t("策略保护", "Strategy protection")} · {strategyProtection(book.risk, view.risk, t)}</summary>
             <Numbers rows={riskRows(book.risk, t)}/>
@@ -509,7 +555,7 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
             <summary>{t("合同和版本", "Contract and revisions")}</summary>
             <Numbers rows={[
               [t("分组上限", "Group ceiling"), amount(book.task_limit)],
-              [t("分组余量", "Group remaining"), amount(book.task_remaining)],
+              ...(!book.account_task_v1 ? [[t("分组余量", "Group remaining"), amount(book.task_remaining)] as Row] : []),
               [t("合同", "Contract"), book.contract],
               [t("版本", "Revision"), book.revision],
             ]}/>
@@ -517,7 +563,9 @@ function AccountFunds({ scope, language, controlled, tradingAuthorized, strategy
           </details>
         </section> : <p role="status">{selected ? t("分账已变化，请重新选择。", "Books changed. Select a book again.")
           : t("预选策略暂无可见分账。可从列表选择其他分账查看。", "No visible book for the selected strategy. Choose a book to inspect it.")}</p>}
-      </div> : <p className="muted">{view.allowed_actions.includes("authorize")
+      </div> : <p className="muted">{cashAccount
+        ? t("暂无策略分账。", "No strategy books.")
+        : view.allowed_actions.includes("authorize")
         ? t("首次分配先审核授权。授权不会划款或启动策略。", "Review the first grant before allocating. Approval does not move funds or start a strategy.")
         : t("暂无可见分账。", "No visible strategy books.")}</p>}
       {intent && <FundingFlow controlled={controlled} language={language} scope={scope} view={view} action={intent.action}

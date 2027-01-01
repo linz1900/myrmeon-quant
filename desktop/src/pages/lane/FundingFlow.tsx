@@ -210,7 +210,7 @@ function Flow({language, scope, controlled, view, action, book, strategyId, late
       <h2 tabIndex={-1} ref={heading} id="funding-flow-title">{title[action]}{operation ? t(" · 回执"," · Receipt") : review ? t(" · 查看影响"," · Review") : ""}</h2>
       {book && <small>{book.strategy_id}</small>}
     </header>
-    {!review && (action === "add" || (action === "allocate" && !stale)) && <p>{t("手动可用","Manual free")} {view.manual_free ?? "—"} · {t("授权剩余","Grant left")} {view.grant?.principal_limit_disabled
+    {!review && !stale && (action === "add" || action === "allocate") && <p>{t("手动分账余额","Manual book balance")} {view.manual_free ?? "—"} · {t("授权剩余","Grant left")} {view.grant?.principal_limit_disabled
       ? t("总额上限已关闭","Total cap off") : view.grant?.remaining ?? "—"}
       {action === "add" && <> · {t("最多可追加","Top-up limit")} {limit ?? "—"}</>}</p>}
     <form hidden={!!review} id="funding-form" onInput={() => setError("")} onSubmit={e => {e.preventDefault();preview(e.currentTarget);}}>

@@ -134,9 +134,28 @@ function normalise(error: unknown): Error {
   return new Error(String(error));
 }
 
+export function captureTrash() {
+  return invoke<{ items: import("./marketOverview").Dataset[] }>("capture_trash");
+}
+
+export function manageCapture(input: {
+  action: "TRASH" | "RESTORE" | "PURGE"; key: string; capture_id: string; revision: string;
+}) {
+  return invoke<{ ok: boolean }>("capture_manage", { input });
+}
+
 export async function capturesList(): Promise<{ captures: CaptureSummary[]; warnings: string[] }> {
   try {
-    return (await invoke("captures_list")) as { captures: CaptureSummary[]; warnings: string[] };
+    type Page = { captures: CaptureSummary[]; warnings: string[]; next_offset?: number | null; revision?: string };
+    let page = await invoke<Page>("captures_list");
+    const { captures, warnings, revision } = page;
+    while (page.next_offset != null) {
+      if (!revision || page.next_offset !== captures.length || !page.captures.length) throw Error("INVALID_CAPTURE_PAGE");
+      page = await invoke<Page>("captures_list", { offset: page.next_offset, revision });
+      if (page.revision !== revision) throw Error("CAPTURE_LIST_CHANGED");
+      captures.push(...page.captures);
+    }
+    return { captures, warnings };
   } catch (error) {
     throw normalise(error);
   }
@@ -490,9 +509,17 @@ export async function bridgeHello(): Promise<Record<string, unknown>> {
   }
 }
 
-export async function researchDatasets(): Promise<{ datasets: DatasetRow[] }> {
+type DatasetPage = { datasets: DatasetRow[]; total: number; offset: number; limit: number };
+
+export async function researchDatasets(query: string, offset: number, limit: number): Promise<DatasetPage> {
   try {
-    return (await invoke("research_datasets")) as { datasets: DatasetRow[] };
+    const page = await invoke<DatasetPage>("research_datasets", { query, offset, limit });
+    if (!Array.isArray(page?.datasets) || page.offset !== offset || page.limit !== limit ||
+        !Number.isSafeInteger(page.total) || page.total < 0 ||
+        page.datasets.length !== Math.min(limit, Math.max(0, page.total - offset))) {
+      throw Error("DATASET_CATALOG_INVALID");
+    }
+    return page;
   } catch (error) {
     throw normalise(error);
   }
@@ -672,6 +699,12 @@ export function personalAccountStop(account: string, target: string, commandId: 
   ).catch(error => { throw normalise(error); });
 }
 
+export type AccountCash = {
+  asset: string; available: string; venue_free: string | null;
+  reserved: string; external_hold?: string | null; external_fee_bound?: string | null;
+  desk_free?: string; shared_free?: string; ledger_free: string;
+};
+
 export type PersonalAccountStatus = {
   stop_target?: string;
   stop_registration?: string;
@@ -694,8 +727,8 @@ export type PersonalAccountStatus = {
   recovery_conflicts?: string[];
   last_sync_at_ns: string | number | null;
   resumed_strategies?: string[];
-  local_read?: {finished: number; matched: number; trusted: boolean;
-    cash?: {asset: string; venue_free: string | null; reserved: string; desk_free?: string; shared_free?: string; ledger_free: string; available: string} | null};
+  local_read?: {finished: number; matched: number; trusted: boolean; expires_at_ms?: number | null;
+    cash?: AccountCash | null};
   service_control: {
     send_control: string | null;
     stopped: boolean | null;
@@ -759,14 +792,24 @@ export async function personalAccounts(): Promise<{ schema: string; accounts: Pe
   }
 }
 
+type OrderFailure = { source: string; stage?: string; category: string; code?: string };
+
 export type PersonalActivity = {
   schema: string;
+  pending_only?: boolean;
   account: string;
   orders: Record<string, unknown>[];
   requests: {
     receipt_id?: string; request_id: string; state: string; reason?: string | null;
+    failure?: OrderFailure | null;
     write?: string; liability?: string; _snapshot_revision?: string; available_actions?: string[];
     phase?: string | null; order_id?: string | null; _activity_ns?: string;
+    original_terms?: {
+      venue: string; product: string; instrument: string; side: string; order_type: string;
+      quantity: string; quantity_kind: string; price?: string; time_in_force?: string;
+      deadline_ns: string; wait_policy: string; reduce_only?: boolean; max_order?: string;
+      fee_upper_bps?: number;
+    };
   }[];
   complete: boolean;
   unverified: string[];
@@ -777,9 +820,9 @@ export type PersonalActivity = {
   next_cursor?: string | null;
 };
 
-export async function personalActivity(account: string, cursor: string | null = null, limit = 25): Promise<PersonalActivity> {
+export async function personalActivity(account: string, cursor: string | null = null, limit = 25, pendingOnly = false): Promise<PersonalActivity> {
   try {
-    return (await invoke("personal_activity", { account, cursor, limit })) as PersonalActivity;
+    return (await invoke("personal_activity", { account, cursor, limit, pendingOnly })) as PersonalActivity;
   } catch (error) {
     throw normalise(error);
   }
@@ -1070,12 +1113,16 @@ export function paperActivate(laneId: string, taskId: string, approvalRef: strin
   });
 }
 
-type DeskReview = { desk_activation?: boolean };
+type DeskReview = { desk_activation?: boolean; adds_strategy?: boolean };
 export type InitialFundingRequest = { funding_required: true; asset: string; available: string | null; summary: string; status: 'FUNDING_REQUIRED' };
-export type ManualLiveReview = DeskReview & { funding_required?: false; initial_funding?: boolean; funding_pending?: boolean; market_only?: boolean; account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
+export type ManualLiveReview = DeskReview & { funding_required?: false; account_funded?: boolean; initial_funding?: boolean; funding_pending?: boolean; market_only?: boolean; account_only?: boolean; id: string; review_sha256: string; summary: string; status: string };
 export type OperatorOrder = {
+  failure?: OrderFailure | null;
   id: string; revision: string; instrument: string; side: string; order_type: string;
   state: string; price: string; filled: string; quantity: string | null;
+  buy_budget?: { total_pusd: string; max_principal_pusd: string };
+  quote_budget?: { total: string; max_principal: string };
+  budget_asset?: string;
   cancel_state: string | null; cancelable: boolean; writer_started?: boolean; handed_off?: boolean;
   liability?: string; reserved_cash?: string; reserved_qty?: string; reserved_fee?: string; released?: string;
   time_in_force?: string | null; reduce_only?: boolean; position_side?: string | null;
@@ -1086,7 +1133,7 @@ export type ExecutionMetrics = {
 };
 export type OperatorStatus = {
   account_activation?:string;
-  personal?: {request_id:string; request:string; write:string; order:string|null; reason:string|null; detail?:unknown;
+  personal?: {failure?:OrderFailure; request_id:string; request:string; write:string; order:string|null; reason:string|null; detail?:unknown;
     liability:string; phase:string|null; state:string|null; withdraw:boolean; journal_sequence:number|null};
   venue?: string; product?: string; position_count?: number | null;
   positions?: {asset?: string; instrument?: string; quantity: string; side?: string; margin?: string}[] | null;
@@ -1096,7 +1143,7 @@ export type OperatorStatus = {
   send_control: string; lease_active: boolean; reducing: boolean; reduction_durable: boolean;
   draining: boolean; exit_supported: boolean; handoff_protection?: boolean; exit_phase: string; attempts: number;
   additional_book?: boolean; continuous?: boolean; contract?: string; account_matched?: boolean; retirement_verified?: boolean; economic_sequence?: string;
-  group_exit_ready?: boolean;
+  reduce_only_ready?: boolean; close_and_stop_ready?: boolean; group_exit_ready?: boolean;
   unsettled?: boolean | null;
   ticket_wait?: string | null;
   orders: OperatorOrder[] | null; truncated: boolean; orders_state: string | null; economic_state: string | null;
@@ -1105,6 +1152,7 @@ export type OperatorStatus = {
   balances: {asset: string; free: string; reserved: string; settlement_due?: string}[] | null;
 };
 export type OperatorReceipt = DeskReview & {
+  initial_funding?: boolean;
   id: string; strategy: string; receipt: string; submitted: number;
   order_binding?: { lane_id: string; contract_id: string; generation: number; grant_id: string; grant_generation: number };
   account?: string; contract_id?: string; allocation_id?: string; kind?: string;
@@ -1174,6 +1222,15 @@ export function stopStrategy(id: string, revision: string) {
     request: { id, operation: "STOP_STRATEGY", revision },
   }).catch(e => { throw normalise(e); });
 }
+export type OperatorAccountStop = {
+  schema: "myrmeon-operator-account-stop/1"; id: string; account: string;
+  stopped: true; send_control: "PARENT_STOP"; stop_durable: boolean;
+};
+export function operatorAccountStop(id: string, revision?: string) {
+  const request = { id, operation: "EMERGENCY_STOP", ...(revision === undefined ? {} : { revision }) };
+  return invoke<OperatorStatus | OperatorAccountStop>("manual_live_contract", { request })
+    .catch(e => { throw normalise(e); });
+}
 export function operatorContract(request: Record<string,string>) {
   if (request.operation === "STOP_STRATEGY") return Promise.reject(new Error("Use stopStrategy for STOP receipts"));
   return invoke<OperatorStatus>("manual_live_contract", { request }).catch(e => { throw normalise(e); });
@@ -1190,8 +1247,9 @@ export function archiveProposal(proposalId:string) {
 export function importStrategyFile(language: string, digest: string) {
   return invoke<{imported:boolean; digest?:string; filename?:string}>("manual_strategy_import", { language, digest }).catch(error => { throw normalise(error); });
 }
-export function manualLiveReview(intent: Record<string, unknown>, account: string | null, language: "zh" | "en") {
-  return invoke<ManualLiveReview | InitialFundingRequest>("manual_live_review", { intent, account, language }).catch(error => { throw normalise(error); });
+export function manualLiveReview(intent: Record<string, unknown>, account: string | null, language: "zh" | "en", proposalId?: string) {
+  return invoke<ManualLiveReview | InitialFundingRequest>("manual_live_review",
+    { intent, account, language, ...(proposalId ? { proposalId } : {}) }).catch(error => { throw normalise(error); });
 }
 export function manualLiveConfirm(id: string, reviewSha256: string) {
   return invoke<{status: string; execution_id?: string; market_only?: boolean; request_id?: string}>("manual_live_confirm", { id, reviewSha256 }).catch(error => { throw normalise(error); });

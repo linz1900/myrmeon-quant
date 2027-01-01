@@ -2,6 +2,93 @@
 // account match and explicit resume control. No external adapter is opened.
 use super::*;
 
+#[test]
+fn r6_service_seal_trace_survives_replay_and_requires_the_bound_fact() {
+    use myrmeon_core::event::DomainEventType;
+    let mut sim = spot_personal_fixture();
+    v06_ack_all(&mut sim);
+    let rt = &mut sim.rt;
+    let original = rt.core().clone();
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let msg = t08_message(rt, logical.ticks_ns + 1_000_000, "SUBMIT");
+    let terms = msg.get("request").unwrap().get("terms").unwrap().clone()
+        .set("wait_policy", Json::str("NO_WAIT"));
+    let id = terms.str_field("request_id").unwrap();
+    let proof = Json::object().set("request_id", Json::str(id))
+        .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+    let owner = strategy_of(&rt.config);
+    rt.core_mut().submit_personal_request(&terms, &proof, &logical, &mono).unwrap();
+    let order = rt.core_mut().admit_personal_request(id, &owner, 1, Price::parse("100").unwrap(),
+        &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
+    personal_gateway::enqueue(rt, id, order.clone(), None).unwrap();
+    flush_core_events(rt);
+    let remaining = order.deadline_mono_ns.saturating_sub(rt.authority.now().ticks_ns);
+    std::thread::sleep(std::time::Duration::from_nanos(remaining.max(0) as u64));
+    let mut log = sim.ack_events();
+    log.extend(sim.ack_events());
+    assert_eq!(sim.rt.gateway.attempted_count(), 0);
+    let oid = order.logical_order_id;
+    let status = personal_gateway::status(&sim.rt, id).unwrap();
+    let row = &status.get("orders").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.str_field("id").unwrap(), oid.hex());
+    let expected = Json::object().set("source", Json::str("local"))
+        .set("stage", Json::str("SERVICE_BEFORE_HANDOFF")).set("category", Json::str("DEADLINE_EXPIRED"));
+    assert_eq!(row.get("failure"), Some(&expected));
+    let cause = |core: &EconomicCore| operator::order_view(core, core.order(&oid).unwrap(), false)
+        .get("failure").cloned();
+    let mut replay = original.clone();
+    replay.replay_events(&log).unwrap();
+    assert_eq!(cause(&replay), Some(expected.clone()));
+    assert_eq!(replay.semantic_digest(), sim.rt.core().semantic_digest());
+    let mut snapshot = EconomicCore::from_state_json(&replay.to_state_json()).unwrap();
+    assert_eq!(cause(&snapshot), None);
+    snapshot.rebuild_identity_from_events(&log).unwrap();
+    assert_eq!(cause(&snapshot), Some(expected.clone()));
+
+    // A legacy release and an unbound annotation must both retain the
+    // verified stage without inferring a more specific cause.
+    for code in [None, Some("STOP_CLOSED"), Some("private text")] {
+        let mut changed = log.clone();
+        let release = changed.last_mut().unwrap();
+        assert_eq!(release.event_type, DomainEventType::ReservationReleased);
+        let Json::Object(fields) = &mut release.payload else { unreachable!() };
+        let evidence = fields.remove("seal").unwrap();
+        if let Some(value) = code {
+            fields.insert("seal".into(), evidence.set("reason", Json::str(value)));
+        }
+        release.payload_digest = Digest::of_json(&release.payload);
+        release.event_id = release.compute_event_id();
+        let mut legacy = original.clone();
+        legacy.replay_events(&changed).unwrap();
+        assert_eq!(cause(&legacy), Some(expected.clone().set("category", Json::str("SEALED_BEFORE_HANDOFF"))));
+        assert_eq!(legacy.semantic_snapshot().set("last_event_id", Json::Null),
+            replay.semantic_snapshot().set("last_event_id", Json::Null));
+    }
+}
+
+#[test]
+fn r6_request_refused_before_installation_has_no_order_or_send() {
+    let mut sim = spot_personal_fixture();
+    v06_ack_all(&mut sim);
+    let mut replay = sim.rt.core().clone();
+    let submit = t08_message(&sim.rt, i64::MAX, "SUBMIT");
+    personal::dispatch(&mut sim.rt, &submit).unwrap();
+    let mut log = sim.ack_events();
+    sim.rt.send_control = "DISABLED";
+    personal::advance(&mut sim.rt);
+    log.extend(sim.ack_events());
+    let status = personal_gateway::status(&sim.rt, "v06-preview").unwrap();
+    assert_eq!(status.str_field("state"), Ok("REJECTED"));
+    assert!(status.get("orders").unwrap().as_array().unwrap().is_empty());
+    let expected = crate::history::admission_failure("AUTHORITY_INVALIDATED");
+    assert_eq!(status.get("failure"), Some(&expected));
+    replay.replay_events(&log).unwrap();
+    *sim.rt.core_mut() = replay;
+    assert_eq!(personal_gateway::status(&sim.rt, "v06-preview").unwrap().get("failure"), Some(&expected));
+    assert_eq!(sim.rt.gateway.attempted_count(), 0);
+}
+
 fn sealed_prefix() -> Sim {
     let mut sim = spot_personal_fixture();
     let rt = &mut sim.rt;

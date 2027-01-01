@@ -410,6 +410,11 @@ fn delivery(case: Case) {
                             e.kind(),
                             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
                         ) => {}
+                    // Windows can abort an incomplete TLS record locally. The
+                    // dispatch counter below still requires exactly 0 or 1 byte.
+                    #[cfg(windows)]
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted
+                        && e.raw_os_error() == Some(10053) => {}
                     other => panic!("unexpected application byte {other:?}"),
                 }
             } else {

@@ -28,7 +28,7 @@ class AccountStop(unittest.TestCase):
         self.lane.mkdir(parents=True)
         common = dict(token="private-handshake", control_token="private-control", mode="LIVE",
                       boot_file=str(self.lane / "boot"), timeline="private-timeline")
-        self.svc = dict(common, account_schema="myrmeon-account/2", bind="127.0.0.1:1234",
+        self.svc = dict(common, quote="USDT", account_schema="myrmeon-account/2", bind="127.0.0.1:1234",
                         domain=dict(account="demo", venue="binance", product="SPOT",
                                     instrument="PAIR", risk_domain="original"),
                         venue=dict(credential_revision=3), execution_risk=dict(manual_operator="private-operator"),
@@ -102,9 +102,32 @@ class AccountStop(unittest.TestCase):
             self.assertEqual(response["local"], dict(state="queued",writer="writer",ticket=7,epoch=4,revision=3))
             self.status["responsibilities"] = {"risk":{"account_watch":{
                 "account":"demo","epoch":4,"state":"MATCHED","read_finished":7,
-                "read_matched":7,"trusted":True,"cash":{"reserved":"15","available":"5"}}}}
+                "read_matched":7,"trusted":True,"remaining_ns":10_000_000_000,"cash":{"reserved":"15","available":"5","asset":"USDT","financial_revision":4,
+                "desk_free":"4","shared_free":"1","ledger_free":"5","venue_free":"6"}}}}
             current = self.listing()
             self.assertEqual(current["local_read"]["cash"]["available"], "5")
+            self.assertIsInstance(current["local_read"]["expires_at_ms"], int)
+            watch = self.status["responsibilities"]["risk"]["account_watch"]
+            with patch.dict(self.status, economic_revision=4):
+                self.assertEqual(self.listing()["local_read"]["cash"]["available"], "5")
+            for revision in (5, None, True):
+                with patch.dict(self.status, economic_revision=revision):
+                    changed = self.listing()
+                    self.assertIsNone(changed["local_read"]["cash"])
+                    self.assertEqual(changed["service_status"], current["service_status"])
+                    self.assertEqual(changed["allowed_actions"], current["allowed_actions"])
+            for change in (dict(read_matched=6), dict(read_finished=None, read_matched=None),
+                           dict(read_finished=1, read_matched=True)):
+                with patch.dict(watch, change):
+                    read = self.listing()["local_read"]
+                    self.assertFalse(read["trusted"])
+                    self.assertIsNone(read["cash"])
+            for change in (dict(asset="EUR"), dict(available="5.00000001"), dict(available="1e-6"),
+                           dict(venue_free="4.99999999"), dict(shared_free="0.99999999")):
+                with patch.dict(watch["cash"], change):
+                    self.assertIsNone(self.listing()["local_read"]["cash"])
+            with patch.dict(self.status["responsibilities"]["risk"]["account_watch"], remaining_ns=0):
+                self.assertIsNone(self.listing()["local_read"]["cash"])
             self.assertEqual(current["resumed_strategies"], ["B"])
             self.assertTrue(current["service_control"]["stopped"])
             self.refresh_reply.update(writer_instance_id="successor")

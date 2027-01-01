@@ -1,11 +1,12 @@
 import { useEconomicRefresh } from "../../refresh";
-import { AccountActivity, activityOptions, submissionMessage, orderReviewError } from "./OrderActivity";
+import { AccountActivity, refreshSubmittedOrders, submissionMessage, orderReviewError } from "./OrderActivity";
+import { ServiceBalance } from "../AccountBalance";
 import { FundingPage } from "./FundingPage";
 import { TradingRecords } from "./TradingRecords";
 import "./ManualLive.css";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { manualLiveReview, manualLiveConfirm, operatorContract, ticketMarket, type ManualLiveReview } from "../../api";
+import { manualLiveReview, manualLiveConfirm, operatorContract, ticketMarket, type ManualLiveReview, type PersonalAccountStatus } from "../../api";
 import type { Language } from "../../i18n";
 import { serviceQueryNotice, accountStatusLabel, accountStatusTone, databaseNotice, faultMessage } from "../../personalAccounts";
 import { RecoveryLink } from "./ReviewInbox";
@@ -16,7 +17,7 @@ import type { OrderContract } from "./accountOrders";
 import { AccountStop } from "../AccountStop";
 import type { ManualLivePage } from "../../workbenchRoute";
 import {
-  AgentProposals, StrategyWorkspace, choices, extractMarket, labels, needsPaymentCap, orderDraft, suggestedExpiry,
+  AgentProposals, StrategyWorkspace, choices, extractMarket, inheritedDraft, labels, needsPaymentCap, orderDraft, suggestedExpiry, ticketSettingFields,
   useTicketSelection, type Values,
 } from "./StrategyWorkspace";
 
@@ -37,6 +38,12 @@ export function displayLimit(key: string, value: string | number | null | undefi
   if (value == null || typeof value === "number" && !Number.isSafeInteger(value)) return t("未知", "Unknown");
   if (row?.state === "UNKNOWN") return t("未知", "Unknown") + " (" + value + ")";
   return String(value) + (unit ? " " + unit : "");
+}
+
+function hasBoundPolicy(d: PersonalAccountStatus["ticket_defaults"]) {
+  return !!(d?.capital && d.max_order && d.fee_upper_bps != null
+    && (d.venue !== "binance" || (d.max_position_notional
+      && (d.product !== "PERP" || (d.initial_margin_bps != null && d.maintenance_margin_bps != null)))));
 }
 
 export function ManualLive({ language, initialPage, fundingTarget }: { language: Language; initialPage?: ManualLivePage; fundingTarget?: string }) {
@@ -89,9 +96,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
       epoch.current++;
     };
   }, []);
-  const boundPolicy = !!(ticketDefaults?.capital && ticketDefaults.max_order && ticketDefaults.fee_upper_bps != null
-    && (ticketDefaults.venue !== "binance" || (ticketDefaults.max_position_notional
-      && (ticketDefaults.product !== "PERP" || (ticketDefaults.initial_margin_bps != null && ticketDefaults.maintenance_margin_bps != null)))));
+  const boundPolicy = hasBoundPolicy(ticketDefaults);
   const spotReview = boundPolicy && ticketDefaults?.spot_pair_review === true
     && activeAccount?.service_status === "available" && activeAccount.environment === "LIVE"
     && ticketDefaults.venue === "binance" && ticketDefaults.product === "SPOT";
@@ -120,11 +125,10 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
     if (selectedAccount?.venue !== venue || selectedAccount.product !== nativeProduct) chooseAccount(null);
   }
 
-  function draftWithDefaults(v: Values): Values {
-    const d = activeAccount?.ticket_defaults;
-    if (!d || !activeAccount || !boundPolicy) return v;
+  function draftWithDefaults(v: Values, d = ticketDefaults): Values {
+    if (!d || !hasBoundPolicy(d)) return v;
     const next: Values = {
-      ...v, product: d.product, side: v.side ?? "BUY",
+      ...inheritedDraft(v), product: d.product, side: v.side ?? "BUY",
       fee_upper_bps: d.fee_upper_bps == null ? "" : String(d.fee_upper_bps),
       expires_at: v.expires_at || suggestedExpiry(),
     };
@@ -197,9 +201,9 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
         }));
         return;
       }
-      setForm(v => ({
+      setForm(({ ticket_cap: _cap, ...v }) => ({
         ...v, side: "BUY", tif: "GTC", quantity: "", price: "", cost: "", total_pusd: "",
-        payment_cap: "", wait: "no", reduce_only: "no", expires_at: suggestedExpiry(), [key]: value,
+        payment_cap: "", market_cap: "", wait: "no", reduce_only: "no", expires_at: suggestedExpiry(), [key]: value,
         ...(key === "market" || key === "lookupId" ? {
           asset_id: "", quoteText: "", tick_size: "", fee_upper_bps: "",
           ...(key === "lookupId" ? { market: "" } : { lookupId: "" }),
@@ -241,7 +245,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
     clear();
     setOrderId(crypto.randomUUID());
     setBusy(true);
-    setForm(v => ({
+    setForm(({ ticket_cap: _cap, ...v }) => ({
       ...v, side: "BUY", tif: "GTC", wait: "no", cost: "", expires_at: suggestedExpiry(),
       asset_id: "", quoteText: "", tick_size: "", fee_upper_bps: "", price: "", quantity: "", total_pusd: "",
     }));
@@ -284,8 +288,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
       const intent = orderDraft(form, id, zh, boundPolicy);
       const next = await manualLiveReview(intent, chosen, language);
       if (!mounted.current || run !== epoch.current) return;
-      if (next.funding_required) throw Error(t("订单预览异常。", "Unexpected order preview."));
-      if (next.funding_pending || next.initial_funding) throw Error(t("订单预览异常。", "Unexpected order preview."));
+      if (next.funding_required || next.funding_pending || next.initial_funding || next.account_funded) throw Error(t("订单预览异常。", "Unexpected order preview."));
       if (next.market_only) throw Error(t("行情尚未就绪，订单未提交。请重新检查订单。", "Market not ready. No order submitted. Review again."));
       setReview(next);
     } catch (error) {
@@ -334,12 +337,22 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
         ]);
         if (!mounted.current || run !== epoch.current) return;
         try {
-          const intent = orderDraft(form, orderId, zh, boundPolicy);
+          // This confirmation started with the opening terms. Use the refreshed
+          // account policy for the preview, just as for edits and later orders.
           const chosen = activeAccount?.account_id;
-          if (!chosen) throw Error("Account reference unavailable");
+          const defaults = queryClient.getQueryData<typeof accountsQuery.data>(["personal-accounts"])?.accounts
+            .find(row => row.account_id === chosen && row.credential_revision === activeAccount?.credential_revision)
+            ?.ticket_defaults;
+          if (!chosen || !defaults || !hasBoundPolicy(defaults) || defaults.product !== form.product
+              || (defaults.venue === "binance" && (defaults.base !== form.base?.trim().toUpperCase()
+                || defaults.quote !== form.quote?.trim().toUpperCase()))
+              || (defaults.venue === "polymarket" && defaults.claims.length === 1 && defaults.claims[0].asset_id !== form.asset_id))
+            throw Error(t("请核对账户限额和标的。", "Check the account limits and instrument."));
+          const intent = orderDraft(draftWithDefaults(form, defaults), orderId, zh, true);
           const next = await manualLiveReview(intent, chosen, language);
           if (!mounted.current || run !== epoch.current) return;
-          if (next.funding_required) throw Error(t("订单预览异常。", "Unexpected order preview."));
+          if (next.funding_required || next.funding_pending || next.initial_funding || next.account_funded)
+            throw Error(t("订单预览异常。", "Unexpected order preview."));
           if (next.market_only) throw Error(t("行情尚未就绪，订单未提交。请重新检查订单。", "Market not ready. No order submitted. Review again."));
           if (!next.account_only) {
             setReview(next);
@@ -359,10 +372,10 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
       setMessage(submissionMessage(reply.status, language));
     } catch (error) {
       const notSubmitted = String(error).includes("PREFLIGHT_NOT_SUBMITTED");
+      if (notSubmitted) economic = false;
       if (notSubmitted && receipts.get(account) === confirmation.id) receipts.delete(account);
       if (!mounted.current || run !== epoch.current) return;
       if (notSubmitted) {
-        economic = false;
         setAttempted(false);
         setReview(undefined);
         setMessage(t("未提交，可直接修改草稿。", "Not submitted. Edit this draft. ") + orderReviewError(error, language).split("PREFLIGHT_NOT_SUBMITTED").pop());
@@ -372,10 +385,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
     } finally {
       if (economic) {
         void refreshEconomic();
-        if (!attempted && !confirmation.market_only && activeAccount) {
-          const options = activityOptions(activeAccount.account_id, [account, market]);
-          void queryClient.invalidateQueries({ queryKey: options.queryKey, exact: true });
-        }
+        if (activeAccount) void refreshSubmittedOrders(queryClient, activeAccount.account_id);
       }
       if (mounted.current && run === epoch.current) setBusy(false);
     }
@@ -429,7 +439,10 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
     <section className="panel personal-account-bar" aria-label={t("当前交易账户", "Current trading account")}>
       {accountsQuery.error ? <p role="alert" className="error">{faultMessage(accountsQuery.error)}</p>
         : !accountsQuery.data ? <p className="muted small">{t("正在核对交易账户…", "Checking trading accounts…")}</p>
-        : accountRows.length === 0 ? <p className="muted small">{t("暂无交易账户。可在「设置」的「交易账户」中添加。", "No trading accounts yet. Add one under Accounts in Settings.")}</p>
+        : accountRows.length === 0 ? <div className="toolbar">
+            <span className="muted small">{t("尚未添加交易账户。回测示例无需账户。", "No trading accounts yet. The sample backtest needs no account.")}</span>
+            <a className="link" href="#/settings/accounts">{t("前往交易账户设置", "Open account settings")}</a>
+          </div>
         : <>
           <label>{t("交易账户", "Trading account")}<select value={accountId ?? ""} disabled={busy || recovering} onChange={e => chooseAccount(e.target.value || null)}>
             <option value="">{t("按别名选择账户", "Choose an account by alias")}</option>
@@ -439,6 +452,8 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
             <span className="muted small">{activeAccount.venue === "binance" ? "Binance" : "Polymarket"} · {activeAccount.product === "PREDICTION_CLAIM" ? "Prediction" : activeAccount.product} · <strong>{activeAccount.alias}</strong></span>
             <span className={`dot ${accountStatusTone(activeAccount)}`} aria-hidden />
             <strong>{page === "funding" && t("下单状态 · ", "Order status · ")}{accountStatusLabel(activeAccount, language)}</strong>
+            {page !== "funding" && activeAccount.product !== "PERP" && activeAccount.environment === "LIVE" &&
+              <ServiceBalance account={activeAccount} language={language} />}
             {activeAccount.allowed_actions.includes("resume") ? <button disabled={recovering || busy} onClick={() => void recoverAccount()}>{recovering ? t("正在恢复…", "Connecting…") : t("连接 / 恢复账户", "Connect / restore account")}</button> : null}
             {showServiceCheck(activeAccount) ? <button className="ghost" disabled={accountsQuery.isFetching || busy} onClick={() => void accountsQuery.refetch()}>{t("重新查询本机交易服务状态", "Check local trading service status")}</button> : null}
           </div> : accountRows.length > 0 ? <p className="muted small">{t("按别名选择本次交易使用的账户。", "Choose the account for this trade by alias.")}</p> : null}
@@ -478,7 +493,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
       <p className="muted">{t("选择交易账户后，可查看资金与风控设置。", "Select a trading account to view funds and risk settings.")}</p>
     </section>}
     {page === "funding" && activeAccount && <FundingPage language={language} tradingAuthorized={activeAccount.trading_authorized}
-      strategyId={grantTarget ?? fundingTarget} controlled={activeAccount.environment === "LIVE_CONTROLLED"}
+      credentialRevision={activeAccount.credential_revision} strategyId={grantTarget ?? fundingTarget} controlled={activeAccount.environment === "LIVE_CONTROLLED"}
       scope={{ environment: "live", account_id: activeAccount.account_id }}
       onActivity={() => setPage("history")} onManage={() => { setInspect(""); setPage("manage"); }} />}
     {page === "history" && <AccountActivity status={activeAccount} language={language} scope={[account, market]} account={activeAccount?.account_id ?? null}
@@ -527,6 +542,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
               <label>{t("交易方式", "Order type")}<select value={form.tif} onChange={e => update("tif", e.target.value)}>{(pm ? ["FAK", "FOK", "GTC"] : ["MARKET", "GTC", "IOC", "FOK"]).map(k => <option key={k} value={k}>{k === "MARKET" ? t("市价", "Market") : k === "GTC" ? t("限价挂单", "Resting limit") : t("立即成交", "Immediate")} · {k}</option>)}</select></label>
               <small className="wide">{form.tif === "MARKET" ? t("按市场流动性成交，不指定限价，可能有滑点。", "No limit price. Slippage possible.") : form.tif === "GTC" ? t("未成交部分持续挂单，直到成交或撤销。", "Any unfilled quantity stays open until filled or canceled.") : form.tif === "FOK" ? t("按限价或更优价格全部成交，否则取消。", "Fill in full at limit or better, otherwise cancel.") : t("按限价或更优价格立即成交，未成交部分取消。", "Fill immediately at limit or better. Cancel remainder.")}</small>
             {form.tif !== "MARKET" && field("price")}{field(budget ? "total_pusd" : "quantity")}
+              {boundPolicy && form.tif !== "MARKET" && form.ticket_cap !== undefined && field("ticket_cap")}
               {boundPolicy && form.tif === "MARKET" && !pm && !needsPaymentCap(form) && field("market_cap")}
               {needsPaymentCap(form) && <>{field("payment_cap")}<small>{t("按指定数量买入。最高支付金额以计价资产填写，手续费另计。", "Buy the specified quantity. Enter the maximum spend in quote currency. Fees are reserved separately.")} {form.quote?.toUpperCase()}</small></>}
               {form.product === "PERP" && <label>{t("仓位控制", "Exposure")}<select value={form.reduce_only ?? "no"} onChange={e => update("reduce_only", e.target.value)}><option value="no">{t("允许开仓", "Allow opening")}</option><option value="yes">{t("只减仓", "Reduce only")}</option></select></label>}
@@ -540,7 +556,7 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
                 {form.product === "PERP" && ["initial_margin_bps", "maintenance_margin_bps"].map(field)}
                 <details className="wide"><summary>{t("首次启用时的可选限额", "Optional limits for first activation")}</summary>
                   <small>{t("只有你在首次启用交易账户时明确填写，才设置本机最低金额、活动单、在途或价格带；留空表示不额外设置，不会填入零、无穷或猜测的费率。价格带留空就是关闭，不存在默认 500 bps。交易所规则仍生效。", "Only values you explicitly enter during first activation set local minimums, open-order, in-flight or price-band limits. Blank means no extra local setting; no zero, infinity or guessed fee is substituted. A blank price band is off, not a default 500 bps. Venue rules still apply.")}</small>
-                  {["min_order_notional", "max_open_orders", "max_in_flight_notional", "price_band_bps"].map(field)}
+                  {ticketSettingFields.map(field)}
                 </details>
               </>}
               {form.tif === "GTC" && <label className="wide" style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -554,13 +570,16 @@ function ScopedManualLive({ language, page, setPage, fundingTarget, selection, a
         <aside className="panel"><h2>{attempted ? t("提交结果", "Submission status") : review?.desk_activation ? t("核对实盘合同", "Review live contract") : review ? t("最终确认", "Confirm details") : t("提交预览", "Preview")}</h2>
           {attempted ? <>
         <p role="status">{message || t("正在提交…", "Waiting for the service receipt…")}</p>
-        <details><summary>{t("相关回执", "Receipt details")}</summary>
-          <p>{review?.id}</p>{confirmedTicket && <p>{confirmedTicket}</p>}
+        <details className="submission-receipt"><summary>{t("相关回执", "Receipt details")}</summary>
+          <dl>
+            <div><dt>{t("确认编号", "Confirmation ID")}</dt><dd><code>{review?.id ?? "—"}</code></dd></div>
+            {confirmedTicket && <div><dt>{t("执行编号", "Execution ID")}</dt><dd><code>{confirmedTicket}</code></dd></div>}
+          </dl>
           {review?.summary && <pre>{review.summary}</pre>}
         </details>
         {confirmedTicket && <button disabled={busy} onClick={() => {
           clear(); setAttempted(false); setConfirmedTicket(false); setOrderId(crypto.randomUUID());
-          setForm(v => ({ ...v, price: "", quantity: "", total_pusd: "", cost: "", payment_cap: "", market_cap: "" }));
+          setForm(({ ticket_cap: _cap, ...v }) => ({ ...v, price: "", quantity: "", total_pusd: "", cost: "", payment_cap: "", market_cap: "" }));
         }}>{t("同一账户再下一单", "New order on this account")}</button>}
         {awaitingOrder && <p className="muted small">{t("原单仍可能成交，请勿重复提交。新建草稿只用于另一笔订单。", "This order may still fill. Do not resubmit it. Use a new draft only for a separate order.")}</p>}
         <button className="ghost" disabled={busy && !awaitingOrder} onClick={newDraft}>{t("新建草稿", "New draft")}</button>

@@ -34,15 +34,21 @@ struct Identity {
 }
 
 // Controlled grants use the ordinary operator review catalogue. Only a native
-// writer that already confirmed its peer UID can establish the account owner.
+// writer that confirmed its peer UID or wallet can establish the account owner.
 // The lane digest covers the complete reviewed document, including its opening,
 // loopback peer and credential reference. Never consult a LIVE slot here.
-fn controlled_spot_identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identity> {
-    let denied = || error("CONTROLLED_SPOT_CREDENTIAL_OWNER_MISMATCH");
-    let digest = lane.controlled_spot_digest.ok_or_else(denied)?;
+fn controlled_identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identity> {
+    let prediction = lane.product == Product::PredictionClaim;
+    let denied = || error(if prediction { "CONTROLLED_PREDICTION_CREDENTIAL_OWNER_MISMATCH" }
+                          else { "CONTROLLED_SPOT_CREDENTIAL_OWNER_MISMATCH" });
+    let digest = if prediction {
+        lane.controlled_desk_digest()
+    } else {
+        lane.controlled_spot_digest
+    }.ok_or_else(denied)?;
     let reference = lane.live_credential_ref().ok_or_else(denied)?;
-    if lane.mode != Mode::LiveControlled || lane.product != Product::Spot
-        || lane.venue_name != "binance" || lane.binance.is_none()
+    if lane.mode != Mode::LiveControlled
+        || !prediction && (lane.product != Product::Spot || lane.venue_name != "binance" || lane.binance.is_none())
         || reference.id != lane.account
         || lane.live_config_digest.is_some()
         || !matches!(lane.opening_book, Some(OpeningBook::Static(_) | OpeningBook::DeskTickets))
@@ -57,9 +63,7 @@ fn controlled_spot_identity(store: &Store, lane: &ServiceConfig, revoke: bool) -
         .find(|slot| slot.int_field("revision") == Ok(reference.revision))
         .ok_or_else(denied)?;
     let scope = string(binding, "account_scope")?;
-    let uid = scope.parse::<i64>().map_err(|_| denied())?;
-    if uid <= 0 || uid.to_string() != scope
-        || string(binding, "environment")? != super::CONTROLLED
+    if string(binding, "environment")? != super::CONTROLLED
         || string(binding, "venue")? != lane.venue_name
         || string(binding, "product")? != lane.product.as_str()
         || row.str_field("owner") != Ok(owner.hex().as_str())
@@ -76,9 +80,21 @@ fn controlled_spot_identity(store: &Store, lane: &ServiceConfig, revoke: bool) -
         venue_account: Digest::of_json(&Json::array(vec![
             Json::str(&lane.venue_name), Json::str(lane.product.as_str()), Json::str(scope),
         ])),
-        binding: myrmeon_core::core::IndependentSpotEvidence::controlled_account_binding(
-            &lane.account, uid, reference.revision, digest,
-        ),
+        binding: if prediction {
+            if !super::wallet_address(scope) || scope != scope.to_ascii_lowercase() {
+                return Err(denied());
+            }
+            Digest::of_json(&Json::array(vec![
+                Json::str("controlled-prediction-desk/1"), Json::str(&reference.id),
+                Json::int(reference.revision), binding.clone(), Json::str(owner.hex()), Json::str(digest.hex()),
+            ]))
+        } else {
+            let uid = scope.parse::<i64>().map_err(|_| denied())?;
+            if uid <= 0 || uid.to_string() != scope { return Err(denied()); }
+            myrmeon_core::core::IndependentSpotEvidence::controlled_account_binding(
+                &lane.account, uid, reference.revision, digest,
+            )
+        },
     })
 }
 
@@ -92,8 +108,9 @@ fn identity(store: &Store, lane: &ServiceConfig, revoke: bool) -> Result<Identit
     if lane.opening_book.is_none() {
         return Err(error("CAPITAL_ACCOUNT_OWNER_REQUIRED"));
     }
-    if lane.mode == Mode::LiveControlled && lane.controlled_spot_digest.is_some() {
-        return controlled_spot_identity(store, lane, revoke);
+    if lane.mode == Mode::LiveControlled
+        && (lane.controlled_spot_digest.is_some() || lane.controlled_prediction_digest.is_some()) {
+        return controlled_identity(store, lane, revoke);
     }
     #[cfg(feature = "capital-controlled-fixtures")]
     if lane.mode == Mode::LiveControlled {
@@ -371,7 +388,8 @@ fn member_and_lane(store: &Store, entry: &Json, expected: &str) -> Result<(Membe
     let principal = string(entry, "principal")?;
     // A controlled opening dispatches only for its private operator. Refuse a
     // different owner before recording an unusable grant generation.
-    if lane.controlled_spot_digest.is_some() && (principal != "private-operator"
+    if (lane.controlled_spot_digest.is_some() || lane.controlled_prediction_digest.is_some())
+        && (principal != "private-operator"
         || control_doc.get("principal").is_some() && control_doc.str_field("principal")? != principal)
     {
         return Err(error("PERSONAL_OWNER_REQUIRED"));

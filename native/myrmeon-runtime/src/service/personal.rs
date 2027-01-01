@@ -254,12 +254,8 @@ pub(super) fn bootstrap(rt: &mut Runtime) -> Result<()> {
         let mono = request_now(rt);
         let logical = rt.visible_time(&mono, None);
         for id in inherited {
-            rt.core_mut().reject_personal_request(
-                &id,
-                "RESTART_REVIEW_REQUIRED",
-                &logical,
-                &mono,
-            )?;
+            order_isolation::update_core(rt, |core|
+                core.reject_personal_request(&id, "RESTART_REVIEW_REQUIRED", &logical, &mono))?;
             flush_core_events(rt);
         }
     }
@@ -448,6 +444,26 @@ fn resume(rt: &mut Runtime, req: &Json, id: &str) -> Result<Json> {
     reply("READY")
 }
 
+// Project only reviewed display fields. Never use the current market, another
+// order or the full market_spec to describe a request.
+fn original_terms(rt: &Runtime, id: &str) -> Option<Json> {
+    let terms = rt.core().personal_terms(id)?;
+    let order = terms.get("order")?;
+    let mut out = Json::object();
+    for field in ["venue", "product", "instrument", "side", "order_type", "time_in_force",
+                  "price", "quantity", "quantity_kind", "max_order", "reduce_only", "fee_upper_bps"] {
+        if let Some(value) = order.get(field) {
+            out = out.set(field, value.clone());
+        }
+    }
+    for field in ["deadline_ns", "wait_policy"] {
+        if let Some(value) = terms.get(field) {
+            out = out.set(field, value.clone());
+        }
+    }
+    Some(out)
+}
+
 /// Read-only account activity from the Core's personal request index and linked order
 /// views. It never reads desktop receipts or dispatches work. A page is bound
 /// to one economic revision.
@@ -465,6 +481,11 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         None => None,
         Some(value) => Some(value.as_str().ok_or_else(denied)?.to_owned()),
     };
+    let pending_only = match req.get("pending_only") {
+        None => false,
+        Some(Json::Bool(value)) => *value,
+        _ => return Err(denied()),
+    };
     // A journal ACK can make a pending request actionable without a new
     // economic event. Invalidate older pages at either boundary.
     let revision = format!("{:x}-{:x}", rt.core().seq(), rt.journal.durable_prefix());
@@ -477,6 +498,17 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         .set("risk_domain", Json::str(&rt.config.risk_domain))
         .set("mode", Json::str(rt.config.mode.as_str()))
         .set("writer_instance_id", Json::str(&rt.writer_instance_id));
+    // Retained ACKs and installed requests can enter or leave review without
+    // a new Core event. Pin those facts and the writer to the filtered cursor.
+    let revision = if pending_only {
+        let clients = order_isolation::missing_clients(rt);
+        let pin = scope.clone().set("revision", Json::str(&revision))
+            .set("pending_only", Json::Bool(true))
+            .set("queue", personal_gateway::review_queue(rt))
+            .set("retained", Json::array(clients.into_iter().map(Json::str).collect()));
+        // The existing desktop cursor permits 100 bytes including the order ID.
+        format!("p{}", &Digest::of_json(&pin).hex()[..32])
+    } else { revision };
     let revision_json = Json::str(&revision);
     let mut after = None;
     if let Some(cursor) = cursor.as_deref() {
@@ -487,6 +519,7 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
                 .set("status", Json::str("OK"))
                 .set("request_id", Json::str(id))
                 .set("revision", revision_json.clone())
+                .set("pending_only", Json::Bool(pending_only))
                 .set("scope", scope)
                 .set("requests", Json::array(Vec::new()))
                 .set("orders", Json::array(Vec::new()))
@@ -497,7 +530,12 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
                 .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string())));
         }
     }
-    let (page, next) = rt.core().account_activity_page(after, limit)?;
+    let (page, next) = if pending_only {
+        rt.core().account_activity_matching(after, limit,
+            |request, strategy| personal_gateway::pending_review(rt, request, strategy))?
+    } else {
+        rt.core().account_activity_page(after, limit)?
+    };
     let mut requests = Vec::with_capacity(page.len());
     let mut orders = Vec::new();
     let mut unverified = Vec::new();
@@ -529,7 +567,11 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
                 }
                 let actions=status.get("actions").cloned()
                     .unwrap_or_else(|| Json::array(Vec::new()));
-                requests.push(status.set("available_actions", actions).set("_activity_ns", Json::str(at.to_string())));
+                let mut row = status.set("available_actions", actions).set("_activity_ns", Json::str(at.to_string()));
+                if let Some(terms) = original_terms(rt, request_id) {
+                    row = row.set("original_terms", terms);
+                }
+                requests.push(row);
             }
             Err(_) => {
                 unverified.push(Json::str(request_id));
@@ -559,6 +601,7 @@ fn account_activity(rt: &Runtime, req: &Json, id: &str) -> Result<Json> {
         .set("status", Json::str("OK"))
         .set("request_id", Json::str(id))
         .set("revision", revision_json)
+        .set("pending_only", Json::Bool(pending_only))
         .set("scope", scope)
         .set("requests", Json::array(requests))
         .set("orders", Json::array(orders))
@@ -768,8 +811,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             return super::protection::inventory_gap_disposition(rt, msg);
         }
         "WITHDRAW" => {
-            rt.core_mut()
-                .withdraw_personal_request(id, &logical, &mono)?;
+            order_isolation::update_core(rt, |core| core.withdraw_personal_request(id, &logical, &mono))?;
             flush_core_events(rt);
         }
         op @ ("PREVIEW" | "PREPARE_MARKET" | "SUBMIT") => {
@@ -869,8 +911,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             if new && rt.personal.pending.len() >= 1024 {
                 return Err(EconError::Unsupported("REQUEST_QUEUE_FULL"));
             }
-            // A duplicate is an observation. Even taking core_mut() here
-            // would invalidate the original request waiting at first write.
+            // A duplicate is an observation. Never enqueue it again.
             if let Some(previous) = rt.core().personal_terms_digest(id) {
                 let digest = Digest::of_json(terms);
                 if req.str_field("review_sha256")? != digest.hex() { return Err(denied()); }
@@ -890,8 +931,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             let proof = Json::object()
                 .set("request_id", Json::str(id))
                 .set("terms_sha256", Json::str(req.str_field("review_sha256")?));
-            rt.core_mut()
-                .submit_personal_request(terms, &proof, &logical, &mono)?;
+            order_isolation::update_core(rt, |core| core.submit_personal_request(terms, &proof, &logical, &mono))?;
             flush_core_events(rt);
             if new {
                 rt.personal.pending.push_back(id.to_owned())
@@ -930,7 +970,7 @@ fn step(
     let terms = rt.core().personal_terms(id).ok_or_else(denied)?.clone();
     let deadline = rt.core().validate_personal_terms(&terms)?;
     if logical.ticks_ns >= deadline {
-        rt.core_mut().expire_personal_request(id, logical, mono)?;
+        order_isolation::update_core(rt, |core| core.expire_personal_request(id, logical, mono))?;
         return Ok(None);
     }
     // Hard refusals (including STOP) take priority even while waiting for
@@ -974,13 +1014,12 @@ fn step(
     }
     let (price, books, ticket) = check.quote.unwrap_or_else(|| (Price::ZERO, BTreeMap::new(), None));
     if price.is_positive() && rt.config.spot_instruments.contains_key(symbol.as_str()) {
-        rt.core_mut().set_spot_position_mark(&symbol, price);
+        order_isolation::spot_mark(rt, &symbol, price);
     }
     #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
     let opening = super::spot_receipts::candidate(rt);
-    if let Some(order) = rt
-        .core_mut()
-        .admit_personal_request(id, &book, 1, price, &books, logical, mono)?
+    if let Some(order) = order_isolation::update_core(rt, |core|
+        core.admit_personal_request(id, &book, 1, price, &books, logical, mono))?
     {
         #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
         super::spot_receipts::seal(rt, opening, std::slice::from_ref(&order));
@@ -1045,10 +1084,8 @@ pub(super) fn advance(rt: &mut Runtime) {
                         }
                         _ => "PERSONAL_ORDER_INVALID",
                     };
-                    if rt
-                        .core_mut()
-                        .reject_personal_request(&id, reason, &logical, &mono)
-                        .is_err()
+                    if order_isolation::update_core(rt, |core|
+                        core.reject_personal_request(&id, reason, &logical, &mono)).is_err()
                     {
                         rt.gateway_disconnected = true;
                     }

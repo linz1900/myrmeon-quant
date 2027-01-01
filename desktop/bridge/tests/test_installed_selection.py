@@ -1,5 +1,6 @@
 """Exercise desktop selection with synthetic metadata only."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -40,6 +41,43 @@ class InstalledSelection(unittest.TestCase):
     def refused(self, root=None, bridge=None):
         with self.assertRaisesRegex(RuntimeError, "reconnect"):
             assert_selected(root or self.root, bridge or self.bridge)
+
+    def test_ai_connection_uses_current_binding_and_observed_slot(self):
+        import workbench_bridge as rpc
+        from myrmeon_mcp_connection import record_connection
+
+        data = self.prefix / "synthetic-data"
+        (data / "mcp").mkdir(parents=True)
+        grant = self.prefix / "synthetic-grants.json"
+        principal = "fixture-agent"
+        grant.write_text(json.dumps(dict(schema="myrmeon-mcp-grants/1", principal=principal, grants=[])),
+                         encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, MYRMEON_DESKTOP_CONFIG_ROOT=str(self.prefix),
+                                     MYRMEON_MCP_GRANT_FILE=str(grant), MYRMEON_DATA_ROOT=str(data),
+                                     MYRMEON_MCP_PRINCIPAL=principal))
+        current, script = self.install("b")
+        self.enterContext(patch.object(rpc, "ROOT", current))
+        self.enterContext(patch.object(rpc, "HERE", script))
+
+        def request(**params):
+            return rpc.handle(json.dumps(dict(id=5, method="settings.ai_connection", params=params)))
+
+        before = grant.read_bytes()
+        self.assertEqual(request()["result"]["status"], "ABSENT")
+        self.assertFalse(request(principal="other")["ok"])
+        for root, expected in ((self.root, "RECONNECT_AFTER_UPGRADE"), (current, "RECENT")):
+            record_connection(root=root, data_root=data, grant_file=grant, principal=principal, version="2.5.0")
+            result = request()["result"]
+            self.assertEqual(result["status"], expected)
+            self.assertEqual(result["installed_version"], result["connected_version"])
+            self.assertIs(result["same_slot"], current == root)
+            if root == current:
+                self.assertNotIn("live_read", result["effective_scopes"])
+            else:
+                self.assertIsNone(result["effective_scopes"])
+        self.assertEqual(grant.read_bytes(), before)
+        (self.prefix / "selection.pending.json").touch()
+        self.assertEqual(request()["error"]["code"], "INSTALL_IDENTITY_UNVERIFIED")
 
     def test_rpc_fence_and_emergency_dispatch(self):
         import workbench_bridge as rpc

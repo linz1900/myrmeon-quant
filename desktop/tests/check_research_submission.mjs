@@ -90,11 +90,18 @@ try {
             window: {start_ns: point, end_ns: point},
             coverage: {common: {start_ns: point, end_ns: point}, sources: [], issues: [],
               points: {}, trade_identity: "ABSENT", warmup_start_ns: point}};
-        case "research_datasets": return {datasets: [
-          {...dataset, dataset_id:"unsigned-book", sha256:null},
-          {...dataset, dataset_id:"first-book", sha256:"2".repeat(64)},
-          {...dataset, dataset_id:"second-book", sha256:"3".repeat(64)},
-        ]};
+        case "research_datasets": {
+          const {query, offset, limit} = args;
+          if (window.emptyCatalog) return {datasets:[], total:0, offset, limit};
+          if (query === "retry" && !window.retried) { window.retried = true; throw Error("offline"); }
+          const rows = [
+            {...dataset, dataset_id:"unsigned-book", sha256:null},
+            {...dataset, dataset_id:"first-book", sha256:"2".repeat(64)},
+            ...Array.from({length:198}, (_, i) => ({...dataset, dataset_id:"row-" + (i+3), sha256:null})),
+            {...dataset, dataset_id:"second-book", label:"retry", sha256:"3".repeat(64)},
+          ].filter(row => !query || row.label === query);
+          return {datasets:rows.slice(offset, offset + limit), total:rows.length, offset, limit};
+        }
         case "research_targets": return {targets: [
           {...spot, target_id:"saved-spot-target", base:"BTC", quote:"USDT"},
         ]};
@@ -238,8 +245,29 @@ try {
   await choose("first-book");
   await choose("saved-spot-strategy");
   assert.ok(await submit.isDisabled());
+  for (let offset = 50; offset <= 200; offset += 50) {
+    await button("Next datasets").click();
+    await page.getByText("Datasets " + (offset + 1) + "–" + Math.min(offset + 50, 201) + " of 201").waitFor();
+  }
+  assert.ok(await button("Next datasets").isDisabled());
   await choose("second-book");
+  await button("Previous datasets").click();
+  await page.getByText("Datasets 151–200 of 201").waitFor();
+  const findDataset = async value => {
+    await page.getByRole("searchbox", {name:"Search datasets"}).fill(value);
+    await button("Search").click();
+  };
+  await findDataset("missing");
+  await page.getByText("No matching datasets.").waitFor();
+  await findDataset("retry");
+  await page.getByRole("alert").filter({hasText:"Could not load the dataset catalog."}).waitFor();
+  assert.equal(await page.getByText("No matching datasets.").count(), 0);
+  await button("Retry").click();
+  await page.getByText("Datasets 1–1 of 1").waitFor();
+  await action("second-book", "Selected").waitFor();
+  await button("Clear search").click();
   await action("first-book").waitFor();
+  console.log("PASS item 201 selected across pages, no matches, catalog read failure and explicit retry");
   await action("saved-spot-strategy").waitFor();
   await choose("saved-spot-strategy");
   await choose("saved-spot-target");
@@ -261,6 +289,12 @@ try {
   assert.equal(sent[1].args.submit.target_id, "saved-spot-target");
   assert.match(sent[1].args.commandId, /^desk-0+67$/);
   assert.match(await page.evaluate(() => window.tasks.at(-1)), /^task-0+67$/);
+  await page.evaluate(() => { window.emptyCatalog = true; });
+  await page.getByRole("radio", {name:"Packaged example"}).click();
+  await page.getByRole("radio", {name:"Custom"}).click();
+  await page.getByText("No registered datasets.").waitFor();
+  assert.equal(await button("Retry").count(), 0);
+  console.log("PASS genuine empty dataset catalog has no error or retry");
   assert.deepEqual(errors, []);
   console.log("PASS registered Spot selection, missing checksum, invalidated strategy and one exact submission without registration");
   console.log("PASS unsupported snapshot reason and original one-point window through React submission");

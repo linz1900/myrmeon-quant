@@ -2,6 +2,231 @@ use super::*;
 use myrmeon_core::capital::{CapitalAction, CapitalCommand};
 use myrmeon_core::ids::LogicalOrderId;
 
+mod reviewed_operator {
+    use super::*;
+
+    // Same account, token, side and price. Only A lacks a venue confirmation.
+    // Rebuild Core, outbox and writer, then exercise the existing operator
+    // resume separately from the contract lease. No external venue or process.
+    fn cold_books(old_target: bool) -> (Sim, ApprovedOrderRef, ApprovedOrderRef) {
+        let (mut sim, _, grant) = desk_setup_product(Mode::LiveControlled, Product::PredictionClaim);
+        let rt = &mut sim.rt;
+        rt.config.execution_risk = Some(Json::object().set("manual_operator", Json::str("private-operator"))
+            .set("account_watch", Json::Bool(true)));
+        rt.config.opening_book = Some(OpeningBook::DeskTickets);
+        rt.config.recovery = Some(Json::object());
+        propose(rt, grant);
+        sim.ack();
+        for name in ["A", "B"] {
+            propose(&mut sim.rt, desk_allocation("40").set("command_id", Json::str(format!("allocate-{name}")))
+                .set("allocation_id", Json::str(name)).set("strategy_id", Json::str(name)));
+            sim.ack();
+            let activate = desk_activation(name, &format!("contract-{name}"))
+                .set("command_id", Json::str(format!("activate-{name}")));
+            let spec = Json::object().set("instrument", Json::str(CLAIM))
+                .set("restart_policy_v1", Json::str("RESUME_IF_RUNNING"))
+                .set("manual_exit", Json::object().set("cancel_opening", Json::Bool(true))
+                    .set("max_attempts", Json::int(2)).set("interval_ms", Json::int(100))
+                    .set("timeout_ms", Json::int(60000)));
+            let contract = activate.get("contract").unwrap().clone()
+                .set("config_digest", Json::str(Digest::of_json(&spec).hex())).set("definition", spec);
+            propose(&mut sim.rt, activate.set("contract", contract));
+            sim.ack();
+        }
+        let place = |rt: &mut Runtime, name: &str, slot| {
+            let mut p = resting_claim(rt, slot, Side::Buy);
+            p.strategy_instance = StrategyId::new(name).unwrap();
+            p.decision_key.strategy_id = p.strategy_instance.clone();
+            let mono = rt.authority.now();
+            let logical = rt.visible_time(&mono, None);
+            let receipt = rt.core_mut().admit_at_trigger_deadline(&p, &logical, &mono,
+                Some(Price::parse("0.5").unwrap()), mono.ticks_ns + 5_000_000_000).unwrap();
+            assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+            receipt.order_refs[0].clone()
+        };
+        let rt = &mut sim.rt;
+        let inherited = old_target.then(|| {
+            let b = place(rt, "B", 10);
+            accept_identified(rt, &b, EXIT_CLAIM_HASH);
+            b
+        });
+        let a = place(rt, "A", 11);
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        for (writer_sequence, kind) in [(1, TransportKind::WriterStarted), (2, TransportKind::PossiblySent)] {
+            rt.core_mut().install_transport_fact(&TransportFact {
+                writer_id: "ambiguous".into(), writer_sequence, kind,
+                logical_order_id: a.logical_order_id, attempt_id: SendAttemptId::derive(a.logical_order_id, 1, 0),
+                wire_digest: Digest::of(b"A"), clock: mono.clone(), causal_ref: None,
+            }, &logical, &mono).unwrap();
+        }
+        flush_core_events(rt);
+        let events = sim.ack_events();
+        let last = events.last().unwrap();
+        let mut cold = restart(&sim, sim.rt.core(), last);
+        let rt = &mut cold.rt;
+        rt.core_mut().set_stream_epoch(2);
+        rt.journal = JournalOutbox::new(format!("domain:{}", rt.config.risk_domain), 2);
+        rt.journal.resume_from_durable(last.sequence, last.event_id).unwrap();
+        rt.journal.session_started(&protocol::message(protocol::WELCOME)
+            .set("session", Json::str(JOURNAL))).unwrap();
+        rt.restore.restore_complete = false;
+        rt.restore.personal_review_ready = true;
+        rt.restore.durable_digest = Some(last.event_id.hex());
+        rt.restore.diagnostics = Some(Json::object());
+        rt.restore.held_orders.insert(a.client_order_id.as_str().into());
+        rt.economic_restore_complete = false;
+        rt.stopped = true;
+        rt.send_control = "AWAITING_SEND_GRANT";
+        rt.gateway.shutdown();
+        let (tx, rx) = mpsc::channel();
+        let mut config = GatewayWriterConfig::new("sim", rt.config.mode, rt.config.account.clone(), "memory")
+            .with_risk_domain(rt.risk_domain.clone()).with_authorized_strategies(["desk-tickets".into(), "B".into()]);
+        config.initial_stopped = true;
+        rt.gateway = GatewayWriter::spawn(config, Arc::new(Venue(tx, false)), rt.authority.clone(), Box::new(|_| {}));
+        cold.cancels = rx;
+        let lease = Digest::of(b"contract-B");
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner = StrategyId::new("B").unwrap();
+        rt.gateway.bind_worker_lease(&owner, lease, i64::MAX, None, Some((10, closed.clone())));
+        assert!(rt.gateway.bind_restarted_worker(&owner, lease, rt.core().auth_generation(), closed));
+        assert!(rt.gateway.restarted_worker_active(&owner));
+        // Only a new order from the restored contract has a provable cancel
+        // history across an unclosed epoch. An old ACK is a negative control.
+        let b = inherited.unwrap_or_else(|| {
+            let b = place(rt, "B", 12);
+            accept_identified(rt, &b, EXIT_CLAIM_HASH);
+            flush_core_events(rt);
+            b
+        });
+        if !old_target { cold.ack(); }
+        let rt = &mut cold.rt;
+        assert_eq!(rt.core().cancel_tail_uncertain(&b.logical_order_id), old_target);
+        let mut page = Snapshot::default();
+        page.pm_orders_observed = true;
+        page.balance("pUSD", Cash::parse("10000").unwrap(), Cash::ZERO).unwrap();
+        page.balance(CLAIM, Cash::ZERO, Cash::ZERO).unwrap();
+        page.pm_cut = Some(crate::account_watch::BalanceCut {
+            wallet: "0x00000000000000000000000000000000000000aa".into(),
+            chain_id: 137, block_number: 100, block_hash: format!("0x{:064x}", 100),
+            claims: BTreeMap::from([(CLAIM.into(), "123".into())]),
+        });
+        let row = Json::object().set("id", Json::str(EXIT_CLAIM_HASH)).set("side", Json::str("BUY"))
+            .set("status", Json::str("LIVE")).set("original_size", Json::str("10"))
+            .set("size_matched", Json::str("0")).set("asset_id", Json::str("123"))
+            .set("order_type", Json::str("GTC")).set("price", Json::str("0.5"));
+        page.pm_open_order(CLAIM, EXIT_CLAIM_HASH, &row).unwrap();
+        page.pm_own_verified.insert((CLAIM.into(), EXIT_CLAIM_HASH.into()), Some(Cash::ZERO));
+        protection::init(rt, Some(Box::new(move |_| Ok(page.clone())))).unwrap();
+        await_match(rt);
+        assert!(rt.protection.holds_verified(rt, None));
+        assert!(order_isolation::scope(rt).independent_of(&b.strategy_instance));
+        let status = command(20, selected("contract-B", b.logical_order_id));
+        let view = operator::dispatch(rt, &status).unwrap();
+        assert_eq!(view.bool_field("restored"), Ok(true));
+        assert_eq!(view.bool_field("reduce_only_ready"), Ok(false));
+        assert_eq!(view.bool_field("close_and_stop_ready"), Ok(false));
+        assert_eq!(view.get("orders").unwrap().as_array().unwrap()[0].bool_field("cancelable"), Ok(false));
+        let reduce = revised("REDUCE_ONLY", &view).set("contract", Json::str("contract-B"));
+        assert!(operator::dispatch(rt, &command(21, reduce)).is_err());
+        let resume = Json::object().set("operation", Json::str("RESUME_ACCOUNT"))
+            .set("request_id", Json::str("review")).set("epoch", Json::int(2))
+            .set("risk_domain", Json::str(&rt.config.risk_domain));
+        assert_eq!(personal::dispatch(rt, &command(22, resume)).unwrap().str_field("state"), Ok("READY"));
+        assert!(!rt.economic_restore_complete);
+        (cold, a, b)
+    }
+
+    #[test]
+    fn r6_recovered_operator_cannot_repeat_a_cancel_across_an_unclosed_epoch() {
+        let (mut sim, _, b) = cold_books(true);
+        let rt = &mut sim.rt;
+        let view = operator::dispatch(rt, &command(23, selected("contract-B", b.logical_order_id))).unwrap();
+        let row = &view.get("orders").unwrap().as_array().unwrap()[0];
+        assert_eq!(row.bool_field("cancelable"), Ok(false));
+        assert_eq!(row.str_field("cancel_state"), Ok("CANCEL_HISTORY_UNVERIFIED"));
+        let req = revised("CANCEL", &view).set("contract", Json::str("contract-B"))
+            .set("order", row.get("id").unwrap().clone())
+            .set("order_revision", row.get("revision").unwrap().clone());
+        assert!(matches!(operator::dispatch(rt, &command(24, req)),
+            Err(EconError::Unsupported("CANCEL_HISTORY_UNVERIFIED"))));
+        assert!(rt.operator_cancel.is_none() && sim.cancels.try_recv().is_err());
+    }
+
+    #[test]
+    fn r6_recovered_operator_cancel_is_order_bound_and_rechecked_after_ack() {
+        for case in ["send", "target_lost", "binding", "stop"] {
+            let (mut sim, a, b) = cold_books(false);
+            let rt = &mut sim.rt;
+            let before = rt.core().ledger().to_state_json();
+            let status = command(30, selected("contract-B", b.logical_order_id));
+            let view = operator::dispatch(rt, &status).unwrap();
+            let cancel = command(31, cancel_from(&view));
+            assert!(operator::dispatch(rt, &cancel.clone().set("principal", Json::str("worker"))).is_err());
+            assert!(operator::dispatch(rt, &command(32, selected("contract-B", a.logical_order_id))).is_err());
+            let other = operator::dispatch(rt, &command(33, selected("contract-A", a.logical_order_id))).unwrap();
+            let row = &other.get("orders").unwrap().as_array().unwrap()[0];
+            assert_eq!(row.str_field("state"), Ok("UNKNOWN"));
+            assert_eq!(row.bool_field("cancelable"), Ok(false));
+            operator::dispatch(rt, &cancel).unwrap();
+            assert!(rt.operator_cancel.is_some() && sim.cancels.try_recv().is_err());
+            match case {
+                "stop" => {
+                    let stop = request("EMERGENCY_STOP").set("contract", Json::str("contract-B"));
+                    operator::dispatch(rt, &command(34, stop)).unwrap();
+                    assert!(rt.stopped && rt.gateway.is_stopped());
+                }
+                "binding" => rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0,
+                    true, None, Some(Digest::of(b"changed")), None)),
+                "target_lost" => { rt.restore.held_orders.insert(b.client_order_id.as_str().into()); }
+                _ => {}
+            }
+            sim.ack();
+            if case == "send" {
+                assert_eq!(sim.cancels.recv_timeout(Duration::from_secs(5)).unwrap(), EXIT_CLAIM_HASH);
+                assert_eq!(operator::dispatch(&mut sim.rt, &cancel).unwrap().bool_field("replayed"), Ok(true));
+            } else {
+                assert_eq!(sim.rt.core().order(&b.logical_order_id).unwrap().cancel_transport,
+                    Some(TransportKind::CancelProvenNotSent), "{case}");
+            }
+            sim.rt.gateway.shutdown();
+            assert!(sim.cancels.try_recv().is_err());
+            assert_eq!(sim.rt.core().ledger().to_state_json(), before);
+            assert_eq!(sim.rt.core().order(&a.logical_order_id).unwrap().reserved_cash, a.reserved_cash);
+        }
+    }
+
+    #[test]
+    fn r6_recovered_reduction_and_drain_keep_their_own_authority() {
+        let (mut sim, a, b) = cold_books(false);
+        let status = command(41, selected("contract-B", b.logical_order_id));
+        let view = operator::dispatch(&mut sim.rt, &status).unwrap();
+        assert_eq!(view.bool_field("reduce_only_ready"), Ok(true));
+        assert_eq!(view.bool_field("close_and_stop_ready"), Ok(true));
+        let reduce = command(42, revised("REDUCE_ONLY", &view).set("contract", Json::str("contract-B")));
+        operator::dispatch(&mut sim.rt, &reduce).unwrap();
+        sim.ack();
+        let view = operator::dispatch(&mut sim.rt, &status).unwrap();
+        assert_eq!(view.bool_field("reduction_durable"), Ok(true));
+        assert_eq!(view.bool_field("reduce_only_ready"), Ok(false));
+        assert_eq!(view.bool_field("close_and_stop_ready"), Ok(true));
+        let close = command(43, revised("CLOSE_AND_STOP", &view).set("contract", Json::str("contract-B")));
+        operator::dispatch(&mut sim.rt, &close).unwrap();
+        operator::finish_if_clear(&mut sim.rt);
+        assert!(sim.rt.operator_cancel.is_none());
+        sim.ack();
+        operator::finish_if_clear(&mut sim.rt);
+        assert!(sim.rt.operator_cancel.is_some() && sim.cancels.try_recv().is_err());
+        sim.ack();
+        assert_eq!(sim.cancels.recv_timeout(Duration::from_secs(5)).unwrap(), EXIT_CLAIM_HASH);
+        assert!(operator::exit_requested(&sim.rt, &b.strategy_instance));
+        assert!(!operator::exit_requested(&sim.rt, &a.strategy_instance));
+        assert_eq!(sim.rt.core().order(&a.logical_order_id).unwrap().reserved_cash, a.reserved_cash);
+        sim.rt.gateway.shutdown();
+        assert!(sim.cancels.try_recv().is_err());
+    }
+}
+
 fn selected(name: &str, id: LogicalOrderId) -> Json {
     request("STATUS")
         .set("contract", Json::str(name))
@@ -250,6 +475,147 @@ fn x01_activated(product: Product) -> (Sim, EconomicCore, Vec<DomainEvent>) {
     log.extend(sim.ack_events());
 
     (sim, replay, log)
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn r6_worker_refusal_projections_use_the_verified_writer_after_restart() {
+    for local in [true, false] {
+        let (mut sim, mut replay, mut log) = x01_activated(Product::PredictionClaim);
+        let rt = &mut sim.rt;
+        let mut proposal = resting_claim(rt, 0, Side::Buy);
+        proposal.strategy_instance = StrategyId::new("A").unwrap();
+        proposal.decision_key.strategy_id = proposal.strategy_instance.clone();
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let deadline = mono.ticks_ns + rt.config.order_deadline_ns;
+        let receipt = rt.core_mut().admit_at_trigger_deadline(
+            &proposal, &logical, &mono, Some(Price::parse("0.5").unwrap()), deadline,
+        ).unwrap();
+        let order = &receipt.order_refs[0];
+        let id = order.logical_order_id;
+        let (stage, category) = if local {
+            exit_guard::seal_for(rt, id, &mono, "WORKER_LEASE_INVALIDATED");
+            ("SERVICE_BEFORE_HANDOFF", "WORKER_LEASE_INVALIDATED")
+        } else {
+            let fact = TransportFact {
+                writer_id: "fixture-writer".into(), writer_sequence: 1, logical_order_id: id,
+                attempt_id: SendAttemptId::derive(id, order.auth_generation, 0),
+                kind: TransportKind::ProvenNotSent, wire_digest: Digest::of(b"exchange-allowance-insufficient"),
+                clock: mono.clone(), causal_ref: None,
+            };
+            rt.domains.route_transport_fact(&fact, &logical, &mono).unwrap();
+            ("GATEWAY_BEFORE_WRITE", "EXCHANGE_ALLOWANCE_INSUFFICIENT")
+        };
+        flush_core_events(rt);
+        log.extend(sim.ack_events());
+        replay.replay_events(&log).unwrap();
+        assert_eq!(replay.semantic_digest(), sim.rt.core().semantic_digest());
+        let events = log.iter().collect::<Vec<_>>();
+        let history = crate::history::project_live_contract(
+            &sim.rt.config, &events, &replay, "original", "orders", 0, 25,
+        ).unwrap();
+        let row = &history.get("data").unwrap().as_array().unwrap()[0];
+        assert_eq!(row.str_field("id").unwrap(), id.hex());
+        assert_eq!(row.get("failure"), Some(&Json::object().set("source", Json::str("local"))
+            .set("stage", Json::str(stage)).set("category", Json::str(category))));
+    }
+}
+
+#[cfg(feature = "capital-controlled-fixtures")]
+#[test]
+fn order_activity_unsent_causes_match_placements_across_replay() {
+    use crate::gateway::NotSentReason;
+    use myrmeon_core::event::DomainEventType;
+    use myrmeon_core::oms::OrderState;
+    let (mut sim, mut replay, mut log) = x01_activated(Product::PredictionClaim);
+    let rt = &mut sim.rt;
+    let mut proposal = resting_claim(rt, 0, Side::Buy);
+    proposal.strategy_instance = StrategyId::new("A").unwrap();
+    proposal.decision_key.strategy_id = proposal.strategy_instance.clone();
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + rt.config.order_deadline_ns;
+    let receipt = rt.core_mut().admit_at_trigger_deadline(
+        &proposal, &logical, &mono, Some(Price::parse("0.5").unwrap()), deadline,
+    ).unwrap();
+    let order = &receipt.order_refs[0];
+    let id = order.logical_order_id;
+    let fact = TransportFact {
+        writer_id: "fixture-writer".into(), writer_sequence: 1, logical_order_id: id,
+        attempt_id: SendAttemptId::derive(id, order.auth_generation, 0),
+        kind: TransportKind::ProvenNotSent, wire_digest: NotSentReason::RiskRestricted.wire_digest(),
+        clock: mono.clone(), causal_ref: None,
+    };
+    // Reject the wrong attempt on the same Core that will accept the real
+    // refusal. The failed proof cannot consume the writer sequence or holds.
+    let installed = rt.core().order(&id).unwrap().clone();
+    assert_eq!(installed.state, OrderState::Installed);
+    assert!(installed.reserved_cash.is_positive());
+    let before = rt.domains.to_state_json();
+    let seq = rt.core().seq();
+    let pending = rt.core().pending_event_count();
+    let other = TransportFact { attempt_id: SendAttemptId::derive(id, order.auth_generation, 1), ..fact.clone() };
+    assert!(rt.domains.route_transport_fact(&other, &logical, &mono).is_err());
+    assert_eq!(rt.core().order(&id), Some(&installed));
+    assert_eq!(rt.core().seq(), seq);
+    assert_eq!(rt.core().pending_event_count(), pending);
+    assert_eq!(rt.domains.to_state_json(), before);
+    assert_eq!(rt.core().unsent_diagnostic(&id), None);
+
+    rt.domains.route_transport_fact(&fact, &logical, &mono).unwrap();
+    let released = rt.core().order(&id).unwrap();
+    assert_eq!(released.state, OrderState::ProvenNotSent);
+    assert_eq!(released.released, installed.reserved_cash);
+    assert!(released.reserved_cash.is_zero() && released.reserved_fee.is_zero());
+    assert_eq!(rt.core().seq(), seq + 2);
+    let after = rt.domains.to_state_json();
+    rt.domains.route_transport_fact(&fact, &logical, &mono).unwrap();
+    assert_eq!(rt.domains.to_state_json(), after);
+    assert_eq!(rt.core().pending_event_count(), pending + 2);
+    flush_core_events(rt);
+    log.extend(sim.ack_events());
+    assert_eq!(log.iter().filter(|e| e.order_ref == Some(id)
+        && e.event_type == DomainEventType::ReservationReleased).count(), 1);
+
+    // Rehash a consistent envelope and payload for the wrong attempt, then
+    // separately alter just the envelope. Neither can release on replay.
+    let pos = log.iter().position(|e| e.order_ref == Some(id)
+        && e.event_type == DomainEventType::TransportInstalled).unwrap();
+    let mut prefix = replay.clone();
+    prefix.replay_events(&log[..pos]).unwrap();
+    let held = prefix.to_state_json();
+    for body in [other.to_json(), fact.to_json()] {
+        let mut altered = log[pos].clone();
+        altered.attempt_ref = Some(other.attempt_id);
+        altered.payload = body;
+        altered.payload_digest = Digest::of_json(&altered.payload);
+        altered.event_id = altered.compute_event_id();
+        assert!(prefix.replay_event(&altered).is_err());
+        assert_eq!(prefix.to_state_json(), held);
+    }
+    let query = Json::object().set("operation", Json::str("ACCOUNT_ACTIVITY"))
+        .set("account_id", Json::str(&sim.rt.config.account)).set("request_id", Json::str("read"));
+    let page = personal::dispatch(&mut sim.rt, &command(1, query)).unwrap();
+    let live = &page.get("orders").unwrap().as_array().unwrap()[0];
+    assert_eq!(live.str_field("id").unwrap(), id.hex());
+    assert_eq!(live.str_field("_strategy_id"), Ok("A"));
+    assert_eq!(live.str_field("state"), Ok("PROVEN_NOT_SENT"));
+    let cause = Json::object().set("source", Json::str("local")).set("category", Json::str("RISK_RESTRICTED"))
+        .set("stage", Json::str("GATEWAY_BEFORE_WRITE"));
+    assert_eq!(live.get("failure"), Some(&cause));
+
+    replay.replay_events(&log).unwrap();
+    assert_eq!(replay.semantic_digest(), sim.rt.core().semantic_digest());
+    let events = log.iter().collect::<Vec<_>>();
+    let history = crate::history::project_live_contract(
+        &sim.rt.config, &events, &replay, "original", "orders", 0, 25,
+    ).unwrap();
+    let row = &history.get("data").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.get("failure"), Some(&cause));
+    assert_eq!(replay.unsent_diagnostic(&id), Some(fact.wire_digest));
+    let snapshot = EconomicCore::from_state_json(&replay.to_state_json()).unwrap();
+    assert_eq!(snapshot.unsent_diagnostic(&id), None);
 }
 
 #[cfg(feature = "capital-controlled-fixtures")]
@@ -600,6 +966,100 @@ fn rc5_superseded_contract_status_remains_visible_after_unclosed_epoch() {
     assert!(operator::dispatch(&mut sim.rt, &command(2, cancel)).is_err());
     assert!(sim.rt.operator_cancel.is_none());
     assert!(sim.cancels.try_recv().is_err());
+}
+
+#[test]
+fn retired_exit_a12_reused_name_does_not_hide_the_second_generations_order() {
+    let mut sim = scoped_stop_sim("reviewed");
+    let a = StrategyId::new("A").unwrap();
+    let mut replay = sim.rt.core().clone();
+    let mut events = expire(&mut sim, &a);
+    let first_end = events.last().unwrap().sequence;
+    let rt = &mut sim.rt;
+    rt.config.opening_book = Some(OpeningBook::DeskTickets);
+    rt.config.execution_risk = Some(Json::object()
+        .set("manual_operator", Json::str("private-operator")).set("account_watch", Json::Bool(true)));
+    rt.config.recovery = Some(Json::object());
+    refresh_owner(rt, Product::Spot);
+    let row = reviewed_desk_activation(rt);
+    let contract = row.get("contract").unwrap().clone().set("generation", Json::int(2));
+    let second = row.set("contract", contract).set("command_id", Json::str("second-X"));
+    let pre = capital::simulate_owner_apply(rt, &second, true, None).unwrap().unwrap();
+    let review = Digest::parse_hex(pre.str_field("review_sha256").unwrap()).unwrap();
+    assert!(capital::simulate_owner_apply(rt, &second, false, Some(review)).unwrap().is_none());
+    // Only exercise the reviewed installation. No Worker is started.
+    rt.stopped = true;
+    events.extend(sim.ack_events());
+    let rt = &mut sim.rt;
+    rt.stopped = false;
+    let mut p = binance_limit(rt, 24, Side::Buy, "0.1", false);
+    p.strategy_instance = a.clone();
+    p.decision_key.strategy_id = a.clone();
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + rt.config.order_deadline_ns;
+    let receipt = rt.core_mut().admit_at_trigger_deadline(&p, &logical, &mono,
+        Some(Price::parse("100").unwrap()), deadline).unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+    let id = receipt.order_refs[0].logical_order_id;
+    let venue = accept_order(rt, &receipt.order_refs[0]).venue_order_id;
+    flush_core_events(rt);
+    events.extend(sim.ack_events());
+    let status = command(20, selected("reviewed", id));
+    let stale = cancel_from(&operator::dispatch(&mut sim.rt, &status).unwrap());
+    events.extend(expire(&mut sim, &a));
+    let row = reviewed_desk_activation(&sim.rt);
+    let same = row.get("contract").unwrap().clone().set("generation", Json::int(3));
+    let blocked = row.clone().set("contract", same.clone()).set("command_id", Json::str("third-X"));
+    let request = CapitalCommand::from_json(&blocked).unwrap();
+    let rt = &mut sim.rt;
+    assert!(!rt.protection.reducing(&a) && !rt.stopped_strategies.contains(&a));
+    let now = capital::contract_now_ms(rt);
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    let unchanged = rt.core().semantic_digest();
+    assert!(matches!(rt.core().preflight_capital_command(&request, now), Err(EconError::Conflict {
+        what: "retiring contract still has order obligations"
+    })));
+    assert!(matches!(rt.core_mut().propose_capital_command(&request, now, &logical, &mono),
+        Err(EconError::Conflict { what: "retiring contract still has order obligations" })));
+    assert_eq!(unchanged, rt.core().semantic_digest());
+    cancel_from(&operator::dispatch(rt, &status).unwrap());
+    let third = same.set("contract_id", Json::str("replacement"));
+    propose(&mut sim.rt, row.set("contract", third).set("command_id", Json::str("third-Y")));
+    events.extend(sim.ack_events());
+    let latest = events.last().unwrap();
+    let order = sim.rt.core().order(&id).unwrap();
+    assert!(order.reserved_cash.is_positive());
+    let cash = order.reserved_cash;
+    let capital = sim.rt.core().capital();
+    let bound = capital.order_owner(&id).unwrap();
+    assert_eq!(bound.generation, 2);
+    assert_eq!(capital.cancellation_owner(&id, &order.instrument, receipt.accepted_cursor,
+        latest.sequence), Some(bound));
+    for wrong in [first_end, latest.sequence] {
+        assert!(capital.cancellation_owner(&id, &order.instrument, wrong, latest.sequence).is_none());
+    }
+    let live = operator::dispatch(&mut sim.rt, &status).unwrap();
+    cancel_from(&live);
+    replay.replay_events(&events).unwrap();
+    let mut cold = restart(&sim, &replay, latest);
+    let rt = &mut cold.rt;
+    assert!(operator::dispatch(rt, &command(21, stale)).is_err());
+    assert!(operator::dispatch(rt, &command(22, selected("replacement", id))).is_err());
+    let view = operator::dispatch(rt, &status).unwrap();
+    assert_eq!(view.str_field("order_scope"), Ok("SELECTED_ORDER"));
+    let cancel = command(23, cancel_from(&view));
+    operator::dispatch(rt, &cancel).unwrap();
+    operator::release_confirmed(rt);
+    assert!(cold.cancels.try_recv().is_err());
+    cold.ack();
+    assert_eq!(cold.cancels.recv_timeout(Duration::from_secs(5)).unwrap(), venue);
+    assert_eq!(operator::dispatch(&mut cold.rt, &cancel).unwrap().bool_field("replayed"), Ok(true));
+    cold.rt.gateway.shutdown();
+    assert!(cold.cancels.try_recv().is_err());
+    assert_eq!(cold.rt.core().order(&id).unwrap().reserved_cash, cash);
+    assert_eq!(cold.rt.core().capital().order_owner(&id).unwrap().generation, 2);
 }
 
 #[test]

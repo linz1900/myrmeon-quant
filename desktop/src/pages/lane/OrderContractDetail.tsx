@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { operatorContract, submittedContracts } from "../../api";
 import type { Language } from "../../i18n";
 import { orderReceipt, orderStatusMatches, type OrderContract } from "./accountOrders";
-import { label, liabilityText } from "./OrderActivity";
+import { label, liabilityText, OrderRefusal } from "./OrderActivity";
 import { ContractLedger } from "./ContractLedger";
 import type { LedgerCursor } from "./contractPage";
 
@@ -17,6 +17,7 @@ async function readOriginal(target: OrderContract) {
   return {
     id: receipt.id,
     state: selected.state,
+    failure: selected.failure,
     liability: selected.liability,
     serviceOrder: status.journal_blocked === false ? {
       order: selected, product: status.product, durable_prefix: status.durable_prefix, economic_sequence: status.economic_sequence,
@@ -52,6 +53,8 @@ export function OrderContractDetail({ language, target, scopeKey, accountLabel, 
     {query.isPending || query.isFetching ? <p role="status">{t("正在核对回执…", "Checking receipt…")}</p> :
       verified ? <p>
         {t("所选订单", "Selected order")} · {label(verified.state, language)}
+        {(verified.state === "PROVEN_NOT_SENT" || verified.state === "REJECTED") &&
+          <> · <OrderRefusal order={verified} language={language}/></>}
         {verified.liability != null && verified.liability !== "NONE" &&
           <> · {liabilityText(verified.liability, language === "zh", true)}</>}
         {verified.expires && <> · {t("合同到期", "Contract expiry")} <time dateTime={verified.expires}>

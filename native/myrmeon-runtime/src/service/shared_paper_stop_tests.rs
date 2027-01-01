@@ -123,7 +123,11 @@ fn paper_spot_gap_survives_reader_replacement_and_requires_new_snapshot() {
             supports_history: false,
             schema_version: event.schema_version.clone(),
         },
-        bindings: vec![event.binding.clone()],
+        bindings: vec![event.binding.clone(), SourceBinding {
+            instrument: InstrumentId::new("ETHUSDT").unwrap(),
+            ..event.binding.clone()
+        }],
+        observations: vec![None; 2],
         qualification: Json::object(),
         session_id,
         cuts: 0,
@@ -143,7 +147,18 @@ fn paper_spot_gap_survives_reader_replacement_and_requires_new_snapshot() {
         assert_eq!(rt.reader_sources[&sid].last_cut_sequence, seq);
         next.cut_ref.digest()
     };
+    let bindings = |rt: &Runtime, sid| {
+        let status = control_status(rt, &Json::object());
+        let readers = status.get("market").unwrap().get("readers").unwrap().as_array().unwrap();
+        let reader = readers.iter().find(|r| r.int_field("session") == Ok(sid)).unwrap();
+        reader.get("bindings").unwrap().as_array().unwrap().to_vec()
+    };
     let old = publish(rt, 1, 7, std::slice::from_ref(&event));
+    let rows = bindings(rt, 1);
+    let observation = rows[0].get("observation").unwrap();
+    assert_eq!(observation.str_field("received_at_ns"), Ok("30"));
+    assert_eq!(observation.str_field("quality"), Ok("COMPLETE"));
+    assert_eq!(rows[1].get("observation"), Some(&Json::Null));
     assert!(rt.execution_prices.get(&old).is_some());
     rt.execution_book_sources.insert(id.clone(), (1, Instant::now()));
     let mut gap = event.clone();
@@ -158,12 +173,19 @@ fn paper_spot_gap_survives_reader_replacement_and_requires_new_snapshot() {
     assert!(rt.execution_books.contains_key(&id));
     assert!(!rt.execution_gaps.blocked(&id));
     publish(rt, 1, 8, &[gap]);
+    let rows = bindings(rt, 1);
+    assert_eq!(rows[0].get("book_gap"), Some(&Json::Bool(true)));
+    assert_eq!(rows[1].get("book_gap"), Some(&Json::Bool(false)));
+    assert_eq!(rows[0].get("observation").unwrap().str_field("quality"), Ok("GAP"));
     assert!(rt.execution_gaps.blocked(&id));
     assert!(!rt.execution_book_sources.contains_key(&id));
     assert!(rt.execution_prices.prices.is_empty());
     rt.reader_sources.remove(&1);
     rt.reader_sources.insert(2, reader(2));
     publish(rt, 2, 9, &[]);
+    let rows = bindings(rt, 2);
+    assert_eq!(rows[0].get("observation"), Some(&Json::Null));
+    assert_eq!(rows[0].get("book_gap"), Some(&Json::Bool(true)));
     publish(rt, 2, 10, std::slice::from_ref(&event));
     assert!(!rt.execution_books.contains_key(&id));
     assert!(rt.execution_prices.prices.is_empty());
@@ -175,6 +197,30 @@ fn paper_spot_gap_survives_reader_replacement_and_requires_new_snapshot() {
     assert!(rt.execution_prices.get(&new).is_some());
     assert!(rt.execution_prices.get(&old).is_none());
     assert_eq!(rt.execution_books[&id].cut_ref.apply_sequence, 11);
+
+    // Non-cut delivery also has to match the exact advertised identity.
+    let mut quote = event.clone();
+    quote.binding.alias = "spot-quote".into();
+    quote.binding.channel = ChannelKind::Quote;
+    quote.kind = ChannelKind::Quote;
+    quote.payload = myrmeon_core::market::MarketPayload::Quote {
+        bid: Some(cut.bids[0].price), ask: Some(cut.asks[0].price),
+    };
+    rt.source_bindings.entry(quote.binding.alias.clone()).or_default()
+        .insert(id, quote.binding.clone());
+    let source = rt.reader_sources.get_mut(&2).unwrap();
+    source.bindings.push(quote.binding.clone());
+    source.observations.push(None);
+    let send_quote = |rt: &mut Runtime, e: NormalizedMarketEvent| {
+        assert!(handle_market_event(rt, 2, &protocol::market_event(&[e], None, None)));
+        bindings(rt, 2)[2].get("observation").unwrap().clone()
+    };
+    let mut wrong = quote.clone();
+    wrong.binding.authorized_scope = "elsewhere".into();
+    assert_eq!(send_quote(rt, wrong), Json::Null);
+    assert_eq!(send_quote(rt, quote.clone()).str_field("quality"), Ok("COMPLETE"));
+    quote.payload = myrmeon_core::market::MarketPayload::Quote { bid: None, ask: None };
+    assert_eq!(send_quote(rt, quote).str_field("quality"), Ok("PARTIAL"));
 }
 
 #[test]

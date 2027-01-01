@@ -191,10 +191,20 @@ def capture_summary(capture):
     }
 
 
-def captures_list(_params):
+def captures_list(params):
+    """Page over stable capture keys and reject mixed catalog revisions."""
+    offset = params.get("offset", 0)
+    if type(offset) is not int or offset < 0 or set(params) - {"offset", "revision"}:
+        raise BridgeFault("PARAMS_INVALID")
     captures, warnings = capture_index()
-    return {"captures": [capture_summary(capture) for capture in captures.values()][:100],
-            "warnings": warnings[:20]}
+    keys = sorted(captures)
+    revision = hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode()).hexdigest()
+    if offset and (params.get("revision") != revision or offset >= len(keys)):
+        raise BridgeFault("CAPTURE_LIST_CHANGED")
+    end = offset + 100
+    return {"captures": [capture_summary(captures[key]) for key in keys[offset:end]],
+            "warnings": warnings[:20], "revision": revision,
+            "next_offset": end if end < len(keys) else None}
 
 
 def captures_history(params):
@@ -463,26 +473,35 @@ def research_activity(params):
     return record
 
 
-def research_datasets(_params):
-    client = researcher()
-    catalog = client.request("list_datasets", {})
-    rows = []
-    for row in catalog.get("datasets", [])[:200]:
-        binding = row.get("binding") or {}
-        rows.append({
-            "dataset_id": row.get("dataset_id"),
-            "label": row.get("label"),
-            "format": row.get("format"),
-            "provenance": row.get("provenance"),
-            "availability": row.get("availability"),
-            "sha256": row.get("sha256"),
-            "channel": binding.get("channel"),
-            "venue": binding.get("venue"),
-            "product": binding.get("product"),
-            "instrument": binding.get("instrument"),
-            "alias": binding.get("alias"),
-        })
-    return {"datasets": rows}
+def research_datasets(params):
+    offset, limit, query = params.get("offset", 0), params.get("limit", 50), params.get("query", "")
+    if (set(params) - {"offset", "limit", "query"} or type(offset) is not int or not 0 <= offset <= 0xffffffff
+            or type(limit) is not int or not 1 <= limit <= 200 or not isinstance(query, str) or len(query) > 160):
+        raise BridgeFault("PARAMS_INVALID")
+    catalog = researcher().request("list_datasets", {})
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("datasets"), list):
+        raise BridgeFault("DATASET_CATALOG_INVALID")
+    terms = query.casefold().split()
+    rows, total = [], 0
+    # Keep the source catalog order. Search before paging and return only desktop metadata.
+    for row in catalog["datasets"]:
+        if not isinstance(row, dict) or not isinstance(row.get("dataset_id"), str) or not row["dataset_id"]:
+            raise BridgeFault("DATASET_CATALOG_INVALID")
+        binding = row.get("binding", {})
+        if not isinstance(binding, dict):
+            raise BridgeFault("DATASET_CATALOG_INVALID")
+        entry = {key: row.get(key) for key in ("dataset_id", "label", "format", "provenance", "availability", "sha256")}
+        entry.update({key: binding.get(key) for key in ("channel", "venue", "product", "instrument", "alias")})
+        if any(value is not None and not isinstance(value, str) for value in entry.values()):
+            raise BridgeFault("DATASET_CATALOG_INVALID")
+        if terms:
+            text = " ".join(value for value in entry.values() if value).casefold()
+            if not all(term in text for term in terms):
+                continue
+        if offset <= total < offset + limit:
+            rows.append(entry)
+        total += 1
+    return {"datasets": rows, "total": total, "offset": offset, "limit": limit}
 
 
 DATASET_FORMATS = ("SYNTHETIC_SPOT_BOOK_JSONL", "SYNTHETIC_SPOT_OBSERVATION_JSONL",
@@ -770,6 +789,26 @@ def market_overview(params):
     try:
         return markets.market_overview(program_root=ROOT, data_root=data, paper=True, account_rows=rows, selection=params,
                                        accounts_error="ACCOUNTS_UNAVAILABLE" if rows is None else None)
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+
+
+def capture_trash(params):
+    if params != {}:
+        raise BridgeFault("PARAMS_INVALID")
+    markets, data = _local_market_sdk()
+    try:
+        return markets.desktop_capture_archive(data)
+    except markets.MarketError as exc:
+        raise BridgeFault(exc.code) from None
+
+
+def capture_manage(params):
+    if not isinstance(params, dict) or set(params) != {"action", "key", "capture_id", "revision"}:
+        raise BridgeFault("PARAMS_INVALID")
+    markets, data = _local_market_sdk()
+    try:
+        return markets.desktop_capture_archive(data, params)
     except markets.MarketError as exc:
         raise BridgeFault(exc.code) from None
 
@@ -1841,7 +1880,7 @@ def paper_approvals(params):
         return {"available": False, "error": error.code, "detail": error.detail}
 
 
-def paper_start(params):
+def paper_start(params, *, before_dispatch=None):
     """Start the existing Supervisor for an authorized PAPER lane. No new service."""
     import subprocess
     try:
@@ -1852,10 +1891,12 @@ def paper_start(params):
         binary = _supervisor_bin()
         if not Path(binary).is_file():
             raise BridgeFault("PAPER_SUPERVISOR_UNAVAILABLE")
-        log = (directory / "supervisor.console.log").open("ab")
-        process = subprocess.Popen([binary, "--config", str(config)], cwd=str(directory),
-                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                   start_new_session=True, creationflags=_no_window())
+        if before_dispatch:
+            before_dispatch()
+        with (directory / "supervisor.console.log").open("ab") as log:
+            process = subprocess.Popen([binary, "--config", str(config)], cwd=str(directory),
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True, creationflags=_no_window())
         return {"available": True, "started": True, "pid": process.pid, "lane_id": directory.name}
     except BridgeFault as error:
         return {"available": False, "error": error.code, "detail": error.detail}
@@ -1882,7 +1923,7 @@ def paper_stop(params):
         return {"available": False, "error": error.code, "detail": error.detail}
 
 
-def paper_shutdown(params):
+def paper_shutdown(params, *, before_dispatch=None, expected_launch=None, command_id=None):
     """Stop the existing Supervisor using its existing shutdown-request protocol."""
     try:
         directory, _, _, _ = _paper_lane(params)
@@ -1890,12 +1931,20 @@ def paper_shutdown(params):
         if not report_path.is_file():
             raise BridgeFault("PAPER_SUPERVISOR_NOT_RUNNING")
         report = json.loads(report_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(report, dict) or report.get("state") == "EXITED":
+        if (not isinstance(report, dict) or report.get("schema") != "myrmeon-lane-status/1"
+                or report.get("mode") != "PAPER" or not report.get("scope")):
+            raise BridgeFault("PAPER_SUPERVISOR_REPORT_INVALID")
+        scope = report["scope"]
+        if report.get("state") == "EXITED":
             return {"available": True, "state": "EXITED"}
         launch_id = report.get("launch_id")
         if not isinstance(launch_id, str) or not launch_id:
             raise BridgeFault("PAPER_SUPERVISOR_REPORT_INVALID")
-        request = {"launch_id": launch_id, "command_id": uuid4().hex}
+        if expected_launch is not None and launch_id != expected_launch:
+            raise BridgeFault("PAPER_INSTANCE_CHANGED")
+        if before_dispatch:
+            before_dispatch()
+        request = {"launch_id": launch_id, "command_id": command_id or uuid4().hex}
         temporary = directory / (".shutdown-" + request["command_id"])
         temporary.write_text(json.dumps(request), encoding="utf-8")
         os.replace(temporary, directory / "supervisor-shutdown.json")
@@ -1904,12 +1953,25 @@ def paper_shutdown(params):
             try:
                 report = json.loads(report_path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
-                break
+                raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED") from None
+            if (not isinstance(report, dict) or report.get("schema") != "myrmeon-lane-status/1"
+                    or report.get("mode") != "PAPER" or report.get("scope") != scope
+                    or report.get("launch_id") != launch_id):
+                raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
             if report.get("shutdown_command_id") == request["command_id"]:
                 if report.get("state") == "EXITED":
                     return {"available": True, "state": "EXITED"}
-                raise BridgeFault("PAPER_SHUTDOWN_FAILED", str(report.get("shutdown_reason") or report.get("state")))
+                # Supervisor leaves shutdown_active false only for a refused drain.
+                reason = report.get("shutdown_reason")
+                if (report.get("shutdown_active") is False and report.get("state") in ("READY", "BLOCKED")
+                        and isinstance(reason, str) and reason):
+                    return dict(available=False, state="REJECTED", command_id=request["command_id"],
+                                error=reason if reason in {"DURABLE_LANE_STOP_AND_SETTLEMENT_REQUIRED",
+                                                          "CURRENT_DURABLE_STOP_REQUIRED"} else "PAPER_SHUTDOWN_REFUSED")
+                raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
             time.sleep(0.2)
+        if command_id is not None:
+            raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
         return {"available": True, "state": "SHUTDOWN_REQUESTED"}
     except BridgeFault as error:
         return {"available": False, "error": error.code, "detail": error.detail}
@@ -1967,7 +2029,7 @@ def _resume_approval_command(directory, strategy, command, digest, gateway):
     return "& " + " ".join("'" + part.replace("'", "''") + "'" for part in parts)
 
 
-def paper_transition(params):
+def paper_transition(params, *, before_dispatch=None):
     """Resolve the exact current installation and repeat native review on explicit confirmation."""
     command = params.get("command_id")
     dispatched = False
@@ -2010,13 +2072,21 @@ def paper_transition(params):
             raise BridgeFault("PAPER_REVIEW_CHANGED")
         if not approved:
             raise BridgeFault(str(review.get("reason") or "PAPER_APPROVAL_REQUIRED"))
+        if before_dispatch:
+            before_dispatch()
         dispatched = True
         result = _paper_command(control, operation, strategy, command, request, approval,
                                 request["expected_auth_generation"])
         if not isinstance(result, dict) or result.get("command_id") != command:
             raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
         if result.get("status") == "REJECTED":
-            return dict(available=False, error=result.get("reason") or "PAPER_REFUSED", command_id=command)
+            # Native failures include the command ID, but normally omit the strategy and epoch.
+            reason = result.get("reason")
+            if (result.get("type") != "CONTROL_RESULT" or not isinstance(reason, str) or not reason
+                    or reason == "IDEMPOTENCY_CONFLICT" or result.get("strategy", strategy) != strategy
+                    or result.get("service_epoch", request["service_epoch"]) != request["service_epoch"]):
+                raise BridgeFault("PAPER_OUTCOME_UNCONFIRMED")
+            return dict(available=False, state="REJECTED", error=reason, command_id=command)
         if (result.get("strategy") != strategy
                 or result.get("status") != ("RESUME_LAUNCHED" if resume else "PAUSE_PENDING")
                 or (resume and result.get("service_epoch") != request["service_epoch"])
@@ -2385,7 +2455,7 @@ def settings_snapshot(_params):
         "principal": _env("MYRMEON_MCP_PRINCIPAL"),
         "grants": grants,
         "control_configured": bool(_env("MYRMEON_MCP_CONTROL_CONFIG") and Path(_env("MYRMEON_MCP_CONTROL_CONFIG")).is_file()),
-        "version": {"mcp": "2.5.0", "api": "workbench-api/1"},
+        "version": {"api": SCHEMA},
     }
 
 
@@ -2563,6 +2633,12 @@ def settings_preferences(_params):
 
 
 def settings_probe(_params):
+    """Timestamp the outcome of this one public read, including route failures."""
+    return dict(_spot_ticker_probe(), source="api.binance.com", product="SPOT", symbol="BTCUSDT",
+                checked_at_ms=time.time_ns() // 1_000_000)
+
+
+def _spot_ticker_probe():
     """Public market reachability only. Never change process-wide proxy settings."""
     from http.client import HTTPSConnection
     from urllib.parse import urlsplit
@@ -2589,7 +2665,8 @@ def settings_probe(_params):
                 return dict(result, reachable=False, error=f"HTTP_{reply.status}")
             payload = json.loads(reply.read(4096).decode("utf-8"))
         if (not isinstance(payload, dict) or payload.get("symbol") != "BTCUSDT"
-                or not payload.get("bidPrice") or not payload.get("askPrice")):
+                or any(not isinstance(price, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", price)
+                       or not price.strip("0.") for price in (payload.get("bidPrice"), payload.get("askPrice")))):
             return dict(result, reachable=False, error="INVALID_BOOK_TICKER")
         return dict(result, reachable=True, symbol=payload["symbol"],
                     bid=payload["bidPrice"], ask=payload["askPrice"])
@@ -2639,8 +2716,24 @@ def _ai_permission_binding():
     return Path(grant_path) if grant_path else Path(config_root) / "grants.json", principal
 
 
+def ai_connection_get(params):
+    """Inspect only the launcher's installation and principal. Never start an MCP client."""
+    from myrmeon_mcp_connection import read_connection
+
+    if params:
+        raise BridgeFault("PARAMS_INVALID", "Connection diagnostics take no arguments")
+    try:
+        path, principal = _ai_permission_binding()
+        data_root = _install_data_root()
+    except BridgeFault as error:
+        if error.code != "AI_PERMISSIONS_UNAVAILABLE":
+            raise
+        path = principal = data_root = None
+    return read_connection(root=ROOT, data_root=data_root, grant_file=path, principal=principal)
+
+
 def ai_permissions_get(_params):
-    """Read the three AI capability booleans; never exposes raw scope lists."""
+    """Read configured capabilities independently from MCP connection health."""
     from myrmeon_mcp_policy import PolicyError, read_capability_state
 
     path, principal = _ai_permission_binding()
@@ -2651,30 +2744,31 @@ def ai_permissions_get(_params):
 
 
 def ai_permissions_set(params):
-    """Atomically write research/paper/live_proposal to the one shared grants.json."""
+    """Atomically write the desktop capability set to the shared grants.json."""
     from myrmeon_mcp_policy import PolicyError, set_capability_state
 
     if not isinstance(params, dict):
         raise BridgeFault("AI_PERMISSIONS_INVALID", "Expected capability values")
-    capability_names = {"research", "paper", "live_proposal"}
+    capability_names = {"research", "paper", "live_proposal", "live_read"}
     # The Tauri command transports the JS argument object as
     # {"values": {...}, "expected_revision": "..."}; direct bridge callers may use
     # the flat shape.  Both are the same validated capability payload.
     if "values" in params:
         if set(params) - {"values", "expected_revision"}:
-            raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
+            raise BridgeFault("AI_PERMISSIONS_INVALID", "Only AI capability booleans are accepted")
         supplied = params.get("values")
         expected = params.get("expected_revision")
     else:
         if set(params) - capability_names - {"expected_revision"}:
-            raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
-        supplied = {name: params.get(name) for name in capability_names}
+            raise BridgeFault("AI_PERMISSIONS_INVALID", "Only AI capability booleans are accepted")
+        supplied = {name: params[name] for name in capability_names if name in params}
         expected = params.get("expected_revision")
     if not isinstance(supplied, dict) or set(supplied) - capability_names:
-        raise BridgeFault("AI_PERMISSIONS_INVALID", "Only the three AI capability booleans are accepted")
-    values = {name: supplied.get(name) for name in capability_names}
-    if any(type(value) is not bool for value in values.values()):
-        raise BridgeFault("AI_PERMISSIONS_INVALID", "research, paper and live_proposal must be booleans")
+        raise BridgeFault("AI_PERMISSIONS_INVALID", "Only AI capability booleans are accepted")
+    # A full write from an older desktop never enables Live reads.
+    values = {"live_read": False, **supplied}
+    if set(values) != capability_names or any(type(value) is not bool for value in values.values()):
+        raise BridgeFault("AI_PERMISSIONS_INVALID", "research, paper, live_proposal and live_read must be booleans")
     if expected is not None and not isinstance(expected, str):
         raise BridgeFault("AI_PERMISSIONS_INVALID", "expected_revision must be a string")
     path, principal = _ai_permission_binding()
@@ -2996,7 +3090,7 @@ def manual_live_submitted(params):
 
 def manual_live_manage(params):
     from operator_live import handle
-    return handle(ROOT, "manage", params)
+    return handle(ROOT, "manage", params, bridge=sys.modules[__name__])
 
 
 def manual_strategy_import(params):
@@ -3016,7 +3110,7 @@ def manual_live_confirm(params):
 
 def personal_accounts(_params):
     from operator_live import handle
-    return handle(ROOT, "accounts", {})
+    return handle(ROOT, "accounts", {}, bridge=sys.modules[__name__])
 
 
 def personal_account_stop(params):
@@ -3026,7 +3120,7 @@ def personal_account_stop(params):
 
 def personal_activity(params):
     from operator_live import handle
-    return handle(ROOT, "activity", params)
+    return handle(ROOT, "activity", params, bridge=sys.modules[__name__])
 
 
 def _funding(method, params):
@@ -3052,6 +3146,8 @@ METHODS = {
     "captures.history": captures_history,
     "market.overview": market_overview,
     "market.subscription": market_subscription,
+    "capture.trash": capture_trash,
+    "capture.manage": capture_manage,
     "research.local_markets": research_local_markets,
     "research.local_study": research_local_study,
     "market.imports": market_imports,
@@ -3099,6 +3195,7 @@ METHODS = {
     "settings.preferences": settings_preferences,
     "settings.probe": settings_probe,
     "settings.ai_permissions": ai_permissions_get,
+    "settings.ai_connection": ai_connection_get,
     "settings.ai_permissions_set": ai_permissions_set,
     "accounts.status": accounts_status,
     "accounts.observations": accounts_observations,

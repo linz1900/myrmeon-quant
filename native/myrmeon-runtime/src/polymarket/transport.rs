@@ -12,7 +12,7 @@ use super::{
 use crate::{
     adapter::VenueAdapterEvent,
     credentials::{Lease, Reference},
-    gateway::{FirstWrite, VenueTransport},
+    gateway::{FirstWrite, PlacementRefusal, VenueTransport},
     jsonutil,
     native_http::Pending,
     protocol,
@@ -126,6 +126,20 @@ impl MarketRules {
 
 fn tick_field(row: &Json, field: &str) -> Result<Price> {
     super::amounts::tick_rule(field, row.str_field(field).unwrap_or("<missing>"))
+}
+
+// Keep the refusal as the immediate typed cause across the preparation
+// closure. Ordinary parse, network and signing errors carry no refusal.
+#[derive(Debug)]
+struct PreparationError(io::Error);
+type PreparationResult<T> = std::result::Result<T, PreparationError>;
+
+impl From<EconError> for PreparationError {
+    fn from(error: EconError) -> Self { Self(io::Error::other(error)) }
+}
+
+impl From<PlacementRefusal> for PreparationError {
+    fn from(reason: PlacementRefusal) -> Self { Self(io::Error::other(reason)) }
 }
 
 struct Client {
@@ -1698,7 +1712,14 @@ impl Transport {
     /// Keep valid monitors running even when an unrelated binding is bad.
     /// The caller must keep the recovery gate closed for every pending ID.
     pub(crate) fn resume_with_resting(
+        &self, core: &EconomicCore, startup_conflicts: &BTreeSet<String>, resting: RestingRecovery,
+    ) -> Result<Vec<String>> {
+        self.resume_reviewed(core, startup_conflicts, resting, None)
+    }
+
+    pub(crate) fn resume_reviewed(
         &self, core: &EconomicCore, startup_conflicts: &BTreeSet<String>, mut resting: RestingRecovery,
+        observer: Option<crate::recovery::PartialObserver>,
     ) -> Result<Vec<String>> {
         let mut pending = Vec::new();
         // One monitor cannot decide ownership of a hash also claimed by a
@@ -1724,7 +1745,7 @@ impl Transport {
             let permit = Permit(self.client.clone());
             let partial = if tracked.terms.kind.rests() { ResumedPartial::new(entry) } else { None };
             Client::schedule_monitor(&self.scheduler, permit, tracked, None, None,
-                accepted && partial.is_none(), partial, bounds);
+                accepted && partial.is_none(), partial, bounds, observer.clone().map(|send| (entry.id, send)));
         }
         Ok(pending)
     }
@@ -2281,8 +2302,7 @@ impl Client {
             provenance: "polymarket:clob-observed".into(),
         })
     }
-    fn verify_order_allowance(&self, claim: &OutcomeAsset, side: Side, amount: u128) -> Result<()> {
-        use alloy_primitives::U256;
+    fn verify_order_allowance(&self, claim: &OutcomeAsset, side: Side, amount: u128) -> PreparationResult<()> {
         let route = claim.route()?;
         let path = match side {
             Side::Buy => self.wallet.balance_path("COLLATERAL", None),
@@ -2292,12 +2312,7 @@ impl Client {
         if !self.live {
             return permissions::verify(self, claim, &route, side, amount, &snapshot);
         }
-        let allowances = field(&snapshot, "allowances")?.as_object().ok_or_else(|| invalid("invalid CLOB allowances"))?;
-        let value = allowances.iter().find(|(address, _)| address.eq_ignore_ascii_case(route.exchange))
-            .and_then(|(_, value)| value.as_str()).ok_or_else(|| invalid("exchange allowance missing"))?;
-        let allowance = U256::from_str_radix(value, 10).map_err(|_| invalid("invalid CLOB allowance"))?;
-        if allowance < U256::from(amount) { return Err(invalid("existing allowance does not cover approved order")); }
-        Ok(())
+        permissions::verify_exchange(&snapshot, route.exchange, amount)
     }
 
     fn read_rpc(&self, method: &str, params: Vec<Json>) -> Result<Json> {
@@ -3087,12 +3102,14 @@ impl Client {
     }
     fn schedule(pool: &crate::reconciliation::Scheduler, permit: Permit, t: Tracked,
         pending: Option<Pending>, reply: Option<crate::reconciliation::ResponseSlot>, accepted: bool) {
-        Self::schedule_monitor(pool, permit, t, pending, reply, accepted, None, RestingConstraints::default());
+        Self::schedule_monitor(pool, permit, t, pending, reply, accepted, None, RestingConstraints::default(), None);
     }
 
     fn schedule_monitor(pool: &crate::reconciliation::Scheduler, permit: Permit, mut t: Tracked,
         mut pending: Option<Pending>, mut reply: Option<crate::reconciliation::ResponseSlot>,
-        mut accepted: bool, mut partial: Option<Box<ResumedPartial>>, mut bounds: RestingConstraints) {
+        mut accepted: bool, mut partial: Option<Box<ResumedPartial>>, mut bounds: RestingConstraints,
+        observer: Option<(myrmeon_core::ids::LogicalOrderId, crate::recovery::PartialObserver)>) {
+        let mut verified_fills = 0;
         let restored = reply.is_none();
         let mut missing_reads = u8::from(bounds.startup_miss);
         let mut historical = restored && (bounds.startup_miss || !accepted)
@@ -3227,7 +3244,8 @@ impl Client {
                 // second query here would violate the one-in-flight rule.
                 return Some(Duration::from_millis(50));
             }
-            let hint_force = dispatch.as_ref().is_some_and(|d| d.force_scan);
+            let hint_force = dispatch.as_ref().is_some_and(|d| d.force_scan)
+                || observer.is_some() && seen.len() > verified_fills && t.terms.kind.rests();
             if let Some(d) = &dispatch {
                 for tx in &d.private_txs {
                     // Confirmed private transaction hash -> existing receipt
@@ -3281,6 +3299,8 @@ impl Client {
                 .values()
                 .try_fold(Qty::ZERO, |total, report| total.checked_add(report.qty))
                 .unwrap_or(Qty::ZERO);
+            let booked = evidence.booked_qty;
+            let scanned = evidence.scan_complete && !evidence.prior_page_epoch;
             if let Some(guard) = &cancel_monitor {
                 let complete = matches!(result, Ok(false)) && accepted && partial.is_none()
                     && pages.cursor.is_none() && txs == confirmed;
@@ -3313,6 +3333,19 @@ impl Client {
                     rate_wait,
                     pages_pending: pages.cursor.is_some() && result.is_ok(),
                 });
+            }
+            // A previously booked partial may have no new report at all.
+            // Require the complete scan, exact receipts and the same unique
+            // OPEN monitor cut as cancellation, after the hint barrier.
+            if let Some((id, send)) = &observer {
+                if scanned && seen.len() > verified_fills && booked.is_positive() && booked < t.requested
+                    && client.cancel_monitors.confirmed_open(&t, booked).is_ok()
+                {
+                    verified_fills = seen.len();
+                    send(crate::recovery::PartialOpen {
+                        id: *id, cumulative: booked, fills: seen.values().cloned().collect(),
+                    });
+                }
             }
             if let Some(h) = &hub { h.write_status(false); }
             match result {
@@ -3412,11 +3445,11 @@ impl VenueTransport for Transport {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let permit = self.client.reserve()?;
-        let prepare = || -> Result<_> {
+        let prepare = || -> PreparationResult<_> {
             if m.str_field("type")? != protocol::VENUE_ORDER
                 || Product::parse(m.str_field("product")?)? != Product::PredictionClaim
             {
-                return Err(invalid("approved prediction order required"));
+                return Err(invalid("approved prediction order required").into());
             }
             let instrument = InstrumentId::new(m.str_field("instrument")?)?;
             let extra;
@@ -3476,7 +3509,7 @@ impl VenueTransport for Transport {
             verified?;
             let when = now_ms()?;
             if terms.kind == OrderKind::Gtd && terms.expiration_s < when / 1000 + 180 {
-                return Err(invalid("GTD expiration must be at least three minutes in the future"));
+                return Err(invalid("GTD expiration must be at least three minutes in the future").into());
             }
             let signed = signed_order_for_intent(
                 claim,
@@ -3511,7 +3544,7 @@ impl VenueTransport for Transport {
             };
             Ok((tracked, signed, when, native.is_some(), *tick, target))
         };
-        let (t, msg, when, explicit_native, tick, target) = prepare().map_err(io::Error::other)?;
+        let (t, msg, when, explicit_native, tick, target) = prepare().map_err(|error| error.0)?;
         let client = self.client.clone();
         let reply = self.scheduler.response_slot()?;
         // Explicit native intents must survive restart even if the reply is lost.

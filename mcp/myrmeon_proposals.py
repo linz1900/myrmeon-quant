@@ -314,6 +314,115 @@ def folder(root):
     return inbox
 
 
+def _object_at(path, limit):
+    if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError("Invalid proposal record")
+
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("Duplicate proposal field")
+        return value
+
+    result = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    if not isinstance(result, dict):
+        raise ValueError("Invalid proposal record")
+    return result
+
+
+def _original(root, proposal_id, *, archived=False):
+    if not isinstance(proposal_id, str) or not re.fullmatch("[0-9a-f]{64}", proposal_id):
+        raise ValueError("Invalid proposal identity")
+    path = folder(root) / (proposal_id + ".json")
+    if archived:
+        prior = path.with_suffix(".archived")
+        if prior.exists():
+            if path.exists():
+                raise ValueError("Ambiguous proposal origin")
+            path = prior
+    document = _object_at(path, 450_000)
+    draft = document.get("contract")
+    if (set(document) != {"principal", "contract"} or not isinstance(draft, dict)
+            or draft.get("schema") != "myrmeon-manual-contract/1"
+            or encode(document["principal"], draft)[1] != proposal_id):
+        raise ValueError("Proposal origin changed")
+    return document
+
+
+def _receipt_pin(proposal_id, identity, review, intent):
+    # Bind the original account, immutable book or ticket, lane and native review.
+    # This commitment has no approval or submission authority.
+    payload = dict(schema="myrmeon-proposal-receipt/1", proposal_id=proposal_id,
+                   receipt_id=identity, review=review, intent=intent)
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return dict(proposal_id=proposal_id, binding_sha256=sha256(raw.encode()).hexdigest())
+
+
+def reviewed_origin(root, proposal_id, draft, identity, review, intent):
+    # Missing, edited and account-free drafts keep ordinary submission semantics.
+    # No inbox lock is held during preview, confirmation or status reads.
+    try:
+        envelope = _original(root, proposal_id)
+        if (not review.get("account") or draft.get("account") != review["account"]
+                or review.get("market_only") or review.get("strategy") == "personal-account"
+                or encode(envelope["principal"], draft)[1] != proposal_id):
+            return None
+        return _receipt_pin(proposal_id, identity, review, intent)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, OverflowError):
+        return None
+
+
+def resolve_receipt(data_root: Path, config_root: Path, principal: str, account: str,
+                    proposal_id: str) -> str | None:
+    # Never infer a submission from order or strategy labels.
+    try:
+        envelope = _original(data_root, proposal_id, archived=True)
+    except FileNotFoundError:
+        return None
+    if (envelope["principal"] != principal or not isinstance(account, str)
+            or not re.fullmatch("[a-z0-9_-]{1,64}", account)
+            or envelope["contract"].get("account") != account):
+        return None
+    expected, _ = normalize_contract(envelope["contract"])
+    directory = Path(config_root).resolve(strict=True) / "personal" / "manual-contracts"
+    if directory.resolve() != directory:
+        raise ValueError("Invalid proposal receipt folder")
+    found = None
+    for path in directory.glob("*.submitted.json"):
+        identity = path.name.removesuffix(".submitted.json")
+        if not re.fullmatch("[a-f0-9]{32}", identity):
+            continue
+        try:
+            attempt = _object_at(path, 8192)
+        except (OSError, ValueError, RuntimeError):
+            # An unidentified receipt is never evidence of another proposal.
+            continue
+        link = attempt.get("proposal_link")
+        if not isinstance(link, dict) or link.get("proposal_id") != proposal_id:
+            continue
+        try:
+            review = _object_at(directory / (identity + ".review.json"), 4_000_000)
+            intent = _object_at(directory / (identity + ".json"), 2_000_000)
+        except FileNotFoundError:
+            return None
+        if (review.pop("proposal_link", None) != link
+                or attempt.get("state") != "SUBMISSION_PENDING"
+                or not isinstance(review.get("review"), str)
+                or not re.fullmatch("[0-9a-f]{64}", review["review"])
+                or attempt.get("review_sha256") != review["review"]
+                or review.get("account") != account or review.get("replacement")
+                or review.get("market_only") or review.get("strategy") == "personal-account"
+                or not isinstance(review.get("lane"), str)
+                or not re.fullmatch(f"live/owner-{account}/[0-9a-f]{{24}}", review["lane"])
+                or _receipt_pin(proposal_id, identity, review, expected) != link
+                or _receipt_pin(proposal_id, identity, review, intent) != link):
+            raise ValueError("Proposal submission binding changed")
+        if found is not None:
+            return None
+        found = identity
+    return found
+
+
 def push(root, principal, contract):
     raw, key = encode(principal, contract)
     inbox = folder(root)

@@ -52,7 +52,8 @@ fn operator_exit_group_survives_partial_unknown_and_split_journal() {
     let mono = sim.rt.authority.now();
     let time = sim.rt.visible_time(&mono, None);
     let cursor = restarted.seq();
-    exit_journal::reconcile(&mut restarted, &time, &mono).unwrap();
+    let unchanged = |_: &StrategyId| -> () { panic!("unchanged exit projection must not revoke pending placements") };
+    exit_journal::reconcile(&mut restarted, &time, &mono, unchanged).unwrap();
     assert_eq!(cursor, restarted.seq());
     assert_eq!(snap(&restarted), current);
     apply_sale_report(
@@ -67,11 +68,13 @@ fn operator_exit_group_survives_partial_unknown_and_split_journal() {
     restarted
         .replay_events(&sim.rt.core_mut().drain_events())
         .unwrap();
-    exit_journal::reconcile(&mut restarted, &time, &mono).unwrap();
+    let fenced = std::cell::Cell::new(false);
+    exit_journal::reconcile(&mut restarted, &time, &mono, |owner| { assert_eq!(owner, &strategy_of(&sim.rt.config)); fenced.set(true) }).unwrap();
+    assert!(fenced.get());
     assert_eq!(snap(&restarted).str_field("stop"), Ok("4"));
     assert_eq!(snap(&restarted).get("pending"), Some(&Json::Null));
     let final_cursor = restarted.seq();
-    exit_journal::reconcile(&mut restarted, &time, &mono).unwrap();
+    exit_journal::reconcile(&mut restarted, &time, &mono, unchanged).unwrap();
     assert_eq!(restarted.seq(), final_cursor);
     assert_eq!(sim.rt.gateway.attempted_count(), 0);
 }

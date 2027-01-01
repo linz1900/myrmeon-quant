@@ -4,7 +4,22 @@
   overflow-wrap: anywhere;
 }
 
-.capture-page .page-head { margin-bottom: 18px; }
+.capture-page .capture-nav { align-items: center; flex-wrap: wrap; row-gap: 0; }
+.capture-nav-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.capture-nav-tools button {
+  display: inline-flex; align-items: center; gap: 9px; border: 0; background: none;
+  font-size: 14px; color: var(--sub); padding: 7px; min-height: 32px;
+}
+.capture-nav-tools button:hover { color: var(--txt); background: var(--raise); }
+.capture-count span:first-child {
+  width: 8px; height: 8px; background: var(--red); box-shadow: 0 0 0 4px var(--darkred);
+  border-radius: 50%; margin-inline: 4px;
+}
+@container capture (max-width: 540px) {
+  .capture-page .capture-nav { gap: 0 12px; }
+  .capture-nav-tools { gap: 0; }
+  .capture-nav-tools button { font-size: 13px; }
+}
 .capture-refresh,
 .capture-access button {
   display: inline-flex;

@@ -369,7 +369,14 @@ fn observe(rt: &mut Runtime, cash: &str, held: Cash) {
 }
 
 fn observe_with_cut(rt: &mut Runtime, cash: &str, held: Cash) {
+    observe_with_receipt(rt, cash, held, None);
+}
+
+fn observe_with_receipt(rt: &mut Runtime, cash: &str, held: Cash, fill: Option<crate::account_watch::FillCoverage>) {
     let mut snapshot = Snapshot::default();
+    if let Some(receipt) = fill {
+        snapshot.pm_fill_coverage.insert(receipt.native_trade_id.clone(), receipt);
+    }
     snapshot.pm_orders_observed = true;
     snapshot
         .balance(&rt.config.quote, Cash::parse(cash).unwrap(), Cash::ZERO)
@@ -772,7 +779,6 @@ fn c4_preview_uses_registered_fee_and_checks_declared_ceiling() {
 
 // Seed Manual obligations through the same durable request and exact terms
 // binding as the desktop. No strategy can impersonate the Manual owner.
-#[cfg(feature = "capital-controlled-fixtures")]
 fn manual_fixture_order(rt: &mut Runtime, slot: u32, instrument: &str, side: Side, qty: &str) -> ApprovedOrderRef {
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
@@ -1430,13 +1436,379 @@ fn operator_exit_waits_for_journal_then_releases_exactly_once() {
     assert_eq!(sim.status().str_field("exit_phase"), Ok("WAITING_JOURNAL"));
     assert_eq!(sim.rt.gateway.attempted_count(), 0);
     sim.ack();
-    assert!(sim.rt.protection.pending_exit.is_none());
+    assert!(sim.rt.protection.pending_exits.is_empty());
     assert_eq!(
         sim.cancels.recv_timeout(Duration::from_secs(3)).unwrap(),
         "simulated-placement"
     );
     operator::release_confirmed(&mut sim.rt);
     assert_eq!(sim.rt.gateway.attempted_count(), 1);
+}
+
+#[test]
+fn operator_exit_survives_other_delivery_but_never_revives_a_retired_review() {
+    use gateway::{GatewayEvent, WriterBarrier, WriterBarrierPoint};
+    const WAIT: Duration = Duration::from_secs(5);
+    struct Park(mpsc::Sender<String>, Mutex<mpsc::Receiver<()>>);
+    impl WriterBarrier for Park {
+        fn reached(&self, point: WriterBarrierPoint, order: &ApprovedOrderRef) {
+            if point == WriterBarrierPoint::BeforeFirstWrite {
+                self.0.send(order.logical_order_id.hex()).unwrap();
+                self.1.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+        }
+    }
+    // Pause inside the mock syscall, after the authority read and before
+    // accepting a byte. The production barrier hooks all run outside the gate.
+    struct InsideWrite(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>, mpsc::Sender<String>);
+    impl VenueTransport for InsideWrite {
+        fn endpoint(&self) -> String { "memory".into() }
+        fn send_order(&self, _: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()> {
+            first(&mut || {
+                self.0.send(()).unwrap();
+                self.1.lock().unwrap().recv_timeout(WAIT).unwrap();
+                self.2.send("simulated-placement".into()).unwrap();
+                Ok(1)
+            })?;
+            Ok(())
+        }
+    }
+    struct ResumeSameBytes(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>, mpsc::Sender<String>);
+    impl VenueTransport for ResumeSameBytes {
+        fn endpoint(&self) -> String { "memory".into() }
+        fn send_order(&self, _: &Json, first: &mut FirstWrite<'_>) -> std::io::Result<()> {
+            let mut write = || { self.2.send("simulated-placement".into()).unwrap(); Ok(1) };
+            assert_eq!(first(&mut write).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            self.0.send(()).unwrap();
+            self.1.lock().unwrap().recv_timeout(WAIT).unwrap();
+            first(&mut write)?;
+            Ok(())
+        }
+    }
+    for case in ["inside_write", "first_fill", "cancel", "split", "partial_cancel",
+        "before_write_first_fill", "before_write_cancel", "before_write_split",
+        "before_write_partial_cancel", "batch_pending", "before_write_batch_pending",
+        "delivery", "ack", "fill", "scope", "failed_scope", "own_scope", "stop", "revoked", "risk", "pending", "wrong_account",
+        "before_write_stop", "before_write_revoked", "before_write_risk",
+        "before_write_pending", "before_write_wrong_account", "before_write_changed", "before_write_bounded"]
+    {
+        let held = Cash::parse("10").unwrap();
+        let mut sim = Sim::fixture(true, Some((held, Cash::parse("4").unwrap())), true);
+        let rt = &mut sim.rt;
+        let owner = strategy_of(&rt.config);
+        let sibling = StrategyId::new("other-owner").unwrap();
+        let quote = rt.core().config().quote.clone();
+        rt.core_mut().allocate(&sibling, &quote, Cash::parse("100").unwrap()).unwrap();
+        let (ready, parked) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let (writes, received) = mpsc::channel();
+        let (tx, facts) = mpsc::channel();
+        rt.gateway.shutdown();
+        let config = GatewayWriterConfig::new("sim", rt.config.mode, rt.config.account.clone(), "memory")
+            .with_risk_domain(rt.risk_domain.clone())
+            .with_authorized_strategies([owner.as_str().to_owned()])
+            .with_test_barrier(Arc::new(Park(ready, Mutex::new(release))));
+        let gate = gateway::PreparedGate::new(&config, &rt.authority);
+        let probe = gate.reports();
+        rt.shutdown.delivery = Arc::new(shutdown::Delivery::bound(&gate));
+        let (entry, inside) = mpsc::channel();
+        let (finish, proceed) = mpsc::channel();
+        let transport: Arc<dyn VenueTransport> = if case == "inside_write" {
+            Arc::new(InsideWrite(entry, Mutex::new(proceed), writes))
+        } else if case == "before_write_batch_pending" {
+            Arc::new(ResumeSameBytes(entry, Mutex::new(proceed), writes))
+        } else { Arc::new(Venue(writes, true)) };
+        rt.gateway = GatewayWriter::spawn_on(
+            gate, config, transport, rt.authority.clone(),
+            Box::new(move |event| {
+                if let GatewayEvent::Fact(f) = event { tx.send(f).unwrap(); }
+            }),
+        );
+        let duplicate = if case == "fill" {
+            let mut earlier = resting_claim(rt, 2, Side::Buy);
+            earlier.strategy_instance = sibling.clone();
+            earlier.decision_key.strategy_id = sibling.clone();
+            let mono = rt.authority.now();
+            let logical = rt.visible_time(&mono, None);
+            let deadline = mono.ticks_ns + rt.config.order_deadline_ns;
+            let filled = rt.core_mut().admit_at_trigger_deadline(
+                &earlier, &logical, &mono, Some(Price::parse("0.5").unwrap()), deadline)
+                .unwrap().order_refs.remove(0);
+            let accepted = accept_identified(rt, &filled, &format!("0x{}", "ba".repeat(32)));
+            let fill = VenueReport { kind: VenueReportKind::Filled, qty: filled.qty,
+                native_trade_id: Some("sibling-fill".into()), gross_quote: Some(Cash::parse("5").unwrap()),
+                ..accepted };
+            rt.core_mut().apply_report(&fill, &logical, &mono).unwrap();
+            assert!(!rt.core().has_unresolved_settlement());
+            flush_core_events(rt);
+            sim.ack();
+            observe(&mut sim.rt, "9995", Cash::parse("20").unwrap());
+            Some(fill)
+        } else {
+            observe(rt, "10000", held);
+            None
+        };
+        await_match(&mut sim.rt);
+        let close = command(1, revised("CLOSE_AND_STOP", &sim.status()));
+        operator::dispatch(&mut sim.rt, &close).unwrap();
+        sim.ack();
+        let rt = &mut sim.rt;
+        // A lower bid by another owner on the same claim already holds its
+        // principal and fee. Its writer facts and reports can overlap the exit.
+        let mut buy = resting_claim(rt, 1, Side::Buy);
+        buy.strategy_instance = sibling.clone();
+        buy.decision_key.strategy_id = sibling.clone();
+        // The adverse case alone has a crossing predecessor. A lower
+        // bounded sibling remains independent even while UNKNOWN.
+        let bid = Price::parse(if case == "before_write_changed" { "0.5" } else { "0.4" }).unwrap();
+        if let Action::PlaceNative { price, .. } = &mut buy.actions[0] { *price = bid; }
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        let deadline = mono.ticks_ns + rt.config.order_deadline_ns;
+        let other = rt.core_mut().admit_at_trigger_deadline(
+            &buy, &logical, &mono, Some(bid), deadline).unwrap().order_refs.remove(0);
+        let sell = resting_claim(rt, 0, Side::Sell);
+        let admitted = admit_exit(rt, &sell);
+        assert!(admitted.should_submit, "{case}: {:?}", admitted.receipt);
+        let order = &admitted.submission_refs()[0];
+        assert!(operator::defer_authorized_exit(rt, order, &None, admitted.receipt.accepted_cursor, None));
+        let through = rt.core().seq();
+        flush_core_events(rt);
+        let deliver = |rt: &mut Runtime, writer_sequence, kind| {
+            let mono = rt.authority.now();
+            let logical = rt.visible_time(&mono, None);
+            let fact = TransportFact {
+                writer_id: "sibling".into(), writer_sequence, kind, clock: mono.clone(),
+                logical_order_id: other.logical_order_id, causal_ref: None,
+                attempt_id: SendAttemptId::derive(other.logical_order_id, other.auth_generation, 0),
+                wire_digest: Digest::of(b"sibling"),
+            };
+            order_isolation::writer_fact(rt, &fact, &logical, &mono).unwrap();
+            rt.shutdown.applied_writer(true, writer_sequence);
+            rt.observe_scoped_responsibility(other.logical_order_id);
+            capital::refresh_risk_fence(rt);
+            flush_core_events(rt);
+        };
+        deliver(rt, 1, TransportKind::WriterStarted);
+        assert!(rt.core().evidence_sequence() > through);
+        let ack = VenueReport {
+            claim_position: None, kind: VenueReportKind::Accepted, venue: other.venue.clone(),
+            account: AccountId::new(&rt.config.account).unwrap(), instrument: other.instrument.clone(),
+            venue_order_id: EXIT_CLAIM_HASH.into(), client_order_id: other.client_order_id.as_str().into(),
+            native_trade_id: None, qty: Qty::ZERO, price: other.price, gross_quote: None,
+            fee: Cash::ZERO, fee_asset: quote, time: logical.clone(), provenance: "sim".into(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let (normal, _wake) = mpsc::channel();
+        let urgent = UrgentIngress { tx, normal, armed: Arc::new(std::sync::atomic::AtomicBool::new(false)) };
+        let mut archive = order_archive::Lane::new(urgent, None, None).unwrap();
+        let variant = case.strip_prefix("before_write_").unwrap_or(case);
+        let trade = |kind, qty: &str, gross: &str, id: &str| VenueReport {
+            kind, qty: Qty::parse(qty).unwrap(), gross_quote: Some(Cash::parse(gross).unwrap()),
+            native_trade_id: Some(id.to_owned()), ..ack.clone()
+        };
+        let first = trade(VenueReportKind::PartiallyFilled, "4", "1.6", "other-1");
+        let cancel = VenueReport { kind: VenueReportKind::Canceled, ..ack.clone() };
+        let events = match variant {
+            "first_fill" => vec![trade(VenueReportKind::Filled, "10", "4", "other-full")],
+            "cancel" => vec![cancel.clone()],
+            "split" | "batch_pending" => vec![first.clone(),
+                trade(VenueReportKind::Filled, "6", "2.4", "other-2")],
+            "partial_cancel" => vec![first.clone(), VenueReport { qty: first.qty, ..cancel }],
+            _ => vec![],
+        };
+        let mut batch = |rt: &mut Runtime, inputs: Vec<VenueReport>, pending: bool| {
+            if inputs.is_empty() {
+                let Event::VenueReport(r, mono) = rx.recv_timeout(WAIT).unwrap() else { panic!() };
+                handle_venue_report(rt, &mut archive, r, mono);
+                assert!(!rt.shutdown.reports_pending());
+                return;
+            }
+            let count = inputs.len();
+            assert!(rt.shutdown.delivery.reports(inputs, |r| {
+                // The parked writer has not taken the gate. Enqueueing a
+                // registered batch must not hold it either.
+                if case == "before_write_pending" { assert!(!probe.contended()); }
+                archive.sender.send(Event::VenueReport(r, rt.authority.now()))
+            }));
+            assert!(rt.shutdown.reports_pending());
+            for i in 0..count - usize::from(pending) {
+                let Event::VenueReport(r, mono) = rx.recv_timeout(WAIT).unwrap() else { panic!() };
+                handle_venue_report(rt, &mut archive, r, mono);
+                assert_eq!(rt.shutdown.reports_pending(), i + 1 < count);
+            }
+        };
+        let mut report = |rt: &mut Runtime, input: VenueReport, pending: bool, change: bool| {
+            if rt.shutdown.reports_pending() && !pending {
+                batch(rt, Vec::new(), false);
+                return;
+            }
+            if !change || events.is_empty() {
+                batch(rt, vec![input], pending);
+                return;
+            }
+            // One accepted batch includes the first economic event and its
+            // successor. A parked final report must not publish a partial cut.
+            batch(rt, events.clone(), variant == "batch_pending");
+            if variant == "batch_pending" { return; }
+            assert!(!rt.shutdown.rejected_input(), "{case}");
+            let applied = rt.core().seq();
+            batch(rt, events.clone(), false);
+            assert_eq!(rt.core().seq(), applied, "repeated economic report in {case}");
+        };
+        let scope = |rt: &mut Runtime, who: &StrategyId, expected| {
+            let key = format!("manual-reducing-{}", Digest::of(who.as_str().as_bytes()).hex());
+            rt.protection.restrict_to_reductions(&rt.gateway, who.clone());
+            exit_journal::write(rt, who, |core| core.change_risk(&key, expected, "local-operator",
+                "REDUCE_ONLY", None, Json::object().set("state", Json::str("REDUCING"))
+                    .set("strategy", Json::str(who.as_str())), &logical, &mono))
+        };
+        let scoped = matches!(case, "scope" | "failed_scope" | "own_scope")
+            .then(|| scope(rt, &sibling, 0).unwrap());
+        if case != "delivery" {
+            report(rt, ack.clone(), false, false);
+            assert_eq!(rt.core().order(&other.logical_order_id).unwrap().state.as_str(), "ACKED");
+            let after = rt.core().seq();
+            report(rt, ack.clone(), false, false);
+            if let Some(fill) = duplicate.clone() { report(rt, fill, false, false); }
+            assert_eq!(rt.core().seq(), after, "duplicate report was posted again");
+            if !events.is_empty() && !case.starts_with("before_write_") {
+                report(rt, ack.clone(), false, true);
+            }
+            if case == "pending" { report(rt, ack.clone(), true, false); }
+            if case == "wrong_account" {
+                report(rt, VenueReport { account: AccountId::new("foreign").unwrap(), ..ack.clone() }, false, false);
+                assert!(rt.shutdown.rejected_input());
+            }
+        }
+        assert!(received.try_recv().is_err());
+        let interrupt = |rt: &Runtime| match case {
+            "stop" | "before_write_stop" => { rt.gateway.stop(); rt.gateway.resume(); }
+            "revoked" | "before_write_revoked" => rt.gateway.set_auth_generation(order.auth_generation + 1),
+            "risk" | "before_write_risk" => {
+                rt.gateway.set_history_conflict(false, BTreeSet::from([order.instrument.clone()]));
+                rt.gateway.set_history_conflict(false, BTreeSet::new());
+            }
+            _ => (),
+        };
+        let succeeds = matches!(case, "inside_write" | "delivery" | "ack" | "fill" | "scope" | "before_write_bounded")
+            || matches!(case, "pending" | "batch_pending")
+            || !events.is_empty();
+        let reaches_writer = succeeds || scoped.is_some() || case.starts_with("before_write");
+        if !reaches_writer { interrupt(rt); }
+        sim.ack();
+        let rt = &mut sim.rt;
+        assert_eq!(rt.journal.durable_prefix(), through);
+        if matches!(case, "pending" | "batch_pending") {
+            assert_eq!(rt.protection.pending_exits.len(), 1);
+            // Also enter below the outer check as if registration won
+            // between selecting this item and constructing its permit.
+            rt.shutdown.placements_deferred = false;
+            operator::release_ready_exits(rt);
+            assert!(rt.shutdown.placements_deferred);
+            assert_eq!(rt.protection.pending_exits.len(), 1);
+            assert!(!rt.gateway.is_sealed(&order.logical_order_id));
+            assert!(parked.try_recv().is_err());
+            report(rt, ack.clone(), false, false);
+            assert!(!rt.shutdown.placements_deferred);
+        }
+        assert!(rt.protection.pending_exits.is_empty());
+        operator::release_confirmed(rt);
+        if reaches_writer {
+            assert_eq!(parked.recv_timeout(WAIT).expect(case), order.logical_order_id.hex());
+            deliver(rt, 2, TransportKind::HandedOff);
+            interrupt(rt);
+            if case != "delivery" {
+                if let Some(seq) = scoped {
+                    match case {
+                        "failed_scope" => assert!(scope(rt, &sibling, 0).is_err()),
+                        "own_scope" => { scope(rt, &owner, 0).unwrap(); }
+                        _ => { scope(rt, &sibling, seq).unwrap(); }
+                    }
+                }
+                let mut next = duplicate.clone().unwrap_or_else(|| ack.clone());
+                if case == "before_write_wrong_account" { next.account = AccountId::new("foreign").unwrap(); }
+                if matches!(variant, "changed" | "bounded") { next.kind = VenueReportKind::Unknown; }
+                report(rt, next, case == "before_write_pending", case.starts_with("before_write_"));
+                if case == "before_write_wrong_account" { assert!(rt.shutdown.rejected_input()); }
+                if matches!(variant, "changed" | "bounded") {
+                    assert_eq!(rt.core().order(&other.logical_order_id).unwrap().state.as_str(), "UNKNOWN");
+                    let reason = order_isolation::installed_dependency(rt, order);
+                    assert_eq!(reason, (variant == "changed").then_some("POTENTIAL_SELF_MATCH"), "{case}");
+                    if variant == "changed" { report(rt, ack.clone(), false, false); }
+                }
+            }
+            resume.send(()).unwrap();
+            if case == "before_write_batch_pending" {
+                inside.recv_timeout(WAIT).unwrap();
+                assert!(received.try_recv().is_err());
+                assert!(!probe.contended());
+                report(rt, ack.clone(), false, false);
+                finish.send(()).unwrap();
+                assert_eq!(parked.recv_timeout(WAIT).unwrap(), order.logical_order_id.hex());
+                resume.send(()).unwrap();
+            }
+            if case == "inside_write" {
+                inside.recv_timeout(WAIT).unwrap();
+                assert!(probe.contended(), "the actual syscall must own the report gate");
+                let delivery = rt.shutdown.delivery.clone();
+                let applied = rt.shutdown.applied_reports();
+                let (begun, registering) = mpsc::channel();
+                let (sent, queued) = mpsc::channel();
+                let producer = thread::spawn(move || {
+                    begun.send(()).unwrap();
+                    assert!(delivery.reports(vec![1, 2], |item| {
+                        assert!(delivery.intact_at(applied + 2));
+                        sent.send(item).is_ok()
+                    }));
+                });
+                registering.recv_timeout(WAIT).unwrap();
+                assert!(matches!(queued.recv_timeout(Duration::from_millis(40)), Err(mpsc::RecvTimeoutError::Timeout)));
+                assert!(rt.shutdown.delivery.intact_at(applied));
+                finish.send(()).unwrap();
+                assert_eq!(queued.recv_timeout(WAIT).unwrap(), 1);
+                assert_eq!(queued.recv_timeout(WAIT).unwrap(), 2);
+                producer.join().unwrap();
+                assert!(rt.shutdown.reports_pending());
+            }
+            if succeeds {
+                assert_eq!(received.recv_timeout(WAIT).expect(case), "simulated-placement");
+                assert_eq!(facts.recv_timeout(WAIT).unwrap().kind, TransportKind::WriterStarted);
+                assert_eq!(facts.recv_timeout(WAIT).unwrap().kind, TransportKind::HandedOff);
+            } else {
+                assert_eq!(facts.recv_timeout(WAIT).unwrap().kind, TransportKind::ProvenNotSent, "{case}");
+            }
+        } else {
+            assert!(rt.gateway.is_sealed(&order.logical_order_id));
+        }
+        rt.gateway.shutdown();
+        assert!(received.try_recv().is_err(), "{case}");
+        let still_held = rt.core().order(&other.logical_order_id).unwrap();
+        if events.is_empty() {
+            assert_eq!(still_held.reserved_cash, other.reserved_cash);
+            assert_eq!(still_held.reserved_fee, other.reserved_fee);
+        } else {
+            let (state, qty, count) = match variant {
+                "first_fill" => ("FILLED", "10", 1),
+                "split" => ("FILLED", "10", 2),
+                "cancel" => ("CANCELED", "0", 0),
+                "partial_cancel" => ("CANCELED", "4", 1),
+                "batch_pending" => ("FILLED", "10", 2),
+                _ => unreachable!(),
+            };
+            assert_eq!(still_held.state.as_str(), state, "{case}");
+            assert_eq!(still_held.filled_qty, Cash::parse(qty).unwrap());
+            assert_eq!(still_held.fills.len(), count);
+            assert!(!still_held.reserved_cash.is_positive());
+            assert_eq!(rt.core().strategy_position(&owner, &order.instrument).unwrap().0, held);
+        }
+        if let Some(fill) = duplicate {
+            let stored = rt.core().order_by_client_id(&fill.client_order_id).unwrap();
+            assert_eq!(stored.fills.len(), 1);
+            assert_eq!(stored.fills[0].source_report_digest, fill.report_digest());
+        }
+        assert_eq!(sim.status().int_field("attempts"), Ok(1));
+    }
 }
 
 fn apply_sale_report(rt: &mut Runtime, mut report: VenueReport) {
@@ -2156,8 +2528,10 @@ fn w3_personal_placement_and_bound_cancel() {
     assert!(rt.config.has_manual_book());
     assert!(operator::restore(&rt.config, rt.core()).unwrap().is_none());
     rt.gateway.authorize_strategy("desk-tickets");
+    rt.capital_owner = Some(capital::Owner::new(String::new(), mpsc::channel().0, true, None, None, None));
     observe(rt, "10000", Cash::ZERO);
     await_match(rt);
+    assert!(capital::personal_ready(rt));
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
     let id = "w3-request";
@@ -2616,6 +2990,14 @@ fn b1_late_fill_of_original_sell_auto_resolves_after_durable_ack_and_fresh_read(
 mod personal_isolation_tests;
 
 #[cfg(test)]
+#[path = "r6_partial_tests.rs"]
+mod r6_partial_tests;
+
+#[cfg(test)]
+#[path = "r6_cancel_tests.rs"]
+mod r6_cancel_tests;
+
+#[cfg(test)]
 #[path = "v09_queue_recheck_tests.rs"]
 mod v09_queue_recheck_tests;
 
@@ -2878,7 +3260,7 @@ fn refresh_owner(rt: &mut Runtime, product: Product) {
     await_match(rt);
 }
 
-fn funded_live_owner(product: Product) -> Sim {
+fn granted_live_owner(product: Product) -> Sim {
     let (mut sim, _, grant) = desk_setup_product(Mode::Live, product);
     let config = &mut sim.rt.config;
     config.execution_risk = Some(Json::object()
@@ -2899,6 +3281,11 @@ fn funded_live_owner(product: Product) -> Sim {
     assert!(capital::simulate_redelivery(&mut sim.rt, &grant).unwrap().is_none());
     sim.ack();
     refresh_owner(&mut sim.rt, product);
+    sim
+}
+
+fn funded_live_owner(product: Product) -> Sim {
+    let mut sim = granted_live_owner(product);
     let draw = desk_allocation("80");
     assert!(capital::simulate_verified(&mut sim.rt, &draw, Some(&draw)).unwrap().is_none());
     sim.ack();
@@ -2960,6 +3347,101 @@ fn desk_resting_order(product: Product, automatic: bool) -> (Sim, StrategyId, St
     flush_core_events(rt);
     sim.ack();
     (sim, owner, venue.venue_order_id)
+}
+
+#[test]
+fn pending_activity_filters_before_paging_and_pins_held_orders() {
+    let (mut sim, _, grant) = desk_setup_product(Mode::LiveControlled, Product::PredictionClaim);
+    sim.rt.config.execution_risk = Some(Json::object()
+        .set("manual_operator", Json::str("private-operator")).set("account_watch", Json::Bool(true)));
+    sim.rt.config.recovery = Some(Json::object());
+    sim.rt.config.opening_book = Some(OpeningBook::DeskTickets);
+    let activation = reviewed_desk_activation(&sim.rt);
+    for cmd in [grant, desk_allocation("80"), activation] {
+        propose(&mut sim.rt, cmd);
+        sim.ack();
+    }
+    let owner = StrategyId::new("A").unwrap();
+    let mut proposal = resting_claim(&sim.rt, 0, Side::Buy);
+    proposal.strategy_instance = owner.clone();
+    proposal.decision_key.strategy_id = owner.clone();
+    let mono = sim.rt.authority.now();
+    let logical = sim.rt.visible_time(&mono, None);
+    let deadline = mono.ticks_ns + sim.rt.config.order_deadline_ns;
+    let receipt = sim.rt.core_mut().admit_at_trigger_deadline(&proposal, &logical, &mono,
+        Some(Price::parse("0.5").unwrap()), deadline).unwrap();
+    assert_eq!(receipt.disposition, Disposition::Accepted, "{receipt:?}");
+    let venue = accept_order(&mut sim.rt, &receipt.order_refs[0]).venue_order_id;
+    flush_core_events(&mut sim.rt);
+    sim.ack();
+    let rt = &mut sim.rt;
+    let order = rt.core().active_orders().next().unwrap();
+    let key = order.id;
+    let client = order.client_order_id.as_str().to_owned();
+    let query = Json::object().set("operation", Json::str("ACCOUNT_ACTIVITY"))
+        .set("account_id", Json::str(&rt.config.account)).set("request_id", Json::str("read"))
+        .set("limit", Json::int(25));
+    let pending = query.clone().set("pending_only", Json::Bool(true));
+    let read = |rt: &mut Runtime, request| personal::dispatch(rt, &command(1, request)).unwrap();
+    assert!(read(rt, pending.clone()).get("orders").unwrap().as_array().unwrap().is_empty());
+    rt.restore.held_orders.insert(client.clone());
+    let submit = |rt: &mut Runtime, i| {
+        let id = format!("recent-{i}");
+        let terms = Json::parse(r#"{"schema":"myrmeon-order-request/2","book":"personal","origin":"PERSONAL",
+            "policy_version":1,"wait_policy":"UNTIL_DEADLINE","order":{"venue":"polymarket",
+            "product":"PREDICTION_CLAIM","instrument":"synthetic-outcome","side":"BUY","order_type":"GTC",
+            "quantity_kind":"SHARES","quantity":"2","price":"0.5","fee_upper_bps":1000}}"#).unwrap()
+            .set("account_scope", Json::str(&rt.config.account))
+            .set("authorization_generation", Json::int(rt.core().auth_generation() as i64))
+            .set("deadline_ns", Json::str((rt.authority.utc_now_ns() + 60_000_000_000).to_string()))
+            .set("request_id", Json::str(&id));
+        let proof = Json::object().set("request_id", Json::str(&id))
+            .set("terms_sha256", Json::str(Digest::of_json(&terms).hex()));
+        let mono = rt.authority.now();
+        let logical = rt.visible_time(&mono, None);
+        rt.core_mut().submit_personal_request(&terms, &proof, &logical, &mono).unwrap();
+    };
+    for i in 0..25 { submit(rt, i); }
+    let before = (rt.core().semantic_digest(), rt.gateway.attempted_count());
+    let all = read(rt, query.clone());
+    assert_eq!(all.get("requests").unwrap().as_array().unwrap().len(), 25);
+    assert!(all.get("orders").unwrap().as_array().unwrap().is_empty());
+    let result = read(rt, pending.clone());
+    assert_eq!(result.bool_field("pending_only"), Ok(true));
+    let rows = result.get("orders").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].str_field("state"), Ok("UNKNOWN"));
+    assert_eq!(rows[0].str_field("venue_order_id"), Ok(venue.as_str()));
+    assert_eq!(rows[0].str_field("_strategy_id"), Ok(owner.as_str()));
+    assert_eq!(rows[0].get("_capital_owner"), Some(&rt.core().capital().order_owner(&key).unwrap().to_json()));
+    assert_eq!(rows[0].bool_field("cancelable"), Ok(false));
+    assert_eq!(before, (rt.core().semantic_digest(), rt.gateway.attempted_count()));
+    let recovered = EconomicCore::from_state_json(&rt.core().to_state_json()).unwrap();
+    let original = std::mem::replace(rt.core_mut(), recovered);
+    assert_eq!(read(rt, pending.clone()).get("orders"), result.get("orders"));
+    *rt.core_mut() = original;
+
+    // A durable installed request without a live queue is also unresolved.
+    let mono = rt.authority.now();
+    let logical = rt.visible_time(&mono, None);
+    rt.core_mut().admit_personal_request("recent-24", &StrategyId::new("desk-tickets").unwrap(), 1,
+        Price::parse("0.5").unwrap(), &BTreeMap::new(), &logical, &mono).unwrap().unwrap();
+    flush_core_events(rt);
+    sim.ack();
+    let rt = &mut sim.rt;
+    let first = read(rt, pending.clone().set("limit", Json::int(1)));
+    assert_eq!(first.get("unverified"), Some(&Json::array(vec![Json::str("recent-24")])));
+    let cursor = first.get("next_cursor").unwrap().clone();
+    let follow = pending.clone().set("cursor", cursor.clone());
+    assert_eq!(read(rt, query.set("cursor", cursor)).str_field("reason"), Ok("REVISION_CHANGED"));
+    let second = read(rt, follow.clone());
+    assert_eq!(second.get("orders"), result.get("orders"));
+    assert_eq!(second.get("next_cursor"), Some(&Json::Null));
+    rt.restore.held_orders.remove(&client);
+    assert_eq!(read(rt, follow.clone()).str_field("reason"), Ok("REVISION_CHANGED"));
+    rt.restore.held_orders.insert(client);
+    submit(rt, 25);
+    assert_eq!(read(rt, follow).str_field("reason"), Ok("REVISION_CHANGED"));
 }
 
 #[test]
@@ -3105,6 +3587,44 @@ fn private_owner_can_edit_or_disable_each_limit_without_reviving_a_revoked_grant
 }
 
 #[test]
+fn account_cash_review_creates_only_the_bound_book_after_confirmation() {
+    for product in [Product::Spot, Product::PredictionClaim] {
+        let mut sim = granted_live_owner(product);
+        let desk = StrategyId::new("desk-tickets").unwrap();
+        let before = sim.rt.core().spendable_cash(&desk).unwrap();
+        let command = reviewed_desk_activation(&sim.rt);
+        let contract = command.get("contract").unwrap();
+        let with_task = |task| {
+            let definition = contract.get("definition").unwrap().clone()
+                .set("shared_quote_v1", Json::str("ACCOUNT_FREE"))
+                .set("account_task_v1", Json::str(task));
+            command.clone().set("contract", contract.clone()
+                .set("config_digest", Json::str(Digest::of_json(&definition).hex()))
+                .set("definition", definition))
+        };
+        assert!(capital::simulate_owner_apply(&mut sim.rt, &command, true, None).is_err());
+        assert!(capital::simulate_owner_apply(&mut sim.rt, &with_task("other"), true, None).is_err());
+        let row = with_task("desktop");
+        let preview = capital::simulate_owner_apply(&mut sim.rt, &row, true, None).unwrap().unwrap();
+        let review = Digest::parse_hex(preview.str_field("review_sha256").unwrap()).unwrap();
+        assert!(sim.rt.core().capital().allocation("A").is_none());
+        assert!(capital::simulate_owner_apply(&mut sim.rt, &row, false, None).is_err());
+        assert!(capital::simulate_owner_apply(&mut sim.rt, &row, false, Some(review)).unwrap().is_none());
+        assert!(sim.rt.core().pending_capital_receipt().is_some());
+        sim.rt.stopped = true; // prevent spawning a Worker in the in-memory harness
+        sim.rt.send_control = "PARENT_STOP";
+        sim.ack();
+        let receipt = capital::simulate_redelivery(&mut sim.rt, &row).unwrap().unwrap();
+        assert_eq!(receipt.str_field("status"), Ok("DURABLE"));
+        let core = sim.rt.core();
+        assert_eq!(core.spendable_cash(&desk).unwrap(), before);
+        assert_eq!(core.capital().allocations().count(), 1);
+        assert_eq!(core.capital().allocation("A").unwrap().principal, Cash::ZERO);
+        assert_eq!(sim.rt.gateway.attempted_count(), 0);
+    }
+}
+
+#[test]
 fn live_desk_contract_needs_a_separate_fresh_review_at_owner_apply() {
     for product in [Product::Spot, Product::PredictionClaim] {
         let mut sim = funded_live_owner(product);
@@ -3147,7 +3667,19 @@ fn live_desk_contract_needs_a_separate_fresh_review_at_owner_apply() {
         sim.ack();
         settle_protected_desk(&mut sim, &mut Vec::new());
         refresh(&mut sim.rt);
+        let revision = sim.rt.core().financial_revision();
+        let projection = |rt: &Runtime| capital::query(rt, "private-operator", &Json::object(), None)
+            .get("capital").unwrap().clone();
+        sim.rt.idle_revisions = Some((revision - 2, revision - 1));
+        assert!(projection(&sim.rt).get("idle_from_revision").is_none());
+        sim.rt.idle_revisions = Some((revision - 1, revision));
+        let row = projection(&sim.rt);
+        assert_eq!(row.int_field("idle_from_revision").unwrap(), (revision - 1) as i64);
+        assert!(row.get("source_balance").unwrap().get("idle_from_revision").is_none());
         let command = reviewed_desk_activation(&sim.rt);
+        let preview = capital::simulate_owner_apply(&mut sim.rt, &command, true, None).unwrap().unwrap();
+        assert_eq!(preview.int_field("idle_from_revision").unwrap(), (revision - 1) as i64);
+        sim.rt.idle_revisions = None;
         assert!(capital::simulate_redelivery(&mut sim.rt, &command).is_err());
         let preflight = |rt: &mut Runtime| {
             let result = capital::simulate_owner_apply(rt, &command, true, None).unwrap().unwrap();
@@ -4125,6 +4657,9 @@ fn desktop_receipts_are_read_only_and_bound_to_the_current_owner() {
     assert!(restart.wire.try_recv().is_err());
 }
 
+#[path = "strategy_addition_tests.rs"]
+mod strategy_addition_tests;
+
 #[path = "extension_expiry_tests.rs"]
 mod extension_expiry_tests;
 
@@ -4205,6 +4740,9 @@ fn parent_releases_all_orders_settled_by_one_spot_quote() {
         assert_eq!(shared.lock().unwrap().owner.prepare(&other, &[probe.clone()]).is_ok(), settled);
     }
 }
+
+#[path = "retired_exit_tests.rs"]
+mod retired_exit_tests;
 
 fn scoped_stop_sim(contract_id: &str) -> Sim {
     let (mut sim, _, _) = funded_desk();

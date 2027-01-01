@@ -1,5 +1,5 @@
-//! Placement evidence for the local Polygon and CLOB peers. No approval
-//! writes, permission cache, account grants or LIVE policy selection.
+//! Read-only exchange allowance checks and controlled Polygon/CLOB evidence.
+//! No approval writes, permission cache, account grants or LIVE policy selection.
 use super::*;
 use crate::polymarket::{
     route::{Route, COLLATERAL},
@@ -35,9 +35,34 @@ impl Policy {
         Self::Unconfirmed
     }
 
-    fn covers(self, units: U256, required: u128) -> bool {
-        units == U256::MAX || matches!(self, Self::Finite) && units >= U256::from(required)
+    fn require(self, units: U256, required: u128, shortfall: PlacementRefusal) -> PreparationResult<()> {
+        if units < U256::from(required) {
+            return Err(shortfall.into());
+        }
+        if units != U256::MAX && !matches!(self, Self::Finite) {
+            // A finite amount can cover this order even when its permission
+            // regime is unconfirmed. Never describe this as a shortfall.
+            return Err(PlacementRefusal::AllowancePolicyUnmet.into());
+        }
+        Ok(())
     }
+}
+
+/// LIVE checks only the routed exchange. Never infer a shortfall from a
+/// missing, malformed or ambiguously duplicated response.
+pub(super) fn verify_exchange(snapshot: &Json, exchange: &str, required: u128) -> PreparationResult<()> {
+    let allowances = field(snapshot, "allowances")?.as_object().ok_or_else(|| invalid("invalid CLOB allowances"))?;
+    let mut entries = allowances.iter().filter(|(address, _)| address.eq_ignore_ascii_case(exchange));
+    let value = entries.next().and_then(|(_, value)| value.as_str())
+        .ok_or_else(|| invalid("exchange allowance missing"))?;
+    if entries.next().is_some() || value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid("invalid CLOB allowance").into());
+    }
+    let allowance = U256::from_str_radix(value, 10).map_err(|_| invalid("invalid CLOB allowance"))?;
+    if allowance < U256::from(required) {
+        return Err(PlacementRefusal::ExchangeAllowanceInsufficient.into());
+    }
+    Ok(())
 }
 
 fn units(value: &Json) -> Result<U256> {
@@ -83,7 +108,7 @@ impl Check {
         policy: Policy,
         snapshot: &Json,
         mut read: impl FnMut(Address, Vec<u8>) -> Result<U256>,
-    ) -> Result<()> {
+    ) -> PreparationResult<()> {
         snapshot.config_fields("local CLOB balance-allowance", &["balance", "allowances"])?;
         // Balances belong to the separate resource check. They cannot prove
         // a permission. A case alias must not choose the first of two values.
@@ -97,20 +122,18 @@ impl Check {
                 .insert(parse_address(address)?, units(value)?)
                 .is_some()
             {
-                return Err(invalid("ambiguous local CLOB allowance"));
+                return Err(invalid("ambiguous local CLOB allowance").into());
             }
         }
         if required == 0 {
-            return Err(invalid("empty controlled order"));
+            return Err(invalid("empty controlled order").into());
         }
         match side {
             Side::Buy => {
                 let exchange = amounts
                     .get(&self.exchange)
                     .ok_or_else(|| invalid("exchange allowance missing"))?;
-                if !policy.covers(*exchange, required) {
-                    return Err(invalid("pUSD exchange allowance insufficient"));
-                }
+                policy.require(*exchange, required, PlacementRefusal::ExchangeAllowanceInsufficient)?;
                 if let Some(spender) = self.adapter {
                     let approved = match amounts.get(&spender) {
                         Some(value) => *value,
@@ -123,26 +146,29 @@ impl Check {
                             .abi_encode(),
                         )?,
                     };
-                    if !policy.covers(approved, required) {
-                        return Err(invalid("pUSD adapter allowance insufficient"));
-                    }
+                    policy.require(approved, required, PlacementRefusal::AdapterAllowanceInsufficient)?;
                 }
             }
             Side::Sell => {
                 for operator in [Some(self.exchange), self.adapter].into_iter().flatten() {
                     // A numerical amount is never ERC-1155 operator evidence.
                     // An explicit denial cannot be repaired by a second read.
-                    if amounts.get(&operator) == Some(&U256::ZERO)
-                        || read(
-                            self.ledger,
-                            isApprovedForAllCall {
-                                account: self.owner,
-                                operator,
-                            }
-                            .abi_encode(),
-                        )? != U256::ONE
-                    {
-                        return Err(invalid("outcome operator not approved"));
+                    if amounts.get(&operator) == Some(&U256::ZERO) {
+                        return Err(PlacementRefusal::OutcomeOperatorNotApproved.into());
+                    }
+                    let approved = read(
+                        self.ledger,
+                        isApprovedForAllCall {
+                            account: self.owner,
+                            operator,
+                        }
+                        .abi_encode(),
+                    )?;
+                    if approved == U256::ZERO {
+                        return Err(PlacementRefusal::OutcomeOperatorNotApproved.into());
+                    }
+                    if approved != U256::ONE {
+                        return Err(invalid("invalid operator approval").into());
                     }
                 }
             }
@@ -158,9 +184,9 @@ pub(super) fn verify(
     side: Side,
     required: u128,
     snapshot: &Json,
-) -> Result<()> {
+) -> PreparationResult<()> {
     if client.live {
-        return Err(invalid("controlled permission check outside loopback"));
+        return Err(invalid("controlled permission check outside loopback").into());
     }
     let polygon = Polygon {
         agent: &client.rpc,
@@ -186,6 +212,22 @@ mod tests {
             .set("allowances", rows)
     }
 
+    fn refusal(result: PreparationResult<()>) -> Option<PlacementRefusal> {
+        result.unwrap_err().0.get_ref()?.downcast_ref::<PlacementRefusal>().copied()
+    }
+
+    #[test]
+    fn placement_refusal_requires_an_unambiguous_exchange_amount() {
+        let exchange = claim(true).route().unwrap().exchange;
+        let row = |value| Json::object().set(exchange, Json::str(value));
+        let check = |rows| verify_exchange(&snapshot(rows), exchange, 10);
+        assert!(check(row("10")).is_ok());
+        assert_eq!(refusal(check(row("9"))), Some(PlacementRefusal::ExchangeAllowanceInsufficient));
+        for rows in [Json::object(), row(""), row("invalid"), row("0").set(exchange.to_ascii_lowercase(), Json::str("10"))] {
+            assert_eq!(refusal(check(rows)), None);
+        }
+    }
+
     #[test]
     fn controlled_permission_requires_the_exact_spender_and_policy() {
         let mut asset = claim(true);
@@ -200,12 +242,13 @@ mod tests {
         let entry = |amount: &str| Json::object().set(route.exchange, Json::str(amount));
         let max = U256::MAX.to_string();
         assert!(verify(entry("5500000"), Policy::Finite).is_ok());
-        assert!(verify(entry("5499999"), Policy::Finite).is_err());
-        assert!(verify(entry("5500000"), Policy::Unconfirmed).is_err());
+        assert_eq!(refusal(verify(entry("5499999"), Policy::Finite)), Some(PlacementRefusal::ExchangeAllowanceInsufficient));
+        assert_eq!(refusal(verify(entry("0"), Policy::Unconfirmed)), Some(PlacementRefusal::ExchangeAllowanceInsufficient));
+        assert_eq!(refusal(verify(entry("5500000"), Policy::Unconfirmed)), Some(PlacementRefusal::AllowancePolicyUnmet));
         assert!(verify(entry("5500000"), Policy::Maximum).is_err());
         assert!(verify(entry(&max), Policy::Maximum).is_ok());
         assert!(verify(entry(&max), Policy::Unconfirmed).is_ok());
-        assert!(verify(Json::object(), Policy::Finite).is_err());
+        assert_eq!(refusal(verify(Json::object(), Policy::Finite)), None);
         assert!(verify(
             entry(&max).set(route.exchange.to_ascii_lowercase(), Json::str("0")),
             Policy::Maximum
@@ -219,7 +262,7 @@ mod tests {
             "05500000",
             &format!("{max}0"),
         ] {
-            assert!(verify(entry(value), Policy::Finite).is_err());
+            assert_eq!(refusal(verify(entry(value), Policy::Finite)), None);
         }
 
         asset.negative_risk = None;
@@ -247,7 +290,11 @@ mod tests {
                     Ok(approved)
                 },
             );
-            assert_eq!(result.is_ok(), approved == U256::MAX);
+            if approved == U256::MAX {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(refusal(result), Some(PlacementRefusal::AdapterAllowanceInsufficient));
+            }
         }
         let denied = snapshot(rows.set(route.position_operations, Json::str("0")));
         assert!(check
@@ -300,11 +347,13 @@ mod tests {
                     },
                 );
                 assert_eq!(index, denied.map_or(operators.len(), |i| i + 1));
-                assert_eq!(result.is_ok(), denied.is_none());
+                if denied.is_none() {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(refusal(result), Some(PlacementRefusal::OutcomeOperatorNotApproved));
+                }
             }
-            assert!(check
-                .verify(Side::Sell, 1, Policy::Finite, &value, |_, _| Ok(U256::MAX))
-                .is_err());
+            assert_eq!(refusal(check.verify(Side::Sell, 1, Policy::Finite, &value, |_, _| Ok(U256::MAX))), None);
             assert!(check
                 .verify(Side::Sell, 1, Policy::Finite, &value, |_, _| Err(invalid(
                     "stale peer"

@@ -78,29 +78,17 @@ def exercise_workers(out, peer, proc, control, bins, db, svc, call, status, chec
         request = activation_command(out, bins, grant_id, start + duration, strategy=name, grant_generation=3)
         commands[name] = request
         ready()
-        for attempt in range(5):
-            review = call(dict(action="PREFLIGHT", command=request))
-            assert review["status"] == "PREFLIGHTED", review.get("reason")
-            confirm = dict(action="CONFIRM_CONTRACT", command=request, review_sha256=review["review_sha256"])
-            if name == "B" and attempt == 0:
-                wait_for(status, lambda r: revision(r) > review["financial_revision"], seconds=6)
-            response = call(confirm)
-            if response["status"] == "DURABLE":
-                assert name == "A" or attempt > 0
-                break
-            assert name == "B" and response["status"] == "BLOCKED" and response.get("reason") == (
-                "invalid input: DESK_CONTRACT_REVIEW_CHANGED"), (name, response["status"], response.get("reason"))
-            observed = call(dict(action="STATUS", grant_id=grant_id, grant_generation=3, desktop_commands=[request]))
-            assert observed["status"] == "OK" and not observed["receipts"]
-            observed = status()
-            assert observed["capital"]["grant"] == dict(opening, grant_generation=3)
-            assert [c["strategy_id"] for c in observed["capital"]["contracts"]] == ["A"]
-            assert [w["strategy_id"] for w in observed["workers"]] == ["A"]
-            assert revision(observed) > review["financial_revision"]
-            funds(observed)
-            print("PASS stale B activation refused without a receipt, reviewing again", flush=True)
-        else:
-            raise AssertionError("No stable activation review window")
+        review = call(dict(action="PREFLIGHT", command=request))
+        assert review["status"] == "PREFLIGHTED", review.get("reason")
+        if name == "B":
+            # A only emits flat decisions. No reservation or grant may change.
+            advanced = wait_for(status, lambda r: revision(r) > review["financial_revision"], seconds=6)
+            assert advanced["capital"]["grant"] == dict(opening, grant_generation=3)
+            assert [c["strategy_id"] for c in advanced["capital"]["contracts"]] == ["A"]
+            funds(advanced)
+        confirm = dict(action="CONFIRM_CONTRACT", command=request, review_sha256=review["review_sha256"])
+        response = call(confirm)
+        assert response["status"] == "DURABLE", (name, response["status"], response.get("reason"))
         active = wait_for(status, lambda row: name in workers(row))
         print("PASS active", name, "PID", workers(active)[name], "activation revision",
               review["financial_revision"], flush=True)

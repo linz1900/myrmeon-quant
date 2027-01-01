@@ -362,8 +362,19 @@ fn installed_orders_and_decisions(
             .as_ref()
             .is_some_and(|page| page.contains(&decision_index))
         {
+            let risk_reason = match &receipt.disposition {
+                Disposition::Rejected { code } if code == "RISK_RESTRICTED" => event.payload
+                    .get("detail").and_then(Json::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')),
+                _ => None,
+            };
+            let decision = match &receipt.disposition {
+                Disposition::Rejected { code } => Json::object()
+                    .set("failure", admission_failure(risk_reason.unwrap_or(code))),
+                _ => Json::object(),
+            };
             decisions.push(
-                Json::object()
+                decision
                     .set("kind", Json::str(event.event_type.as_str()))
                     .set("ordinal", Json::int(event.sequence as i64))
                     .set("sequence", Json::int(event.sequence as i64))
@@ -372,13 +383,7 @@ fn installed_orders_and_decisions(
                     .set("logical_ns", Json::int(event.logical_time.ticks_ns))
                     .set("decision", Json::str(receipt.decision_key))
                     .set("disposition", receipt.disposition.to_json())
-                    .set("risk_reason", match &receipt.disposition {
-                        Disposition::Rejected { code } if code == "RISK_RESTRICTED" => event.payload
-                            .get("detail").and_then(Json::as_str)
-                            .filter(|s| s.len() <= 64 && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
-                            .map_or(Json::Null, Json::str),
-                        _ => Json::Null,
-                    })
+                    .set("risk_reason", risk_reason.map_or(Json::Null, Json::str))
                     .set("orders", Json::int(receipt.order_refs.len() as i64))
                     .set(
                         "economic_revision",
@@ -436,6 +441,14 @@ fn finish(response: Json, data: Json, next: Json) -> Json {
         .set("observed_at_ns", Json::int(jsonutil::now_ns()))
 }
 
+pub(crate) fn admission_failure(code: &str) -> Json {
+    let category = if !code.is_empty() && code.len() <= 96
+        && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    { code } else { "UNCLASSIFIED" };
+    Json::object().set("source", Json::str("local"))
+        .set("stage", Json::str("ADMISSION")).set("category", Json::str(category))
+}
+
 // Recorded transport facts are independent of the economic order state.
 // A missing cancellation after an unclean epoch boundary is never a retry grant.
 pub(crate) fn with_order_facts(row: Json, core: &EconomicCore, order: &OrderEntry) -> Json {
@@ -446,6 +459,28 @@ pub(crate) fn with_order_facts(row: Json, core: &EconomicCore, order: &OrderEntr
     } else {
         Json::str(order.cancel_transport.map_or("PENDING", |kind| kind.as_str()))
     };
+    // Account activity, contract status and replayed history share the original
+    // sizing terms. Fills and releases change the hold, never the budget.
+    let mut row = if let Some(budget) = order.buy_budget {
+        let asset = if order.product == Product::Spot {
+            core.config().quote.as_str()
+        } else {
+            "pUSD"
+        };
+        budget.write_for(order.product, row).set("budget_asset", Json::str(asset))
+    } else {
+        row
+    };
+    if order.state == myrmeon_core::oms::OrderState::ProvenNotSent {
+        if let Some((wire, local, detail)) = core.unsent_cause(&order.id) {
+            let category = detail.or_else(|| crate::gateway::diagnostic_not_sent(
+                myrmeon_core::event::TransportKind::ProvenNotSent, wire)).unwrap_or("UNCLASSIFIED");
+            row = row.set("failure", Json::object()
+                .set("source", Json::str("local"))
+                .set("stage", Json::str(if local { "SERVICE_BEFORE_HANDOFF" } else { "GATEWAY_BEFORE_WRITE" }))
+                .set("category", Json::str(category)));
+        }
+    }
     row.set("writer_started", Json::Bool(order.writer_started))
         .set("handed_off", Json::Bool(order.handed_off))
         .set("cancel_state", cancel)

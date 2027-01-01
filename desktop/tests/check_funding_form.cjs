@@ -243,7 +243,7 @@ for (const zh of [true,false]) {
 let snapshot;
 const { FundingPage } = component("FundingPage",".tsx",{
   "@tanstack/react-query":{useQueryClient:()=>({}),useQuery:({queryKey})=>queryKey[0]==="funding"?{data:snapshot}:{}},
-  "../../fundingApi":{}, "../../personalAccounts":{}, "./FundingFlow":{}, "./Funding.css":{}, "./FundingPerformance":{},
+  "../AccountBalance":component("../AccountBalance"), "../../fundingApi":{}, "../../personalAccounts":{serviceStatusLabel:()=>"Available"}, "./FundingFlow":{}, "./Funding.css":{}, "./FundingPerformance":{},
   "./FundingForm":{allocationTotal,positionExit}, "../../refresh":{useAutoQuery:()=>({}),useEconomicRefresh:()=>{},useRefreshSettings:()=>({})}
 });
 function overview(grant,language="en") {
@@ -256,6 +256,58 @@ assert.doesNotMatch(overview(termOff),/Invalid Date|Extend grant deadline|Budget
 assert.doesNotMatch(overview({}),/Total cap off|No grant deadline|Invalid Date/);
 assert.match(overview(view.grant),/1,000.*Budget and expiry/);
 console.log("PASS bilingual OFF review, verified capacity, separate review expiry, unknown terms and overview actions");
+function liveOverview(patch = {}, language = "en") {
+  snapshot = {...desk, manual_free:"5", account_available:"16", account_available_until_ms:Date.now()+60000,
+    personal:{product:"SPOT",connected:true,stopped:false,sync_ready:true,next_step:"CHECK_ACTIVITY"}, ...patch};
+  return renderToStaticMarkup(createElement(FundingPage,{scope:desk,language}));
+}
+assert.match(liveOverview(), /Available balance 16 USDT.*Manual book balance<\/dt><dd>5/);
+assert.match(liveOverview({account_available:"0"}, "zh"), /账户可用余额 0 USDT/);
+assert.doesNotMatch(liveOverview({grant:view.grant}), /Grant remaining/);
+assert.match(liveOverview({grant:view.grant}), /Strategy grant limit.*Limits and grant.*Allocated principal/);
+const directBook = liveOverview({books:[{...source, account_task_v1:"desktop", allowed_actions:[],
+  blocked_reasons:[], committed:"0", deployed:"13", principal:"0", profit:"-1.5"}]});
+assert.match(directBook, /Deployed<\/span><b>13<\/b>.*Account balance/);
+assert.doesNotMatch(directBook, /Book trading limit|Return on initial principal|Top-up limit/);
+for (const patch of [{account_available:null}, {account_available:"1e2"}, {stage:"STALE"}, {stage:"PENDING"},
+    {account_available_until_ms:Date.now()-1}, {account_available_until_ms:undefined}]) {
+  assert.match(liveOverview(patch), /Available balance — Unverified/);
+}
+console.log("PASS service balance distinct from manual cash, verified zero, missing, stale and pending reads");
+
+const { ServiceBalance } = component("../AccountBalance");
+const cash = {asset:"pUSD", available:"0.01", venue_free:"20.33", desk_free:"20.11", shared_free:"0",
+  reserved:"0.22", ledger_free:"20.11", external_hold:"20", external_fee_bound:"0.1"};
+const prediction = {asset:cash.asset, account_available:cash.available, account_cash:cash,
+  personal:{product:"PREDICTION_CLAIM",connected:true,stopped:false,sync_ready:true,next_step:"CHECK_ACTIVITY",
+    account_snapshot:{asset:cash.asset, observed_at_ms:Date.now(), available:cash.venue_free,
+      external_hold:cash.external_hold, external_fee_bound:cash.external_fee_bound}}};
+function settingsBalance(language, patch = {}) {
+  return renderToStaticMarkup(createElement(ServiceBalance, {language, details:true, account:{
+    credential_revision:2,service_status:"needs_review",
+    local_read:{cash,expires_at_ms:Date.now()+60000,trusted:true,finished:3,matched:3,...patch}}}));
+}
+for (const language of ["zh","en"]) {
+  const zh = language === "zh";
+  const funds = liveOverview(prediction,language);
+  for (const html of [funds, settingsBalance(language)]) {
+    assert.match(html,zh ? /账户可用余额 0\.01 pUSD.*交易所可用 20\.33 pUSD.*本机订单预占 0\.22 pUSD/
+      : /Available balance 0\.01 pUSD.*Exchange available 20\.33 pUSD.*Local order reserves 0\.22 pUSD/);
+    assert.match(html,zh ? /外部挂单本金 20 pUSD.*外部挂单手续费上限 0\.1 pUSD.*账本可用 20\.11 pUSD/
+      : /External order principal 20 pUSD.*External order fee cap 0\.1 pUSD.*Ledger free 20\.11 pUSD/);
+  }
+  assert.match(funds, zh ? /外部挂单手续费上限<\/dt><dd>0\.1<\/dd>/ : /External order fee cap<\/dt><dd>0\.1<\/dd>/);
+  assert.match(settingsBalance(language,{cash:{...cash,external_fee_bound:null}}),
+    zh ? /外部挂单手续费上限 —/ : /External order fee cap —/);
+  for (const html of [settingsBalance(language,{expires_at_ms:Date.now()-1}),settingsBalance(language,{matched:2}),
+      liveOverview({...prediction,account_available_until_ms:Date.now()-1},language),
+      liveOverview({...prediction,stage:"STALE"},language)]) {
+    assert.doesNotMatch(html,/Balance details|余额明细|0\.01 pUSD|0\.1 pUSD|<dd>0\.1<\/dd>|<dd>20<\/dd>/);
+  }
+}
+assert.doesNotMatch(liveOverview({...prediction,account_cash:{...cash,asset:"USDT"}}),/Balance details/);
+assert.doesNotMatch(liveOverview({...prediction,account_available:"0"}),/Balance details/);
+console.log("PASS bilingual balance details, external principal, fee cap, matching cash and expiry");
 
 for (const [amount,offset] of [["1200",0],["800",0],["1000",0],["1000",-3600000],["800",86400000]]) {
   assert.deepEqual(request("renew",{amount,deadline:localTime(oldEnd+offset)}),

@@ -253,6 +253,7 @@ impl EconomicCore {
         let receipt = self.record_extension(command, &event, effect);
         self.capital.pending = Some(PendingCapital {
             command_id: receipt.command_id.clone(),
+            prior_membership: None,
             affected_strategies: BTreeSet::new(),
             all_managed: false,
             credits: BTreeMap::new(),
@@ -511,6 +512,7 @@ impl EconomicCore {
             command.previous_expires_at_ms
         };
         let mut prior = grant.clone();
+        self.capital.undo_later_additions(&mut prior, receipt.sequence)?;
         prior.expires_at_ms = Some(command.previous_expires_at_ms);
         self.check_prior_grant(&prior, &command)?;
         if grant.expires_at_ms != Some(expected_term)

@@ -1,5 +1,7 @@
 # ADR 0217 · Cash availability after a contract ends
 
+The last sentence is superseded for new ordinary cash contracts by [ADR 0220](0220-account-funded-contracts.md).
+
 Extends [ADR 0216](0216-expired-cash.md). The placement lifecycle controls eligibility for new orders. Settlement controls the amount available.
 
 A successful contract-bound strategy stop records the target and original command. The owner rechecks the current identity and journals a single myrmeon-contract-ended/1 event for the matching generation. After interruption the durable revocation log can supply the pending closure. Unbound stops, account maintenance and resumable pauses do not establish contract termination. A replacement contract cannot inherit an old close request.

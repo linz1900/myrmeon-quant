@@ -1,14 +1,16 @@
 import { useEconomicRefresh } from "../../refresh";
-import { useReviews, ReviewAction } from "./ReviewInbox";
+import { usePendingActivity, useReviews, ReviewAction } from "./ReviewInbox";
 import type { PersonalAccountStatus } from "../../api";
-import {useState} from "react";
-import {infiniteQueryOptions, useInfiniteQuery, useQuery, useQueryClient} from "@tanstack/react-query";
+import {useEffect, useRef, useState} from "react";
+import {infiniteQueryOptions, useInfiniteQuery, useQuery, useQueryClient, type QueryClient} from "@tanstack/react-query";
 import {operatorContract, operatorHistory, personalActivity, type OperatorOrder, type OperatorReceipt} from "../../api";
 import type {Language} from "../../i18n";
 import {faultMessage} from "../../personalAccounts";
 import {perpetualHistoryTargets} from "./contractPage";
 import {orderPage, venueTradeId} from "./orderHistory";
 import {activitySnapshot, type ActivityCursor, type OrderContract} from "./accountOrders";
+
+import {refusal} from "./orderFailure";
 
 type Row = Record<string,unknown>;
 const names: Record<string,string> = {
@@ -43,6 +45,9 @@ export const time=(ns:unknown)=>{
  return Number.isFinite(date.getTime())?date.toISOString().slice(0,23).replace("T"," "):"—";
 };
 const reasons: Record<string,[string,string]> = {
+ PROVEN_NOT_SENT:["确认未发送","Confirmed unsent"],
+ RESTART_REVIEW_REQUIRED:["服务已重启，需重新审核","Service restarted. Review required"],
+ WITHDRAWN_BEFORE_DISPATCH:["发送前已撤回","Withdrawn before dispatch"],
  EXECUTION_BOOK_STALE:["盘口数据已过期","Order book is out of date"],
  EXECUTION_BOOK_INCOMPLETE:["盘口报价不完整","Order book is missing a valid bid or ask"],
  EXECUTION_BOOK_SESSION_PENDING:["行情连接已断开","Market data disconnected"],
@@ -67,6 +72,14 @@ export function label(key:unknown,lang:Language){
  if(value==="SENT")return lang==="zh"?"等待交易所确认":"Awaiting venue confirmation";
  if(Object.hasOwn(reasons,value))return reasons[value][lang==="zh"?0:1];
  return lang==="zh"?names[value]??value:value.replaceAll("_"," ").toLowerCase();
+}
+
+export function OrderRefusal({order, language, admission = false}: {
+ order: Row; language: Language; admission?: boolean;
+}) {
+ const info = refusal(order, language, label, admission);
+ return info ? <>{info.heading}{info.category && <> · <code>{info.category}</code></>}
+   {info.advice && <> · {info.advice}</>}</> : null;
 }
 
 export function transportText(row:Row,zh:boolean){
@@ -97,13 +110,18 @@ function cancelText(value:string,zh:boolean){
     case "CANCEL_HANDED_OFF":return zh?"撤单已交付发送":"Cancellation handed off";
     case "CANCEL_POSSIBLY_SENT":return zh?"撤单可能已发送，结果待核对":"Cancellation possibly sent, outcome unknown";
     case "CANCEL_PROVEN_NOT_SENT":return zh?"撤单确认未发送":"Cancellation confirmed unsent";
+    case "CANCEL_REFUSED":return zh?"撤单被拒，原单状态待核对":"Cancellation refused. Order status unverified.";
+    case "CANCEL_REFUSED_OPEN":return zh?"上次撤单被拒，核对时原单仍有余量":"Cancellation refused. Open remainder verified at last check.";
     default:return zh?"撤单状态待核对":"Cancellation unverified";
   }
 }
 
 export function orderProgress(o:Row, zh:boolean) {
   const cancel=String(o.cancel_state??o.cancel_transport??(o.cancel_attempt?"PENDING":""));
-  const unresolvedCancel=!!cancel && cancel!=="CANCEL_PROVEN_NOT_SENT";
+  // A refusal alone cannot authorize another attempt. Only the separate
+  // native observation resolves it, and current authority is checked below.
+  const verifiedOpen=cancel==="CANCEL_REFUSED_OPEN" && (o.state==="ACKED" || o.state==="PARTIALLY_FILLED");
+  const unresolvedCancel=!!cancel && cancel!=="CANCEL_PROVEN_NOT_SENT" && !verifiedOpen;
   const terminal=["FILLED","CANCELED","EXPIRED","PROVEN_NOT_SENT","REJECTED"].includes(String(o.state));
   const progress=cancel?(terminal?(zh?"撤单记录 · ":"Cancellation history · "):"")+cancelText(cancel,zh):"";
   const canCancel=o.cancelable===true && !unresolvedCancel && !terminal && o.state!=="UNKNOWN";
@@ -118,27 +136,29 @@ function Cancel({id,order,zh,onChanged,account,requestId,revision,nativeRow}: {
   const [busy,setBusy]=useState(false);
   const [note,setNote]=useState("");
   const native=!!account && !!requestId && !!revision;
+  const inFlight=useRef(false);
   async function check(confirm=false){
-    if(busy)return;
-    if(!confirm)setPending(undefined);
+    if(inFlight.current || (confirm && !pending))return;
+    inFlight.current=true;
+    // Consume this review before IPC, even if the reply is lost.
+    setPending(undefined);
     setBusy(true);setNote("");
     try{
       if(native){
         if(confirm){
-          if(!pending || pending.row.id!==order || pending.revision!==revision || nativeRow?.cancelable!==true){
-            setPending(undefined);
+          if(!pending || pending.row.id!==order || pending.revision!==revision ||
+              !nativeRow || nativeRow.id!==order || nativeRow.revision!==revision || !orderProgress(nativeRow,zh).canCancel){
             setNote(zh?"订单已变化，请重新核对。":"Order changed. Review it again.");
             onChanged?.();
             return;
           }
-          setPending(undefined);
           try{
             await operatorContract({account:account!,request_id:requestId!,operation:"CANCEL",order,order_revision:pending.revision});
             setNote(zh?"正在核对撤单结果，请以原订单终态为准。":"Checking cancellation. Verify the final order state.");
           }catch{
             setNote(zh?"撤单结果未知，请核对原订单，勿重复提交。":"Cancellation outcome unknown. Verify the original order before retrying.");
           }finally{onChanged?.();}
-        }else if(nativeRow?.cancelable===true && nativeRow.id===order && revision && nativeRow.revision===revision){
+        }else if(nativeRow && nativeRow.id===order && revision && nativeRow.revision===revision && orderProgress(nativeRow,zh).canCancel){
           // Keep the native state, original quantity, fills and cancellation status.
           setPending({revision,row:{...nativeRow,id:order,revision,cancelable:true} as OperatorOrder});
         }else setNote(zh?"当前不可撤，请刷新原请求。":"Cancellation unavailable. Refresh the original request.");
@@ -154,7 +174,7 @@ function Cancel({id,order,zh,onChanged,account,requestId,revision,nativeRow}: {
      else if(row&&orderProgress(row,zh).canCancel)setPending({revision:s.revision,row});
      else setNote(zh?"当前不可撤，请核对原合同。":"Cancellation unavailable. Check the contract.");
    }catch{setNote(zh?"结果未确认，请先核对原合同，勿重复提交。":"Unconfirmed. Verify the contract before retrying.");}
-   finally{if(!native && confirm && pending)onChanged?.();setBusy(false);}
+   finally{inFlight.current=false;setBusy(false);if(!native && confirm && pending)onChanged?.();}
  }
  return <div>{pending?<><p>{pending.row.instrument} · {pending.row.side} @ {pending.row.price} · {zh?"已成交":"Filled"} {pending.row.filled}</p>
  <p>{zh?"仅撤销此单未成交部分。撤单期间仍可能成交。":"Cancel only the remainder. Fills can still arrive."}</p>
@@ -168,23 +188,46 @@ type ActivityPage=Awaited<ReturnType<typeof personalActivity>>;
 type ActivityRequest=ActivityPage["requests"][number];
 type OpenContract = (target: OrderContract) => void;
 
-export function Orders({rows,status,language,contract,onChanged,account,withdraw,busy,onContract,selectedOrder,historyTargets}:{status?:PersonalAccountStatus;historyTargets?:Map<string,OrderContract>;rows:Row[];language:Language;contract?:string;onChanged?:()=>void;account?:string;withdraw?:(id:string)=>void;busy?:boolean;onContract?:OpenContract;selectedOrder?:string}){
- const zh=language==="zh", tr=(a:string,b:string)=>zh?a:b;
- const reviews = useReviews(account ? rows : [], account ?? "", status);
- const [filter,setFilter]=useState(() => account && window.location.hash === "#/orders/pending" ? 6 : 0);
- const [open,setOpen]=useState("");
+const pendingFilter = 6;
+function orderFilters(language: Language) {
+ const tr = (a:string,b:string)=>language==="zh"?a:b;
  const filters:[string,string[]][]=[
   [tr("全部","All"),[]],[tr("挂单 / 已受理","Working / accepted"),["ACKED"]],[tr("部分成交","Partial"),["PARTIALLY_FILLED"]],
   [tr("已成交","Filled"),["FILLED"]],[tr("已撤销","Canceled"),["CANCELED"]],
   [tr("失败","Failed"),["PROVEN_NOT_SENT","REJECTED"]],[tr("待核对","Unknown"),["UNKNOWN"]],
   [tr("等待确认","Pending"),["INSTALLED","SENT","WAITING","AWAITING_JOURNAL"]],[tr("已过期","Expired"),["EXPIRED"]]];
- const inbox = !!account && filters[filter][1].includes("UNKNOWN");
- const visible=rows.filter(o=>!filter || (inbox ? reviews.items.some(i => i.id === String(o.id ?? o.logical_order_id ?? (o._request as Row)?.request_id ?? "")) : filters[filter][1].includes(String(o.state))));
+ return filters;
+}
+
+function OrderFilters({filter, select, language, account}: {
+ filter:number; select:(value:number)=>void; language:Language; account?:boolean;
+}) {
+ return <div className="toolbar">
+   <span>{account ? (language==="zh"?"待核对含本账户全部页面":"Unknown covers the entire account")
+     : (language==="zh"?"本页筛选":"Filter page")}</span>
+   {orderFilters(language).map(([name],i)=><button key={i} className="ghost" aria-pressed={filter===i} onClick={()=>select(i)}>{name}</button>)}
+ </div>;
+}
+
+export function Orders({rows,status,language,contract,onChanged,account,withdraw,busy,onContract,selectedOrder,historyTargets,accountFilter}:{accountFilter?:number;status?:PersonalAccountStatus;historyTargets?:Map<string,OrderContract>;rows:Row[];language:Language;contract?:string;onChanged?:()=>void;account?:string;withdraw?:(id:string)=>void;busy?:boolean;onContract?:OpenContract;selectedOrder?:string}){
+ const zh=language==="zh", tr=(a:string,b:string)=>zh?a:b;
+ const [localFilter, setLocalFilter] = useState(0);
+ const filter = accountFilter ?? localFilter;
+ const [open,setOpen]=useState("");
+ const [reviewPage,setReviewPage]=useState(0);
+ const inbox = !!account && filter === pendingFilter;
+ const reviews = useReviews(inbox ? rows : undefined, account ?? "", status);
+ const pages = Math.ceil(reviews.items.length / 25);
+ const current = Math.max(0, Math.min(reviewPage, pages - 1));
+ const filters = orderFilters(language);
+ const visible = inbox ? reviews.items.slice(current * 25, current * 25 + 25).map(item => item.row)
+   : rows.filter(o=>!filter || filters[filter][1].includes(String(o.state)));
  return <section className="order-activity">
- <div className="toolbar"><span>{tr("本页筛选","Filter page")}</span>{filters.map(([name],i)=><button key={i} className="ghost" aria-pressed={filter===i} onClick={()=>setFilter(i)}>{name}</button>)}</div>
+ {accountFilter == null && <OrderFilters filter={filter} select={setLocalFilter} language={language}/>}
  {!account&&<p className="muted small">{tr("按最后记录显示。已受理不保证仍在挂单。未生成订单的本地拒绝请看决策记录。","Last recorded status. Acceptance does not prove a working order. See Decisions for local refusals before order creation.")}</p>}
  {inbox && reviews.failed && <p role="alert">{tr("无法保存待核对记录。","Could not save local reviews.")}</p>}
- {inbox && !visible.length && !reviews.failed && <p className="muted">{tr("本页暂无待核对记录。","No unresolved reviews on this page.")}</p>}
+ {inbox && reviews.loading && <p role="status">{tr("正在核实…","Checking…")}</p>}
+ {inbox && !reviews.loading && !visible.length && !reviews.failed && <p className="muted">{tr("暂无待核对记录。","No unresolved reviews on this account.")}</p>}
  {visible.map((o,i)=>{
  const request=o._request as ActivityRequest|undefined;
  const id=String(o.id??o.logical_order_id??""), k=id?"order-"+id:request?"request-"+request.request_id:"row-"+i, state=String(o.state);
@@ -193,59 +236,82 @@ export function Orders({rows,status,language,contract,onChanged,account,withdraw
  const linked=target && (historical || target.account===account) && onContract;
  const sourceLabel=o._source==="manual"?"manual":o._source==="strategy"?tr("策略 · ","Strategy · ")+txt(o._strategy_id)
    :o._source==="external"?tr("外部订单","External"):tr("未归属","Unassigned");
+ const failure = request && !id
+   ? request.failure && refusal({state, failure: request.failure}, language, label, true)
+   : refusal(o, language, label);
+ const showRequest = request && state !== "UNKNOWN";
  const detail=request&&<p>{tr("原请求","Original request")} · {request.request_id}
-   {request.reason&&" · "+label(request.reason,language)}{request.write&&" · "+label(request.write,language)}</p>;
- if(request && !id)return <article key={k}>
-   <button className="order-line" aria-expanded={open===k} onClick={()=>setOpen(open===k?"":k)}>
-     <span><strong>{sourceLabel}</strong>
+   {showRequest && !failure && request.reason && " · "+label(request.reason,language)}
+   {!id && failure?.category && <> · <code>{failure.category}</code></>}
+   {showRequest && request.write && " · "+label(request.write,language)}</p>;
+ if(request && !id){
+   const original=request.original_terms;
+   const unit=original?.quantity_kind;
+   const isBudget=unit==="TOTAL_PUSD";
+   const unitLabel=isBudget?"pUSD":unit==="SHARES"?tr("份","shares"):unit==="BASE"?tr("基础资产","base units"):txt(unit);
+   return <article key={k}>
+   <button className="order-line order-with-source" aria-expanded={open===k} onClick={()=>setOpen(open===k?"":k)}>
+     <span><strong>{original?txt(original.instrument):tr("原交易条款不可用","Original terms unavailable")}</strong>
+       <small>{tr("请求","Request")} · {request.request_id}</small>
        {request._activity_ns&&<small>{tr("请求记录时间","Request recorded")} {time(request._activity_ns)} UTC</small>}</span>
-     <span>{label(request.reason,language)}</span>
-     <span>{label(request.write,language)}</span>
+     <span>{original?label(original.side,language):"—"}{original?.price!=null&&" @ "+txt(original.price)}
+       {original&&<small>{txt(original.order_type)}{original.time_in_force&&" · "+original.time_in_force}
+         {original.reduce_only===true&&" · "+label("REDUCE_ONLY",language)}</small>}</span>
+     <span>{original?(isBudget?tr("原始预算 ","Original budget "):tr("数量 ","Quantity "))+txt(original.quantity)+" "+unitLabel:"—"}
+       {original?.deadline_ns&&<small>{tr("发送截止","Send by")} {time(original.deadline_ns)} UTC</small>}</span>
      <span data-state={state}>{label(state,language)}
+       {failure ? <small>{failure.heading}</small> : showRequest && request.reason && <small>{label(request.reason,language)}</small>}
+       {showRequest && request.write && <small>{label(request.write,language)}</small>}
        {state==="UNKNOWN"&&<small>{tr("结果未知，请勿重复提交","Outcome unknown. Do not resubmit.")}</small>}
        {state==="AWAITING_JOURNAL"&&<small>{tr("确认前请勿重复提交","Do not resubmit while confirmation is pending")}</small>}
        {state==="WAITING"&&<small>{tr("就绪后可自动发送","May send automatically when ready")}</small>}
        {o.liability!=null&&o.liability!=="NONE"&&<small>{liabilityText(o.liability,zh)}</small>}
-     </span><span>{open===k?"−":"+"}</span>
+     </span><span className="order-source">{sourceLabel}</span><span>{open===k?"−":"+"}</span>
    </button>
    {inbox && <ReviewAction row={o} reviews={reviews} status={status} language={language}/>}
-   {open===k&&<div className="order-detail">{detail}</div>}
+   {open===k&&<div className="order-detail">{detail}
+     {failure?.advice && <p>{failure.advice}</p>}
+     {original&&<p>{txt(original.venue)} · {txt(original.product)}
+       {original.max_order!=null&&" · "+tr("单笔上限 ","Order cap ")+txt(original.max_order)}
+       {original.fee_upper_bps!=null&&" · "+tr("费率上限 ","Fee cap ")+txt(original.fee_upper_bps)+" bps"}</p>}
+   </div>}
    {o._source==="manual"&&state==="WAITING"&&withdraw&&Array.isArray(request.available_actions)&&request.available_actions.includes("WITHDRAW")&&
      <button className="ghost" disabled={busy} onClick={()=>withdraw(request.request_id)}>{tr("撤回请求","Withdraw request")}</button>}
  </article>;
- const failure=o.failure as Row|undefined;
- const budget=(o.buy_budget as Row)?.total_pusd??(o.quote_budget as Row)?.total;
+ }
+ const pusd=(o.buy_budget as Row)?.total_pusd;
+ const budget=pusd??(o.quote_budget as Row)?.total;
+ const budgetAsset=pusd!=null?"pUSD":o.budget_asset;
  const terms=o.native_order as Row|undefined;
  const {terminal,unresolvedCancel,progress,canCancel}=orderProgress(o,zh);
  const resting=state==="ACKED" && !!o.venue_order_id && !unresolvedCancel &&
    ["GTC","GTD"].includes(String(terms?.time_in_force??terms?.order_type)) &&
    ["LIMIT","LIMIT_MAKER","GTC","GTD"].includes(String(terms?.order_type)) &&
    String(o.filled_qty)==="0";
- const failed=["REJECTED","PROVEN_NOT_SENT"].includes(state);
  const events=(Array.isArray(o.timeline)?o.timeline:[]) as Row[];
  const fills=(Array.isArray(o.fills)?o.fills:[]) as Row[];
- const source=failure?.source==="local"||state==="PROVEN_NOT_SENT"?tr("本地","Local"):txt(failure?.source??o.venue);
  return <article key={k} className={linked?"order-with-contract":undefined}>
- {linked&&target&&<button type="button" className="ghost order-contract-link"
-    aria-label={tr("查看原合同 · ","View original contract · ")+target.strategy+tr(" · 版本 "," · Version ")+target.generation}
-    onClick={()=>linked(target)}><span>{target.strategy} <span aria-hidden>↗</span></span>
-    <small>{tr("策略 · 版本 ","Strategy · Version ")}{target.generation}</small></button>}
  <button className={account&&!linked?"order-line order-with-source":"order-line"} aria-expanded={open===k} onClick={()=>setOpen(open===k?"":k)}>
- {account&&!linked&&<span className="order-source">{sourceLabel}</span>}
  <span><strong>{txt(o.instrument)}</strong>{id===selectedOrder&&<small className="ledger-selected">{tr("所选订单","Selected order")}</small>}
  <small>{tr("委托时间","Order created")} {time(o.created_logical_ns??o.created_ns)} UTC</small></span>
  <span>{label(o.side,language)} @ {txt(o.price)}</span>
- <span>{tr("已成交","Filled")} {txt(o.filled_qty)}{budget==null?" / "+txt(o.qty):""}{budget!=null&&<small>{tr("预算 ","Budget ")}{txt(budget)}</small>}</span>
+ <span>{tr("已成交","Filled")} {txt(o.filled_qty)}{budget==null?" / "+txt(o.qty):""}{budget!=null&&<small>{tr("原始预算 ","Original budget ")}{txt(budget)}{budgetAsset?" "+txt(budgetAsset):""}</small>}</span>
  <span data-state={state}>{resting?tr("挂单中","Working"):label(state,language)}
  {transportText(o,zh)&&<small>{transportText(o,zh)}</small>}
  {progress&&<small>{progress}</small>}
  {o.liability!=null&&o.liability!=="NONE"&&<small>{liabilityText(o.liability,zh,!!selectedOrder)}</small>}
- {failed&&<small>{source} · {!!failure?.category&&failure.category!=="UNKNOWN"?label(failure.category,language):tr("原因未确认","Unspecified")}</small>}</span>
+ {failure && <small>{failure.heading}</small>}</span>
+ {account&&!linked&&<span className="order-source">{sourceLabel}</span>}
  <span>{open===k?"−":"+"}</span></button>
+ {linked&&target&&<button type="button" className="ghost order-contract-link"
+    aria-label={tr("查看原合同 · ","View original contract · ")+target.strategy+tr(" · 版本 "," · Version ")+target.generation}
+    onClick={()=>linked(target)}><span>{target.strategy} <span aria-hidden>↗</span></span>
+    <small>{tr("策略 · 版本 ","Strategy · Version ")}{target.generation}</small></button>}
  {inbox && <ReviewAction row={o} reviews={reviews} status={status} language={language}/>}
  {open===k&&<div className="order-detail">
  {detail}
- <p>{tr("订单","Order")} · {id||"—"} {!!failure?.code&&failure.code!=="NONE"?" · "+(failure.source==="polymarket"?"HTTP ":"")+txt(failure.code):""}</p>
+ <p>{tr("订单","Order")} · {id||"—"}{failure?.category && <> · <code>{failure.category}</code></>}</p>
+ {failure?.advice && <p>{failure.advice}</p>}
  {progress&&<p>{progress}{!terminal&&unresolvedCancel&&tr("。撤单期间仍可能成交，请勿重复提交。",". Fills can still arrive. Do not resubmit.")}</p>}
  {[o.reserved_cash,o.reserved_qty,o.reserved_fee,o.released].some(v=>v!=null&&Number(v)>0)&&<p>{tr("预留资金 / 数量","Reserved cash / quantity")} · {txt(o.reserved_cash)} / {txt(o.reserved_qty)} · {tr("单独预留手续费","Separate fee hold")} {txt(o.reserved_fee)} · {tr("已释放","Released")} {txt(o.released)}</p>}
  {events.length===0&&fills.length>0&&<section>
@@ -274,7 +340,13 @@ export function Orders({rows,status,language,contract,onChanged,account,withdraw
    return receipt&&/^[a-f0-9]{64}$/.test(id)&&["SENT","ACKED","PARTIALLY_FILLED"].includes(state)&&<Cancel id={receipt} order={id} zh={zh} onChanged={onChanged}/>;
  })()}
  </div>}</article>})}
- {!visible.length&&<p>{tr("本页没有匹配订单","No matching orders on this page")}</p>}</section>
+ {!inbox&&!visible.length&&<p>{tr("本页没有匹配订单","No matching orders on this page")}</p>}
+ {inbox&&pages>1&&<div className="toolbar">
+   <button className="ghost" disabled={!current} onClick={()=>setReviewPage(current-1)}>{tr("上一页","Previous")}</button>
+   <span>{current+1} / {pages}</span>
+   <button className="ghost" disabled={current+1>=pages} onClick={()=>setReviewPage(current+1)}>{tr("下一页","Next")}</button>
+ </div>}
+ </section>
 }
 
 export function ContractHistory({language,id,receipt,onContract}:{
@@ -334,10 +406,24 @@ export function ContractHistory({language,id,receipt,onContract}:{
 export function Decision({row,language}:{row:Row;language:Language}){
  const d=row.disposition as Row|undefined;
  const code=txt(d?.code==="RISK_RESTRICTED" && row.risk_reason ? row.risk_reason : d?.code);
+ const info = d?.disposition === "REJECTED" && refusal({
+   state: d.disposition, failure: row.failure ?? {source:"local", stage:"ADMISSION", category:code},
+ }, language, label, true);
+ if (info) return <span>{label(d?.disposition, language)} · {info.heading}
+   {info.category && <small>{info.category}</small>}{info.advice && <small>{info.advice}</small>}</span>;
  return <span>{label(d?.disposition??row.kind,language)}{code!=="—"&&
  <strong> · {language==="zh"?"本地":"Local"} · {label(code,language)} {language==="zh"&&names[code]?"("+code+")":""}</strong>}</span>
 }
 
+
+// Drop pre-submission pages and in-flight reads, including an initial empty read.
+// Only mounted views of the submitting account fetch again immediately.
+export function refreshSubmittedOrders(client: QueryClient, account: string) {
+ return client.resetQueries({
+   predicate: ({queryKey: [name, id]}) =>
+     id === account && (name === "personal-activity" || name === "local-pending"),
+ });
+}
 
 export function activityOptions(account:string|null,scope:(string|null)[]) {
  return infiniteQueryOptions({
@@ -375,13 +461,22 @@ function AccountPage({status,language,account,scope,onContract}:AccountProps){
  const [busy,setBusy]=useState(false);
  const [note,setNote]=useState("");
  const [trail,setTrail]=useState<ActivityCursor[]>([]);
+ const [filter,setFilter]=useState(() => window.location.hash === "#/orders/pending" ? pendingFilter : 0);
+ useEffect(()=>{
+   const selectPending=()=>{if(window.location.hash==="#/orders/pending")setFilter(pendingFilter);};
+   window.addEventListener("hashchange",selectPending);
+   return ()=>window.removeEventListener("hashchange",selectPending);
+ },[]);
+ const inbox=filter===pendingFilter;
+ const pending=usePendingActivity(account,status,inbox);
  const options=activityOptions(account,scope);
  const cursor=trail.at(-1)?.next_cursor??null;
- const view=useInfiniteQuery({...options,...(cursor?{
+ const view=useInfiniteQuery({...options,enabled:!!account&&!inbox,...(cursor?{
    queryKey:[...options.queryKey,cursor],initialPageParam:cursor,staleTime:0,gcTime:0,
  }:{})});
  const {changed,requests,orders,unverified,partial,last}=activitySnapshot(view.data?.pages[0],account,trail[0]);
  async function refresh(){
+   if(inbox){await pending.refetch();return;}
    setTrail([]);
    await queryClient.resetQueries({queryKey:options.queryKey,exact:true});
  }
@@ -400,16 +495,26 @@ function AccountPage({status,language,account,scope,onContract}:AccountProps){
  </section>;
  return <section className="panel live-account-orders">
    <div className="toolbar"><h3>{tr("账户订单","Account orders")}</h3>
-     <button className="ghost" disabled={view.isFetching||busy} onClick={()=>void refresh()}>{tr("刷新","Refresh")}</button></div>
+     <button className="ghost" disabled={view.isFetching||pending.isFetching||busy} onClick={()=>void refresh()}>{tr("刷新","Refresh")}</button></div>
+   <OrderFilters filter={filter} select={setFilter} language={language} account/>
    {note&&<p role="alert">{note}</p>}
-   {view.isPending?<p>{tr("正在核实…","Checking…")}</p>:view.error?<p role="alert">{tr("无法核实原账户记录，订单状态未知，不能视为无挂单。","Cannot verify this account's records. Order state is unknown; do not assume there are no working orders. ")+faultMessage(view.error)}</p>:view.data?<>
+   {inbox ? pending.isFetching||pending.isPending ? <p role="status">{tr("正在核实…","Checking…")}</p>
+     : pending.isError ? <p role="alert">{pending.error.message==="REVISION_CHANGED"?
+       tr("账户订单已变化，请刷新后重新核对。","Orders changed. Refresh to review them again."):
+       tr("无法核实待核对列表，请刷新重试。","Pending reviews unavailable. Refresh to retry.")}</p>
+     : <>
+       {pending.data.incomplete&&<p role="alert">{tr("账户恢复核对尚未完成，列表可能不完整。","Account reconciliation is incomplete. Some orders could be missing.")}</p>}
+       <Orders key={pending.data.revision} rows={pending.data.orders} accountFilter={filter}
+         status={status} language={language} account={account} onContract={onContract}/>
+     </>
+   : view.isPending?<p>{tr("正在核实…","Checking…")}</p>:view.error?<p role="alert">{tr("无法核实原账户记录，订单状态未知，不能视为无挂单。","Cannot verify this account's records. Order state is unknown; do not assume there are no working orders. ")+faultMessage(view.error)}</p>:view.data?<>
       {changed&&<p role="alert">{tr("账户订单已变化，请刷新以从第一页重新核对。","Orders changed. Refresh to restart from the first page.")}</p>}
       {partial&&<p role="alert">
         {last?.reason==="ACCOUNT_RECONCILIATION_INCOMPLETE"&&tr("账户恢复核对尚未完成。","Account reconciliation is incomplete. ")}
         {tr("订单列表不完整，可能还有其他挂单。","Some orders could be missing, including open orders.")}
         {unverified.size>0&&tr(`${unverified.size} 条请求待核对。`,` Verify ${unverified.size} ${unverified.size===1?"request":"requests"}.`)}
       </p>}
-      {orders.length>0?<Orders rows={orders} status={status} language={language} account={account} onContract={onContract} withdraw={withdraw} busy={busy} onChanged={()=>void afterChange()}/>:!partial&&last?.complete===true&&!cursor&&!requests.length?<p className="muted">{tr("暂无订单。","No orders yet.")}</p>:null}
+      {orders.length>0?<Orders rows={orders} accountFilter={filter} status={status} language={language} account={account} onContract={onContract} withdraw={withdraw} busy={busy} onChanged={()=>void afterChange()}/>:!partial&&last?.complete===true&&!cursor&&!requests.length?<p className="muted">{tr("暂无订单。","No orders yet.")}</p>:null}
       {!changed&&(cursor||last?.next_cursor)&&<div className="toolbar">
         <button className="ghost" disabled={!cursor||view.isFetching||busy} onClick={()=>setTrail(trail.slice(0,-1))}>{tr("上一页","Previous")}</button>
         <span>{zh?"第 "+(trail.length+1)+" 页":"Page "+(trail.length+1)}</span>

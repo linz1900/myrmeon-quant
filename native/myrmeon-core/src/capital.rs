@@ -7,6 +7,7 @@ use std::{
 };
 
 mod desk;
+mod strategy_addition;
 mod extension;
 pub use extension::GrantExtension;
 pub(crate) use extension::{ExtensionIntent, CONFIRMATION_SCHEMA};
@@ -449,6 +450,12 @@ impl CapitalContract {
             && self.definition.str_field("shared_quote_v1") == Ok("ACCOUNT_FREE")
     }
 
+    /// A signed task for a desk-funded attribution book. Historical contracts
+    /// with only shared_quote_v1 continue to require their original allocation.
+    pub fn account_task(&self) -> Option<&str> {
+        self.definition.get("account_task_v1").and_then(Json::as_str)
+    }
+
     /// A live order is admitted as a native request, never a strategy decision.
     pub fn check_execution_scope(&self, mode: crate::ids::Mode) -> Result<()> {
         if self.strategy.as_str() == DESK
@@ -463,7 +470,7 @@ impl CapitalContract {
         Ok(())
     }
 
-    /// Cash contracts restrict execution. Only an acknowledged transfer funds a book.
+    /// This per-order ceiling applies to both dedicated and account-funded books.
     pub fn desk_order_cap(&self) -> Result<Cash> {
         let invalid = || EconError::Unsupported("INVALID_DESK_CONTRACT_LIMITS");
         let terms = self.definition.get("desk_limits_v2").ok_or_else(invalid)?;
@@ -475,7 +482,7 @@ impl CapitalContract {
                 !fields.contains_key("manifest") || !fields.contains_key("program")
                     || fields.keys().any(|key| !matches!(key.as_str(),
                         "instrument" | "manifest" | "program" | "manual_exit" | "position_transfer" | "desk_limits_v2"
-                        | "restart_policy_v1" | "shared_quote_v1"))
+                        | "restart_policy_v1" | "shared_quote_v1" | "account_task_v1" | "add_strategy_v1"))
             })
         {
             return Err(invalid());
@@ -531,6 +538,13 @@ impl CapitalContract {
         {
             return Err(EconError::Unsupported("INVALID_CONTINUOUS_CONTRACT_PERMISSION"));
         }
+        if contract.definition.get("account_task_v1").is_some() {
+            identifier(contract.definition.str_field("account_task_v1")?)?;
+            if !contract.shared_quote() || contract.definition.get("desk_limits_v2").is_none() {
+                return Err(EconError::Unsupported("INVALID_ACCOUNT_CASH_CONTRACT"));
+            }
+        }
+        contract.check_strategy_addition()?;
         if contract.definition.get("desk_limits_v1").is_some() {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: obsolete cash contract"));
         }
@@ -1290,6 +1304,7 @@ impl CapitalOrderOwnership {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingCapital {
     pub command_id: String,
+    pub prior_membership: Option<Box<CapitalGrant>>,
     pub affected_strategies: BTreeSet<StrategyId>,
     pub all_managed: bool,
     pub credits: BTreeMap<StrategyId, Cash>,
@@ -1309,6 +1324,8 @@ pub struct CapitalState {
     pub(crate) grant: Option<CapitalGrant>,
     // Bind the current switched terms to their exact original command and receipt.
     pub(crate) switched_authorization: Option<Box<CapitalCommand>>,
+    // Exact first activations remain available after a contract is superseded.
+    pub(crate) strategy_additions: Vec<CapitalCommand>,
     pub(crate) expired_grant_generation: u64,
     // Fixed books have no revolving generation counter. Entries apply
     // only to the current contract and are removed on replacement.
@@ -1319,6 +1336,14 @@ pub struct CapitalState {
     pub(crate) books: BTreeMap<StrategyId, String>,
     pub(crate) contracts: BTreeMap<StrategyId, (CapitalGrantRef, CapitalContract)>,
     pub(crate) contract_books: BTreeMap<String, StrategyId>,
+    // Derived from the original activation receipts, never from a strategy tag.
+    pub(crate) activations: BTreeMap<StrategyId, BTreeMap<u64, String>>,
+    // Exact scoped ends survive replacement. Never infer them from expiry,
+    // grant revocation, a tag or the absence of a Worker.
+    pub(crate) contract_ends: BTreeMap<Digest, (u64, CapitalCommand)>,
+    // Journal sequence -> (authority time, original reviewed installation).
+    // An expiry can precede the last matching observation of a running drain.
+    pub(crate) desk_expiries: BTreeMap<u64, (u64, CapitalCommand)>,
     pub(crate) executions: BTreeMap<String, Option<String>>,
     pub(crate) order_owners: BTreeMap<LogicalOrderId, CapitalOrderOwnership>,
     pub(crate) receipts: BTreeMap<String, CapitalReceipt>,
@@ -1358,13 +1383,14 @@ impl CapitalState {
         self.grant.as_ref()
     }
 
-    /// Durable grant identity for delegation. A pending grant change fences
-    /// every task, but a posting to a single book does not replace the grant.
+    /// Renewal and revocation fence every task. An atomic first activation
+    /// preserves the original membership for existing workers until ACK.
     pub fn confirmed_grant(&self) -> Option<&CapitalGrant> {
         if self.pending.as_ref().is_some_and(|pending| pending.all_managed) {
             return None;
         }
-        self.grant().filter(|grant| !grant.revoked && !self.grant_expired())
+        self.pending.as_ref().and_then(|p| p.prior_membership.as_deref())
+            .or_else(|| self.grant()).filter(|grant| !grant.revoked && !self.grant_expired())
     }
 
     pub fn allocated_principal(&self) -> Cash {
@@ -1422,6 +1448,36 @@ impl CapitalState {
         self.contracts.get(strategy).map(|(_, contract)| contract)
     }
 
+    pub fn ended_contract(&self, command: &Digest) -> Option<(u64, &CapitalContract)> {
+        let (sequence, activation) = self.contract_ends.get(command)?;
+        let CapitalAction::ActivateContract { contract, .. } = &activation.action else { return None; };
+        Some((*sequence, contract))
+    }
+
+    pub fn expired_desk_contracts(&self) -> impl Iterator<Item = (u64, &CapitalContract)> {
+        self.desk_expiries.iter().filter_map(|(&seq, (_, activation))| {
+            let CapitalAction::ActivateContract { contract, .. } = &activation.action else { return None; };
+            Some((seq, contract))
+        })
+    }
+
+    fn verified_contract_end(&self, sequence: u64, activation: &CapitalCommand) -> Option<()> {
+        let CapitalAction::ActivateContract { contract, .. } = &activation.action else { return None; };
+        let owner = &contract.strategy;
+        let book = self.allocation_for_strategy(owner)?;
+        let current = self.contract(owner)?;
+        let (start, command) = self.activations.get(owner)?.range(..sequence).next_back()?;
+        let receipt = self.receipt(command)?;
+        (*start > 0 && command == &activation.command_id
+            && receipt.command_digest == Digest::of_json(&activation.to_json())
+            && receipt.effect.str_field("contract_id").ok()? == contract.contract_id
+            && receipt.effect.uint_field::<u64>("contract_generation").ok()? == contract.generation
+            && contract.allocation_id == book.allocation_id
+            && self.contract_books.get(&contract.contract_id)? == owner
+            && contract.generation <= book.revolving.as_ref()?.closed_contract_generation
+            && (contract.generation < current.generation || contract == current)).then_some(())
+    }
+
     pub fn contracts(&self) -> impl Iterator<Item = &CapitalContract> {
         self.contracts.values().map(|(_, contract)| contract)
     }
@@ -1434,6 +1490,33 @@ impl CapitalState {
             .then_some(contract)
     }
 
+    /// Preflight for the Service and the Core writer. This checks the stable
+    /// task/book binding only. Activation also checks the grant clock, prior
+    /// generation, actual ledger, account evidence and the instrument.
+    pub fn desk_contract_book_ready(&self, contract: &CapitalContract) -> bool {
+        let Some(grant) = self.confirmed_grant() else { return false };
+        let Some(scope) = grant.desk_source.as_ref() else { return false };
+        let owner = &contract.strategy;
+        let task = contract.account_task();
+        match self.allocation(&contract.allocation_id) {
+            Some(a) => a.strategy == *owner && !contract.adds_strategy()
+                && scope.allows(&a.task_id, owner)
+                && a.revolving.as_ref().is_some_and(|r| r.deficit.is_zero()
+                    && r.account_free == task.is_some())
+                && task.is_none_or(|id| id == a.task_id && contract.shared_quote()
+                    && self.contract(owner).is_some_and(|old| old.account_task() == Some(id)
+                        && old.allocation_id == a.allocation_id
+                        && old.generation.checked_add(1) == Some(contract.generation))),
+            None => contract.generation == 1 && contract.shared_quote()
+                && task.is_some_and(|id| if contract.adds_strategy() {
+                    grant.with_added_strategy(contract).is_ok()
+                } else {
+                    scope.allows(id, owner)
+                })
+                && self.contract(owner).is_none() && self.allocation_for_strategy(owner).is_none(),
+        }
+    }
+
     /// Only an explicitly transferred, never funded book on a never funded
     /// Task can receive its initial draw via ADD_PRINCIPAL. Its permanent
     /// additional-principal permission remains unchanged.
@@ -1442,7 +1525,7 @@ impl CapitalState {
             && self.transferred_fills.contains_key(&a.strategy)
             && a.principal.is_zero()
             && a.principal_sources == CapitalPrincipalSources::default()
-            && a.revolving.as_ref().is_some_and(|r| r.returned.is_zero())
+            && a.revolving.as_ref().is_some_and(|r| !r.account_free && r.returned.is_zero())
     }
 
     pub(crate) fn task_commitment_covered(&self, task: &str) -> bool {
@@ -1569,14 +1652,17 @@ impl CapitalState {
         // Only one explicitly selected superseded order reaches this cold
         // lookup. A contract ID alone can be reused on the same book.
         // Prove that its activation was the one in force at approval.
-        let mut original = None;
-        let mut successor = None;
-        let mut latest = None;
-        for receipt in self.receipts.values().filter(|r| r.effect.get("contract_id").is_some()) {
+        let history = self.activations.get(owner)?;
+        if history.len() as u64 != current.generation { return None; }
+        let mut executions = BTreeSet::new();
+        for (index, (start, command)) in history.iter().enumerate() {
+            let receipt = self.receipt(command)?;
             let effect = &receipt.effect;
             let name = effect.str_field("contract_id").ok()?;
-            if self.contract_books.get(name) != Some(owner) { continue; }
             let generation = effect.uint_field::<u64>("contract_generation").ok()?;
+            if self.contract_books.get(name) != Some(owner) || *start != receipt.sequence
+                || generation != index as u64 + 1
+            { return None; }
             let [book] = rows(effect, "affected_allocations").ok()? else { return None; };
             if receipt.sequence == 0 || receipt.sequence > durable
                 || book.str_field("allocation_id").ok()? != bound.allocation_id
@@ -1591,30 +1677,24 @@ impl CapitalState {
                 Json::Null => None,
                 value => Some(value.as_str()?),
             };
-            if generation == bound.generation {
-                if original.replace(receipt.sequence).is_some() || name != bound.contract_id
-                    || execution != bound.execution_id.as_deref()
-                { return None; }
-            } else if name == bound.contract_id || (execution.is_some() && execution == bound.execution_id.as_deref()) {
-                return None;
-            }
+            // Earlier uses of this public name have already ended. Only
+            // the generation spanning the exact approval owns the order.
+            // Execution IDs, unlike public names, are single-use.
+            if execution.is_some_and(|id| !executions.insert(id))
+                || generation == bound.generation && (name != bound.contract_id
+                    || execution != bound.execution_id.as_deref())
+                || generation == current.generation && (name != current.contract_id
+                    || execution != current.execution_id.as_deref())
+            { return None; }
             if generation > bound.generation {
-                if receipt.sequence <= approval || execution.is_some() != bound.execution_id.is_some() {
-                    return None;
-                }
-                if generation == bound.generation + 1 && successor.replace(receipt.sequence).is_some() {
-                    return None;
-                }
+                if receipt.sequence <= approval || name == bound.contract_id
+                    || execution.is_some() != bound.execution_id.is_some()
+                { return None; }
             } else if receipt.sequence >= approval {
                 return None;
             }
-            if generation == current.generation && (latest.replace(receipt.sequence).is_some()
-                || name != current.contract_id || execution != current.execution_id.as_deref())
-            {
-                return None;
-            }
         }
-        (original? < approval && approval < successor? && successor? <= latest?).then_some(bound)
+        Some(bound)
     }
 
     pub fn confirmed_contract(&self, strategy: &StrategyId) -> Option<&CapitalContract> {
@@ -1789,6 +1869,27 @@ impl CapitalState {
                 .set("switched_authorization", command.to_json()),
             None => row,
         };
+        let row = if self.strategy_additions.is_empty() { row } else {
+            row.set("schema", Json::str("myrmeon-capital-state/7"))
+                .set("strategy_additions", Json::array(self.strategy_additions.iter()
+                    .map(CapitalCommand::to_json).collect()))
+        };
+        let row = if self.contract_ends.is_empty() { row } else {
+            row.set("schema", Json::str("myrmeon-capital-state/8"))
+                .set("contract_ends", Json::array(self.contract_ends.iter()
+                    .map(|(stop, (seq, activation))| Json::object()
+                        .set("stop", Json::str(stop.hex()))
+                        .set("sequence", Json::int(*seq as i64))
+                        .set("activation", activation.to_json())).collect()))
+        };
+        let row = if self.desk_expiries.is_empty() { row } else {
+            row.set("schema", Json::str("myrmeon-capital-state/8"))
+                .set("desk_expiries", Json::array(self.desk_expiries.iter()
+                    .map(|(seq, (now, activation))| Json::object()
+                        .set("sequence", Json::int(*seq as i64))
+                        .set("authority_time_ms", Json::int(*now as i64))
+                        .set("activation", activation.to_json())).collect()))
+        };
         let row = if self.expired_fixed.is_empty() { row } else {
             row.set("expired_fixed_contracts", Json::array(self.expired_fixed.iter()
                 .map(|id| Json::str(&self.contract(id).expect("expired fixed contract").contract_id)).collect()))
@@ -1838,7 +1939,9 @@ impl CapitalState {
         if authorized.later_deadline(current) && last_extension.is_some() {
             expected.expires_at_ms = current.expires_at_ms;
         }
-        if &expected != current || receipt.command_digest != Digest::of_json(&command.to_json())
+        let mut reviewed = current.clone();
+        self.undo_later_additions(&mut reviewed, receipt.sequence)?;
+        if expected != reviewed || receipt.command_digest != Digest::of_json(&command.to_json())
             || self.pending.as_ref().is_some_and(|p| p.command_id == command.command_id && !p.all_managed)
             || self.extension_intent.as_ref().map(|i| i.event.sequence) != last_extension.filter(|_| !expected.revoked)
             || current.expires_at_ms.is_none()
@@ -1850,7 +1953,7 @@ impl CapitalState {
     }
 
     pub(crate) fn from_state_json(value: &Json) -> Result<Self> {
-        if !matches!(value.str_field("schema")?, "myrmeon-capital-state/4" | "myrmeon-capital-state/5" | "myrmeon-capital-state/6") {
+        if !matches!(value.str_field("schema")?, "myrmeon-capital-state/4" | "myrmeon-capital-state/5" | "myrmeon-capital-state/6" | "myrmeon-capital-state/7" | "myrmeon-capital-state/8") {
             return Err(EconError::Unsupported("REINITIALIZE_REQUIRED: incompatible capital state schema; verify exchange state and reset the profile"));
         }
         let mut state = Self {
@@ -1928,6 +2031,15 @@ impl CapitalState {
         for row in rows(value, "receipts")? {
             let receipt = CapitalReceipt::from_json(row)?;
             receipt.grant_extension()?;
+            if let Some(id) = receipt.effect.get("contract_id") {
+                let owner = state.contract_books.get(id.as_str().unwrap_or_default())
+                    .ok_or(EconError::Conflict { what: "missing activation book" })?;
+                if state.activations.entry(owner.clone()).or_default()
+                    .insert(receipt.sequence, receipt.command_id.clone()).is_some()
+                {
+                    return Err(EconError::Conflict { what: "duplicate activation sequence" });
+                }
+            }
             if state
                 .receipts
                 .insert(receipt.command_id.clone(), receipt)
@@ -2010,6 +2122,7 @@ impl CapitalState {
             }
             state.pending = Some(PendingCapital {
                 command_id,
+                prior_membership: None,
                 credits,
                 returned,
                 affected_strategies,
@@ -2028,6 +2141,42 @@ impl CapitalState {
                 }
             }
         }
+        if value.get("strategy_additions").is_some() {
+            state.strategy_additions = rows(value, "strategy_additions")?.iter()
+                .map(CapitalCommand::from_json).collect::<Result<_>>()?;
+        }
+        let mut seen = BTreeSet::new();
+        let mut sequences = BTreeSet::new();
+        if value.get("contract_ends").is_some() {
+            for row in rows(value, "contract_ends")? {
+                let stop = Digest::parse_hex(row.str_field("stop")?)?;
+                let sequence = row.uint_field::<u64>("sequence")?;
+                let activation = CapitalCommand::from_journal_json(field(row, "activation")?)?;
+                if state.verified_contract_end(sequence, &activation).is_none()
+                    || !seen.insert(activation.command_id.clone())
+                    || !sequences.insert(sequence)
+                    || state.contract_ends.insert(stop, (sequence, activation)).is_some()
+                {
+                    return Err(EconError::Conflict { what: "unverified scoped contract end" });
+                }
+            }
+        }
+        if value.get("desk_expiries").is_some() {
+            for row in rows(value, "desk_expiries")? {
+                let sequence = row.uint_field::<u64>("sequence")?;
+                let now = row.uint_field::<u64>("authority_time_ms")?;
+                let activation = CapitalCommand::from_journal_json(field(row, "activation")?)?;
+                if !matches!(&activation.action, CapitalAction::ActivateContract { contract, .. }
+                    if contract.expires_at_ms <= now)
+                    || state.verified_contract_end(sequence, &activation).is_none()
+                    || !seen.insert(activation.command_id.clone()) || !sequences.insert(sequence)
+                {
+                    return Err(EconError::Conflict { what: "unverified desk contract expiry" });
+                }
+                state.desk_expiries.insert(sequence, (now, activation));
+            }
+        }
+        state.restore_strategy_additions()?;
         state.check_switched_authorization()?;
         if state.to_state_json() != *value {
             return Err(EconError::InvalidJson("noncanonical capital snapshot".into()));

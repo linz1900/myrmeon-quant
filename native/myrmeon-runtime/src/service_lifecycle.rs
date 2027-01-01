@@ -1686,7 +1686,10 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
             return super::arm_single_execution(rt, msg);
         }
         if field(msg, "action") == Some("personal-order") {
-            return super::personal::dispatch(rt, msg);
+            return match super::personal::dispatch(rt, msg) {
+                Err(error) => personal_refusal(rt, msg, cmd, error),
+                result => result,
+            };
         }
         if field(msg, "action") == Some("operator-contract") {
             return super::operator::dispatch(rt, msg);
@@ -1747,6 +1750,29 @@ pub(super) fn dispatch(rt: &mut Runtime, sid: u64, msg: &Json) -> bool {
     send_to_id(&rt.sessions, sid, &reply);
     true
 }
+fn personal_refusal(rt: &Runtime, msg: &Json, cmd: &str, error: EconError) -> Result<Json> {
+    let Some(request) = msg.get("request").filter(|req| field(req, "operation") == Some("SUBMIT")
+        && field(msg, "principal") == Some("private-operator") && rt.config.manual_orders_authorized())
+    else { return Err(error); };
+    let Some(id) = field(request, "request_id").filter(|id| !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
+    else { return Err(error); };
+    // A duplicate or failure while reading an existing order is not evidence
+    // that its submission failed. In particular, never relabel UNKNOWN.
+    if rt.core().personal_terms(id).is_some() { return Err(error); }
+    let code = match &error {
+        EconError::Unsupported(code) => *code,
+        EconError::InvalidInput(code) => code.as_str(),
+        _ => "PERSONAL_REQUEST_INVALID",
+    };
+    let mut identity = Json::object().set("request_id", Json::str(id));
+    if let Some(terms) = request.get("terms") {
+        identity = identity.set("review_sha256", Json::str(Digest::of_json(terms).hex()));
+    }
+    let failure = super::record_admission_failure(rt, identity, code);
+    Ok(failed(cmd, error).set("failure", failure).set("request_id", Json::str(id)))
+}
+
 fn failed(cmd: &str, e: EconError) -> Json {
     let reason = match e {
         EconError::InvalidInput(s) => s,

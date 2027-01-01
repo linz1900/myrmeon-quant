@@ -25,13 +25,15 @@ function readStoredCommand(): string | null {
 export function NewBacktest({
   language,
   onAccepted,
+  initiallyOpen = false,
   notify,
 }: {
   language: Language;
   onAccepted: (taskId: string) => void;
+  initiallyOpen?: boolean;
   notify: (message: string | null) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
   const [tab, setTab] = useState<"example" | "local" | "custom">("example");
   const [busy, setBusy] = useState<null | "prepare" | "submit">(null);
   const [command, setCommand] = useState<string | null>(readStoredCommand);

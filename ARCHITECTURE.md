@@ -1,8 +1,38 @@
 # Myrmeon architecture
 
+[ADR 0231](docs/adr/0231-order-reservations-and-recovery.md) binds continuous sends to their originating session and separates previews from authority changes. Service reviews applied cancellation ambiguity and Spot exposure per placement. Durable recovery of an open remainder, operator permissions and rejection provenance each use their own evidence.
+
+[ADR 0230](docs/adr/0230-contract-closure-and-report-review.md) binds historical exits to their original generation. Delivery counts protect the incoming batch while the Service rechecks each installed order against its own reservation, authority and risks before the Gateway writes.
+
+[ADR 0229](docs/adr/0229-mcp-observation-and-control.md) separates MCP connection diagnostics, public capture actions, Paper lifecycle review, live local reads and proposal delivery.
+
+[ADR 0228](docs/adr/0228-exit-and-task-identity.md) extends first-write review to delayed strategy exits. Desktop actions retain the underlying order, request or recording identity across asynchronous updates. The markets directory and library use shared read models, independent of account grants.
+
+[ADR 0227](docs/adr/0227-order-review-and-release.md) applies order-level review to local admissions and known writer facts. The shared order review uses the installed reservation and its current dependencies. The Core validates proof of non-delivery before any release, including during replay.
+
+[ADR 0226](docs/adr/0226-placement-revalidation.md) separates historical proof updates from the validity of a queued manual or Worker order. The writer checks each order against renewed evidence under the existing gate. The read model derives local refusal details from verified transport facts.
+
+[ADR 0225](docs/adr/0225-reservation-overlap.md) separates local holds from changes that invalidate a venue observation. Capacity includes current reservations while inventory evidence keeps its original version checks.
+
+[ADR 0224](docs/adr/0224-desktop-review-continuity.md) carries the active writer's optional idle interval through desktop preview and confirmation. The client retains the reviewed command and original financial facts. The private controlled desktop binds the existing service and grant without granting LIVE authority.
+
+[ADR 0223](docs/adr/0223-idle-contract-review.md) uses the active writer's existing record of consecutive empty decisions to validate a contract preflight. The writer retains the reviewed revision and rechecks the grant and authorization. The durable financial revision continues advancing.
+
+[ADR 0222](docs/adr/0222-controlled-desk-owner.md) separates the service configuration digest from the current private operator's credential binding. Ordinary controlled Spot and prediction desks resolve both through the native writer. A display receipt never authorizes a posting or order.
+
 ## Desktop execution
 
 [ADR 0218](docs/adr/0218-order-review.md) separates ticket preparation from approval and limits historical rechecks. Desktop review state is disposable. Durable ledger records and economic checks remain native. [ADR 0219](docs/adr/0219-historical-monitor.md) defines the separate schedule for a recovered order that lacks current evidence.
+
+## Reviewed additions and scoped reads
+
+[ADR 0221](docs/adr/0221-strategy-membership.md) binds a new strategy to the current grant inside its first activation. The current generation preserves the command history needed to validate the expanded list after restore. Existing strategies keep their leases.
+
+The [desktop changes](docs/post-250-review.md) isolate records and observations at their source. Pending activity filters the original account index with a versioned cursor. Market observations belong to individual reader bindings. The About page reads running build evidence inside the native window independently of the Python dispatcher.
+
+## Account cash in development after 2.5.0
+
+[ADR 0220](docs/adr/0220-account-funded-contracts.md) separates strategy attribution from principal allocation. A reviewed activation can create a zero-principal book. Orders draw eligible cash atomically and retain exact source amounts for replay. The balance display uses an expiring owner observation and grants no spending authority.
 
 ## Contract closure and cash
 
@@ -64,7 +94,7 @@ The [independent Spot proof](docs/adr/0206-controlled-spot-isolation.md) belongs
 
 [ADR 0197](docs/adr/0197-paused-replacement-publication.md) lets a controlled registered PAPER owner finish a reserved Journal replacement while paused. A separate wallet history must already name the exact successor. Core checks restored perpetual totals against installed executions by strategy, market and position side. It retains separate Spot order and trade times. Redemption replay checks each CTF burn against its debit.
 
-[ADR 0198](docs/adr/0198-selection-and-owned-files.md) binds the Windows rollback target to the actual prior selection and limits removal to verified installed content. The [notice checker](tools/collect_third_party_licenses.py) compares each component and its files separately for each distribution. [Evidence and limits](../plans/2.5.0/evidence/engine/post06-safety.md) apply to development sources after Build 06.
+[ADR 0198](docs/adr/0198-selection-and-owned-files.md) binds the Windows rollback target to the actual prior selection and limits removal to verified installed content. The [notice checker](tools/collect_third_party_licenses.py) compares each component and its files separately for each distribution. Evidence and limits apply to development sources after Build 06.
 
 ## 29 December 2026 · Returning revoked Spot inventory
 
@@ -352,7 +382,7 @@ The [private Service and Journal protocol](docs/adr/0123-covered-service-journal
 
 ## First late PAPER quote fee
 
-[ADR 0113](docs/adr/0113-paper-first-fee.md) separates an execution's original fee field from a later first charge. In the controlled Core the terminal order can release its remaining principal while a native fill still owns a quote hold. Recovery keeps that order in its obligations. A verified first report consumes the debit, releases any excess and updates FIFO attribution and order fees. The normal report path retains its old semantics. The [Core evidence](../plans/2.5.0/evidence/engine/first-fee.md) precedes any managed integration.
+[ADR 0113](docs/adr/0113-paper-first-fee.md) separates an execution's original fee field from a later first charge. In the controlled Core the terminal order can release its remaining principal while a native fill still owns a quote hold. Recovery keeps that order in its obligations. A verified first report consumes the debit, releases any excess and updates FIFO attribution and order fees. The normal report path retains its old semantics. The Core evidence precedes any managed integration.
 
 ## Shared PAPER account refresh
 
@@ -380,13 +410,13 @@ In [the controlled comparison](docs/adr/0109-paused-fee-confirmation.md), the or
 
 ## One funded IOC across several execution prices
 
-[ADR 0106](docs/adr/0106-covered-multi-level-ioc.md) keeps one admission, depth pool per listing and ledger across `top-ioc/1` and `levels-ioc/1`. The new model carries the fee policy from admission across a bounded sequence of fills. Each creates a separate obligation, with quote charges allocated once. The existing order queue, value dates, FIFO and reporting apply without ticker-specific branches. This private simulation supports immediate fee confirmation. [The controlled results](../plans/2.5.0/evidence/engine/levels.md) do not authorize production matching or arbitrary external order reports.
+[ADR 0106](docs/adr/0106-covered-multi-level-ioc.md) keeps one admission, depth pool per listing and ledger across `top-ioc/1` and `levels-ioc/1`. The new model carries the fee policy from admission across a bounded sequence of fills. Each creates a separate obligation, with quote charges allocated once. The existing order queue, value dates, FIFO and reporting apply without ticker-specific branches. This private simulation supports immediate fee confirmation. The controlled results do not authorize production matching or arbitrary external order reports.
 
 [ADR 0196](docs/adr/0196-adverse-tick-slippage.md) adds the opt-in `levels-ioc/2` object. A filled order consumes only the displayed quantity at its original level. The adjusted price must cross the same limit and drives the fee and settlement. Existing models, streams from registered catalogs and order permissions retain their prior semantics.
 
 ## Strategy events across a shared PAPER pause
 
-[ADR 0105](docs/adr/0105-paused-python-event-delivery.md) extends the controlled observer with a separately enrolled Python event consumer. The Service derives a full expected engine image from the original clean file and verified economic history. The Worker applies both fills and both terminals using its Python process before publishing the account refresh. No market evaluation or proposal occurs in that interval. The ordinary Service retains the existing deterministic component restriction. Only a disposable test owner can select the additional policy. [Verification and boundaries](../plans/2.5.0/evidence/engine/fills.md) cover the two original orders and one synthetic Spot account.
+[ADR 0105](docs/adr/0105-paused-python-event-delivery.md) extends the controlled observer with a separately enrolled Python event consumer. The Service derives a full expected engine image from the original clean file and verified economic history. The Worker applies both fills and both terminals using its Python process before publishing the account refresh. No market evaluation or proposal occurs in that interval. The ordinary Service retains the existing deterministic component restriction. Only a disposable test owner can select the additional policy. Verification and boundaries cover the two original orders and one synthetic Spot account.
 
 ## Continuity during a paused account refresh
 
@@ -408,7 +438,7 @@ The [paused checkpoint protocol](docs/adr/0102-paused-checkpoint-publication.md)
 
 [ADR 0093](docs/adr/0093-local-covered-delivery.md) defines the local owner of paired movements. It reserves only settled resources and projects economic quantities as posted totals less payables plus receivables. [ADR 0094](docs/adr/0094-historical-product-selection.md) isolates 2.1 market bindings and rederives the profile on restore. The historical and local paths share DomainLedger. Dated movements currently use a private experiment history. No product format or permission changes.
 
-The [session observer](../plans/2.5.0/evidence/engine/observation.md) shares resolved market rules with the funded owner and uses only the native observation transition. The explicit reference scope has no account or execution endpoint. Full request identity and chained visible observations are distinct.
+The session observer shares resolved market rules with the funded owner and uses only the native observation transition. The explicit reference scope has no account or execution endpoint. Full request identity and chained visible observations are distinct.
 
 [ADR 0095](docs/adr/0095-covered-arrival-and-depth.md) assigns arrival order, per-listing liquidity and covered holds to one finite session. Every reported hold must reconcile to queued orders or dated obligations.
 
@@ -430,7 +460,7 @@ The [session observer](../plans/2.5.0/evidence/engine/observation.md) shares res
 
 [ADR 0089](docs/adr/0089-local-cash-continuation.md) adds an isolated execution path for a pinned single-revision tape in the private Replay binary. BACKTEST and PAPER consume the same historical and snapshot contracts with one simulated cash book and ordered strategy allocations. The CLI exposes a portfolio, Worker state, native responses, Journal and compact economic checkpoint. A continuation audits the historical native rules and risk in a private projection, compares each decision envelope, rebuilds the simulator from the responses and checks full replay against the checkpoint. Only unseen rows reach the placement call. This closed program set has no Worker extension callbacks or external transport.
 
-The [separate database experiment](../plans/2.5.0/evidence/engine/continuation.md#empty-replacement-cluster) retains the original admission history and simulator replies outside both database roots. An empty replacement can reconstruct that specific prefix after the original cluster has been removed. This experiment does not change the production Journal, writer lease or recovery Service.
+The separate database experiment retains the original admission history and simulator replies outside both database roots. An empty replacement can reconstruct that specific prefix after the original cluster has been removed. This experiment does not change the production Journal, writer lease or recovery Service.
 
 ## Revision 4 read-only boundaries
 

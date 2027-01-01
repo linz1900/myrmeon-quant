@@ -124,11 +124,12 @@ export function ReportPanel({
   const sources = report.data?.report?.data_quality?.sources ?? [];
 
   return (
-    <article className="panel" aria-labelledby="report-title">
+    <article className="panel run-report" aria-labelledby="report-title">
       <div className="page-head">
-        <h2 id="report-title" className="mono">
-          {taskId}
-        </h2>
+        <div>
+          <h2 id="report-title">{zh ? "回测结果" : "Backtest results"}</h2>
+          <code className="muted">{taskId}</code>
+        </div>
         <button className="ghost" onClick={onBack}>
           {t(language, "back")}
         </button>
@@ -236,7 +237,7 @@ export function ReportPanel({
                     <td>{String(row.alias ?? "")}</td>
                     <td>{String(row.channel ?? "")}</td>
                     <td>{String(row.status ?? "")}</td>
-                    <td className="mono">{String(row.input_sha256 ?? "").slice(0, 16)}…</td>
+                    <td className="mono" title={String(row.input_sha256 ?? "")}>{row.input_sha256 ? String(row.input_sha256).slice(0, 16) + "…" : "—"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -246,12 +247,10 @@ export function ReportPanel({
             <summary>{t(language, "studySettlement")}</summary>
             <pre>{JSON.stringify(report.data.report.prediction_settlement, null, 2)}</pre>
           </details>}
-          <dl className="facts">
-            <div>
-              <dt>{t(language, "reportDigest")}</dt>
-              <dd className="mono">{String(report.data.report.report_sha256 ?? "")}</dd>
-            </div>
-          </dl>
+          <details className="report-reference">
+            <summary>{t(language, "reportDigest")}</summary>
+            <code>{String(report.data.report.report_sha256 ?? "—")}</code>
+          </details>
         </>
       ) : null}
     </article>

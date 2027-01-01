@@ -4,11 +4,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from contract_funding import _digest
-from operator_live import PersonalOperator
+from operator_live import PersonalOperator, handle
 
 
 def fixture(root):
@@ -91,6 +91,60 @@ class AccountOrders(unittest.TestCase):
         result = self.operator.activity("demo")
         self.assertEqual(result["orders"], [])
         self.assertFalse(result["complete"])
+
+    def test_activity_preserves_each_refusal_with_its_own_order(self):
+        raw = native_page()
+        strategy, manual = raw["orders"]
+        strategy.update(state="PROVEN_NOT_SENT", failure=dict(
+            source="local", stage="GATEWAY_BEFORE_WRITE", category="RATE_LIMITED"))
+        manual.update(state="PROVEN_NOT_SENT", cancelable=False, failure=dict(
+            source="local", stage="SERVICE_BEFORE_HANDOFF", category="DEADLINE_EXPIRED"))
+        raw["requests"][0].update(state="PROVEN_NOT_SENT", available_actions=[])
+        raw["requests"].append(dict(request_id="other", state="REJECTED",
+                                    failure=dict(source="local", stage="ADMISSION", category="FEE_LIMIT")))
+        self.cli.personal_control.return_value = raw
+        page = self.operator.activity("demo")
+        self.assertEqual([(row["id"], row["failure"]) for row in page["orders"]],
+                         [(row["id"], row["failure"]) for row in raw["orders"]])
+        self.assertEqual(page["requests"][1]["failure"], raw["requests"][1]["failure"])
+        self.cli.write.assert_not_called()
+
+    def test_pending_filter_requires_bound_native_reply(self):
+        raw = native_page()
+        self.cli.personal_control.return_value = raw
+        # A previous Service may ignore the filter. Never treat its first page as the inbox.
+        self.assertEqual(self.operator.activity("demo", pending_only=True)["reason"], "ACTIVITY_REPLY_INVALID")
+        raw.update(pending_only=True, requests=[], orders=[dict(raw["orders"][0], state="UNKNOWN")])
+        with patch.dict("os.environ", MYRMEON_OPERATOR_ROOT=str(self.operator.root)), \
+                patch("operator_live.Operator", return_value=self.operator):
+            page = handle(self.operator.root, "activity", dict(
+                account="demo", cursor="p0:after", pending_only=True))
+        self.assertTrue(page["pending_only"])
+        self.assertEqual(page["orders"][0]["_capital_owner"]["contract_id"], "original-1")
+        self.assertEqual(self.cli.personal_control.call_args.kwargs, dict(
+            cursor="p0:after", limit=25, account_id="demo", pending_only=True))
+        raw["scope"]["account"] = "other"
+        self.assertEqual(self.operator.activity("demo", pending_only=True)["reason"], "ACTIVITY_REPLY_INVALID")
+        with self.assertRaises(ValueError):
+            self.operator.activity("demo", pending_only=1)
+        self.cli.write.assert_not_called()
+
+    def test_waiting_terms_and_withdrawal_use_the_original_request(self):
+        waiting = dict(state="WAITING", available_actions=["WITHDRAW"], write="NOT_STARTED")
+        first = dict(waiting, request_id="first", original_terms=dict(
+            instrument="BTCUSDT", side="BUY", price="100", quantity="0.12345678",
+            quantity_kind="BASE", order_type="LIMIT", time_in_force="GTC", deadline_ns="1900000000123456789"))
+        second = dict(waiting, request_id="second", original_terms=dict(
+            first["original_terms"], side="SELL", quantity="0.22", price="101"))
+        old = dict(waiting, request_id="old")
+        page = dict(native_page(), orders=[], requests=[second, first, old])
+        self.cli.personal_control.return_value = page
+        projected = self.operator.activity("demo")
+        self.assertEqual(projected["requests"], [second, first, old])
+        self.assertNotIn("original_terms", projected["requests"][2])
+        self.cli.personal_control.reset_mock()
+        self.operator.manage(dict(account="demo", operation="WITHDRAW", request_id="first"))
+        self.cli.personal_control.assert_called_once_with(self.lane, "WITHDRAW", "first")
 
     def test_unavailable_manual_index_is_not_empty_history(self):
         self.cli.personal_control.side_effect = ValueError("denied")

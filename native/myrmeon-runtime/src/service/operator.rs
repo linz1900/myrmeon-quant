@@ -3,7 +3,7 @@
 use super::*;
 use myrmeon_core::{
     cancel::CancelIntent,
-    event::TransportKind,
+    event::{ApprovedOrderRef, TransportKind},
     ids::{LogicalOrderId, Side},
     oms::OrderEntry,
 };
@@ -110,6 +110,57 @@ fn operator_lease(rt: &Runtime, owner: &StrategyId) -> bool {
     }
 }
 
+// A completed order review proves the replayed liabilities, never permission
+// to send. Keep the account view incomplete and inspect the selected book only.
+pub(super) fn reviewed_book(rt: &Runtime, owner: &StrategyId) -> bool {
+    let core = rt.core();
+    rt.restore.personal_review_ready && rt.restore.epoch > 1
+        && rt.restore.durable_digest.is_some()
+        && rt.restore.epoch == core.stream_epoch() && rt.journal.epoch() == core.stream_epoch()
+        && rt.journal.durable_prefix() >= rt.restore.correction_end
+        && rt.config.personal_books() && core.capital().contract(owner).is_some()
+        && order_isolation::current(rt)
+        && !matches!(order_isolation::scope(rt), myrmeon_core::core::OrderScope::SharedEvidenceRequired)
+}
+
+// Only the independently reopened operator lane can manage a recovered book.
+// A resumed Worker, even when authorized to trade under the startup STOP,
+// cannot reopen this lane. Cancel still needs the original order approval;
+// placing an exit also needs the current contract, Worker and resource proof.
+fn reviewed_operator(rt: &Runtime, owner: &StrategyId) -> bool {
+    if rt.send_control != "AUTHORIZED" || rt.scoped_stops.invalid
+        || rt.durable_fences.contains_key(owner) || !reviewed_book(rt, owner)
+    { return false; }
+    bound_operator(rt, owner)
+}
+
+fn bound_operator(rt: &Runtime, owner: &StrategyId) -> bool {
+    let capital = rt.core().capital();
+    let Some(grant) = capital.grant() else { return false; };
+    grant.principal == "private-operator" && capital.pending_receipt().is_none()
+        && capital.cancellation_grant(owner).is_some()
+        && super::capital::manual_cancel_owner_ready(rt, grant.credential_binding)
+        && if rt.config.has_manual_book() {
+            rt.config.manual_operator() == Some("private-operator")
+                && rt.config.execution_authorizations.is_empty()
+                && rt.config.accepts_principal_grant(grant)
+        } else {
+            binding(&rt.config).is_ok()
+        }
+}
+
+// REDUCE_ONLY only restricts an active book. A CLOSE_AND_STOP request
+// additionally consumes the existing exit rule and live execution lease.
+fn control_ready(rt: &Runtime, owner: &StrategyId, id: &str) -> bool {
+    let capital = rt.core().capital();
+    if capital.contract(owner).is_none() {
+        return rt.economic_restore_complete && binding(&rt.config) == Ok((owner, id));
+    }
+    cancellation_allowed(rt, owner, true) && bound_operator(rt, owner)
+        && capital.active_contract(owner, capital::contract_now_ms(rt))
+            .is_some_and(|contract| contract.contract_id == id)
+}
+
 fn cancel_gate(rt: &Runtime, owner: &StrategyId) -> bool {
     cancellation_allowed(rt, owner, false)
 }
@@ -117,7 +168,9 @@ fn cancel_gate(rt: &Runtime, owner: &StrategyId) -> bool {
 // An explicit, revision-bound personal cancellation has its own journaled deadline.
 // Never use this authority for strategy cancellations or automatic wind-down.
 pub(super) fn cancellation_allowed(rt: &Runtime, owner: &StrategyId, personal: bool) -> bool {
-    (rt.economic_restore_complete || (personal && rt.restore.personal_review_ready && rt.config.manual_orders_authorized() && owner.as_str() == "desk-tickets"))
+    (rt.economic_restore_complete || reviewed_operator(rt, owner)
+        || (personal && rt.restore.personal_review_ready && rt.config.manual_orders_authorized()
+            && rt.config.original_book_owner() == Ok(owner.as_str())))
         && !rt.stopped
         && !rt.core().is_stopped()
         && !rt.gateway.is_strategy_stopped(owner)
@@ -169,6 +222,11 @@ fn checked_order_window(rt: &Runtime, owner: &StrategyId, id: &str, key: &Logica
                         status_only: bool) -> Result<i64> {
     let config = &rt.config;
     let core = rt.core();
+    if !status_only && core.order(key).is_some_and(|o|
+        order_isolation::retained(rt, o.client_order_id.as_str()))
+    {
+        return Err(denied());
+    }
     // This lookup also authenticates historical STATUS and receipt replay.
     // Apply the lost-tail veto only to requests for a new dispatch.
     let capital = core.capital();
@@ -238,10 +296,43 @@ fn allows_exit(c: &ServiceConfig) -> bool {
 }
 
 pub(super) fn book_key(core:&EconomicCore,owner:&StrategyId,base:&str)->String {
+    core.contract_exit_key(owner, base)
+}
+
+fn completion_key(core: &EconomicCore, owner: &StrategyId, id: &str) -> String {
     match core.capital().contract(owner) {
-        Some(c)=>format!("{base}-{}",Digest::of(c.contract_id.as_bytes()).hex()),
-        None=>base.to_owned()
+        Some(c) => format!("flat-{}", Digest::of_json(&c.to_json()).hex()),
+        None => format!("flat-{id}"),
     }
+}
+
+// A scoped retirement needs both the persisted revocation and the economic
+// end of this exact installation. Reconstruct it from the same facts on restart.
+fn durable_completion(rt: &Runtime, owner: &StrategyId, id: &str) -> bool {
+    let c = rt.core();
+    let Some(contract) = c.capital().contract(owner) else { return false };
+    if contract.contract_id != id || rt.scoped_stops.invalid
+        || !rt.stopped_strategies.contains(owner) || !rt.gateway.is_strategy_stopped(owner)
+    { return false; }
+    let key = completion_key(c, owner, id);
+    let Some(row) = rt.scoped_stops.commands.get(&key) else { return false };
+    let Some((target, command)) = row.capital_stop else { return false };
+    row.reason == EXIT_COMPLETE && row.risk_domain == rt.risk_domain
+        && row.strategy_tag == owner.as_str() && row.command_id == key
+        && !rt.scoped_stops.unconfirmed.contains(&key)
+        && target == super::capital::stop_target(rt, contract)
+        && super::capital::repeated_stop(rt, row, command)
+        // Several confirmed stops can name this installation before the
+        // single economic end. The automatic command must still exist.
+        && rt.scoped_stops.commands.values().any(|other| {
+            let Some((other_target, digest)) = other.capital_stop else { return false };
+            other_target == target && other.strategy_tag == owner.as_str()
+                && other.risk_domain == rt.risk_domain && other.reason != "EXPLICIT_PAPER_PAUSE"
+                && !rt.scoped_stops.unconfirmed.contains(&other.command_id)
+                && c.capital().ended_contract(&digest).is_some_and(|(seq, ended)|
+                    seq <= rt.journal.durable_prefix() && ended == contract)
+                && super::capital::repeated_stop(rt, other, digest)
+        })
 }
 
 fn policy<'a>(rt:&'a Runtime, owner:&StrategyId)->Option<&'a Json> {
@@ -319,7 +410,7 @@ fn progress(rt: &Runtime,owner:&StrategyId) -> Result<(&'static str, i64)> {
 
     let phase = if rt.stopped || rt.core().is_stopped() || rt.gateway.is_stopped() || rt.stopped_strategies.contains(owner) {
         "STOPPED"
-    } else if rt.protection.pending_exit.is_some()
+    } else if pending_for(rt, owner)
         || !exit_requested(rt, owner)
         || !risk_dispatch::available(rt)
     {
@@ -469,7 +560,7 @@ pub(super) fn attempt(
         .set("count", Json::int(count + 1))
         .set("last_ns", Json::int(rt.authority.utc_now_ns()))
         .set("decision", Json::str(p.decision_key.as_string()));
-    rt.core_mut().change_risk(
+    exit_journal::write(rt, owner, |core| core.change_risk(
         &attempts,
         prev,
         "local-operator",
@@ -478,7 +569,7 @@ pub(super) fn attempt(
         row,
         logical,
         mono,
-    )?;
+    ))?;
     Ok(true)
 }
 
@@ -618,7 +709,8 @@ fn retire_working(rt: &mut Runtime, owner: &StrategyId, contract: &str) -> Resul
     }
     let generation = rt.core().auth_generation();
     let Some(o) = rt.core().active_orders().find(|o| {
-        if rt.core().cancel_tail_uncertain(&o.id) {
+        if rt.core().cancel_tail_uncertain(&o.id)
+            || order_isolation::retained(rt, o.client_order_id.as_str()) {
             return false;
         }
         let capital = rt.core().capital();
@@ -673,9 +765,9 @@ fn retire_working(rt: &mut Runtime, owner: &StrategyId, contract: &str) -> Resul
     let window = cancel_window(rt, owner, contract, &order)?
         .min(ttl - now.saturating_sub(start));
     let deadline = mono.ticks_ns.checked_add(window).ok_or_else(denied)?;
-    let (seq, intent) = rt.core_mut().operator_cancel(
+    let (seq, intent) = order_isolation::update_core(rt, |core| core.operator_cancel(
         owner, order, generation, revision, &key, digest, deadline, &logical, &mono,
-    )?;
+    ))?;
     rt.operator_cancel = intent.map(|v| (seq, v, false));
     risk_dispatch::request(rt, seq);
     flush_core_events(rt);
@@ -719,8 +811,6 @@ pub(super) fn finish_if_clear(rt: &mut Runtime) {
         || rt.core().is_stopped()
         || rt.gateway.is_stopped()
         || rt.operator_cancel.is_some()
-        || rt.protection.pending_exit.is_some()
-
     {
         return;
     }
@@ -729,7 +819,10 @@ pub(super) fn finish_if_clear(rt: &mut Runtime) {
     }
     if !rt.config.personal_books(){return;}
     let active:Vec<_>=rt.protection.reducing_books().filter_map(|owner|{
-        let c=rt.core().capital().contract(owner)?;
+        // Historical drains keep their receipts, but an expired generation
+        // must not create a new STOP when its final observation arrives.
+        let c=rt.core().capital().confirmed_contract(owner)?;
+        if super::capital::contract_now_ms(rt) >= c.expires_at_ms { return None; }
         if rt.stopped_strategies.contains(owner)||c.definition.get("manual_exit").is_none(){return None;}
         Some((owner.clone(),c.contract_id.clone()))
     }).collect();
@@ -740,7 +833,7 @@ pub(super) fn finish_if_clear(rt: &mut Runtime) {
 }
 
 fn finish_book(rt:&mut Runtime,owner:&StrategyId,id:&str) {
-    if !exit_requested(rt, owner)
+    if pending_for(rt, owner) || !exit_requested(rt, owner)
         || rt.stopped_strategies.contains(owner)
         || rt.gateway.in_flight_count() != 0
         || rt.core().pending_fill_count() != 0
@@ -768,7 +861,7 @@ fn finish_book(rt:&mut Runtime,owner:&StrategyId,id:&str) {
     if status.str_field("economic_state") == Ok("CLEAR")
         && status.str_field("orders_state") == Ok("CLEAR")
     {
-        let key = format!("flat-{id}");
+        let key = completion_key(rt.core(), owner, id);
         if rt.config.personal_books() && rt.core().capital().contracts().next().is_some() {
             // Account-wide STOP is reserved for the explicit emergency command.
             let scope=rt.config.scope.clone();
@@ -776,9 +869,7 @@ fn finish_book(rt:&mut Runtime,owner:&StrategyId,id:&str) {
             if let Ok(command)=ControlCommand::new("private-operator", &key, rt.config.mode,
                 scope.clone(), 0, None, ControlAction::Stop {scope:scope.clone(), reason:EXIT_COMPLETE.into()}) {
                 let reply=apply_strategy_stop(rt,&command,scope.as_str(),&tag,EXIT_COMPLETE);
-                if reply.bool_field("durable_ack")==Ok(true) {
-                    rt.protection.completed_contracts.insert(key);
-                } else {
+                if reply.bool_field("durable_ack")!=Ok(true) {
                     eprintln!("Scoped wind-down not durably confirmed");
                 }
             }
@@ -905,6 +996,48 @@ fn status_orders<'a>(
 }
 
 #[test]
+fn order_view_preserves_original_budget_after_fills_and_release() {
+    use crate::history::order_metrics_tests::{fixture_core, fixture_order};
+    use myrmeon_core::{event::BuyBudget, fixed::Cash, oms::OrderState};
+
+    let core = fixture_core();
+    let mut order = fixture_order(67, OrderState::PartiallyFilled);
+    let quantity = order_view(&core, &order, false);
+    assert_eq!(quantity.str_field("quantity"), Ok("2"));
+    assert!(quantity.get("budget_asset").is_none());
+
+    order.qty = Cash::ZERO;
+    order.buy_budget = Some(BuyBudget {
+        total: Cash::parse("10.123456").unwrap(),
+        max_principal: Cash::parse("10").unwrap(),
+    });
+    order.filled_qty = Cash::parse("3").unwrap();
+    order.reserved_cash = Cash::parse("8").unwrap();
+    let spot = order_view(&core, &order, false);
+    assert_eq!(spot.str_field("budget_asset"), Ok("USDT"));
+    assert_eq!(spot.get("quote_budget").unwrap().str_field("total"), Ok("10.123456"));
+    assert!(spot.get("buy_budget").is_none());
+
+    order.product = Product::PredictionClaim;
+    for state in [OrderState::PartiallyFilled, OrderState::ProvenNotSent] {
+        order.state = state;
+        if state == OrderState::ProvenNotSent {
+            order.filled_qty = Cash::ZERO;
+            order.reserved_cash = Cash::ZERO;
+        }
+        let row = order_view(&core, &order, false);
+        assert_eq!(row.get("quantity"), Some(&Json::Null));
+        assert_eq!(row.str_field("filled"), Ok(if state == OrderState::ProvenNotSent { "0" } else { "3" }));
+        assert_eq!(row.str_field("budget_asset"), Ok("pUSD"));
+        assert_eq!(row.get("buy_budget").unwrap().str_field("total_pusd"), Ok("10.123456"));
+        assert!(row.get("quote_budget").is_none());
+        let history = crate::history::with_order_facts(order.to_state_json(), &core, &order);
+        assert_eq!(history.get("buy_budget"), row.get("buy_budget"));
+        assert_eq!(history.get("budget_asset"), row.get("budget_asset"));
+    }
+}
+
+#[test]
 fn e3_status_counts_hidden_unknown_and_distinguishes_missing_from_empty() {
     use crate::history::order_metrics_tests::{fixture_core, fixture_order};
     use myrmeon_core::oms::OrderState;
@@ -952,7 +1085,7 @@ fn view(
     let contract = c.capital().contract(owner);
     let historical = contract.is_some_and(|current| current.contract_id != id);
     let scoped = !historical && super::capital::restart::allowed(rt, owner);
-    let ready = rt.economic_restore_complete || scoped;
+    let ready = rt.economic_restore_complete || scoped || reviewed_book(rt, owner);
     let stopped = rt.stopped && !scoped
         || c.is_stopped()
         || !scoped && rt.gateway.is_strategy_stopped(owner)
@@ -1012,27 +1145,34 @@ fn view(
     let active = c.active_orders().take_while(|_| !historical)
         .filter(|o| &o.strategy == owner && Some(o.id) != first && belongs(&o.id));
     let (rows, totals, truncated) = status_orders(c, ready, pinned.chain(active), |o| {
-        order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok())
+        let row = order_view(c, o, can_cancel && cancel_window(rt, owner, id, &o.id).is_ok());
+        if o.is_open() && order_isolation::retained(rt, o.client_order_id.as_str()) {
+            row.set("state", Json::str("UNKNOWN"))
+        } else { row }
     });
     let reducing = !historical && rt.protection.reducing(owner);
-    let responsibility = responsibility::view(rt, Some(owner), rt.stop_durability);
+    let completed = !historical && durable_completion(rt, owner, id);
+    let responsibility = responsibility::view(rt, Some(owner),
+        if completed { Some(true) } else { rt.stop_durability });
     let supported = !historical && policy(rt,owner).is_some();
     let is_draining = supported && draining(rt,owner);
+    let controls = !historical && !stopped && ready && control_ready(rt, owner, id);
+    let can_exit = controls && supported && !is_draining && cancel_gate(rt, owner);
     let reduction_durable = reducing && seq > 0 && seq <= rt.journal.durable_prefix();
     let matched = rt.protection.restart_matched(rt);
     // A stop-file receipt alone proves neither flat inventory nor a durable
     // economic STOP. Publish only the evidence at this cut, never a sticky flag.
     let retirement_verified = is_draining
         && reduction_durable
-        && ((rt.stopped && c.is_stopped() && c.stop_reason() == Some(EXIT_COMPLETE)
+        && ((contract.is_none() && rt.stopped && c.is_stopped() && c.stop_reason() == Some(EXIT_COMPLETE)
+                && c.active_stop_command_id() == Some(completion_key(c, owner, id).as_str())
                 && rt.gateway.is_stopped() && rt.stop_durability == Some(true))
-            || (rt.stopped_strategies.contains(owner) && rt.gateway.is_strategy_stopped(owner)
-                && rt.protection.completed_contracts.contains(&format!("flat-{id}"))))
+            || completed)
         && matched
         && !journal_admission_blocked(rt)
         && c.seq() <= rt.journal.durable_prefix()
         && rt.operator_cancel.is_none()
-        && rt.protection.pending_exit.is_none()
+        && !pending_for(rt, owner)
         && rt.gateway.in_flight_count() == 0
         && c.pending_fill_count() == 0
         && responsibility.str_field("orders_state") == Ok("CLEAR")
@@ -1084,16 +1224,16 @@ fn view(
         .set("exit_phase", Json::str(phase))
         .set("attempts", Json::int(count))
         .set("exit_supported", Json::Bool(supported))
+        .set("reduce_only_ready", Json::Bool(controls && !reducing))
+        .set("close_and_stop_ready", Json::Bool(can_exit))
         // An observation for the private workbench. Recompute at dispatch,
         // including after an operator has inspected a different service.
         .set(
             "group_exit_ready",
             Json::Bool(
-                supported
+                can_exit
                     && can_cancel
-                    && cancel_gate(rt, owner)
                     && matched
-                    && !is_draining
                     && c.pending_fill_count() == 0
                     && !c.has_unresolved_settlement()
                     && !c.settlement_blocked(owner)
@@ -1254,7 +1394,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
         return Ok(view(rt, &owner, &id, selected)?.set("replayed", Json::Bool(true)));
     }
     let current = view(rt, &owner, &id, selected)?;
-    if !rt.economic_restore_complete
+    if !rt.economic_restore_complete && !reviewed_operator(rt, &owner)
         || req.str_field("revision")? != current.str_field("revision")?
     {
         return Err(EconError::Unsupported("STALE_CONTRACT_REFRESH_REQUIRED"));
@@ -1272,6 +1412,9 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     || !current.bool_field("reduction_durable")?)
             {
                 return Err(EconError::Unsupported("GROUP_EXIT_REFRESH_REQUIRED"));
+            }
+            if !control_ready(rt, &owner, &id) {
+                return Err(denied());
             }
             let record_key=book_key(rt.core(),&owner,SCOPE);
             if exit && (policy(rt,&owner).is_none() || !cancel_gate(rt, &owner)) {
@@ -1299,6 +1442,20 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                     "state",
                     Json::str(if exit { "DRAINING" } else { "REDUCING" }),
                 );
+            if let Some(contract) = rt.core().capital().contract(&owner) {
+                // A pending activation cannot own a reduction. A legacy
+                // REDUCING -> DRAINING transition retains its original key.
+                if rt.core().capital().pending_receipt().is_some_and(|receipt|
+                    receipt.effect.str_field("contract_id") == Ok(contract.contract_id.as_str()))
+                {
+                    return Err(EconError::Unsupported("CAPITAL_JOURNAL_REQUIRED"));
+                }
+                if prior == 0 || rt.core().risk_record(&record_key)
+                    .and_then(|row| row.get("value")?.get("generation")).is_some()
+                {
+                    after = after.set("generation", Json::int(contract.generation as i64));
+                }
+            }
             if exit && handoff(rt,&owner) {
                 let ids = rt
                     .core()
@@ -1311,7 +1468,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             // Keep the in-memory restriction even when persistent storage fails.
             rt.protection
                 .restrict_to_reductions(&rt.gateway, owner.clone());
-            rt.core_mut().change_risk(
+            exit_journal::write(rt, &owner, |core| core.change_risk(
                 &record_key,
                 prior,
                 "local-operator",
@@ -1320,7 +1477,7 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
                 after,
                 &logical,
                 &mono,
-            )?
+            ))?
         }
         "CANCEL" => {
             req.config_fields(
@@ -1352,17 +1509,9 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
             let window = cancel_window(rt, &owner, &id, &target)
                 .map_err(|_| EconError::Unsupported("CANCEL_GATE_OR_ORDER_UNAVAILABLE"))?;
             let deadline = mono.ticks_ns.checked_add(window).ok_or_else(denied)?;
-            let (seq, intent) = rt.core_mut().operator_cancel(
-                &owner,
-                target,
-                generation,
-                fingerprint,
-                &key,
-                digest,
-                deadline,
-                &logical,
-                &mono,
-            )?;
+            let (seq, intent) = order_isolation::update_core(rt, |core| core.operator_cancel(
+                &owner, target, generation, fingerprint, &key, digest, deadline, &logical, &mono,
+            ))?;
             rt.operator_cancel = intent.map(|v| (seq, v, true));
             seq
         }
@@ -1373,12 +1522,60 @@ pub(super) fn dispatch(rt: &mut Runtime, msg: &Json) -> Result<Json> {
     Ok(view(rt, &owner, &id, selected)?.set("submitted_sequence", Json::str(seq.to_string())))
 }
 
+pub(super) struct PendingExit {
+    through: u64,
+    order: ApprovedOrderRef,
+    ticket: Option<MarketTicket>,
+    lease: Option<(u64, Digest)>,
+    fence: gateway::PersonalFence,
+}
+
+// The drain, attempt and group are immutable for this child. A later
+// unrelated delivery can advance the account cursor without changing them.
+// The queue and the writer share the same review until the first byte.
+pub(super) fn exit_current(rt: &Runtime, order: &ApprovedOrderRef, through: u64,
+    lease: Option<(u64, Digest)>) -> bool {
+    let owner = &order.strategy_instance;
+    let core = rt.core();
+    let now = rt.authority.now().ticks_ns;
+    let record = |name| core.risk_record(&book_key(core, owner, name))
+        .filter(|row| row.uint_field::<u64>("sequence").is_ok_and(|seq| seq > 0 && seq <= through))
+        .and_then(|row| row.get("value"));
+    cancel_gate(rt, owner)
+        && match lease {
+            Some((sid, hash)) => capital::exit_lease_current(rt, order, sid, hash),
+            None => core.capital().contract(owner).is_none(),
+        }
+        && exit_requested(rt, owner)
+        && record(SCOPE).is_some() && record(ATTEMPTS).is_some()
+        && record(exit_journal::KEY).is_some_and(|row|
+            row.str_field("order").is_ok_and(|id| id == order.logical_order_id.hex())
+                && row.get("snapshot").and_then(|s| s.get("pending"))
+                    .is_some_and(|pending| pending.str_field("sent").ok()
+                        .and_then(|qty| Qty::parse(qty).ok()) == Some(order.qty)))
+        && order.auth_generation == core.auth_generation()
+        && now < order.deadline_mono_ns
+        && order_isolation::current(rt)
+        && order_isolation::installed(rt, order)
+        && order_isolation::installed_dependency(rt, order).is_none()
+        && core.strategy_position(owner, &order.instrument).is_some_and(|(held, _)|
+            held.is_positive() == (order.side == Side::Sell)
+                && held.abs().is_ok_and(|qty| qty >= Cash::from(order.qty)))
+        && !rt.protection.uncertain(rt)
+        && protection::final_write_ready(rt, order, now)
+}
+
 #[cfg(test)]
 pub(super) fn defer_exit(rt:&mut Runtime, order:&myrmeon_core::event::ApprovedOrderRef,
     ticket:&Option<MarketTicket>, cursor:u64)->bool {
     defer_authorized_exit(rt,order,ticket,cursor,None)
 }
 
+fn pending_for(rt: &Runtime, owner: &StrategyId) -> bool {
+    rt.protection.pending_exits.iter().any(|p| &p.order.strategy_instance == owner)
+}
+
+#[cfg(test)]
 pub(super) fn defer_authorized_exit(
     rt: &mut Runtime,
     order: &myrmeon_core::event::ApprovedOrderRef,
@@ -1386,40 +1583,63 @@ pub(super) fn defer_authorized_exit(
     cursor: u64,
     lease: Option<(u64,Digest)>,
 ) -> bool {
+    defer_worker_exit(rt, order, ticket, cursor, &WorkerPlacement { lease, input: None })
+}
+
+pub(super) fn defer_worker_exit(
+    rt: &mut Runtime,
+    order: &ApprovedOrderRef,
+    ticket: &Option<MarketTicket>,
+    cursor: u64,
+    worker: &WorkerPlacement,
+) -> bool {
+    let lease = worker.lease;
     if !exit_requested(rt, &order.strategy_instance) {
         return false;
     }
+    // Admission checks progress for this owner before consuming an attempt.
+    // Repeating the same handoff cannot replace its original proof or deadline.
+    if rt.protection.pending_exits.iter().any(|p| p.order.logical_order_id == order.logical_order_id) {
+        return true;
+    }
     let through = rt.core().seq().max(cursor);
-    rt.protection.pending_exit = Some((through, order.clone(), ticket.clone(),lease));
+    let fence = rt.gateway.review_fence(order, gateway::PlacementSource::Exit { through, worker: lease })
+        .with_worker_input(worker.input.clone());
+    rt.protection.pending_exits.push(PendingExit {
+        through, order: order.clone(), ticket: ticket.clone(), lease, fence,
+    });
     risk_dispatch::request(rt, through);
     true
 }
 
-pub(super) fn release_confirmed(rt: &mut Runtime) {
-    if rt
-        .protection
-        .pending_exit
-        .as_ref()
-        .is_some_and(|(seq, order, _, _)| risk_dispatch::covers(rt, *seq)
-            || rt.authority.now().ticks_ns >= order.deadline_mono_ns)
+// The ordinary maintenance tick can retire an expired unhanded order
+// even while Journal progress is stalled. It cannot dispatch a ready one.
+pub(super) fn expire_exits(rt: &mut Runtime) {
+    release_exits(rt, false);
+}
+
+fn release_exits(rt: &mut Runtime, allow_dispatch: bool) {
+    // Preserve admission order among ready exits. A later deadline may expire
+    // before the first owner's journal prefix arrives. Remove only the selected
+    // item before flushing so that reentrant progress sees all the other holds.
+    while let Some(index) = rt.protection.pending_exits.iter().position(|p|
+        (allow_dispatch && risk_dispatch::covers(rt, p.through))
+            || rt.authority.now().ticks_ns >= p.order.deadline_mono_ns)
     {
-        let (through, order, ticket,lease) = rt.protection.pending_exit.take().unwrap();
+        let PendingExit { through, order, ticket, lease, fence } = rt.protection.pending_exits.remove(index);
         let mono = rt.authority.now();
-        let owner = &order.strategy_instance;
-        if cancel_gate(rt, owner)
-            && match lease {
-                Some((sid,hash)) => capital::placement_lease(rt,owner,sid)==Some(hash),
-                None => rt.core().capital().contract(owner).is_none(),
-            }
-            && exit_requested(rt, owner)
-            && risk_dispatch::available(rt)
-            && !rt.protection.uncertain(rt)
-            && rt.core().evidence_sequence() <= through
-            && mono.ticks_ns < order.deadline_mono_ns
-            && order.auth_generation == rt.core().auth_generation()
-        {
-            submit_placement_with_capital(rt, &order, ticket, mono.ticks_ns,lease.map(|(_,hash)|hash));
+        let permit = (allow_dispatch && risk_dispatch::covers(rt, through) && risk_dispatch::available(rt)
+            && exit_current(rt, &order, through, lease))
+            .then(|| personal_gateway::Permit::strategy(rt, &order, fence.clone(), lease.map(|(_, hash)| hash)))
+            .flatten();
+        if let Some(permit) = permit {
+            let outcome = rt.gateway.submit_reviewed_placement(permit, ticket, mono.ticks_ns);
+            record_placement_handoff(rt, &order, mono.ticks_ns, outcome);
         } else {
+            if allow_dispatch && super::defer_selected(rt, &order) {
+                rt.protection.pending_exits.insert(index, PendingExit { through, order, ticket, lease, fence });
+                return;
+            }
             let id = order.logical_order_id;
             let logical = rt.visible_time(&mono, None);
             let evidence = Json::object()
@@ -1427,13 +1647,10 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
                 .set("order", Json::str(id.hex()));
             // This transient slot is the sole handoff owner. Never release
             // reservations if Core cannot establish that nothing was sent.
-            match rt.core_mut().install_local_not_sent(
-                &id,
-                myrmeon_core::core::LocalNotSentReason::SealedBeforeHandoff,
-                &evidence,
-                &logical,
-                &mono,
-            ) {
+            match order_isolation::update_core(rt, |core| core.install_local_not_sent(
+                &id, myrmeon_core::core::LocalNotSentReason::SealedBeforeHandoff,
+                &evidence, &logical, &mono,
+            )) {
                 Ok(_) => {
                     rt.gateway.seal_order(id);
                     rt.observe_scoped_responsibility(id);
@@ -1446,6 +1663,14 @@ pub(super) fn release_confirmed(rt: &mut Runtime) {
         }
         flush_core_events(rt);
     }
+}
+
+pub(super) fn release_ready_exits(rt: &mut Runtime) {
+    release_exits(rt, true);
+}
+
+pub(super) fn release_confirmed(rt: &mut Runtime) {
+    if !super::defer_placements(rt) { release_ready_exits(rt); }
     if !rt
         .operator_cancel
         .as_ref()
@@ -1513,7 +1738,7 @@ fn queue_bound_cancel(rt: &mut Runtime, intent: &CancelIntent, now: i64, send: b
         clock: mono.clone(),
         causal_ref: None,
     };
-    if let Err(err) = rt.core_mut().install_transport_fact(&fact, &logical, &mono) {
+    if let Err(err) = order_isolation::update_core(rt, |core| core.install_transport_fact(&fact, &logical, &mono)) {
         rt.diagnostics.append(
             rt.config.status_file.with_extension("install-errors.log"),
             &protocol::error_message("CANCEL_QUEUE", &err.to_string()),

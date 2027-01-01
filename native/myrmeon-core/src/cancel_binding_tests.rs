@@ -618,6 +618,42 @@ mod cancel_binding_controls {
     }
 
     #[test]
+    fn r6_cancel_predecessor_index_follows_open_obligations_across_recovery() {
+        let mut f = account(Mode::LiveControlled, Product::Perpetual, false);
+        let mut replay = f.core.clone();
+        let (order, mut terminal) = place(&mut f, false, 1);
+        let intent = cancel(&mut f, &order, "lost").unwrap().1.unwrap();
+        fact(&mut f, &order, intent.attempt(), 2, CancelWriterStarted);
+        let check = |core: &EconomicCore, count: usize| {
+            let missing = Default::default();
+            assert_eq!(core.orders.changes.ambiguous_open_cancels, count);
+            assert_eq!(core.placement_predecessors(&missing).count(), count);
+            assert_eq!(core.placement_dependency(&order.strategy_instance, &order.instrument,
+                Side::Sell, order.price, order.native_order.as_ref(), &missing),
+                (count != 0).then_some("POTENTIAL_SELF_MATCH"));
+        };
+        check(&f.core, 0);
+        fact(&mut f, &order, intent.attempt(), 3, CancelPossiblySent);
+        check(&f.core, 1);
+        checkpoint(&mut f, &mut replay);
+        for core in [&f.core, &replay] {
+            check(core, 1);
+            let mut copy = core.clone();
+            check(&copy, 1);
+            let entry = copy.orders.remove(&order.logical_order_id).unwrap();
+            check(&copy, 0);
+            copy.orders.insert(order.logical_order_id, entry);
+            check(&copy, 1);
+        }
+        terminal.kind = VenueReportKind::Canceled;
+        f.core.apply_report(&terminal, &f.logical, &f.mono).unwrap();
+        check(&f.core, 0);
+        checkpoint(&mut f, &mut replay);
+        check(&f.core, 0);
+        check(&replay, 0);
+    }
+
+    #[test]
     fn rc5_terminal_review_requires_original_authority_and_an_actual_writer() {
         for (kind, possible) in [
             (CancelProvenNotSent, false),

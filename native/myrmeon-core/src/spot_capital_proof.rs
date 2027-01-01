@@ -122,6 +122,8 @@ fn verify_contract(
     contract.check_execution_scope(Mode::LiveControlled)?;
     contract.desk_order_cap()?;
     let def = &contract.definition;
+    // This historical cash-only archive has no per-order shared_sources.
+    // A zero-principal account contract needs its original Journal postings.
     def.config_fields(
         "controlled desk contract",
         &["instrument", "manifest", "program", "desk_limits_v2", "restart_policy_v1", "shared_quote_v1"],

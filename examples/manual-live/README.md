@@ -63,6 +63,10 @@ Polymarket 价格用每份 pUSD 的十进制字符串，例如 40¢ 写成 "0.40
 
 For a Binance single order, use the execution binding from the [Spot](binance-spot-exit.synthetic.json) or [PERP](binance-perp-exit.synthetic.json) example. Replace strategy and wind_down with single_execution. For first activation, both ticket types require a separately reviewed `capital` budget under limits. On an existing account use `limits.inherit_account_limits` set to true and omit capital, position limits and ticket settings. An inherited limit order may omit `max_order`. All Binance MARKET tickets still require an explicit finite order cap. Verify inventory and margin inputs independently. Never copy mock inventory. For other order types consult the current venue adapter before proposing.
 
+## Account cash for continuous strategies in development
+
+For a new ordinary cash strategy, omit `initial_allocation`. The desktop shows the grant and order limits before activation. Orders reserve eligible cash when admitted. See [Funds & risk](../../docs/desktop-funding.md#start-a-cash-strategy) for multiple strategies and existing grants. The following example intentionally requests a dedicated allocation.
+
 ## First allocation for a continuous cash strategy
 
 Use the [machine-readable first allocation example](binance-spot-first.synthetic.json) as the inner object of the single argument `{"contract": <object>}` to `propose_contract`. The mock account and expired deadline are deliberate. Never submit these values. The example reuses the [exit-only strategy](binance-spot-exit.synthetic.json) so the sole difference is the allocation. A new book has no ETH to sell. For an opening trade, compose and validate the intended entry and exit rules first.
@@ -70,7 +74,7 @@ Use the [machine-readable first allocation example](binance-spot-first.synthetic
 | Field in the example | How to prepare the proposal |
 | --- | --- |
 | `account` and `execution` | Select the user's existing account and verify venue, product, instrument and currency. Never include credentials. |
-| `initial_allocation` | Write the user's total once as a positive decimal string beside `strategy`. Here `"100.00"` means 100 USDT in Spot quote currency. Use pUSD for Polymarket. Omit it to reuse a funded book. Never infer it from trading limits. |
+| `initial_allocation` | Write the user's total once as a positive decimal string beside `strategy`. Here `"100.00"` means 100 USDT in Spot quote currency. Use pUSD for Polymarket. Omit it for account cash or to reuse a funded book. Never infer it from trading limits. |
 | `limits` | The 50 USDT order ceiling, 90 USDT position ceiling and 20 bps fee ceiling serve different purposes. Omit `capital`, `opening_budget` and `reinvest_bps`. Opening tickets and USD-M strategies require `limits.capital` and exclude `initial_allocation`. |
 | `strategy` and `wind_down` | Preserve the exact validated request. Review exit behavior separately. Keep the allocation outside both objects. |
 | `validity.expires_at` | Supply the agreed deadline with timezone. A new funding task expires at the same time. |

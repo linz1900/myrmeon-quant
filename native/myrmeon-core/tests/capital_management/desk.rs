@@ -9,6 +9,8 @@ mod vectors;
 mod poly_recovery;
 #[path = "desk/contract.rs"]
 mod contract;
+#[path = "desk/account_cash.rs"]
+mod account_cash;
 #[path = "desk/position_transfer.rs"]
 mod position_transfer;
 #[path = "desk/grant_extension.rs"]

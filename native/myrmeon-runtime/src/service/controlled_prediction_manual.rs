@@ -1,5 +1,5 @@
 //! Eligibility for the private Manual book on the local prediction simulator.
-//! No delegated grants are issued here. The transport independently acquires the
+//! No bearer delegation is issued here. The transport independently acquires the
 //! controlled credential lease and checks the wallet before the first opening.
 
 use super::{Mode, Product, ServiceConfig};

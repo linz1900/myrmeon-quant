@@ -112,7 +112,7 @@ impl Failure {
     }
 }
 
-pub(super) use scoped::{initialize, poll, position_conflict, project, refresh, shared_conflict, Review};
+pub(super) use scoped::{initialize, observed_partial, poll, position_conflict, project, refresh, shared_conflict, Review};
 
 fn contradictory(code: &str) -> bool {
     matches!(code,
@@ -132,6 +132,8 @@ mod scoped {
     #[derive(Default)]
     pub(in crate::service) struct Review {
         pending: Option<thread::JoinHandle<std::result::Result<Verified, Failure>>>,
+        // The monitor can finish before the startup hold set is published.
+        partials: BTreeMap<String, (u64, Digest, Option<VenueReport>)>,
         // Bounded reason codes only. Never project transport errors or account identifiers.
         last_failure: Option<Failure>,
         blocked: Option<Cut>,
@@ -219,10 +221,7 @@ mod scoped {
         if recorded(rt) == Some(&value) {
             return Ok(expected);
         }
-        let mono = rt.authority.now();
-        let logical = rt.visible_time(&mono, None);
-        let seq = rt.core_mut().change_risk(HISTORY, expected, "account-observer",
-            reason, None, value, &logical, &mono)?;
+        let seq = rt.record_fenced_observation(HISTORY, expected, reason, value)?;
         flush_core_events(rt);
         Ok(seq)
     }
@@ -237,6 +236,99 @@ mod scoped {
         held: BTreeSet<String>,
         personal_only: bool,
         history: Json,
+    }
+
+    /// An ordinary ACK or a fill alone never reaches this path. The restored
+    /// monitor must prove an open remainder and an exact set of executions.
+    pub(in crate::service) fn observed_partial(rt: &mut Runtime, proof: recovery::PartialOpen) {
+        use myrmeon_core::event::VenueReportKind;
+        let core = rt.core();
+        let Some(order) = core.order(&proof.id) else { return; };
+        let client = order.client_order_id.as_str();
+        let Some(native) = order.venue_order_id.as_deref().filter(|id| !id.is_empty()) else { return; };
+        if !(rt.restore.personal_review_ready && rt.restore.held_orders.contains(client)
+            || !rt.restore.personal_review_ready && order_isolation::candidate(&rt.config, &rt.restore))
+            || !order.writer_started || order.attempt_id.is_none()
+            || !matches!(order.state, OrderState::PartiallyFilled | OrderState::Unknown | OrderState::Acked)
+            || order.terminal_cumulative_qty.is_some() || !order.can_start_cancel_attempt()
+            || core.order_by_venue_id(&order.instrument, native).is_none_or(|o| o.id != proof.id)
+            || !order.filled_qty.is_positive() || order.filled_qty >= order.qty
+            || Cash::from(proof.cumulative) != order.filled_qty || order.fills.len() != proof.fills.len()
+            || core.order_by_client_id(client).is_none_or(|o| o.id != proof.id)
+        { return; }
+        let mut booked: BTreeMap<_, _> = order.fills.iter()
+            .map(|fill| (fill.native_trade_id.as_str(), fill)).collect();
+        let mut total = Cash::ZERO;
+        for row in &proof.fills {
+            let Some(fill) = row.native_trade_id.as_deref().and_then(|id| booked.remove(id)) else { return; };
+            if row.kind != VenueReportKind::PartiallyFilled || row.account != core.config().descriptor.account
+                || row.venue != order.venue || row.instrument != order.instrument
+                || row.client_order_id != client || row.venue_order_id != native || fill.venue_order_id != native
+                || !row.qty.is_positive() || Cash::from(row.qty) != fill.qty || row.price != fill.price
+                || row.fee != fill.fee || row.fee_asset != fill.fee_asset
+                || fill.claim_position.is_some() && row.claim_position != fill.claim_position
+                || fill.trade_occurrence_ns.is_some_and(|time| row.time.ticks_ns != time)
+            { return; }
+            let mut amount = fill.gross_quote;
+            #[cfg(feature = "polymarket-native")]
+            if order.product == Product::PredictionClaim {
+                amount = crate::polymarket::transport::recovery_history::posted_amount(order.side, fill).ok();
+                if amount.is_none() { return; }
+            }
+            if amount != row.gross_quote { return; }
+            let Ok(next) = total.checked_add(fill.qty) else { return; };
+            total = next;
+        }
+        if !booked.is_empty() || total != order.filled_qty { return; }
+        // A resumed tracker can leave an old identity-only ACK on a booked
+        // partial. Reuse the Core's state correction after all checks below.
+        let correction = (order.state != OrderState::PartiallyFilled).then(|| VenueReport {
+            kind: VenueReportKind::Accepted, native_trade_id: None, gross_quote: None, claim_position: None,
+            price: Price::ZERO, qty: Qty::ZERO, fee: Cash::ZERO,
+            provenance: myrmeon_core::oms::RECOVERED_PARTIAL_OPEN.into(), ..proof.fills[0].clone()
+        });
+        let key = client.to_owned();
+        let entry = (core.seq(), Digest::of_json(&order.to_state_json()), correction);
+        rt.recovery_review.partials.insert(key, entry);
+        publish_partials(rt);
+    }
+
+    fn publish_partials(rt: &mut Runtime) {
+        if !rt.restore.personal_review_ready || rt.recovery_review.partials.is_empty()
+            || rt.journal_integrity_fault.is_some() || rt.journal_invalid_batch
+            || rt.shutdown.rejected_input() || rt.shutdown.reports_pending() || rt.historical_read_pending
+        { return; }
+        let durable = rt.journal.durable_prefix();
+        let mut pending = std::mem::take(&mut rt.recovery_review.partials);
+        pending.retain(|client, (sequence, revision, correction)| {
+            if !rt.restore.held_orders.contains(client) { return false; }
+            if *sequence > durable { return true; }
+            let Some(order) = rt.core().order_by_client_id(client) else { return false; };
+            if Digest::of_json(&order.to_state_json()) != *revision { return false; }
+            if order.product == Product::Perpetual && !rt.protection.reverse_open(rt, order) {
+                return true;
+            }
+            if let Some(mut report) = correction.take() {
+                let mono = rt.authority.now();
+                let logical = rt.visible_time(&mono, None);
+                report.time = logical.clone();
+                if order_isolation::update_core(rt, |core| core.apply_report(&report, &logical, &mono)).is_err() {
+                    return false;
+                }
+                flush_core_events(rt);
+                let Some(current) = rt.core().order_by_client_id(client) else { return false; };
+                *sequence = rt.core().seq();
+                *revision = Digest::of_json(&current.to_state_json());
+                return current.state == OrderState::PartiallyFilled;
+            }
+            if order.state == OrderState::PartiallyFilled {
+                // No balance, fee, grant, STOP, cancellation or independent
+                // watch restriction is changed by this observation.
+                rt.restore.held_orders.remove(client);
+            }
+            false
+        });
+        rt.recovery_review.partials = pending;
     }
 
     fn eligible(rt: &Runtime) -> bool {
@@ -837,6 +929,7 @@ mod scoped {
     }
 
     pub(in crate::service) fn poll(rt: &mut Runtime) {
+        publish_partials(rt);
         #[cfg(feature = "polymarket-native")]
         if rt.config.managed_personal_resource_scope() {
             if shared_conflict(rt) || rt.recovery_review.history.release.is_some()

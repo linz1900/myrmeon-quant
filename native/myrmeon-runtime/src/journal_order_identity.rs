@@ -466,6 +466,23 @@ fn verify_decision_order(
     Ok(())
 }
 
+fn local_release_matches(payload: &Json, fact: &TransportFact) -> bool {
+    let mut expected = Json::object()
+        .set("reason", Json::str("PROVEN_NOT_SENT"))
+        .set("writer_id", Json::str(&fact.writer_id))
+        .set("writer_sequence", Json::int(1));
+    if let Some(seal) = payload.get("seal") {
+        if fact.wire_digest != LocalNotSentReason::SealedBeforeHandoff.wire_digest()
+            || LocalNotSentReason::strategy_seal_code(&fact.logical_order_id, seal).is_none()
+            || fact.causal_ref != Some(Digest::of_json(seal))
+        {
+            return false;
+        }
+        expected = expected.set("seal", seal.clone());
+    }
+    payload == &expected
+}
+
 fn verify_transport_release(
     scope: &OrderIdentityScope<'_>,
     transport: &DomainEvent,
@@ -507,11 +524,7 @@ fn verify_transport_release(
         || fact.clock != transport.mono_time
         || fact.causal_ref.is_none()
         || !reason
-        || release.payload
-            != Json::object()
-                .set("reason", Json::str("PROVEN_NOT_SENT"))
-                .set("writer_id", Json::str(local_writer))
-                .set("writer_sequence", Json::int(1))
+        || !local_release_matches(&release.payload, &fact)
     {
         return Err(conflict(
             "historical order transport and release do not prove local unsent responsibility",
@@ -533,6 +546,28 @@ mod tests {
         Bps, DecisionKey, InstrumentId, LogicalRunId, Price, Qty, ScopeId, StrategyId, TriggerKey,
         VenueId,
     };
+
+    #[test]
+    fn r6_archive_release_allows_only_the_original_order_bound_seal_or_legacy_shape() {
+        let id = LogicalOrderId(Digest::of(b"fixture"));
+        let seal = Json::object().set("order", Json::str(id.hex())).set("reason", Json::str("STOP_CLOSED"));
+        let mut fact = TransportFact {
+            writer_id: local_not_sent_writer_id(&id), writer_sequence: 1,
+            logical_order_id: id, attempt_id: SendAttemptId::derive(id, 1, 0),
+            kind: TransportKind::ProvenNotSent, clock: MonoTime::new("fixture", 1),
+            wire_digest: LocalNotSentReason::SealedBeforeHandoff.wire_digest(),
+            causal_ref: Some(Digest::of_json(&seal)),
+        };
+        let legacy = Json::object().set("reason", Json::str("PROVEN_NOT_SENT"))
+            .set("writer_id", Json::str(&fact.writer_id)).set("writer_sequence", Json::int(1));
+        let payload = legacy.clone().set("seal", seal.clone());
+        assert!(local_release_matches(&legacy, &fact));
+        assert!(local_release_matches(&payload, &fact));
+        assert!(!local_release_matches(&payload.clone().set("extra", Json::Null), &fact));
+        assert!(!local_release_matches(&legacy.set("seal", seal.set("reason", Json::str("DEADLINE_EXPIRED"))), &fact));
+        fact.wire_digest = LocalNotSentReason::WriterQueueFull.wire_digest();
+        assert!(!local_release_matches(&payload, &fact));
+    }
 
     #[test]
     #[ignore = "requires an explicitly configured disposable PostgreSQL database"]

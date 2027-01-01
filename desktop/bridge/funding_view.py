@@ -25,7 +25,7 @@ def _bool(value):
 def account_snapshot(asset, summary=None):
     """Display only the observed wallet, never ledger cash or order capacity."""
     result = dict(source="ACCOUNT_WATCH", asset=asset, observed_at_ms=None,
-                  available=None, locked=None, total=None, external_hold=None,
+                  available=None, locked=None, total=None, external_hold=None, external_fee_bound=None,
                   external_count=None, open_orders=None, settlement_pending=None, other_assets=None)
     if summary is None:
         return result
@@ -52,12 +52,14 @@ def account_snapshot(asset, summary=None):
 
     assets = _object(resource.get("assets"))
     holds = _object(resource.get("external_holds"))
+    fees = _object(resource.get("external_fee_bounds"))
     unknown = set(stale).union(unavailable)
 
     def asset_row(name):
         row = _object(assets.get(name)) if name not in unknown else {}
         return dict(asset=name, available=quantity(row.get("available")), locked=quantity(row.get("locked")),
-                    total=quantity(row.get("total")), external_hold=quantity(holds.get(name)) if row else None)
+                    total=quantity(row.get("total")), external_hold=quantity(holds.get(name)) if row else None,
+                    external_fee_bound=quantity(fees.get(name)) if row else None)
 
     coverage = _object(summary.get("coverage"))
     result.update(asset_row(asset), observed_at_ms=last // 1_000_000,
@@ -157,6 +159,8 @@ def _book(row, cap, limits, contracts):
         book["revision"] = str(row["financial_revision"])
     if "strategy:" + strategy in limits:
         book["risk"] = _risk(_object(limits["strategy:" + strategy]))
+    if row.get("account_task_v1") == task and rev.get("account_free_v1") is True:
+        book["account_task_v1"] = task
     if row["allocation_id"] in contracts:
         book["contract"] = contracts[row["allocation_id"]]
     return book
@@ -337,7 +341,8 @@ def _desk_actions(ctx, view, cap, balance, clear):
         task = row["task_id"]
         options = book["allowed_actions"]
         if "contract" in book:
-            book["blocked_reasons"].append("CONTRACT_BOUND")
+            if "account_task_v1" not in book:
+                book["blocked_reasons"].append("CONTRACT_BOUND")
             continue
         if (task not in funded or row.get("financial_revision") != balance["financial_revision"]
                 or row.get("financial_view_unavailable_reason") or row["revolving"].get("deficit") != "0"):
@@ -351,6 +356,9 @@ def _desk_actions(ctx, view, cap, balance, clear):
             else:
                 book["exit_position"] = position
                 options.append("exit_position")
+        # An account-backed attribution book has no principal to add or return.
+        if "account_task_v1" in book:
+            continue
         initial = not funded[task] and row.get("first_inventory_funding") is True
         flat = row.get("deployed_capital") == "0" and _amount(row.get("net_realized_profit")) is not None
         if not initial and not flat:
@@ -620,4 +628,19 @@ def project(ctx):
         return ctx["fallback"]
     if "fallback" in ctx and "CAPITAL_UNAVAILABLE" in view["blocked_reasons"]:
         return ctx["fallback"]
+    # Use the same owner observation as Settings. Never add per-book
+    # capacities or mix the watch cut with a later capital posting.
+    read = _object(ctx.get("local_read"))
+    cash = _object(read.get("cash"))
+    until = read.get("expires_at_ms")
+    available = _amount(cash.get("available"))
+    revision = cash.get("financial_revision")
+    if (read.get("trusted") is True and type(read.get("finished")) is int
+            and read["finished"] == read.get("matched")
+            and type(until) is int and until > time.time_ns() // 1_000_000
+            and time.monotonic_ns() < ctx.get("watch_deadline", 0)
+            and type(revision) is int and revision >= 0 and str(revision) == view.get("revision")
+            and cash.get("asset") == view.get("asset") and view.get("asset")
+            and available is not None and not available.startswith("-")):
+        view.update(account_available=available, account_available_until_ms=until, account_cash=cash)
     return view

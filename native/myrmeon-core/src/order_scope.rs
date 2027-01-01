@@ -100,6 +100,12 @@ impl PlacementPredecessor {
     }
 }
 
+impl OrderEntry {
+    pub(super) fn ambiguous_open_cancel(&self) -> bool {
+        self.is_open() && self.cancel_transport == Some(crate::event::TransportKind::CancelPossiblySent)
+    }
+}
+
 impl EconomicCore {
     // A replayed negative observation can only remove eligibility. The
     // Service also retains it while a later resolution is awaiting durability.
@@ -147,7 +153,9 @@ impl EconomicCore {
         {
             return Some("CLAIM_FIFO_POSITION_REQUIRED");
         }
-        if !retained {
+        // A lost DELETE reply leaves an ACKED or partially filled row
+        // open without setting the account's unknown-placement flag.
+        if !retained && self.orders.changes.ambiguous_open_cancels == 0 {
             return None;
         }
         self.placement_predecessors(missing)
@@ -163,7 +171,8 @@ impl EconomicCore {
         let domain = &self.config.descriptor;
         self.active_orders().filter(move |o| {
             domain.mode.uses_native_venue() && o.is_open()
-                && (o.state == OrderState::Unknown || missing.contains(o.client_order_id.as_str()))
+                && (o.state == OrderState::Unknown || missing.contains(o.client_order_id.as_str())
+                    || o.ambiguous_open_cancel())
         }).map(move |o| PlacementPredecessor {
             instrument: o.instrument.clone(),
             owner: o.strategy.clone(),

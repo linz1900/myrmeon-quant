@@ -76,6 +76,10 @@ mcp/myrmeon_mcp_env.py
 mcp/myrmeon_mcp_ledger.py
 mcp/myrmeon_worker_checkpoint.py
 mcp/myrmeon_mcp_lifecycle.py
+mcp/myrmeon_mcp_connection.py
+mcp/myrmeon_mcp_live_read.py
+mcp/myrmeon_mcp_paper_lifecycle.py
+mcp/myrmeon_mcp_recording.py
 mcp/myrmeon_mcp_policy.py
 mcp/myrmeon_mcp_polymarket.py
 mcp/myrmeon_mcp_proc.py

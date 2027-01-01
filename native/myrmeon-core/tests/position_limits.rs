@@ -57,6 +57,30 @@ fn pm(f: &Fixture, slot: u32, total: &str) -> DecisionProposal {
 }
 const V2: &str = "myrmeon-risk/2";
 #[test]
+fn installed_buy_counts_once_after_another_fill_changes_valuation() {
+    for (strategy_limit, account_limit, symbol, blocked) in [
+        ("0", "199", "BTCUSDT", true),
+        ("199", "0", "BTCUSDT", true),
+        ("200", "200", "BTCUSDT", false),
+        ("199", "199", "ETHUSDT", false),
+    ] {
+        let mut f = setup(Product::Spot, strategy_limit, account_limit, V2);
+        if symbol == "ETHUSDT" {
+            f.core.install_spot_instrument(InstrumentId::new(symbol).unwrap(), asset("ETH")).unwrap();
+        }
+        f.core.set_spot_position_mark(&InstrumentId::new(symbol).unwrap(), Price::parse("100").unwrap());
+        let a = make_proposal(&f, &f.strategy, 0, Side::Buy, "98", "1", Product::Spot, "BTCUSDT");
+        let b = make_proposal(&f, &f.strategy, 1, Side::Buy, "100", "1", Product::Spot, symbol);
+        let first = submit(&mut f, &a);
+        let second = submit(&mut f, &b);
+        let id = second.order_refs[0].logical_order_id;
+        assert_eq!(f.core.installed_position_block(&id), None);
+        run_report(&mut f, &first.order_refs[0], VenueReportKind::Filled, "1", "98", "0", "t1", "BTCUSDT", "w", 1);
+        assert_eq!(f.core.installed_position_block(&id), blocked.then_some("POSITION_LIMIT"), "{symbol}");
+    }
+}
+
+#[test]
 fn spot_and_perp_single_pending_and_filled() {
     for p in [Product::Spot, Product::Perpetual] {
         for (qty, settled) in [("2", false), ("1", false), ("1", true)] {

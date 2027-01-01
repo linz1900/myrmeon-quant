@@ -16,7 +16,7 @@ from myrmeon_mcp_schema import validate
 from myrmeon_mcp_rustbridge import BridgeError
 from myrmeon_mcp_workbench_open import selected_program
 
-REVISION = "2.5.0"
+REVISION = "2.5.1"
 DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 ID = {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$"}
 CONTEXT = {
@@ -355,7 +355,7 @@ def session(instance, args, data_root, config, control_path, principal):
     workspace = workspace_id(data_root, config)
     root = rsi.PROGRAM_ROOT
     alerts = set()
-    identity = dict(version="2.5.0", build_revision=REVISION, program_root=str(root),
+    identity = dict(version="2.5.1", build_revision=REVISION, program_root=str(root),
                     workspace_id=workspace, principal=principal)
     info = dict(**identity, scopes=grant["granted_scopes"], parent_ready=False)
     if allowed(instance, "research"):

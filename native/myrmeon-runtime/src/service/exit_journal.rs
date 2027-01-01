@@ -92,6 +92,21 @@ fn persist(
     Ok(())
 }
 
+// Drain, attempt and child projection rows are scoped by the bound owner.
+// Fence that owner before the journal change. A failed write loses integrity
+// and must still close every proof. These operations never edit the ledger.
+fn fence(gateway: &gateway::GatewayWriter, owner: &StrategyId) {
+    gateway.invalidate_independent_spot();
+    gateway.review_placements(|order, _| &order.strategy_instance != owner);
+}
+
+pub(super) fn write<T>(rt: &mut Runtime, owner: &StrategyId,
+    record: impl FnOnce(&mut EconomicCore) -> Result<T>) -> Result<T> {
+    fence(&rt.gateway, owner);
+    let core = rt.domains.core_mut(&rt.risk_domain).expect("installed economic lane");
+    record(core).inspect_err(|_| rt.gateway.invalidate_placement_proofs())
+}
+
 pub(super) struct Staged(GroupReplay);
 impl Staged {
     pub(super) fn prepare(rt: &Runtime, p: &DecisionProposal) -> Result<Option<Self>> {
@@ -156,13 +171,8 @@ impl Staged {
             return Err(invalid());
         };
         let key=operator::book_key(rt.core(),&order.strategy_instance,KEY);
-        persist(
-            &key,rt.core_mut(),
-            &replay,
-            order.logical_order_id,
-            logical,
-            mono,
-        )
+        write(rt, &order.strategy_instance, |core|
+            persist(&key, core, &replay, order.logical_order_id, logical, mono))
     }
 }
 
@@ -172,15 +182,17 @@ pub(super) fn reconcile(
     core: &mut EconomicCore,
     logical: &LogicalTime,
     mono: &MonoTime,
+    before_write: impl Fn(&StrategyId),
 ) -> Result<()> {
-    reconcile_key(core,KEY,logical,mono)?;
+    reconcile_key(core, KEY, logical, mono, &before_write)?;
     let keys: Vec<_> = core.capital().contracts().filter(|c|c.definition.get("manual_exit").is_some())
         .map(|c|operator::book_key(core,&c.strategy,KEY)).collect();
-    for key in keys { reconcile_key(core,&key,logical,mono)?; }
+    for key in keys { reconcile_key(core, &key, logical, mono, &before_write)?; }
     Ok(())
 }
 
-fn reconcile_key(core:&mut EconomicCore,key:&str,logical:&LogicalTime,mono:&MonoTime)->Result<()> {
+fn reconcile_key(core: &mut EconomicCore, key: &str, logical: &LogicalTime,
+    mono: &MonoTime, before_write: &impl Fn(&StrategyId)) -> Result<()> {
     let Some(row) = value(core,key)? else {
         return Ok(());
     };
@@ -207,6 +219,8 @@ fn reconcile_key(core:&mut EconomicCore,key:&str,logical:&LogicalTime,mono:&Mono
             terminal,
         },
     )?;
+    if operator::book_key(core, &order.strategy, KEY) != key { return Err(invalid()); }
+    before_write(&order.strategy);
     persist(key,core, &replay, order_id, logical, mono)
 }
 
@@ -216,5 +230,8 @@ pub(super) fn sync(rt: &mut Runtime) -> Result<()> {
     }
     let mono = rt.authority.now();
     let logical = rt.visible_time(&mono, None);
-    reconcile(rt.core_mut(), &logical, &mono)
+    // Even an idle receipt runs this check. Only fence an actual write.
+    let core = rt.domains.core_mut(&rt.risk_domain).expect("installed economic lane");
+    reconcile(core, &logical, &mono, |owner| fence(&rt.gateway, owner))
+        .inspect_err(|_| rt.gateway.invalidate_placement_proofs())
 }

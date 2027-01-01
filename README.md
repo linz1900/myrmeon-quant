@@ -19,9 +19,11 @@
   <p><strong>Windows x86-64</strong> · PolyForm Noncommercial License 1.0.0 · Local-first</p>
 </div>
 
-**Myrmeon Quant 2.5.0 for Windows x64** · [Release notes](RELEASE-NOTES.md) · [Start here](START-HERE.md) · [Supported operations](CAPABILITIES.md)
+**Myrmeon Quant 2.5.1 for Windows x64** · [Release notes](RELEASE-NOTES.md) · [Start here](START-HERE.md) · [Supported operations](CAPABILITIES.md)
 
 Markets separates support from current conditions. Open Data sources to choose an instrument and start recording. Search recordings and registered imports in Data library. Coverage, integrity and eligibility for replay are separate checks.
+
+**Agent access** now includes [public recording, Paper controls and optional private local queries](mcp/README.md#tools-added-for-251). Live reads and proposals are independent and off by default. Check the most recent client connection in Settings.
 
 **Order recovery** keeps a missing order under its original ID and retains its funds and fee allowance. A different request can use the remaining verified resources, including on the same instrument, when its own permissions and dependencies allow it. [How recovery works](docs/lane-operations.md) · [Order identifiers](docs/controlled-execution.md) · [Python and Rust PAPER recovery](docs/custom-strategies.md#recovering-a-user-defined-paper-strategy)
 
@@ -62,6 +64,8 @@ By recursive improvement, we mean a process in which people and their AI agents 
 **Without MCP**, ask an agent for complete JSON following the [contract examples](examples/manual-live/README.md). Copy just the JSON into **Import contract**, review the account, market, side, amount, expiry and strategy permissions, then confirm. Keep credentials out of contracts. After a disconnect, look up the original request before retrying.
 
 ## Quick Start
+
+In the development candidate, an empty strategy library opens the [packaged example](START-HERE.md) on request. Review it before running. If a list fails to load, retry the list without resubmitting the task.
 
 ### Let your AI agent set it up
 
@@ -122,7 +126,9 @@ Reports preserve the evidence behind research findings. Your reports, research m
 
 Personal orders and strategies share an account ledger and an overall limit. The ledger tracks funds, orders and fills separately for personal trades and each strategy. **A ledger entry grants no trading authority.** To activate a new personal account, verify the wallet and limits in the desktop. Confirm each order separately. Review strategy budgets, scope and expiry separately. An Agent proposal cannot change or cancel a personal order.
 
-**Breaking change requiring a fresh start.** [Reconcile the exchange and preserve old data](docs/live-account-upgrades.md). Omit `capital_management`. Adjust budget and expiry in [Funds & risk](docs/desktop-funding.md), then approve transfers and contracts separately. See [cash book rules](docs/cash-books.md).
+**Breaking change requiring a fresh start.** [Reconcile the exchange and preserve old data](docs/live-account-upgrades.md). Omit `capital_management`. Use [Funds & risk](docs/desktop-funding.md) to review budget and expiry. See [cash book rules](docs/cash-books.md) for explicit transfers.
+
+**Account funding in 2.5.1.** New ordinary personal Binance Spot and registered Polymarket strategies can use account cash as orders arrive. Omit `initial_allocation` to avoid prefunding a new book. Existing contracts keep their funding terms. Add another eligible strategy in its own confirmation without stopping the first. See [the review steps](docs/desktop-funding.md#start-a-cash-strategy), [desktop changes](docs/post-250-review.md) and [validation scope](VALIDATION-2.5.1.md).
 
 [Live account upgrades and rollback](docs/live-account-upgrades.md) · [Agent permissions](mcp/README.md#ai-access-model-current) · [USD-M wallet requirements](docs/lane-operations.md#authorize-a-dedicated-binance-usd-m-account)
 

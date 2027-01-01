@@ -1,3 +1,54 @@
+# Myrmeon Quant 2.5.1 · Windows x64
+
+Research release. See [Windows validation and limitations](VALIDATION-2.5.1.md) and [migration instructions](docs/MIGRATION.md).
+
+- Order details distinguish a refusal during admission, before gateway handoff, before the first write and at the venue when evidence is available. Unknown outcomes stay pending. Older records may lack a precise reason.
+- A read-only preview, a covered cancellation with a lost reply and a Spot mark change within limits can leave independent orders eligible. Continuous Worker disconnection invalidates that session before first write.
+- After restart, verified open remainders can return to partial status individually. Contract controls use their own recovery and authorization checks. See [order recovery](docs/desktop-funding.md#order-recovery-and-refusal-details).
+
+- [MCP](mcp/README.md#tools-added-for-251) gains public recording, prepared Paper lifecycle actions and separately authorized local live reads. Settings reports the last observed client connection. Reconnect to discover new tools.
+
+- Compare market capabilities, select a public source and manage individual recordings in Markets & feeds. For book feeds, choose a preset or enter any depth within the displayed range. The Data library shows coverage, integrity and source-specific details, with reusable settings and copyable data references.
+- Stopped public recordings can be moved to Trash, restored or permanently deleted from the desktop. Only permanent deletion frees their disk space.
+- Desktop language and theme controls, account state columns, strategy lists and order details use the revised layout. Existing account permissions are unchanged.
+- Delayed strategy exits recheck the original risk and authorization dependencies. Independent exits can await their own journal confirmations. A separate fill or cancellation can preserve a pending order when its own funds, authorization and risk checks still pass.
+- A completed contract’s exit history no longer blocks capital management when closure and ownership are proven. A new generation still needs its own review. An old desktop receipt cannot manage a successor that reused its contract name. Retirement status follows the recorded contract stop across a restart. Private capital snapshots with contract end evidence require a reader that understands version 8.
+- A verified open remainder can be reviewed for cancellation again after refusal. Waiting requests show their original terms when available. A restart requires a fresh review of pending requests. Controlled previews omit unavailable actions.
+
+## Earlier development after 2.5.0
+
+- A separate request can enter the queue and be withdrawn without interrupting a covered order at its first write. Uncertainty about an earlier order still preserves its hold.
+- The ledger verifies the original attempt before releasing a reservation for non-delivery.
+- Expand the available balance to see external order principal and its fee cap when both are verified. My orders retains the original budget and currency alongside execution progress.
+- A proven pre-send allowance shortage now has a specific explanation. A missing reply cannot establish a shortage. No wallet approval is issued automatically.
+
+- An unchanged wallet refresh can now preserve a covered order while an older order is still under review. The earlier hold and fees remain reserved.
+- My orders and contract details can show why an order was confirmed unsent. A cancellation failure or an uncertain delivery cannot supply that reason.
+
+- A balance refresh that overlaps a new local hold now counts the hold without invalidating an otherwise current order. An idle strategy no longer marks every asset as changed.
+
+- Review an additional strategy on an authorized private controlled desk from the desktop. Use My orders to check delivery. The original confirmation remains bound to its account and service.
+- Use saved limits after first activation. The first ticket's individual cap stays with that ticket. Imported orders and Agent proposals refresh the account order and review lists.
+- See an unresolved order again after a material change, including a late fee or a cancellation update. Dismissing a reminder preserves the order and its holds.
+- See verified available cash during STOP or partial recovery. In Markets, recent price coverage counts accounts for the selected instrument. A price expires locally after at most five seconds and cannot confer trading permission.
+- Choose a trading account on first use even when only one account is listed.
+
+- Confirm a reviewed contract while another strategy keeps choosing to place no orders. A real intervening change can still require review.
+
+- Start with the packaged example from an empty strategy list. Retry a failed list read without running the task again. Open account settings from an empty order form.
+- Expired or inconsistent local balance evidence no longer shows a successful refresh.
+- Verify private strategy grants against registered synthetic accounts on ordinary controlled prediction and Spot desks. Keep the service document digest separate from the credential binding for principal confirmations.
+
+- Personal Binance Spot and registered Polymarket cash strategies can use available account funds without an initial transfer. New orders reserve what they use. Per-strategy accounting, dedicated books and outstanding holds remain intact. See [first activation](docs/desktop-funding.md#start-a-cash-strategy).
+- Settings, order entry, contract review and Funds & risk use the same service balance. Missing or expired evidence shows an unavailable amount. The contract review keeps limits visible and folds verification details.
+- The backtest list keeps Shadow and Paper lookups and external estimates under [Advanced tools](docs/research-workflow.md). Existing report verification requirements remain in force.
+
+- Confirm one additional strategy on a current single-task grant without replacing the original contracts. After the first addition, keep the updated runtime for journal replay and the [new checkpoint format](docs/adr/0221-strategy-membership.md).
+- Damaged receipts stay read-only. Pending review includes older pages. Individual feed bindings carry their own reception times. Custom backtests can search past the first 200 datasets and retry failed catalog reads.
+- Network settings identify the public test and its latest outcome. About distinguishes the running build from a verified installation selection.
+
+See the [seven changes and limits](docs/post-250-review.md) and [validation record](VALIDATION-2.5.0.md). The previously published 2.5.0 archive is unchanged.
+
 # Myrmeon 2.5.0 for Windows x64
 
 ## Market data
@@ -87,7 +138,7 @@ This development entry describes source changes. That candidate still reported 2
 
 Trading Records drops stale PAPER history when the same lane name points to another account. Spot settlement retains funds when execution ordering conflicts. Restored perpetual positions are checked against installed fills. Prediction receipts with contradictory wallet movements fail reconciliation. A controlled [PAPER replacement](docs/adr/0197-paused-replacement-publication.md) can finish an interrupted publication without resuming trading.
 
-The [Windows helper](docs/MIGRATION.md#stop-roll-back-or-uninstall) remembers which program was selected before installation and preserves changed and additional files on uninstall. [Development verification](../plans/2.5.0/evidence/engine/post06-safety.md) covers source changes after Build 06. There is no new installable release.
+The [Windows helper](docs/MIGRATION.md#stop-roll-back-or-uninstall) remembers which program was selected before installation and preserves changed and additional files on uninstall. Development verification covers source changes after Build 06. There is no new installable release.
 
 ## 29 December 2026 · Local execution costs
 
@@ -95,21 +146,21 @@ In an isolated funded simulation you can now [set adverse slippage](docs/command
 
 ## 29 December 2026 · Registered wallet recovery
 
-On a controlled registered PAPER restart, a conflicting earlier [wallet record](../plans/2.5.0/evidence/engine/registered-pools.md#cold-reopen-comparison) now blocks reopening even if the latest digest matches. The existing approval flow is unchanged.
+On a controlled registered PAPER restart, a conflicting earlier wallet record now blocks reopening even if the latest digest matches. The existing approval flow is unchanged.
 
 ## 29 December 2026 · Optimized development build 04
 
-[Funds and risk](../plans/2.5.0/evidence/engine/inventory-exit.md#inactive-grant-display) now identifies a revoked or expired grant as inactive. Its unused amount is unavailable for new allocations. Other missing information remains visible.
+Funds and risk now identifies a revoked or expired grant as inactive. Its unused amount is unavailable for new allocations. Other missing information remains visible.
 
-[Trading Records](../plans/2.5.0/evidence/engine/joined-04.md#desktop-interaction) now retains small paid fees in the totals. The private [Return holdings](../plans/2.5.0/evidence/engine/inventory-exit.md#connected-desktop-return) workflow has been exercised through the desktop for a revoked controlled Spot book. No real trading authority changed.
+Trading Records now retains small paid fees in the totals. The private Return holdings workflow has been exercised through the desktop for a revoked controlled Spot book. No real trading authority changed.
 
 ## 29 December 2026 · Reserved funds on an interrupted PAPER lane
 
-During incomplete PAPER recovery, [Trading Records](../plans/2.5.0/evidence/engine/paper-book-recovery.md) can show the pending order count and reserved amounts for the selected strategy book. A sibling's reserve does not carry into this view. Sending stays stopped while the account is being checked.
+During incomplete PAPER recovery, Trading Records can show the pending order count and reserved amounts for the selected strategy book. A sibling's reserve does not carry into this view. Sending stays stopped while the account is being checked.
 
 ## 29 December 2026 · Returning revoked Spot inventory
 
-In controlled Spot development, a local operator can return part of a settled holding from a revoked allocation to its original desk. The transfer keeps the original purchase references and costs. It places no order. [Test scope](../plans/2.5.0/evidence/engine/inventory-exit.md) covers the private command, a simulated restart and the [funding preview](../plans/2.5.0/evidence/engine/inventory-exit.md#funding-page-follow-up). Select **Return holdings** on the affected book to review both balances. There is no real LIVE permission.
+In controlled Spot development, a local operator can return part of a settled holding from a revoked allocation to its original desk. The transfer keeps the original purchase references and costs. It places no order. Test scope covers the private command, a simulated restart and the funding preview. Select **Return holdings** on the affected book to review both balances. There is no real LIVE permission.
 
 ## Development after the second joined build · 29 December 2026
 
@@ -121,7 +172,7 @@ In controlled Spot development, a local operator can return part of a settled ho
 
 ## Development after RC01 · Trading Records · 29 December 2026
 
-The LIVE Trading Records screen now reads its balances, performance, recent fills and selected page at the same durable Journal position. Changing accounts resets pagination. A failed refresh hides the figures until a successful read. The existing read permissions and separate contract ledger are unchanged. [Validation scope](../plans/2.5.0/evidence/engine/live-records-view.md).
+The LIVE Trading Records screen now reads its balances, performance, recent fills and selected page at the same durable Journal position. Changing accounts resets pagination. A failed refresh hides the figures until a successful read. The existing read permissions and separate contract ledger are unchanged. Validation scope.
 
 ## Development after RC01 · PAPER shutdown diagnostics · 29 December 2026
 
@@ -217,11 +268,11 @@ Private development adds [historical archive verification](docs/closed-copy.md) 
 
 ## Competing claims before settlement · 29 December 2026
 
-Private recovery blocks competing claims to an unposted execution or a matching provisional order or child identity. It preserves independent orders. [Limitations](../plans/2.5.0/evidence/engine/competing-children.md).
+Private recovery blocks competing claims to an unposted execution or a matching provisional order or child identity. It preserves independent orders. Limitations.
 
 ## Pending decisions inside managed checkpoints · 29 December 2026
 
-Managed checkpoints without a verifiable pending map, consistent accepted cursor and receipt identity cannot advance recovery. Preserve original files and history. Unmanaged reading and operator approvals are unchanged. [Scope](../plans/2.5.0/evidence/engine/worker-suffix-integrity.md).
+Managed checkpoints without a verifiable pending map, consistent accepted cursor and receipt identity cannot advance recovery. Preserve original files and history. Unmanaged reading and operator approvals are unchanged. Scope.
 
 ## Forward reconstruction on a private copy · 29 December 2026
 
@@ -286,11 +337,11 @@ Local operators can run a strategy on a registered snapshot history using the ex
 
 ## Private prediction history
 
-The new [controlled receipt comparison](../plans/2.5.0/evidence/engine/claim-custody.md) requires the matching test launcher. It can find a transaction omitted from both simulated discovery indexes. Default builds exclude this profile.
+The new controlled receipt comparison requires the matching test launcher. It can find a transaction omitted from both simulated discovery indexes. Default builds exclude this profile.
 
 ## Private USD-M history checks
 
-After RC01, [controlled history recovery](../plans/2.5.0/evidence/engine/usdm-custody.md) requires the matching fixture launcher to supply its original execution commitment. Older launchers cannot qualify that scan. This applies only to the private feature.
+After RC01, controlled history recovery requires the matching fixture launcher to supply its original execution commitment. Older launchers cannot qualify that scan. This applies only to the private feature.
 
 A controlled recovery build now reports unowned historical perpetual trades and rejects inconsistent fees even when the account balance still matches. The feature uses a synthetic peer extension and is disabled by default. No product build or deployment is included.
 
@@ -334,11 +385,11 @@ USD-M reconciliation now blocks a complete wallet statement that loses earlier f
 
 ## Shared PAPER · Private development
 
-The writer now saves a competing placement refusal before delivery when the original unsent release awaits the Journal. Failed input storage blocks checkpoint advancement. [Pending refusals](../plans/2.5.0/evidence/engine/durable-pending-refusals.md) includes interrupted and ordinary approved cases. Older incomplete evidence still blocks recovery.
+The writer now saves a competing placement refusal before delivery when the original unsent release awaits the Journal. Failed input storage blocks checkpoint advancement. Pending refusals includes interrupted and ordinary approved cases. Older incomplete evidence still blocks recovery.
 
 ## Perpetual backtests · Private development
 
-Replay now honors `domain.perp` and rejects conflicting margin policies or unsupported sizing instructions. Check prior research that relied on nested configuration. [Private comparison](../plans/2.5.0/evidence/engine/perpetual-mode-comparison.md) covers independent simulation and stopped recovery. No installed build changed.
+Replay now honors `domain.perp` and rejects conflicting margin policies or unsupported sizing instructions. Check prior research that relied on nested configuration. Private comparison covers independent simulation and stopped recovery. No installed build changed.
 
 ## Private development · 28 December 2026
 
@@ -408,19 +459,19 @@ Added a controlled [built-in EMA recovery comparison](TESTING.md#compare-the-thr
 
 ## Private managed Rust recovery checks
 
-The [interleaved test](../plans/2.5.0/evidence/engine/rust-fills.md) includes one reviewed Windows Rust callback. Its first post-recovery sale agrees with a continuous control. The experiment has no effect on installed permissions or support for other programs.
+The interleaved test includes one reviewed Windows Rust callback. Its first post-recovery sale agrees with a continuous control. The experiment has no effect on installed permissions or support for other programs.
 
 ## Shared PAPER recovery in private tests
 
-A [managed Python test](../plans/2.5.0/evidence/engine/interleaved.md) now compares the first sale after a pause and two replacements with an uninterrupted run. The stopped sibling's purchase settles in the shared account without a callback to the target. The test requires a dedicated fixture. No installed feature, new authority or default change follows.
+A managed Python test now compares the first sale after a pause and two replacements with an uninterrupted run. The stopped sibling's purchase settles in the shared account without a callback to the target. The test requires a dedicated fixture. No installed feature, new authority or default change follows.
 
 ## Private 2.5.0 development · Repeated fee evidence
 
-A [local shared PAPER experiment](../plans/2.5.0/evidence/engine/confirmation.md) checks that confirming a previously charged execution fee across restarts preserves cash and realized performance. The new proof is confined to the controlled test owner. Product settings, trading permissions, installed software and published artifacts are unchanged.
+A local shared PAPER experiment checks that confirming a previously charged execution fee across restarts preserves cash and realized performance. The new proof is confined to the controlled test owner. Product settings, trading permissions, installed software and published artifacts are unchanged.
 
 ## Private 2.5.0 development · Shared PAPER partial fills
 
-A [controlled process check](../plans/2.5.0/evidence/engine/partial.md) now exercises two same-price trades under one order, their interim reservations and an independently authorized sale after restart. This fixture does not enable user callbacks, new order shapes or automated resumption in the ordinary Service. No installation or publication occurred.
+A controlled process check now exercises two same-price trades under one order, their interim reservations and an independently authorized sale after restart. This fixture does not enable user callbacks, new order shapes or automated resumption in the ordinary Service. No installation or publication occurred.
 
 ## Private 2.5.0 development · Delayed quote fees
 
@@ -452,7 +503,7 @@ A conflicting receipt during replay leaves the pending decision and original out
 
 ## Private development · dated assets
 
-[Local covered delivery](../plans/2.5.0/evidence/engine/delivery.md) exercises whole shares, cash FX and partial valuation. [Historical bindings](docs/adr/0094-historical-product-selection.md) preserve existing routes. The new profiles have no installed configuration, external transport or desktop controls. Nothing was deployed or published.
+Local covered delivery exercises whole shares, cash FX and partial valuation. [Historical bindings](docs/adr/0094-historical-product-selection.md) preserve existing routes. The new profiles have no installed configuration, external transport or desktop controls. Nothing was deployed or published.
 
 The private inspection command also accepts a [session-aware reference request](LOCAL-CASH.md#observe-a-dated-market-without-an-account). Only a fresh, eligible book yields a current EMA comparison.
 
@@ -516,7 +567,7 @@ Windows shutdown diagnostics now report unconfirmed termination when a component
 
 **Expired desk review** · [One additional Task](docs/adr/0062-expired-task-addition.md) can be reviewed against unchanged prior limits in the development Core. Its approval grants no cash or trading right. The connected controlled bridge resolved a lost allocation reply after restart. LIVE is unchanged.
 
-**Replay quality** · [B13 depth and visibility tests](../plans/2.5.0/evidence/phase6/replay.md#b13-depth-coverage) now distinguish a reconstructed book after a gap from valid coverage. Eligible modeled inputs apply delivery delay once. Recorded inputs reject an extra delay where the original arrival is already known.
+**Replay quality** · B13 depth and visibility tests now distinguish a reconstructed book after a gap from valid coverage. Eligible modeled inputs apply delivery delay once. Recorded inputs reject an extra delay where the original arrival is already known.
 
 **PAPER inspection after restart** · An approved read-only Worker can [reopen the original sealed checkpoint](docs/adr/0060-repeatable-clean-paper-restore.md) after the inspecting Service exits. Each new Service needs its own approval. The stopped Worker receives no market cuts, trade callbacks or interval settlement notifications. The Service continues accounting for fills. Generic Worker readiness cannot promote an inspection to execution readiness.
 
@@ -550,7 +601,7 @@ The development contract inspector keeps a [strategy STOP receipt](docs/desktop-
 
 A missed adaptive trigger now invalidates the prior target even if the event and strategy use different freshness or depth settings. [Mixed spreads](docs/adr/0040-mixed-spread-triggers.md) wait for a direct quote. Research method candidate staging can resume with exact prior copies. Modified drafts remain protected.
 
-Managed Worker checkpoints now require consistent decoded state and readable restore metadata in both existing formats. Negative warmup or accepted-decision counts are rejected. The [checkpoint evidence](../plans/2.5.0/evidence/phase5/worker-checkpoint.md) does not establish pause and resume support.
+Managed Worker checkpoints now require consistent decoded state and readable restore metadata in both existing formats. Negative warmup or accepted-decision counts are rejected. The checkpoint evidence does not establish pause and resume support.
 
 The private source now retains [possible lost cancellations](docs/adr/0034-spot-cancel-tail.md) across Spot recovery. Managed contract STOP checks [the intended target](docs/adr/0036-scoped-stop-identity.md) and retains durable command identity. New desktop position takeovers [check the retirement list at commit](docs/adr/0037-position-takeover-review.md). Rust callers using `CapitalCommand` literals must specify the optional review field. Position transfers after authorization require [verified financial revisions](docs/adr/0035-grant-deadline-and-revision.md). The [private renewal review](docs/adr/0038-private-grant-extension.md) sends no command for identical active terms. A later deadline alone preserves the generation and individual contract deadlines. [Version 3](docs/adr/0039-grant-confirmation-replay.md) preserves the revision pair introduced in version 2. A restart with only the new intent keeps the old deadline. A position transfer requires the confirmed grant and the original revision evidence. A lost renewal reply remains available for original-ID lookup. Keep older readers fenced after new records. Installation, migration and publication are outstanding.
 

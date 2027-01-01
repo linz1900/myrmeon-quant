@@ -40,6 +40,15 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
   initialLivePage?: ManualLivePage;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
+  const [showExample, setShowExample] = useState(false);
+  const openBacktests = (example: boolean) => {
+    setExperiment(null);
+    setSelectedRun(null);
+    setNotice(null);
+    setShowExample(example);
+    setTab("experiments");
+  };
+  useEffect(() => { if (tab !== "experiments") setShowExample(false); }, [tab]);
   const [fundingTarget, setFundingTarget] = useState<string>();
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(null);
   const [groupPage, setGroupPage] = useState(0);
@@ -116,7 +125,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
   };
 
   return (
-    <section className="page">
+    <section className="page strategy-center">
       <h1 className="visually-hidden">{t(language, "strategies")}</h1>
       <div className="strategy-nav">
         <div className="tabs" role="tablist" aria-label={t(language, "strategies")}>
@@ -136,8 +145,15 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
         <div className="split research-split">
           <div className="split-list">
             {strategies.isPending ? <p role="status" className="muted">{t(language, "loading")}</p> : null}
-            {strategies.error ? <p className="error">{String(strategies.error)}</p> : null}
-            {strategies.data && grouped.length === 0 ? <p className="muted">{t(language, "noStrategies")}</p> : null}
+            {strategies.error ? <div role="alert">
+              <p className="error">{t(language, "strategyReadFailed")}</p>
+              <button disabled={strategies.isFetching} onClick={() => void strategies.refetch()}>{t(language, "reloadList")}</button>
+            </div> : null}
+            {strategies.data && !strategies.error && !strategies.isFetching && grouped.length === 0 && <div className="research-start">
+              <strong>{t(language, "noStrategies")}</strong>
+              <p className="muted">{t(language, "firstBacktestHint")}</p>
+              <button className="primary" onClick={() => openBacktests(true)}>{t(language, "firstBacktest")}</button>
+            </div>}
             {grouped.length ? (
               <table>
                 <caption className="visually-hidden">{t(language, "strategies")}</caption>
@@ -152,9 +168,9 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
                   {visibleGroups.map(([id, versions]) => (
                     <tr key={id} className={selectedStrategy === id ? "selected" : ""}
                         onClick={() => { setSelectedStrategy(id); setSelectedRun(null); setReportId(null); }}>
-                      <td><button type="button" aria-pressed={selectedStrategy === id}>{id}</button></td>
-                      <td className="mono">{latestRegistration(versions)}</td>
-                      <td className="mono">{versions.length}</td>
+                      <td><button type="button" aria-pressed={selectedStrategy === id}><bdi>{id}</bdi></button></td>
+                      <td>{latestRegistration(versions)}</td>
+                      <td>{versions.length}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -179,7 +195,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
               <>
                 <div className="research-heading">
                   <div>
-                    <h3>{selectedStrategy}</h3>
+                    <h3><bdi>{selectedStrategy}</bdi></h3>
                     <p>{t(language, "latestVersion")} · {latestRegistration(activeVersions)}</p>
                   </div>
                   <button className="ghost" onClick={() => { setFundingTarget(selectedStrategy); setTab("live"); }}>
@@ -219,7 +235,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
                       <tbody>
                         {strategyRuns.map((row) => (
                           <tr key={row.task_id}>
-                            <td className="mono">{row.task_id}</td>
+                            <td className="mono run-identifier">{row.task_id}</td>
                             <td>{row.state}</td>
                             <td>{row.result_verdict ?? "—"}</td>
                             <td><button className="ghost" onClick={() => openRun(row.task_id)}>{t(language, "open")}</button></td>
@@ -246,13 +262,14 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
         <>
           <div className="new-backtest-row">
             <NewBacktest
+              initiallyOpen={showExample}
               language={language}
               onAccepted={(taskId) => { setNotice(t(language, "runAccepted")); openRun(taskId); refreshVisible(); }}
               notify={setNotice}
             />
           </div>
           {notice ? <p className="muted small" role="status">{notice}</p> : null}
-          <ExperimentList language={language} selected={experiment} onRun={openRun}
+          <ExperimentList language={language} selected={experiment} selectedRun={selectedRun} onRun={openRun}
             onSelect={(id) => { setSelectedRun(null); setExperiment(id); }}
             onReport={(id, digest) => { setPin(digest); setReportId(id); setTab("reports"); }} />
           {selectedRun ? (
@@ -268,12 +285,19 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
         <div className="split research-split">
           <div className="split-list">
             {reports.isPending ? <p role="status" className="muted">{t(language, "loading")}</p> : null}
-            {reports.error ? <p className="error">{String(reports.error)}</p> : null}
+            {reports.error ? <div role="alert">
+              <p className="error">{t(language, "reportsReadFailed")}</p>
+              <button disabled={reports.isFetching} onClick={() => void reports.refetch()}>{t(language, "reloadList")}</button>
+            </div> : null}
             {reportPage && Object.entries(reportPage.diagnostics).map(([id, diagnostic]) => (
               <p role="alert" className="error small" key={id}>{id} · {diagnostic.code}</p>
             ))}
             {reportPage && !reports.error && !reports.isFetching && !reportPage.total && !Object.keys(reportPage.diagnostics).length
-              ? <p className="muted">{t(language, "noReports")}</p> : null}
+              ? <div className="research-start">
+                  <strong>{t(language, "noReports")}</strong>
+                  <p className="muted">{t(language, "reportHint")}</p>
+                  <button onClick={() => openBacktests(false)}>{t(language, "viewBacktests")}</button>
+                </div> : null}
             <ReportPager language={language} offset={reportOffset} setOffset={setReportOffset}
                          page={reportPage} limit={400} fetching={reports.isFetching} />
             {reportRows.length ? (
@@ -282,7 +306,7 @@ export function StrategyCenterPage({ language, initialTab = "strategies", initia
                   <li key={row.id} className={reportId === row.id ? "on" : ""}>
                     <button className="link" aria-pressed={reportId === row.id} onClick={() => { setPin(row.sha256); setReportId(row.id); }}>{row.title}</button>
                     <p className="muted small">
-                      {[row.strategy_id, row.market, row.created_at].filter(Boolean).join(" · ") || row.id}
+                      {[row.strategy_id, row.strategy_version, row.market, row.created_at].filter(Boolean).join(" · ") || row.id}
                     </p>
                   </li>
                 ))}
@@ -395,7 +419,11 @@ function ReportActions({ report, language }: { report: ReportRevision; language:
 
   return <>
     <div className="page-head">
-      <p className="muted small mono">{report.id}</p>
+      <details className="report-reference">
+        <summary>{language === "zh" ? "报告标识与校验值" : "Report ID and digest"}</summary>
+        <p><code>{report.id}</code></p>
+        <p>SHA-256 <code>{report.sha256}</code></p>
+      </details>
       <div className="toolbar">
         <button className="ghost" aria-label={t(language, "copyReport")} disabled={copyReport.isPending}
                 onClick={() => copyReport.mutate(report)}>

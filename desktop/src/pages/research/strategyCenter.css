@@ -1,6 +1,36 @@
-/* Strategy library and reports use the same two-pane hierarchy as Markets. */
+/* Keep the selected research record and its source list in the same workspace. */
+.strategy-center .strategy-nav > .tabs { flex-wrap: wrap; overflow: visible; }
+.strategy-center .strategy-nav .tab { font-size: 15px; }
+.strategy-center .page-head { flex-wrap: wrap; }
+.strategy-center .page-head > * { min-width: 0; }
+.strategy-center .page-head .toolbar { flex-wrap: wrap; }
+.strategy-center .run-identifier { white-space: normal; overflow-wrap: anywhere; }
+.strategy-center .report-reference {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--sub);
+}
+.report-reference summary { cursor: pointer; padding-block: 8px; }
+.report-reference p { margin: 4px 0; }
+.strategy-center .run-report { overflow-wrap: anywhere; }
+.strategy-center .run-report h2 { margin: 0; font-size: 18px; }
+.run-report > .metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr));
+  gap: 12px 18px;
+  padding-block: 16px;
+  border-block: 1px solid var(--sep);
+}
+.run-report > .metrics .metric {
+  padding: 0;
+  min-width: 0;
+  background: none;
+  border: none;
+  text-align: end;
+}
+.run-report > .metrics .metric-value { font-size: 16px; font-weight: 600; }
 .split.research-split {
-  grid-template-columns: minmax(290px, 30%) minmax(0, 1fr);
+  grid-template-columns: minmax(330px, 32%) minmax(0, 1fr);
   align-items: stretch;
   gap: 0;
   background: var(--panel);
@@ -15,10 +45,10 @@
   border-radius: 0;
 }
 .research-split > .split-list {
-  background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+  background: var(--panel);
   border-inline-end: 1px solid var(--border-soft);
   border-radius: var(--card-radius) 0 0 var(--card-radius);
-  padding: 16px 12px;
+  padding: 0;
 }
 .research-split > .split-detail {
   border-radius: 0 var(--card-radius) var(--card-radius) 0;
@@ -27,7 +57,7 @@
 .research-split:has(> .split-detail:empty) { display: block; }
 .research-split > .split-detail:empty { display: none; }
 .research-split:has(> .split-detail:empty) > .split-list {
-  padding: 36px 16px;
+  padding: 28px 16px;
   background: none;
   text-align: center;
   border: 0;
@@ -40,7 +70,12 @@
   justify-content: space-between;
   gap: 12px;
 }
-.research-heading h3 { margin: 0; font-size: 22px; }
+.research-heading h3 { margin: 0; font-size: 18px; }
+.research-split .split-list > :is(div, p) { margin-inline: 16px; }
+.research-split .split-list > .research-start { margin-inline: auto; }
+.research-split .split-list table { table-layout: fixed; }
+.research-split .split-list th:first-child { width: 44%; }
+.research-split .split-list th:last-child { width: 24%; }
 .research-heading p { margin: 4px 0 0; font-size: 13px; color: var(--secondary); }
 .research-split .research-note {
   color: var(--secondary);
@@ -49,6 +84,8 @@
   border-top: 1px solid var(--border-soft);
   padding-top: 14px;
 }
+.research-start { max-width: 36rem; padding: 1rem; line-height: 1.55; }
+.research-start p { margin: .4rem 0 1rem; }
 .research-prompt {
   margin: 0;
   text-align: center;
@@ -57,11 +94,11 @@
 }
 .research-split > .split-detail:has(> .research-prompt:only-child) { display: grid; align-items: center; }
 .research-split .split-list th {
-  font-size: 12px;
-  background: var(--panel);
+  font-size: 13px;
+  background: var(--raise);
   font-weight: 500;
 }
-.research-split .split-list :is(th, td) { padding: 10px 8px; white-space: normal; }
+.research-split .split-list :is(th, td) { padding: 12px; white-space: normal; font-variant-numeric: tabular-nums; }
 .research-split .split-list :is(th, td):last-child { text-align: end; }
 .research-split .split-list tbody tr { cursor: pointer; }
 .research-split .split-list td button,
@@ -69,21 +106,25 @@
   padding: 0;
   background: transparent;
   border: none;
-  font-weight: 600;
-  color: var(--text);
+  font-size: 15px;
+  font-weight: 500;
+  white-space: normal;
+  color: var(--txt);
   text-align: left;
   overflow-wrap: anywhere;
 }
+.research-split .report-list { gap: 0; }
 .research-split .report-list li {
   border: 0;
-  padding: 10px 12px;
-  border-radius: var(--btn-radius);
+  border-bottom: 1px solid var(--sep);
+  padding: 12px 16px;
+  border-radius: 0;
 }
 .research-split .report-list button.link { width: 100%; }
 .research-split .split-list tbody tr:hover,
-.research-split .report-list li:hover { background: var(--border-soft); }
+.research-split .report-list li:hover { background: var(--hover); }
 .research-split .report-list li.on,
-.research-split .split-list tr.selected td { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+.research-split .split-list tr.selected td { background: var(--pick); }
 .research-split .report-list li.on,
 .research-split .split-list tr.selected td:first-child { box-shadow: inset 3px 0 var(--accent); }
 
@@ -96,7 +137,30 @@
   border-radius: var(--card-radius);
   padding: 0 clamp(12px, 2vw, 28px);
 }
-.backtest-history > .tabs { overflow-x: auto; margin: 4px 0 12px; white-space: nowrap; }
+.backtest-history > .tabs { flex-wrap: wrap; margin: 4px 0 12px; }
+.backtest-history > .table-wrap { max-height: min(62vh, 680px); border: 0; border-radius: 0; }
+.experiment-list { table-layout: fixed; }
+.experiment-list :is(th, td) {
+  padding: 12px 10px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.experiment-list th:first-child { width: 27%; }
+.experiment-list .samples { text-align: end; width: 10%; }
+.experiment-list td small { display: block; margin-top: 4px; color: var(--sub); font-size: 13px; }
+.experiment-list button.link {
+  padding: 0;
+  white-space: normal;
+  text-align: left;
+  font-size: 15px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  color: var(--txt);
+}
+.experiment-list button.link:hover, .research-split button.link:hover { text-decoration: underline; }
+.experiment-list tbody tr:hover { background: var(--hover); }
+.experiment-list tbody tr.selected { background: var(--pick); }
+.experiment-list .selected td:first-child { box-shadow: inset 3px 0 var(--brand); }
 .backtest-history .backtest-footer { color: var(--secondary); font-size: 13px; padding: 14px 0; }
 .backtest-history .backtest-footer .toolbar { margin: 0; }
 .backtest-tools details.panel {
@@ -107,12 +171,46 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.backtest-tools details.panel + details.panel { border-top: 1px solid var(--border-soft); }
+.backtest-tools > summary { padding: 14px 0; color: var(--text); font-weight: 600; }
+.backtest-tools > summary span { color: var(--secondary); font-weight: 400; margin-inline-start: 8px; }
+.backtest-tools > details.panel { border-top: 1px solid var(--border-soft); }
+.backtest-tools fieldset { border: 0; margin: 0; padding: 0; }
+.backtest-tools .run-lookup { flex: 1 1 22rem; min-width: 0; }
+.backtest-tools .study-rules { border: 0; padding: 0; }
+.backtest-tools .study-rules label { margin-top: 8px; color: var(--secondary); }
+.backtest-tools .study-rules textarea,
+.backtest-tools pre {
+  box-sizing: border-box;
+  width: 100%;
+  background: var(--raised);
+  color: var(--text);
+  font: 13px/1.5 Consolas, monospace;
+  resize: vertical;
+  overflow: auto;
+}
 .backtest-tools details.panel > summary { cursor: pointer; padding: 14px 0; }
 .backtest-tools details.panel > summary::marker { color: var(--secondary); }
 .backtest-tools details.panel[open] { padding-bottom: 16px; }
 .backtest-tools :is(fieldset, select) { min-width: 0; max-width: 100%; }
-@media (max-width: 840px) {
+@media (max-width: 960px) {
+  .experiment-list, .experiment-list tbody { display: block; }
+  .experiment-list thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .experiment-list tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--sep);
+  }
+  .experiment-list td { padding-block: 4px; border: 0; }
+  .experiment-list td:first-child, .experiment-list td:last-child { grid-column: 1 / -1; }
+  .experiment-list td:first-child { padding-block: 10px; }
+  .experiment-list .samples { width: auto; text-align: left; }
+  .experiment-list td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 13px;
+    color: var(--sub);
+  }
   .split.research-split { grid-template-columns: minmax(0, 1fr); }
   .research-split > .split-list {
     max-height: 36vh;

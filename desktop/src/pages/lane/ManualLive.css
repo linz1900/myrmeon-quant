@@ -52,9 +52,9 @@
 .dealing > .live-navigation button:not(:disabled):hover { background: var(--border-soft); }
 .dealing > .live-navigation button[aria-pressed="true"] {
   border-color: transparent;
-  background: color-mix(in srgb, var(--accent) 11%, var(--panel));
+  background: var(--soft);
   color: var(--accent-strong);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .dealing .deal-grid > .panel { margin-top: 0; }
@@ -77,7 +77,30 @@
   font-weight: 600;
 }
 .dealing .live-account-orders > .toolbar:first-child { justify-content: space-between; }
-.dealing .live-account-orders .order-activity { --order-source-width: max(8rem, 17cqi); }
+.dealing .order-activity {
+  --order-source-width: clamp(120px, 16cqi, 210px);
+  --order-terms: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.45fr);
+  overflow-wrap: anywhere;
+}
+.dealing .order-activity .order-line {
+  grid-template-columns: var(--order-terms) auto;
+  align-items: baseline;
+  border: none;
+  border-radius: 0;
+  font-size: 14px;
+  font-weight: 400;
+}
+.dealing .order-line > span { min-width: 0; }
+.dealing .order-line > span:is(:nth-child(2), :nth-child(3)) { text-align: end; }
+.dealing .order-line > span:first-child strong { font-size: 15px; font-weight: 500; }
+.dealing .order-line > span[data-state] { font-weight: 500; }
+.dealing .order-line > span:last-child { color: var(--sub); font-size: 16px; }
+.dealing .order-activity .order-line small { font-size: 13px; overflow-wrap: anywhere; }
+.dealing .order-activity .order-line:hover { background: var(--hover); }
+.dealing .order-activity .order-line[aria-expanded=true] {
+  background: var(--pick);
+  box-shadow: inset 3px 0 var(--brand);
+}
 .dealing .live-account-orders .order-activity > .toolbar {
   gap: 0 6px;
   padding-bottom: 0;
@@ -99,14 +122,14 @@
 }
 .dealing .order-with-contract {
   display: grid;
-  grid-template-columns: var(--order-source-width) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) var(--order-source-width);
   align-items: center;
 }
 .dealing .order-with-contract .order-detail { grid-column: 1 / -1; }
 .dealing .order-activity .order-with-source {
-  grid-template-columns: calc(var(--order-source-width) - 12px) 1.4fr 1fr 1fr 1.4fr auto;
+  grid-template-columns: var(--order-terms) calc(var(--order-source-width) - 12px) auto;
 }
-.dealing .order-source { overflow-wrap: anywhere; }
+.dealing .order-source { overflow-wrap: anywhere; color: var(--sub); }
 .dealing .order-activity .order-contract-link {
   display: block;
   justify-self: start;
@@ -117,14 +140,14 @@
   white-space: normal;
   text-align: left;
   overflow-wrap: anywhere;
-  color: var(--accent-strong);
-  font-weight: 600;
+  color: var(--txt);
+  font-weight: 500;
 }
 .dealing .order-contract-link:hover > span { text-decoration: underline; }
 .dealing .order-contract-detail { overflow-wrap: anywhere; }
 .dealing .order-contract-detail > .toolbar { justify-content: space-between; margin-bottom: 20px; }
 .dealing .order-contract-detail :is(h2, p) { margin: 6px 0; }
-.dealing .order-contract-detail > h2 { font-size: 20px; }
+.dealing .order-contract-detail > h2, .dealing .deal-grid h2 { font-size: 18px; }
 .dealing .order-contract-detail > details { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); }
 .dealing .order-contract-detail dd { min-width: 0; }
 .dealing .contract-ledger { margin-top: 18px; font-size: 14px; }
@@ -155,19 +178,22 @@
 .dealing .original-lots > div + div { border-top: 1px solid var(--border-soft); margin-top: 10px; padding-top: 4px; }
 @container (max-width: 840px) {
   .dealing .order-with-contract { grid-template-columns: minmax(0, 1fr); }
-  .dealing .order-activity .order-contract-link { padding: 12px 8px 0; }
-  .dealing .order-activity .order-with-source { grid-template-columns: 1.4fr 1fr 1fr 1.4fr auto; }
+  .dealing .order-activity .order-contract-link { padding: 6px 8px 12px; }
+  .dealing .order-activity .order-with-source { grid-template-columns: var(--order-terms) auto; }
   .dealing .order-source { grid-column: 1 / -1; }
+  .dealing .order-line > span:last-child { grid-column: -2; grid-row: 1; }
 }
 @container (max-width: 680px) {
-  .dealing .order-activity .order-with-source { grid-template-columns: 1fr 1fr; }
+  .dealing .order-activity .order-line { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+  .dealing .order-line > span:nth-child(3) { text-align: start; }
+  .dealing .order-line > span[data-state] { text-align: end; }
 }
 .dealing .live-account-prompt > p { margin: 6px 0 0; }
 .dealing .proposal-inbox > div:first-child { justify-content: space-between; padding-top: 0; }
 .dealing .proposal-inbox > p { max-width: 74ch; }
 
 @container (max-width: 620px) {
-  .dealing > .personal-account-bar { padding: 14px; }
+  .dealing > .personal-account-bar, .dealing :is(.live-account-orders, .proposal-inbox) { padding: 14px; }
   .dealing > .personal-account-bar > label { width: 100%; }
   .dealing > .personal-account-bar select { width: 100%; }
   .dealing > .live-navigation button { padding: 8px 10px; }

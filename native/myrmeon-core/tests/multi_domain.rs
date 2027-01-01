@@ -482,6 +482,83 @@ fn cross_domain_rule(
 }
 
 #[test]
+fn unsent_proof_preserves_cash_fee_and_shared_occupancy_until_verified() {
+    use myrmeon_core::core::{local_not_sent_writer_id, LocalNotSentReason};
+    use myrmeon_core::event::{SpotFeePolicy, TransportFact, TransportKind};
+    use myrmeon_core::ids::SendAttemptId;
+    use myrmeon_core::oms::OrderState;
+
+    let clock = timeline();
+    let mut md = MultiDomain::new("svc-md", clock.id.clone()).unwrap();
+    let mut config = spot("dom-a", "risk-a", "acct-a", "BTCUSDT", "acct-a");
+    let fee = asset("BNB");
+    config.descriptor.spot_fees = SpotFeePolicy::Third { asset: fee.clone(), max_per_order: cash("0.5") };
+    config.descriptor.settlement_assets.push(fee.clone());
+    let a = md.install_lane(config).unwrap();
+    let p = md.install_lane(perp("dom-p", "risk-p", "acct-a", "BTCUSDT-PERP", "acct-a-perp")).unwrap();
+    fund(&mut md, &a);
+    md.install_balance(&a, &fee, cash("2")).unwrap();
+    md.allocate(&a, &strategy("s1"), &fee, cash("1")).unwrap();
+    md.install_cross_domain_rules(vec![cross_domain_rule(&[&a, &p], &["s1", "s2"])]).unwrap();
+    let admission = md.admit(
+        &a,
+        &proposal(&clock, "s1", "BTCUSDT", Product::Spot, Side::Buy, "100", "1", "trade:a:1", 0, 0),
+        &clock.logical, &clock.mono, None,
+    ).unwrap();
+    let order = &admission.receipt.order_refs[0];
+    let id = order.logical_order_id;
+    let fact = TransportFact {
+        writer_id: "sim-gateway".into(), writer_sequence: 1,
+        attempt_id: SendAttemptId::derive(id, order.auth_generation, 0),
+        logical_order_id: id, kind: TransportKind::ProvenNotSent,
+        wire_digest: Digest::of(b"transport-zero-prefix"), clock: clock.mono.clone(), causal_ref: None,
+    };
+    let reserve = |md: &MultiDomain, asset: &AssetId| {
+        md.core(&a).unwrap().ledger().strategy(&strategy("s1")).unwrap().assets.balance(asset).reserved
+    };
+    // A later grant cannot change which attempt belongs to the installed order.
+    let renewed = order.auth_generation + 1;
+    md.set_auth_generation(&a, renewed).unwrap();
+    let seq = md.core(&a).unwrap().seq();
+    let before = md.to_state_json();
+    let wrong = SendAttemptId::derive(id, order.auth_generation, 1);
+    for bad in [
+        TransportFact { attempt_id: wrong, ..fact.clone() },
+        TransportFact { attempt_id: SendAttemptId::derive(id, renewed, 0), ..fact.clone() },
+        TransportFact { attempt_id: wrong, kind: TransportKind::WriteFailed, ..fact.clone() },
+        TransportFact { attempt_id: wrong, kind: TransportKind::StopClosed, ..fact.clone() },
+        TransportFact { wire_digest: Digest::ZERO, ..fact.clone() },
+        TransportFact { causal_ref: Some(Digest::of(b"other")), ..fact.clone() },
+        TransportFact { writer_id: local_not_sent_writer_id(&id),
+            wire_digest: LocalNotSentReason::WriterQueueFull.wire_digest(),
+            causal_ref: Some(Digest::of(b"untrusted")), ..fact.clone() },
+    ] {
+        assert!(md.route_transport_fact(&bad, &clock.logical, &clock.mono).is_err());
+        assert_eq!(md.core(&a).unwrap().seq(), seq);
+        assert_eq!(md.core(&a).unwrap().order(&id).unwrap().state, OrderState::Installed);
+        assert_eq!(reserve(&md, &asset("USDT")), cash("100"));
+        assert_eq!(reserve(&md, &fee), cash("0.5"));
+        assert_eq!(md.coordination_report().occupied_groups, 1);
+        assert_eq!(md.to_state_json(), before);
+    }
+
+    md.route_transport_fact(&fact, &clock.logical, &clock.mono).unwrap();
+    assert_eq!(md.core(&a).unwrap().seq(), seq + 2);
+    assert_eq!(reserve(&md, &asset("USDT")), Cash::ZERO);
+    assert_eq!(reserve(&md, &fee), Cash::ZERO);
+    assert_eq!(md.coordination_report().occupied_groups, 0);
+    let after = md.to_state_json();
+    md.route_transport_fact(&fact, &clock.logical, &clock.mono).unwrap();
+    for invalid in [
+        TransportFact { writer_sequence: 2, ..fact.clone() },
+        TransportFact { wire_digest: Digest::of(b"changed"), ..fact.clone() },
+    ] {
+        assert!(md.route_transport_fact(&invalid, &clock.logical, &clock.mono).is_err());
+    }
+    assert_eq!(md.to_state_json(), after);
+}
+
+#[test]
 fn parent_rule_uses_one_serial_shared_owner_keeping_ledgers_separate() {
     let clock = timeline();
     let mut md = MultiDomain::new("svc-md", clock.id.clone()).unwrap();

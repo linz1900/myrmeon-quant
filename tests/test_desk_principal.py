@@ -36,6 +36,28 @@ class DeskPosting(unittest.TestCase):
         self.status = dict(type="CAPITAL_RESULT", status="OK", capital=self.cap, workers=[])
         self.common = dict(command_id="post", grant_id="reviewed", grant_generation=3, allocation_id="book-A")
 
+    def test_ordinary_controlled_owner_requires_current_private_proof(self):
+        svc = deepcopy(self.svc)
+        del svc["capital_fixture_authority_dir"]
+        proof = dict(type="CAPITAL_RESULT", controlled_desk_binding="b" * 64,
+                     controlled_service_sha256=cli._desk_digest(svc))
+        self.assertEqual(cli._desk_source(svc)["product"], "SPOT")
+        self.assertEqual(cli._desk_binding(svc, proof), "b" * 64)
+        for change in ({}, {"desk_binding":"a" * 64}, {"controlled_desk_binding": "0" * 64},
+                       {"controlled_desk_binding":cli._desk_digest(svc)}, {"controlled_service_sha256":"a" * 64}):
+            with self.assertRaises(ValueError):
+                cli._desk_binding(svc, dict(proof, **change) if change else {})
+        for change in ({"credential_revision":2}, {"addr":"127.0.0.1:18444"}):
+            with self.assertRaises(ValueError):
+                cli._desk_binding(dict(svc, venue=dict(svc["venue"], **change)), proof)
+        with self.assertRaises(ValueError):
+            cli._desk_binding(dict(svc, mode="LIVE"), proof)
+        with self.assertRaises(ValueError):
+            cli._desk_binding(self.svc, proof)
+        for change in ({"fixture_credentials":{}}, {"addr":"192.0.2.1:18443"}):
+            with self.assertRaises(ValueError):
+                cli._desk_source(dict(svc, venue=dict(svc["venue"], **change)))
+
     def plan(self, action="ALLOCATE", amount="800", allocation_id="book-A", **kwargs):
         if action == "ALLOCATE":
             kwargs = dict(dict(task_id="trend", strategy_id="A", allow_additional_principal=True), **kwargs)

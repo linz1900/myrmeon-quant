@@ -137,7 +137,10 @@ fn healthy(rt: &Runtime, id: &StrategyId) -> bool {
         || rt.scoped_stops.invalid || rt.stopped_strategies.contains(id)
         || rt.durable_fences.contains_key(id) || rt.gateway.identity_conflicted(id)
         || core.strategy_identity_conflicted(id) || core.is_stopped() || core.stop_reason().is_some()
-        || rt.protection.reducing(id) || rt.gateway_disconnected || rt.backpressure
+        // A current Worker can finish a durable operator drain. Never launch
+        // a new Worker from a reduction record or treat it as a send grant.
+        || rt.protection.reducing(id) && !(released(rt, id) && operator::exit_requested(rt, id))
+        || rt.gateway_disconnected || rt.backpressure
         || rt.historical_read_pending || rt.shutdown.active() || rt.shutdown.rejected_input()
         || rt.shutdown.reports_pending() || rt.journal_integrity_fault.is_some() || rt.journal_invalid_batch
         || core.pending_capital_receipt().is_some() || owner.verifying || owner.deferred_revoke.is_some()
@@ -192,6 +195,12 @@ pub(in crate::service) fn released(rt: &Runtime, id: &StrategyId) -> bool {
     rt.capital_owner.as_ref().and_then(|o| o.restarts.get(id)).is_some_and(|p| p.released)
 }
 
+// This only retains an already queued item. Dispatch still requires
+// allowed(), including a healthy, fully applied report cut.
+pub(in crate::service) fn waiting_for_report(rt: &Runtime, id: &StrategyId) -> bool {
+    released(rt, id) && startup(rt, id) && rt.gateway.restarted_worker_active(id)
+}
+
 pub(in crate::service) fn allowed(rt: &Runtime, id: &StrategyId) -> bool {
     released(rt, id) && healthy(rt, id)
         && rt.worker_by_strategy.get(id).and_then(|sid| rt.sessions.get(sid)).is_some_and(|s|
@@ -231,7 +240,7 @@ pub(super) fn poll(rt: &mut Runtime) {
         let Some(mut expiry) = i64::try_from(grant_end(rt, c)).ok().and_then(|end|end.checked_mul(1_000_000)) else {continue};
         let scope = rt.capital_owner.as_ref().unwrap().usdm_scope;
         if let Some(scope) = scope {expiry = expiry.min(scope.utc_ns);}
-        rt.gateway.bind_capital_lease(&id, lease, expiry, scope.map(|s| s.at));
+        rt.gateway.bind_worker_lease(&id, lease, expiry, scope.map(|s| s.at), Some((sid, closed.clone())));
         if !rt.gateway.bind_restarted_worker(&id, lease, generation, closed) || !record(rt, c, sid) {
             rt.gateway.close_capital_lease(&id);
             continue;

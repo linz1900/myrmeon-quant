@@ -43,7 +43,7 @@ def capabilities():
         fields = ["DEPTH", "TRADE", "QUOTE"]
         if p == "binance-usdm-perp":
             fields += ["MARK", "INDEX", "FUNDING"]
-        result[p] = dict(channels=fields, depths=[1, 5, 10, 20],
+        result[p] = dict(channels=fields, depths=[1, 5, 10, 20], max_depth=20,
                          transport=["WS"] if p == "polymarket" else ["WS", "REST"])
     return result
 
@@ -56,7 +56,7 @@ def _route(row):
     kind, _, protocol = source.partition(":")
     cap = capabilities().get(protocol)
     if (not cap or kind != ("reference" if protocol in _REFERENCE else "adapter")
-            or type(depth) is not int or depth not in cap["depths"]
+            or type(depth) is not int or not 1 <= depth <= cap.get("max_depth", 1)
             or type(fields) is not list or not 1 <= len(fields) <= 6
             or not all(f in cap["channels"] for f in fields) or len(set(fields)) != len(fields)):
         raise bad
@@ -115,9 +115,8 @@ def _save(path, value):
         temp.unlink(missing_ok=True)
 
 
-def _binding(root, route):
+def _source(root, protocol):
     """An explicit configuration is an allowlist. Never fall back on a miss."""
-    protocol = route["source_id"].split(":")[1]
     path = root / "markets" / "public-sources.json"
     config = {}
     try:
@@ -133,13 +132,23 @@ def _binding(root, route):
         if (type(config) is not dict or not set(config) <= {"loopback", "official", "markets"}
                 or ("loopback" in config) == (config.get("official") is True)):
             raise SubscriptionError("PUBLIC_SOURCE_UNAVAILABLE")
-    spec = dict(route)
     if "loopback" in config:
         peer = config["loopback"]
         if not (isinstance(peer, str) and re.fullmatch(r"(127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}", peer)
                 and int(peer.rsplit(":", 1)[1]) <= 65535):
             raise SubscriptionError("PUBLIC_SOURCE_UNAVAILABLE")
-        spec.update(loopback=peer)
+    if type(config.get("markets", {})) is not dict:
+        raise SubscriptionError("PUBLIC_SOURCE_UNAVAILABLE")
+    return config
+
+
+def _binding(root, route, config=None):
+    protocol = route["source_id"].split(":")[1]
+    if config is None:
+        config = _source(root, protocol)
+    spec = dict(route)
+    if "loopback" in config:
+        spec.update(loopback=config["loopback"])
     if protocol == "polymarket":
         market = config.get("markets", {}).get(route["instrument"])
         if not isinstance(market, dict):
@@ -149,6 +158,57 @@ def _binding(root, route):
     if len(_bytes(spec)) > 65535:
         raise SubscriptionError("PUBLIC_SOURCE_UNAVAILABLE")
     return spec
+
+
+def _verified_claims(program, markets):
+    """One offline Reader batch. Each configured ID must match its own Gamma row."""
+    if not markets:
+        return {}
+    result = subprocess.run([_binary(program), "--polymarket-claims"],
+                            input=_bytes(list(markets.values())), capture_output=True,
+                            timeout=5, creationflags=_FLAGS)
+    if result.returncode or len(result.stdout) > 16 << 20:
+        raise SubscriptionError("PUBLIC_SOURCE_UNAVAILABLE")
+    reports = json.loads(result.stdout)
+    if not isinstance(reports, list) or len(reports) != len(markets):
+        raise SubscriptionError("PUBLIC_SOURCE_UNAVAILABLE")
+    verified = {}
+    for (instrument, market), report in zip(markets.items(), reports):
+        if (not isinstance(report, dict) or report.get("mapping") != "RESOLVED"
+                or any(report.get(k) != market.get(k) for k in ("id", "conditionId", "version"))
+                or not isinstance(report.get("outcomes"), list)):
+            continue
+        # Never use the position of a claim in the outcomes array as its identity.
+        names = [r.get("name") for r in report["outcomes"] if isinstance(r, dict)
+                 and r.get("instrument") == instrument]
+        if len(names) == 1 and isinstance(names[0], str) and names[0].strip():
+            verified[instrument] = names[0]
+    return verified
+
+
+def prediction_instruments(program, root):
+    """Return only public labels and IDs. No profile, credentials or network."""
+    try:
+        config = _source(root, "polymarket")
+    except SubscriptionError as exc:
+        if exc.code == "PUBLIC_SOURCE_UNAVAILABLE":
+            return []
+        raise
+    entries = config.get("markets", {})
+    markets = {}
+    for instrument in sorted(entries):
+        try:
+            route = _route(dict(source_id="adapter:polymarket", instrument=instrument,
+                                channels=["QUOTE"], depth=1))
+            markets[instrument] = _binding(root, route, config)["market"]
+        except (SubscriptionError, ValueError):
+            continue
+    choices = []
+    for instrument, name in _verified_claims(program, markets).items():
+        question = entries[instrument].get("question")
+        choices.append(dict(instrument=instrument, outcome=name,
+                            question=question.strip() if isinstance(question, str) and question.strip() else None))
+    return choices
 
 
 @contextmanager
@@ -238,54 +298,182 @@ def snapshot(data_root):
     return states
 
 
-def captures(data_root):
+def _capture_file(path):
+    """No linked archive member, including a second hard link, may be managed."""
+    info = _plain(path)
+    if info.st_nlink != 1:
+        raise SubscriptionError("CAPTURE_UNAVAILABLE")
+    return info
+
+
+def _capture_meta(path):
+    _capture_file(path)
+    row = _read(path)
+    if (row["capture_id"] != path.stem or row["key"] != path.parent.name
+            or row["environment"] not in ("LOOPBACK", "PUBLIC") or type(row["recording"]) is not bool
+            or any(type(row[k]) is not int or row[k] < 0 for k in ("gaps", "events", "limit_bytes", "recorded_bytes"))
+            or any(row[k] is not None and type(row[k]) is not int for k in ("start_ns", "end_ns"))):
+        raise SubscriptionError("CAPTURE_CHANGED")
+    # A single atomic sidecar controls visibility. Keep the original Reader
+    # receipt and event bytes untouched, including across trash / restore cycles.
+    marker = path.with_suffix(".lifecycle")
+    try:
+        _capture_file(marker)
+    except FileNotFoundError:
+        state = None
+    else:
+        state = _read(marker, 1024)
+        if (not isinstance(state, dict) or set(state) != {"archive", "generation", "trashed"}
+                or type(state["trashed"]) is not bool or not _CAPTURE.fullmatch(state["generation"])
+                or state["archive"] != _digest(row)):
+            raise SubscriptionError("CAPTURE_CHANGED")
+    revision = _digest(["public-capture/1", row, state])
+    return row, bool(state and state["trashed"]), revision
+
+
+def _check_seal(path, row):
+    data = path.with_suffix(".jsonl")
+    before = _capture_file(data)
+    if not 0 <= before.st_size == row["recorded_bytes"] <= _LIMIT:
+        raise SubscriptionError("CAPTURE_CHANGED")
+    with data.open("rb") as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            raise SubscriptionError("CAPTURE_CHANGED")
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    after = _capture_file(data)
+    if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size
+            or _digest([{k:v for k,v in row.items() if k != "seal"}, actual]) != row.get("seal")):
+        raise SubscriptionError("CAPTURE_CHANGED")
+
+
+def _captures(data_root, trashed):
     """Check the newest closed sessions first under a bounded local read budget."""
     records, candidates = [], []
     remaining = 64 << 20
     for lane in _lanes(Path(data_root).resolve()):
         for path in lane.glob("*.capture"):
             try:
-                candidates.append((_plain(path).st_mtime_ns, path))
+                candidates.append((_capture_file(path).st_mtime_ns, path))
             except (OSError, SubscriptionError):
                 continue
     for _, path in sorted(candidates, reverse=True):
-        lane = path.parent
         if not _CAPTURE.fullmatch(path.stem):
             continue
         try:
-            row = _read(path)
-            route = _route(row)
-            if (row["capture_id"] != path.stem or row["key"] != lane.name
-                    or row["environment"] not in ("LOOPBACK", "PUBLIC")
-                    or type(row["recording"]) is not bool
-                    or any(type(row[k]) is not int for k in ("gaps","events","limit_bytes","recorded_bytes"))
-                    or any(row[k] is not None and type(row[k]) is not int for k in ("start_ns","end_ns"))):
+            row, hidden, revision = _capture_meta(path)
+            if hidden != trashed:
                 continue
-            data = path.with_suffix(".jsonl")
+            route = _route(row)
             integrity = "UNKNOWN"
             if row["recording"]:
                 row["recording"] = time.time_ns() - row["heartbeat"] < _STALE
             else:
                 integrity = "INVALID"
                 try:
-                    if _plain(data).st_size == row["recorded_bytes"] <= _LIMIT:
+                    if _capture_file(path.with_suffix(".jsonl")).st_size == row["recorded_bytes"] <= _LIMIT:
                         if row["recorded_bytes"] > remaining:
                             integrity = "UNKNOWN"
                         else:
                             remaining -= row["recorded_bytes"]
-                            with data.open("rb") as f:
-                                actual = hashlib.file_digest(f, "sha256").hexdigest()
-                            meta = {k:v for k,v in row.items() if k != "seal"}
-                            if _digest([meta, actual]) == row.get("seal"):
-                                integrity = "VERIFIED"
+                            _check_seal(path, row)
+                            integrity = "VERIFIED"
                 except (OSError, SubscriptionError):
                     pass
-            records.append(dict(route, integrity=integrity, **{k:row[k] for k in (
-                "gaps","capture_id","events","recorded_bytes","limit_bytes","recording",
+            records.append(dict(route, integrity=integrity, revision=revision, trashed=hidden, **{k:row[k] for k in (
+                "key","gaps","capture_id","events","recorded_bytes","limit_bytes","recording",
                 "start_ns","end_ns","environment")}))
-        except (OSError, KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
             continue
     return records
+
+
+def captures(data_root):
+    return _captures(data_root, False)
+
+
+def capture_trash(data_root):
+    return _captures(data_root, True)
+
+
+def _check_capture_lane(root, lane):
+    for folder in (root, lane.parent, lane):
+        _plain(folder, True)
+        if folder.resolve(strict=True) != folder:
+            raise SubscriptionError("CAPTURE_UNAVAILABLE")
+
+
+def _capture_idle(lane, row):
+    # Check the raw state, not the status projection which can mark a stale
+    # host offline. Another capture or an attached observer may remain active.
+    for name in ("binding.json", "state.json", "control.json"):
+        _capture_file(lane / name)
+    binding = _read(lane / "binding.json")
+    state = _read(lane / "state.json")
+    pending = _read(lane / "control.json")
+    if (_digest(["PUBLIC", binding]) != lane.name or _route(binding) != _route(row)
+            or ("LOOPBACK" if "loopback" in binding else "PUBLIC") != row["environment"]
+            or state["key"] != lane.name or type(state["recording"]) is not bool
+            or state["recording"] and not _CAPTURE.fullmatch(state["capture_id"])
+            or pending["capture"] is not None and not _CAPTURE.fullmatch(pending["capture"])):
+        raise SubscriptionError("CAPTURE_UNAVAILABLE")
+    if (row["recording"] or pending["capture"] == row["capture_id"]
+            or state["recording"] and state["capture_id"] == row["capture_id"]):
+        raise SubscriptionError("CAPTURE_BUSY")
+
+
+def capture_manage(data_root, request):
+    """Manage one finalized public capture using the same stream lock as RECORD."""
+    try:
+        if (type(request) is not dict or set(request) != {"action", "key", "capture_id", "revision"}
+                or not all(type(v) is str for v in request.values())
+                or request["action"] not in ("TRASH", "RESTORE", "PURGE")
+                or not _HASH.fullmatch(request["key"]) or not _CAPTURE.fullmatch(request["capture_id"])
+                or not _HASH.fullmatch(request["revision"])):
+            raise SubscriptionError("CAPTURE_UNAVAILABLE")
+        root = Path(data_root)
+        lane = root / "public-feeds" / request["key"]
+        path = lane / (request["capture_id"] + ".capture")
+        marker = path.with_suffix(".lifecycle")
+        _check_capture_lane(root, lane)
+        lock = lane / "commands.lock"
+        _capture_file(lock)
+        with _lock(lock, 3) as acquired:
+            if not acquired:
+                raise SubscriptionError("CAPTURE_BUSY")
+            _check_capture_lane(root, lane)
+            row, trashed, revision = _capture_meta(path)
+            action = request["action"]
+            if revision != request["revision"] or trashed != (action != "TRASH"):
+                raise SubscriptionError("CAPTURE_CHANGED")
+            _capture_idle(lane, row)
+            # The overview has a hashing budget. Always verify this exact
+            # archive independently, even if its earlier integrity was unknown.
+            _check_seal(path, row)
+            _check_capture_lane(root, lane)
+            if _capture_meta(path)[2] != revision:
+                raise SubscriptionError("CAPTURE_CHANGED")
+            _capture_idle(lane, row)
+            if action == "PURGE":
+                # Never enumerate for deletion or remove the lane. Other sessions,
+                # observers and request receipts may still depend on it.
+                members = (path.with_suffix(".jsonl"), path, marker)
+                for member in members:
+                    _capture_file(member)
+                for member in members:
+                    member.unlink()
+            else:
+                _save(marker, dict(archive=_digest(row), generation=secrets.token_hex(16),
+                                   trashed=action == "TRASH"))
+            return {"ok": True}
+    except FileNotFoundError:
+        raise SubscriptionError("CAPTURE_CHANGED") from None
+    except SubscriptionError as exc:
+        if exc.code in ("CAPTURE_CHANGED", "CAPTURE_BUSY", "CAPTURE_UNAVAILABLE"):
+            raise
+        raise SubscriptionError("CAPTURE_UNAVAILABLE") from None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, RuntimeError):
+        raise SubscriptionError("CAPTURE_UNAVAILABLE") from None
 
 
 def resolve(data_root, route):
@@ -299,38 +487,69 @@ def resolve(data_root, route):
         raise SubscriptionError() from None
 
 
-def command(program_root, data_root, request):
+def command(program_root, data_root, request, *, before_action=None):
     try:
-        if (not isinstance(request, dict) or set(request) != {*_ROUTE, "action", "consumer"}
+        keys = {*_ROUTE, "action", "consumer"}
+        if (not isinstance(request, dict) or set(request) not in (keys, keys | {"expected_capture_id"})
+                or "expected_capture_id" in request and (
+                    request["action"] != "STOP_RECORD" or type(request["expected_capture_id"]) is not str
+                    or not _CAPTURE.fullmatch(request["expected_capture_id"]))
                 or request["action"] not in _ACTIONS or type(request["consumer"]) is not str
                 or not _CONSUMER.fullmatch(request["consumer"])):
             raise SubscriptionError("PARAMS_INVALID")
         return _command(Path(program_root).resolve(), Path(data_root).resolve(), _route(request),
-                        request["action"], request["consumer"])
+                        request["action"], request["consumer"], request.get("expected_capture_id"), before_action)
     except SubscriptionError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         raise SubscriptionError() from None
 
 
-def _command(program, root, route, action, consumer):
+def _effective(route):
+    return route if "DEPTH" in route["channels"] else dict(route, depth=1)
+
+
+def _command(program, root, route, action, consumer, expected_capture_id=None, before_action=None):
     base = root / "public-feeds"
     closing = action in ("STOP", "STOP_RECORD", "PAUSE")
     if closing:
         # Ending an existing observation does not need a working source or binary.
-        matches = [row for row in snapshot(root) if _route(row) == route
-                   and (row["recording"] if action == "STOP_RECORD" else consumer in row["attached"])]
+        rows = snapshot(root)
+        if action == "STOP_RECORD":
+            matches = [row for row in rows if row["recording"] and _effective(_route(row)) == _effective(route)
+                       and (expected_capture_id is None or row["capture_id"] == expected_capture_id)]
+            if len(matches) > 1 and expected_capture_id is None:
+                matches = [row for row in matches if _route(row) == route]
+            if len(matches) > 1 or (not matches and expected_capture_id is not None):
+                raise SubscriptionError("CAPTURE_CHANGED")
+        else:
+            matches = [row for row in rows if _route(row) == route and consumer in row["attached"]]
         if not matches:
-            return next((row for row in snapshot(root) if _route(row) == route), _empty(route))
+            return next((row for row in rows if _route(row) == route), _empty(route))
         key = matches[0]["key"]
+        route = _route(matches[0])
     else:
+        rows = snapshot(root)
+        if action in ("RECORD", "CHECK") and "DEPTH" not in route["channels"]:
+            # Existing captures can predate depth normalization. Keep their lane and IDs.
+            same = [row for row in rows if _effective(_route(row)) == _effective(route)]
+            existing = [_route(row) for row in same if row["recording"]]
+            if len(existing) > 1:
+                raise SubscriptionError("PUBLIC_FEED_BUSY")
+            # Prefer a shared observer over opening another upstream for a legacy
+            # non-book depth. Use a deterministic lane if several observers exist.
+            observers = [_route(row) for row in same if row["attached"]]
+            route = existing[0] if existing else min(observers, key=lambda r: r["depth"],
+                                                     default=_effective(route))
         spec = _binding(root, route)
+        if "market" in spec and not _verified_claims(program, {route["instrument"]: spec["market"]}):
+            raise SubscriptionError("GAMMA_BINDING_REQUIRED")
         key = _digest(["PUBLIC", spec])
         base.mkdir(parents=True, exist_ok=True)
         _plain(base, True)
         # Changing a route must not leave a hidden old consumer or recorder.
         if any(_route(s) == route and s["key"] != key and (s["attached"] or s["recording"])
-               for s in snapshot(root)):
+               for s in rows):
             raise SubscriptionError("PUBLIC_SOURCE_CHANGED")
     lane = base / key
     lane.mkdir(exist_ok=True)
@@ -340,7 +559,19 @@ def _command(program, root, route, action, consumer):
             raise SubscriptionError("PUBLIC_FEED_BUSY")
         old = _status(lane) if (lane / "state.json").exists() else _empty(route)
         active = _alive(lane)
+        if expected_capture_id is not None:
+            # A replacement may have started after the snapshot, or its control may
+            # still be awaiting acknowledgement after an earlier caller timed out.
+            if not active or not old["recording"] or old["capture_id"] != expected_capture_id or _route(old) != route:
+                raise SubscriptionError("CAPTURE_CHANGED")
+            pending = _read(lane / "control.json")
+            if pending.get("capture") != expected_capture_id:
+                raise SubscriptionError("CAPTURE_CHANGED")
+            if any(pending.get(k) != old[k] for k in ("attached", "paused")):
+                raise SubscriptionError("PUBLIC_FEED_BUSY")
         if action == "CHECK":
+            if before_action is not None and not before_action(old, None):
+                raise SubscriptionError("PERMISSION_DENIED")
             if active:
                 if old["phase"] == "RECEIVING":
                     return dict(old, phase="CHECKED")
@@ -364,6 +595,21 @@ def _command(program, root, route, action, consumer):
             capture = capture or secrets.token_hex(16)
         else:
             capture = None
+        if before_action is not None:
+            # Only trusted host code can supply this hook. Pin the exact intent
+            # before sending it and recheck access while holding the lane lock.
+            if action == "RECORD":
+                if active:
+                    pending = _read(lane / "control.json")
+                    if pending["capture"] != (old["capture_id"] if old["recording"] else None) or any(
+                            pending[k] != old[k] for k in ("attached", "paused")):
+                        raise SubscriptionError("PUBLIC_FEED_BUSY")
+                elif old["recording"]:
+                    raise SubscriptionError("PUBLIC_FEED_BUSY")
+            if not before_action(old, capture):
+                raise SubscriptionError("PERMISSION_DENIED")
+            if action == "RECORD" and old["recording"]:
+                return old
         nonce = secrets.token_hex(16)
         control = dict(attached=sorted(attached), paused=sorted(paused), capture=capture, nonce=nonce)
         running = bool(attached - paused or capture)

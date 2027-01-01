@@ -1,3 +1,7 @@
+# Myrmeon 2.5.1 · Windows x64
+
+[2.5.1 · Release notes](RELEASE-NOTES.md) · [2.5.1 · Validation](VALIDATION-2.5.1.md)
+
 # Myrmeon 2.5.0 · Windows x64
 
 ## 行情与数据

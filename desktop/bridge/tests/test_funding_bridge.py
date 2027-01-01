@@ -358,6 +358,7 @@ class ReviewBoundary(unittest.TestCase):
                                 assets={"pUSD": dict(available="101.12345678", locked="0", total="101.12345678"),
                                         "claim-YES": dict(available="2", locked="0", total="2")},
                                 external_count=2, external_holds={"pUSD": "3", "claim-YES": "1.5"},
+                                external_fee_bounds={"pUSD": "0.015"},
                                 stale_assets=[], unavailable_assets=[], unreflected=[dict(order_id="private-test")])
         return risk
 
@@ -387,8 +388,9 @@ class ReviewBoundary(unittest.TestCase):
         self.assertEqual(view["personal"]["product"], "PREDICTION_CLAIM")
         self.assertEqual(view["personal"]["account_snapshot"], dict(
             source="ACCOUNT_WATCH", observed_at_ms=33, asset="pUSD", available="101.12345678", locked="0",
-            total="101.12345678", external_hold="3", external_count=2, open_orders=3, settlement_pending=False,
-            other_assets=[dict(asset="claim-YES", available="2", locked="0", total="2", external_hold="1.5")]))
+            total="101.12345678", external_hold="3", external_fee_bound="0.015", external_count=2,
+            open_orders=3, settlement_pending=False, other_assets=[dict(asset="claim-YES", available="2",
+                locked="0", total="2", external_hold="1.5", external_fee_bound=None)]))
         self.assertEqual(view["blocked_reasons"], ["LIVE_FUNDING_READ_ONLY"])
         self.assertFalse(view["allowed_actions"] or view["books"])
         self.assertIsNone(view["manual_free"])
@@ -510,16 +512,19 @@ class ReviewBoundary(unittest.TestCase):
     def test_prediction_keeps_missing_amounts_and_partial_coverage_unknown(self):
         risk = self.bind_prediction()
         resource = risk["resource"]
-        resource.update(stale_assets=["claim-YES"], external_count=True, external_holds={})
+        resource.update(stale_assets=["claim-YES"], external_count=True, external_holds={},
+                        external_fee_bounds={"pUSD": "-1", "claim-YES": "0.01"})
         resource["assets"]["pUSD"].update(locked=0, total="-1")
         snapshot = self.invoke("view")["personal"]["account_snapshot"]
         self.assertEqual(snapshot["available"], "101.12345678")
-        for key in ("locked", "total", "external_hold", "external_count"):
+        for key in ("locked", "total", "external_hold", "external_fee_bound", "external_count"):
             self.assertIsNone(snapshot[key])
         self.assertIsNone(snapshot["other_assets"][0]["available"])
-        resource.update(stale_assets=[], unavailable_assets=["pUSD"])
+        self.assertIsNone(snapshot["other_assets"][0]["external_fee_bound"])
+        resource.update(stale_assets=[], unavailable_assets=["pUSD"], external_fee_bounds={"pUSD": "0.01"})
         snapshot = self.invoke("view")["personal"]["account_snapshot"]
         self.assertIsNone(snapshot["available"])
+        self.assertIsNone(snapshot["external_fee_bound"])
         self.assertEqual(snapshot["other_assets"][0]["total"], "2")
         risk["account_watch"]["coverage"] = dict(balance_assets=["pUSD"])
         snapshot = self.invoke("view")["personal"]["account_snapshot"]
@@ -532,7 +537,7 @@ class ReviewBoundary(unittest.TestCase):
         self.assertFalse(view["allowed_actions"])
         self.assertEqual(view["blocked_reasons"], ["LIVE_FUNDING_READ_ONLY"])
         self.assertEqual(view["personal"], dict(service_status="available", connected=True,
-                        sync_ready=True, last_sync_at_ms=33, stopped=False,
+                        product="SPOT", sync_ready=True, last_sync_at_ms=33, stopped=False,
                         credential_state="CONFIGURED", next_step="CHECK_ACTIVITY"))
         self.assertFalse(view["books"])
         self.assertIsNone(view["manual_free"])
@@ -602,6 +607,128 @@ class ReviewBoundary(unittest.TestCase):
             check.assert_not_called()
         self.assertFalse((self.lane / ".desktop-funding").exists())
         self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(self.posts)
+
+    def test_external_reserves_follow_the_same_quote_cut_in_funded_and_read_only_views(self):
+        risk = self.bind_prediction()
+        watch, resource = risk["account_watch"], risk["resource"]
+        resource.update(external_count=1, external_holds={"pUSD": "20"}, external_fee_bounds={"pUSD": "0.1"})
+        resource["assets"]["pUSD"].update(available="20.33", total="20.33")
+        cash = dict(asset="pUSD", available="0.01", venue_free="20.33", reserved="0.22",
+                    desk_free="20.11", shared_free="0", ledger_free="20.11",
+                    external_hold="20", external_fee_bound="0.1",
+                    financial_revision=self.desk.cap["source_balance"]["financial_revision"])
+        watch.update(state="MATCHED", cash=cash, read_finished=3, read_matched=3)
+        view = self.invoke("view")
+        self.assertEqual(view["account_cash"], cash)
+        self.assertEqual(view["account_available"], "0.01")
+        observed = view["personal"]["account_snapshot"]
+        self.assertEqual((observed["external_hold"], observed["external_fee_bound"]), ("20", "0.1"))
+        for target, change in ((cash, dict(external_hold="19")), (cash, dict(external_fee_bound="0.01")),
+                               (cash, dict(external_fee_bound="-1")), (resource, dict(observed_wall_ns=22)),
+                               (resource, dict(stale_assets=["pUSD"])), (watch, dict(remaining_ns=0))):
+            with self.subTest(change=change), patch.dict(target, change):
+                changed = self.invoke("view")
+                self.assertNotIn("account_cash", changed)
+                self.assertNotIn("account_available", changed)
+        with patch.dict(resource, external_fee_bounds={}), patch.dict(cash, external_fee_bound=None):
+            self.assertIsNone(self.invoke("view")["account_cash"]["external_fee_bound"])
+        self.service_status.update(type="STATUS_REPORT", account_id="acct-sim", risk_domain="account-sim",
+                                   boot_namespace="boot", writer_epoch=7, stopped=True, gateway_stopped=True,
+                                   stop_reason="emergency")
+        stopped = self.invoke("view")
+        self.assertEqual(stopped["account_cash"], cash)
+        self.assertEqual(stopped["account_available"], "0.01")
+        self.assertEqual(stopped["allowed_actions"], [])
+        self.assertFalse(self.posts)
+
+    def test_account_available_uses_one_matching_fresh_owner_cut(self):
+        self.bind_personal(verified=True)
+        watch = self.service_status["responsibilities"]["risk"]["account_watch"]
+        cash = dict(asset="USDT", available="51.023", ledger_free="55", venue_free="52",
+                    desk_free="35", shared_free="20", reserved="4",
+                    financial_revision=self.desk.cap["source_balance"]["financial_revision"])
+        watch.update(state="MATCHED", cash=cash, read_finished=3, read_matched=3)
+        view = self.invoke("view")
+        self.assertEqual(view["personal"]["product"], "SPOT")
+        self.assertEqual(view["account_available"], "51.023")
+        self.assertGreater(view["account_available_until_ms"], view["observed_at_ms"])
+        self.assertNotEqual(view["manual_free"], view["account_available"])
+        for field, value in (("asset", "other"), ("financial_revision", 99999), ("available", "-1"),
+                             ("available", "52.00000001"), ("ledger_free", "50"), ("reserved", "-1"),
+                             ("shared_free", "20.00000001"), ("available", "NaN")):
+            with patch.dict(cash, {field: value}):
+                self.assertNotIn("account_available", self.invoke("view"))
+        with patch.dict(cash, available="0"):
+            self.assertEqual(self.invoke("view")["account_available"], "0")
+        with patch.dict(watch, read_finished=4):
+            self.assertNotIn("account_available", self.invoke("view"))
+        with patch.dict(watch, remaining_ns=0):
+            self.assertNotIn("account_available", self.invoke("view"))
+        self.assertFalse(self.posts)
+
+    def test_stopped_cash_is_one_verified_read_only_observation(self):
+        self.bind_personal(verified=True)
+        status = self.service_status
+        status.update(type="STATUS_REPORT", account_id="acct-sim", risk_domain="account-sim",
+                      boot_namespace="boot", writer_epoch=7, economic_revision=18, stopped=True, gateway_stopped=True,
+                      stop_reason="emergency")
+        risk = status["responsibilities"]["risk"]
+        watch = risk["account_watch"]
+        cash = dict(asset="USDT", available="0", ledger_free="55", venue_free="52",
+                    desk_free="35", shared_free="20", reserved="4", financial_revision=18)
+        watch.update(state="MATCHED", cash=cash, read_finished=3, read_matched=3)
+        view = self.invoke("view")
+        self.assertEqual(self.native.call_count, 2)  # Catalogue and STATUS only.
+        self.assertEqual((view["account_available"], view["asset"], view["revision"]), ("0", "USDT", "1"))
+        self.assertEqual(view["personal"]["service_status"], "emergency_stopped")
+        self.assertEqual(view["blocked_reasons"], ["LIVE_FUNDING_READ_ONLY"])
+        self.assertEqual(view["allowed_actions"], [])
+        self.assertIsNone(view["manual_free"])
+        self.assertIsNone(view["allocatable"])
+        for target, key, value in (
+                (self.account, "registered_revision", 2), (status, "account_id", "other"),
+                (status, "risk_domain", "other"), (status, "boot_namespace", ""),
+                (status, "type", "OTHER"), (status, "restore_epoch", 3),
+                (status, "economic_revision", 19), (status, "economic_revision", None),
+                (risk, "conflict", True), (watch, "account", "other"), (watch, "trusted", False),
+                (watch, "state", "RETRY"), (watch, "read_matched", 2), (watch, "remaining_ns", 0),
+                (cash, "shared_free", "21"), (cash, "asset", "other"), (cash, "available", "53")):
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
+                self.assertNotIn("account_available", self.invoke("view"))
+        with patch.object(funding.time, "monotonic_ns", side_effect=[0, watch["remaining_ns"]]):
+            self.assertNotIn("account_available", self.invoke("view"))
+        self.invoke("preview", input=self.data, error="FUNDING_ACTION_DENIED")
+        self.assertFalse(self.posts)
+
+    def test_retained_orders_show_current_prediction_cash_without_funding_authority(self):
+        risk = self.bind_prediction()
+        status = self.service_status
+        status.update(type="STATUS_REPORT", account_id="acct-sim", risk_domain="account-sim",
+                      boot_namespace="boot", writer_epoch=7, economic_restore_complete=False,
+                      recovery_basis="ORDER_RESERVES_RETAINED", personal_review_ready=True,
+                      gateway_auth_generation=4)
+        risk["account_runtime"]["sync_ready"] = False
+        watch, resource = risk["account_watch"], risk["resource"]
+        cash = dict(asset="pUSD", available="51.023", ledger_free="55", venue_free="101.12345678",
+                    desk_free="35", shared_free="20", reserved="4", financial_revision=18)
+        watch.update(state="MATCHED", cash=cash, read_finished=3, read_matched=3)
+        view = self.invoke("view")
+        self.assertEqual(self.native.call_count, 2)
+        self.assertEqual((view["account_available"], view["asset"]), ("51.023", "pUSD"))
+        self.assertEqual(view["account_cash"], cash)
+        self.assertGreater(view["account_available_until_ms"], view["observed_at_ms"])
+        self.assertEqual(view["personal"]["service_status"], "needs_review")
+        self.assertIsNone(view["personal"]["account_snapshot"]["observed_at_ms"])
+        self.assertEqual(view["allowed_actions"], [])
+        self.assertEqual(view["books"], [])
+        for target, key, value in (
+                (status, "auth_generation", 3), (resource, "epoch", 3), (resource, "stale_assets", ["pUSD"]),
+                (resource, "conflict", "CONFLICT"), (risk, "resource", None), (cash, "venue_free", "99"),
+                (status, "order_isolation", {"history_status": "CONFLICT", "history_shared_conflict": True})):
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
+                self.assertNotIn("account_available", self.invoke("view"))
+        self.invoke("preview", input=self.data, error="FUNDING_ACTION_DENIED")
         self.assertFalse(self.posts)
 
     def test_personal_registered_draw_and_original_lookup_after_disconnect(self):

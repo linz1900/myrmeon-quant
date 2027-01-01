@@ -1,14 +1,24 @@
 # Manual Live contracts
 
+## Read the submitted amount
+
+For a budget buy, **My orders** shows the original spending limit in its currency. Filled shares and released money can change while that limit stays fixed. A quantity order keeps its quantity. If the exchange allowance is too small and the service proves that no bytes were sent, check the asset allowance in the wallet. The application does not change it. An uncertain result still requires checking the original order.
+
 ## After you submit
 
 Open an account-bound single-order proposal or fill out an order ticket. Eligible drafts prepare market data automatically. Check the price, size and expiry, then choose **Confirm and submit** once. Registration alone never submits a ticket. Open **Receipt details** for the request reference. Use **My orders** for delivery and fills. Use **My contracts** for strategy status. An initial allocation or account activation is explicitly described when required.
 
-For unresolved history, follow **Review orders** from account settings or open **My orders → Unknown**. The prompt checks the first local order page and appears once for new items. Filters apply to the current page. **Delete** removes the local review task after confirmation. The original order remains in **All**, including its outstanding holds. It does not cancel a venue order. The desktop stores opaque markers in this profile. A material change can create a new task. Unchanged held history has no periodic scan. Use **Refresh account connection** for an explicit fresh check. A Binance -2015 refusal can involve the key, allowed IP or product permissions.
+A **Confirmed unsent** order can include the local reason in **My orders** and the associated contract. For example, a failed risk check says that the order did not pass the final check. It does not identify a shortage unless the service has evidence of one. Older records may have no specific reason. An **Unknown** result still needs the original order checked before any resubmission.
+
+For unresolved history, follow **Review orders** from account settings or open **My orders → Unknown**. In the local candidate the prompt covers pending entries across the account and appears once per new local review. **Unknown** filters before pagination. Other order filters are page-local. The service checks the original request and contract. If the list changes during loading, the desktop starts over once and then offers a refresh. An older service that cannot supply the filter shows an error. **Delete** removes the local review task after confirmation. The original order remains in **All**, including its outstanding holds. It does not cancel a venue order. The desktop stores opaque markers in this profile. A change in execution, fees, reserves, released amounts, liability, cancellation or delivery can make that order appear again. Refreshing an unchanged record leaves it hidden. On upgrade the first matching snapshot preserves a previous dismissal and sets the baseline for fields the older version did not record. Unchanged held history has no periodic scan. Use **Refresh account connection** for an explicit fresh check. A Binance -2015 refusal can involve the key, allowed IP or product permissions.
+
+In **My contracts**, an unreadable local receipt is listed by its identifier without action buttons. Other readable contracts remain available. A missing final result means the original submission may still be unresolved. Check that request before taking any further action.
+
+After first activation the ticket uses the saved account settings. A specific first-order cap stays with that draft. A new ticket starts without that special cap. Submitted orders from the ticket, an import or an Agent proposal refresh the selected account's cached order and review lists. If an intervening trade changes the reviewed account, review the draft again before submitting it.
 
 ## Available balance
 
-The account summary reports manual buying capacity before individual contract checks. A stopped gateway can still report cash. Open Balance details for desk and eligible strategy cash. Do not add the exchange balance to that total. See [desktop funds](desktop-funding.md).
+The account summary reports manual buying capacity before individual contract checks. A stopped gateway can still report cash. Open Balance details for desk and eligible strategy cash. Do not add the exchange balance to that total. During STOP or recovery with known order reserves, Funds & risk may still show a recently verified amount in read-only mode. This display cannot enable orders or transfers. If verification expires, refresh the account to check again.
 
 ## After an interrupted submission
 
@@ -24,7 +34,7 @@ can leave the position unprotected. Existing contracts default to off.
 
 ## Pending capital-backed orders in 2.5.0 development
 
-While a strategy placement is queued, a change in account risk can invalidate that placement even if the restriction clears before the gateway writes. A valid lease may remain usable for a fresh decision. No extra approval step is required by this check. Keep earlier uncertain attempts under reconciliation. See [the funding guide](desktop-funding.md#queued-orders-and-account-restrictions-in-250-development).
+While a strategy placement is queued, a change in account risk can invalidate that placement even if the restriction clears before the gateway writes. A valid lease may remain usable for a fresh decision. No extra approval step is required by this check. Keep earlier uncertain attempts under reconciliation.
 
 ## Live accounts and order authority
 
@@ -52,8 +62,9 @@ and owner lanes live under `<ConfigRoot>/personal/`. Use the original workspace 
 existing owners. The first-owner flow refuses a second owner on an active account.
 
 Open Strategy center → Live trading. Its account strip uses the same current-account
-result as Settings → Accounts. One verified account is selected automatically;
-with several accounts choose the alias explicitly. Accounts that have never been
+result as Settings → Accounts. Choose the account explicitly on first use, even if only
+one is listed. The desktop remembers a selection while the account remains listed.
+If it disappears, choose again. Accounts that have never been
 enabled are marked view-only. Choose Order for a market or limit ticket, Import
 contract for a strategy or single order, My contracts for strategy controls, or
 My orders for the selected account’s orders. Review shows a summary.
@@ -151,12 +162,12 @@ contract and give it a distinct strategy ID. Confirm every new contract.
 A recorded contract is a local commitment. Use My orders for venue status.
 
 For desktop Binance Spot and Polymarket, Manual (`desk-tickets`) owns the
-cash and inventory used by successive orders. To run a strategy on the
-account's original market, review the program, transfer from Manual, order cap
-and expiry together. A draft may suggest an `initial_allocation`. Enter the
-amount on the same page if the strategy has no book and the draft omits it.
-One confirmation authorizes the first transfer and activation. See
-[Funds & risk](desktop-funding.md) for shared budgets or later transfers. Reusing the same book cannot debit
+cash and inventory used by successive orders. In development after 2.5.0,
+review the strategy, funding source, permitted amount, order cap and expiry
+together. Omit `initial_allocation` for a new ordinary strategy that uses
+account cash as orders are placed. An explicit initial allocation requests
+a dedicated transfer. Open **Funds & risk** for first
+authorization and the strategy list. Reusing the same book cannot debit
 the principal twice or automatically replenish a loss. An active contract
 blocks principal changes. A recorded expiry closes that generation even
 after a clock rollback, replay or restart.

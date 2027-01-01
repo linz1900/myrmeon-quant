@@ -1,5 +1,116 @@
 # Testing Myrmeon on Windows
 
+Historical log names and paths under `plans/` refer to the internal verification workspace. The public source tree omits those private records.
+
+## 2.5.1 candidate
+
+### Order review and refusal provenance
+
+Use a private build directory, synthetic local peers and a distinct temporary PostgreSQL cluster per driver. From the repository root, pass the extracted application directory, its original ZIP and the PostgreSQL tools directory as the three positional arguments to each driver.
+
+- Uncertain cancellation requires one retained cancellation, a separate installed B before the ambiguous observation, one B receipt and no duplicate after resubmission.
+- Partial restart requires a hidden partial at restart, one durable fill and one cancellation of the verified remainder.
+- First uncertainty exercises a hidden A, then the same case with `--query-outage`. With the outage flag, run separate controls using `--control deadline --verify-stage` and `--control allowance --verify-stage`. Check the exact B cause and phase before and after restart. Use `--admission` to apply a synthetic STOP before submitting C. Check its admission diagnostic and verify that there is no third installation or peer order. Preserve the first failing evidence even if later runs succeed.
+- Run desktop submission with the same arguments and `--unsent` in a free Windows desktop session. Verify the visible Gateway phase and allowance message on B, and exactly one peer receipt for A.
+- For deterministic interleavings use the native runtime library test filter `r6_` with `capital-controlled-fixtures,interval,polymarket-native` and the Core library filter `r6_cancel_predecessor_index`. These fixtures must stay outside the release build. Record results by layer in [validation](VALIDATION-2.5.1.md).
+
+See [candidate checks and limitations](VALIDATION-2.5.1.md). Run the desktop fixtures with a disposable browser profile and synthetic IPC. Keep the ordinary packaged window, private native peer tests and deterministic runtime fixtures as separate evidence. Exercise the old-cancel refusal, selective withdrawal and delayed exit independently. No production account or live endpoint is required.
+
+Run `plans/2.5.1/harness/check_lifecycle_review.py PROGRAM ZIP PG_BIN` with assertions enabled, without options, then separately with `--renew`, `--reuse` and `--reports`. PROGRAM is the verified extraction under the release staging directory. Use the existing isolated Windows interpreter and PostgreSQL tools. The first run requires a durable reduction, verified retirement and one subsequent peer order. The next two check a durable grant extension and a new reviewed Worker version under the same contract ID. The final run delays a single installation using a trigger inside the temporary test database. Check the journal ordering, partial fill, cancellation, duplicate submission and peer counts. Use the native `retired_exit_` and `operator_exit_survives_other_delivery` tests for snapshot identity, revocation and exact first-write interleavings. Run the Core integration targets `position_limits` and `perp_domain` to verify exposure at admission and after a fill. For both cash and inventory, check interleaved credits and debits under an unchanged observation, an unexplained deficit and a reservation created after the gap. Run `plans/2.5.1/harness/check_retired_bridge.py PROGRAM ZIP` with assertions enabled for the packaged bridge and a synthetic control stub. This does not operate the native window.
+
+Use a fresh extraction and an isolated profile. Run the catalog check and the three-source depth check with the extraction as the sole argument. The desktop driver and MCP recording check take the extraction and the original ZIP. Check the four read tools with `waiting_terms.py PROGRAM ZIP PG_BIN --live-read`. Run the same waiting driver separately with `--cold-wait` in place of `--live-read` to interrupt both pending requests before either reaches the peer. Require both original identities and terms, restart review and zero installations. Add `--trash` to the desktop driver to move, restore and permanently remove only the generated recording. Run the archive checks with the extracted program directory. The Paper driver takes `--program PROGRAM` and uses two disposable lanes and synthetic owner approval for the restored simulation. A pending acknowledgment alone cannot prove pause, resume or service exit.
+
+Run the lost reply check with `PROGRAM ZIP PG_BIN` and assertions enabled. The default hides only A. Add `--query-outage` to interrupt order and trade queries. Optionally add `--pre-wait 3.8` to change the phase before B. Check the event order, original hold, one peer receipt per order and stable ID after resubmission. Keep failed attempts and the last transport identity, account watch state and time remaining. A later pass cannot explain an earlier refusal.
+
+For the sixth review, run the same driver with `--query-outage` and then with `--query-outage --drop-delay 0.32`. Separately add `--control deadline` or `--control allowance` to `--query-outage`. Each control expects a refusal and one peer order, and checks the actual source. Neither counts as a normal delivery pass. Capture stdout and stderr outside the disposable directory. A list of Journal event names alone cannot identify the refusing component.
+
+For the 2.5.1 review, run the focused native tests from `source/native` with an isolated temporary directory. The controlled capital fixtures are test inputs only. Omit them from release builds.
+
+```powershell
+cargo +1.100.1 test --offline --locked -p myrmeon-core --lib --features interval -- local_exit_receipts a11_operator_receipts rc5_missing_strategy_cancel
+cargo +1.100.1 test --offline --locked -p myrmeon-runtime --lib --features capital-controlled-fixtures,interval,polymarket-native -- operator_exit operator_binance operator_partial_exit operator_reduction operator_retirement risk_dispatch_claim_exit waiting:: personal_isolation_tests:: order_isolation_
+```
+
+Do not infer capital transfer eligibility from exit eligibility. Check both journal waits, owner-specific restrictions, pending and mismatched delivery, recovery from a snapshot and first-write rejection after an inventory or mark change. Keep order effects, ledger evidence and UI state separate.
+
+## Request changes at first write and proof of non-delivery
+
+Use the isolated setup and three positional arguments below for these additional checks.
+
+- Run `isolated_refresh.py --waiting` with the flag after the positional arguments. Hold B before its first write, then submit and withdraw another request without admitting it. Require both journal records before releasing B. Require one B receipt, the original A hold and no delivery for the withdrawn request. The driver delays a single journal row in its disposable database only.
+- Run `budget_restart.py` with and without `--unsent`. Require the original 5.5 pUSD budget before and after restart. Check partial execution and release separately from a verified allowance refusal with zero posts.
+- Run `review_submission.py` with and without `--unsent` in separate windows, one at a time. Check the packaged result and peer count. Run the three capacity cases below and verify the bridge reads 20 external principal and 0.1 in fee coverage from the matching observation.
+- In `desktop`, run `node tests/check_funding_form.cjs`, `node tests/check_order_failure.mjs` and `python -X utf8 -B tests/check_order_budget.py`. These rendering checks complement packaged interface checks.
+- In Core, use the `unsent_proof_preserves_cash_fee_and_shared_occupancy_until_verified` regression and replay checks. In Runtime, exercise `personal_isolation_tests`, `placement_refusal_`, `controlled_permission_` and `order_view_preserves_original_budget_after_fills_and_release`. These tests can inspect invalid internal facts that the public package does not accept as input.
+
+## Queued orders during account refresh
+
+From the Dev root use the isolated setup below. Pass the extracted program, archive and PostgreSQL tools to each driver in `plans/2.5.0/harness`. Keep the supplied callback interpreter and use a fresh evidence directory per run.
+
+- Run `isolated_refresh.py`. Restore A as UNKNOWN and hold the wallet reply until B reaches its pre-send allowance check. Require a matched read covering B's reservation before returning the allowance. Check the same instrument, one delivery per request, preserved holds, duplicate readbacks and STOP.
+- Run `two_inflight.py` with `--logs <new-directory>`. Both Python Workers must use the same account, service and trigger. Hold the first acknowledgement until the second peer receipt and durable acknowledgement. Verify distinct identities, both reservations and no extra delivery.
+- Run `seven_package.py` with each of `prediction-edge-21`, `prediction-edge-22` and `prediction-edge-23`. Set `REVIEW_TRACE_DIR` separately for each. Keep available capacity at 0.21, 0.22 or 0.23 after an external hold and its fee. With two obligations of 0.11 each, require one, two and two deliveries respectively. Verify no ledger shortage and a local reason on the refused order only.
+
+Use the runtime library filters `personal_isolation_tests`, `order_activity_`, `diagnostic_not_sent_decodes_only_proven_unsent_facts` and `t08_no_wait_personal_handoff_rechecks_before_first_write`. Run `node tests/check_order_failure.mjs` in `source/desktop` for bilingual rendering. For packaged window interaction, run `review_submission.py` with the same three positional arguments, once normally and once with `--unsent`. The second case changes only the loopback venue's allowance after review. Require A's original acknowledgement and B's local non-delivery reason on the actual order row. Match B to its transport fact and reservation release. No second POST may reach the peer.
+
+## Concurrent Python order delivery
+
+Use the isolated Windows environment described below. Set `REVIEW_DESKTOP_PYTHON` to the prepared callback interpreter. Run `plans/2.5.0/harness/parallel_prediction.py` with the extracted program, ZIP and PostgreSQL tools as positional arguments. Each lane uses a separate temporary database, synthetic wallet and loopback peer. Require the original timeout, repeated confirmation, distinct acknowledgements for both Workers, two distinct peer posts and two retained holds. Require matched account reads spanning the second installation before transport, starting both before and after activation. Include the lower-balance control with 0.15 pUSD against two 0.11 obligations. A run without this overlap establishes concurrency only. Keep any failures.
+
+Run the Core library tests filtered by `asset_versions_` for idle decisions, concurrent reservations, fills, replay and restore. Real credentials, live venues and account changes are outside this check.
+
+## Desktop submission and order history
+
+Use a Windows session with no existing Myrmeon desktop. From the development checkout root set `$Program` to the freshly extracted candidate under `stage/verify`, `$Zip` to its archive, `$PgBin` to the local PostgreSQL tools and `$Python` to the prepared development interpreter. The harness creates a new profile and database. It needs no user credentials.
+
+```powershell
+& $Python -X utf8 -B plans/2.5.0/harness/seven_package.py $Program $Zip $PgBin all-files
+& $Python -X utf8 -B plans/2.5.0/harness/seven_package.py $Program $Zip $PgBin bridge-review
+& $Python -X utf8 -B plans/2.5.0/harness/review_submission.py $Program $Zip $PgBin
+& $Python -X utf8 -B plans/2.5.0/harness/review_submission.py $Program $Zip $PgBin --change
+```
+
+The fixture opens the first strategy and supplies only a JSON draft for the second. Windows UI Automation selects the account, enters the second draft, reviews it and waits for the first Worker to advance the journal without orders. Confirm once. Require two distinct acknowledgements, one order per Worker, and both entries under My orders. On a fresh run with an intervening manual order, require a visible review prompt, one active Worker and zero deliveries for the second strategy. These checks prove synthetic acceptance through the packaged window. They do not establish a fill.
+
+Also run the desktop TypeScript check and the offline Chromium tests `check_manual_identity.mjs`, `check_pending_review.mjs`, `check_account_stop.mjs` and `check_local_markets.mjs`. Exercise first activation and the next ticket, account-scoped list refresh, late fees on a dismissed order, fresh read-only cash and partial price coverage. Rendered fixtures use synthetic IPC. Keep their results separate from native-window observations.
+
+## Three follow-up reviews
+
+Use an offline development environment and an isolated Windows profile. Run the account status, funding bridge, reader observation and desk tests. Run the desktop report, Manual identity and account STOP Chromium checks. Confirm the empty-library action only opens setup, a failed list offers retry, and an expired balance loses its verification label.
+
+From this directory run the following twice, once without `--join` for a dedicated allocation and once with it for two account-funded strategies. Supply the normal release binary directory, local PostgreSQL tools and the existing desktop Python 3.12 interpreter. The controller stays in the development environment.
+
+```powershell
+python -X utf8 -B tools/check_desk_prediction_worker.py $BinDir $PgBin --desktop-python $DesktopPython --join
+```
+
+For the second Worker, wait until the first Worker has advanced the financial revision with empty decisions before confirming the original review. Check the interval boundaries with `contract_review_requires_contiguous_empty_decisions`. Exercise changed terms, replaced reviews, expiry and STOP with `live_desk_contract_needs_a_separate_fresh_review_at_owner_apply`.
+
+Require two different peer order IDs after a repeated confirmation and zero dedicated principal on both books. In the dedicated case a mismatched review must leave allocations empty before one correct posting. Use only local synthetic credentials and endpoints. For archive acceptance load the CLI, bridge, callback files and executables from the verified extraction. Record native window actions separately.
+
+## Seven desktop changes after 2.5.0
+
+Use the account cash procedure below with a fourth mode, `account-join`. The original Worker C must keep its acknowledged 15 USDT reservation while B is reviewed and confirmed twice. Compare grant fields before and after, check two running Workers and a single 3 USDT order for B. Require 18 held and 2 available. Check `strategy_addition_tests`, `pending_activity` and `paper_spot_gap_survives_reader_replacement_and_requires_new_snapshot` in the runtime library, plus `installed_selection::tests::about_` in the desktop crate.
+
+Use the isolated bridge suites for account orders, desktop catalog, reader observations and the public probe. From the desktop directory exercise `tests/check_pending_review.mjs`, `tests/check_strategy_stop.mjs`, `tests/check_research_submission.mjs`, `tests/check_settings.mjs` and `tests/check_local_markets.mjs` with their Chromium fixtures. Include an older held order, one damaged receipt beside a healthy one, item 201, a silent symbol beside an active one and a failed probe after success. In a standalone Windows extraction compare About with the actual executable and package manifest. Never select a personal profile for this check.
+
+## Account-funded contracts after 2.5.0
+
+Use isolated synthetic fixtures. From `native` select `account_cash` and `shared_cash` in the Core `capital_management` integration suite. For the runtime library with `interval,candle,polymarket-native`, select `account_cash_review_creates_only_the_bound_book_after_confirmation`, `live_desk_contract_needs_a_separate_fresh_review_at_owner_apply` and `desk_boundary_requires_ack_and_preserves_account_equity_on_replay`. Cover zero principal, source replay, mixed books, task and account ceilings, late fills and duplicate reports.
+
+From the product root, use [the Spot driver](tools/check_shared_quote.py) with a candidate binary directory containing the matching services and `examples/validate_strategy_manifest.exe`. Supply a PostgreSQL tools directory, never a database URL. With PowerShell variables pointing to the offline interpreter and both directories, run the following.
+
+```powershell
+foreach ($mode in 'account', 'account-manual', 'account-race') {
+    & $python -X utf8 -B tools/check_shared_quote.py $bins $pgBin $mode
+    if ($LASTEXITCODE) { throw "Failed $mode" }
+}
+```
+
+Each invocation creates a disposable database and synthetic loopback peer. Require 20 available across activation, zero initial principal and no ALLOCATE command. Manual and Worker each request 15. Require one peer delivery, 15 held and 5 available, with the exact desk draw recorded only if the Worker wins. Run a fresh competition for each ordering. Concurrent submission does not establish both possible winners on its own.
+
+For the [desktop review](docs/desktop-funding.md#start-a-cash-strategy), run the bridge funding tests, desk contract and proposal-generator tests. Under `desktop`, type-check and run `tests/check_limit_domains.mjs`, `tests/check_funding_form.cjs` and `tests/check_account_stop.mjs` with the offline browser fixture. Run `node tests/check_report_view.mjs $env:CHROMIUM_PATH` for the advanced results panels. Check stale and zero values separately, explicit funding versus omission, pending consent and protected details. Repeat with a packaged native window before claiming installed desktop coverage.
+
 ## Desktop order flow
 
 From the desktop directory run node tests/check_manual_identity.mjs, node tests/check_account_stop.mjs and python -X utf8 -B tests/check_account_orders.py with the offline browser fixture. Exercise recovery_review_ in runtime tests. Then use extracted Windows binaries, a cold instrument, a disposable PostgreSQL cluster and a synthetic peer. Check zero writes during preparation, a single write after acceptance and no duplicate on replay. Keep GUI simulation separate from packaged peer evidence.
@@ -18,7 +129,7 @@ From source/desktop run `node tests/check_recovery_evidence.mjs`. The synthetic 
 
 ## Retained-order acceptance
 
-Use [the synthetic manual driver](../plans/2.5.0/harness/check_manual_prediction.py) twice against the ordinary release archive and disposable PostgreSQL. Run once with the default arguments and once with `--history-offline --check-ready`. The peer withholds its first history reply until the second Service epoch reports readiness. A two-second escape timer records a failed dependency even if the Service starts later. Supply a separate unused `--out` path each time. See [commands and expected counts](../plans/2.5.0/work/recovery-feed/manual.md). The deliberate history outage must continue through B and C. Confirm a fresh observation after each acknowledgement, 7.15 pUSD held in total, no duplicate requests sent and no write after STOP. The separate late execution case must post the fill and fee once across replay. Compare [Spot](../plans/2.5.0/harness/check_running_hold.py) with `--restart` and [the static prediction Worker](../plans/2.5.0/harness/check_packaged_prediction.py).
+Use the synthetic manual driver twice against the ordinary release archive and disposable PostgreSQL. Run once with the default arguments and once with `--history-offline --check-ready`. The peer withholds its first history reply until the second Service epoch reports readiness. A two-second escape timer records a failed dependency even if the Service starts later. Supply a separate unused `--out` path each time. See commands and expected counts. The deliberate history outage must continue through B and C. Confirm a fresh observation after each acknowledgement, 7.15 pUSD held in total, no duplicate requests sent and no write after STOP. The separate late execution case must post the fill and fee once across replay. Compare Spot with `--restart` and the static prediction Worker.
 
 For first-write timing, run `order_isolation_first_write`, `watch_signals_first_detail_ahead`, `wallet_history_retained_order` and `wallet_history_retains_finalized`. Include `personal_isolation_replays_inventory` for the scoped restart guard and the Core `c8_` cases for legacy receipt positions. These are component checks. A packaged manual submission test separately verifies delivery.
 
@@ -86,7 +197,7 @@ From desktop run `node node_modules/typescript/bin/tsc --noEmit` and `node tests
 
 ## Windows rebuild 05 · independent Spot orders
 
-Use the repository root, the existing isolated Windows interpreter and the offline Rust toolchain. The [verification driver](../plans/2.5.0/harness/qa_250_rebuild5.py) reads the original build, smoke, privacy and consumer records. It checks the complete ZIP against the extraction and pins the programs and driver files before and after use. It needs the verified package stage, the isolated consumer run and the dedicated local PostgreSQL binaries referenced by the harness. It uses original controlled loopback test identities only. Never substitute a production configuration.
+Use the repository root, the existing isolated Windows interpreter and the offline Rust toolchain. The verification driver reads the original build, smoke, privacy and consumer records. It checks the complete ZIP against the extraction and pins the programs and driver files before and after use. It needs the verified package stage, the isolated consumer run and the dedicated local PostgreSQL binaries referenced by the harness. It uses original controlled loopback test identities only. Never substitute a production configuration.
 
 ```powershell
 & ..\testpy\Scripts\python.exe -X utf8 -B -u plans/2.5.0/harness/qa_250_rebuild5.py --run zip-01 --verify-only
@@ -94,58 +205,58 @@ Use the repository root, the existing isolated Windows interpreter and the offli
 
 Verification-only mode rechecks saved receipts. For an independent run choose a fresh directory name under the same work area and omit the verification-only flag. The original setup purchase and two unresolved bids are excluded from counts of new orders. Check the identity of each Journal installation, peer receipt, fill and commission. Verify unchanged A/B reserves at each snapshot. A blocked restart demonstrates no resend. It cannot establish that a new writer may trade.
 
-The [case record](../plans/2.5.0/evidence/engine/13-cases.md) describes the focused Core tests. Keep the [writer checks](../plans/2.5.0/evidence/engine/13-gateway.md) separate from process evidence. The ordinary optimized binaries must have only interval, Candle CPU and Polymarket native features. Never ship fixture switches or controlled peers.
+The case record describes the focused Core tests. Keep the writer checks separate from process evidence. The ordinary optimized binaries must have only interval, Candle CPU and Polymarket native features. Never ship fixture switches or controlled peers.
 
 ## 30 December 2026 UTC · Windows 2.5.0 rebuild 4
 
-Use the [three-scope procedure](../plans/2.5.0/evidence/engine/12-joint.md) with the original test interpreter, installed Rust toolchain and offline dependency cache. The [consumer probe](../plans/2.5.0/harness/qa_rebuild_250.py) requires `--rebuild 04`. The [archive checks](../plans/2.5.0/harness/qa_250_rebuild4.py) use a new `--run` directory and a verified extraction. Run its `--verify-only` pass against the same files. Keep assertions enabled. Only local synthetic peers, disposable PostgreSQL, isolated PAPER and LIVE_CONTROLLED are in scope. Missing pins, incomplete scripts and failed runs are not release evidence. Direct CLI and library tests do not cover desktop interaction.
+Use the three-scope procedure with the original test interpreter, installed Rust toolchain and offline dependency cache. The consumer probe requires `--rebuild 04`. The archive checks use a new `--run` directory and a verified extraction. Run its `--verify-only` pass against the same files. Keep assertions enabled. Only local synthetic peers, disposable PostgreSQL, isolated PAPER and LIVE_CONTROLLED are in scope. Missing pins, incomplete scripts and failed runs are not release evidence. Direct CLI and library tests do not cover desktop interaction.
 
 ## 30 December 2026 UTC · Windows 2.5.0 rebuild 3
 
-Use the [three-scope acceptance guide](../plans/2.5.0/evidence/engine/11-joint.md). The [inventory and consumer probe](../plans/2.5.0/harness/qa_rebuild_250.py) takes `--rebuild 03`. It defaults to the previous rebuild. Run [the focused checks](../plans/2.5.0/harness/qa_250_rebuild3.py) against the same verified extraction, using a fresh run directory, the existing test interpreter and disposable PostgreSQL. The checks require Python assertions. Never point the probes at installed profiles, an existing database or a real venue.
+Use the three-scope acceptance guide. The inventory and consumer probe takes `--rebuild 03`. It defaults to the previous rebuild. Run the focused checks against the same verified extraction, using a fresh run directory, the existing test interpreter and disposable PostgreSQL. The checks require Python assertions. Never point the probes at installed profiles, an existing database or a real venue.
 
 Keep the two timing controls separate. A gap result must show PROVEN_NOT_SENT before proof expiry. The expiry case deliberately allows the same one-second proof to expire. Mixed decimal and tagged history in Core, a stopped legacy takeover and actual tagged POSTs are separate tests. Verify both reviewed implementations with the packaged preparation helper and Worker. Check the first fresh no-order decision, the separately approved sale, withdrawal and blocked retry.
 
 ## 30 December 2026 UTC · Windows 2.5.0 rebuild 2
 
-For the second ZIP use the recorded release probe with the consumer and range selections. Direct the Worker and ownership probes at the verified extraction. Keep the first distribution as a separate reference. [Release evidence and limitations](../plans/2.5.0/evidence/engine/windows-250-r2.md)
+For the second ZIP use the recorded release probe with the consumer and range selections. Direct the Worker and ownership probes at the verified extraction. Keep the first distribution as a separate reference. Release evidence and limitations
 
 ## 29 December 2026 UTC · Development after the 2.5.0 distribution
 
-Use the [selected commands and evidence](../plans/2.5.0/evidence/engine/10-joint.md) from the checkout root. Build the ordinary local binaries and the `capital_management` integration test with `--no-run` for the latter. Use the test executable emitted by Cargo for this build. Both probes require a disposable local PostgreSQL instance and enabled Python assertions.
+Use the selected commands and evidence from the checkout root. Build the ordinary local binaries and the `capital_management` integration test with `--no-run` for the latter. Use the test executable emitted by Cargo for this build. Both probes require a disposable local PostgreSQL instance and enabled Python assertions.
 
-- [Worker recovery](../plans/2.5.0/harness/qa_worker_pair.py) takes `--bin-dir` and `--pg-bin`. Require both interruptions before either confirmation and zero Gateway attempts on cold restart.
-- [Ownership](../plans/2.5.0/harness/qa_ownership_journal.py) also takes `--test-exe`. The driver selects the synthetic case and exchanges events with the child over standard I/O. A standalone Core run omits this database round trip. Require the second Journal to acknowledge the repeated row without advancing the prefix.
+- Worker recovery takes `--bin-dir` and `--pg-bin`. Require both interruptions before either confirmation and zero Gateway attempts on cold restart.
+- Ownership also takes `--test-exe`. The driver selects the synthetic case and exchanges events with the child over standard I/O. A standalone Core run omits this database round trip. Require the second Journal to acknowledge the repeated row without advancing the prefix.
 
 ## Windows x64 distribution checks
 
 Use the pinned [build procedure](release/BUILD.md) with matching product and lock versions. Confirm desktop file version, product version and SHA-256 against the fresh desktop build record. Require the native build and source digests to be stable, nine application binaries, three discovery helpers, the desktop, the reviewed dependency inventory and the extracted smoke result. Verify the adjacent checksum and `SHA256SUMS` against the same archive.
 
-The [candidate check](../plans/2.5.0/harness/qa_release_candidate.py) runs against the package script's clean extraction. Use a fresh output directory for each selection. `consumer` invokes the packaged verifier with an isolated Python 3.12 environment and an empty loopback PostgreSQL cluster. `recovery` exercises the packaged binaries across two reviewed releases. `window` is a separate WebView2 interaction. Only use `--allow-one-copy` with explicit permission to replace the Windows clipboard once. It checks the application response and Windows sequence change without reading the clipboard. Never count a desktop bridge handshake as window interaction. The installation and machine upgrade procedures remain separate.
+The candidate check runs against the package script's clean extraction. Use a fresh output directory for each selection. `consumer` invokes the packaged verifier with an isolated Python 3.12 environment and an empty loopback PostgreSQL cluster. `recovery` exercises the packaged binaries across two reviewed releases. `window` is a separate WebView2 interaction. Only use `--allow-one-copy` with explicit permission to replace the Windows clipboard once. It checks the application response and Windows sequence change without reading the clipboard. Never count a desktop bridge handshake as window interaction. The installation and machine upgrade procedures remain separate.
 
-For [later shared PAPER recovery](../plans/2.5.0/evidence/engine/release-pair.md), use the verified extraction and a private disposable PostgreSQL instance. Require both ACKs and the sealed pause before terminating the fixture Service. Reconcile one fill and terminal per order, independent balances for each strategy, no residual reservation and no new submission after recovery. The [T1–T8 matrix](../plans/2.5.0/evidence/engine/release-markets.md) links the five drivers, scopes and receipts. Keep the original archive and use fresh trial directories.
+For later shared PAPER recovery, use the verified extraction and a private disposable PostgreSQL instance. Require both ACKs and the sealed pause before terminating the fixture Service. Reconcile one fill and terminal per order, independent balances for each strategy, no residual reservation and no new submission after recovery. The T1–T8 matrix links the five drivers, scopes and receipts. Keep the original archive and use fresh trial directories.
 
 ## 2.5.0 · Later PAPER settlement and Candle compatibility
 
-Use the [follow-up matrix](../plans/2.5.0/evidence/engine/close-08.md) to select the affected checks. These checks require only isolated fixtures. The command logs record the original local paths and output locations. Use fresh output locations for a future investigation.
+Use the follow-up matrix to select the affected checks. These checks require only isolated fixtures. The command logs record the original local paths and output locations. Use fresh output locations for a future investigation.
 
-- [Core selections](../plans/2.5.0/work/close08-01/s08-core-01/command.txt) cover cross-account isolation and both current Candle readers. Independently verify the archived producer with the [S08 procedure](../plans/2.5.0/evidence/engine/09-s08.md). Its historical failure indicator describes the retained log.
-- With the [recorded Runtime features](../plans/2.5.0/work/close08-01/runtime-01/command.txt) select `paper_pending_cycle`, `rc4_isolation_symbol_local_alias_never_proves_the_other_purchase` and `shared_paper_rechecks_original_files_after_queue_before_first_byte`. Require the [sealed Worker case](../plans/2.5.0/work/close08-01/runtime-02/exercise.log) on current source. Verify both fresh and previous approval pairs, the original deployment, full replay, separate order owners and both durable ends.
-- The [process command](../plans/2.5.0/work/close08-01/pending-01/command.txt) was recorded with `$root` pointing to the absolute development `plans/2.5.0/work` directory. Supply only matching local peers, the test-enabled Runtime test executable for `--test-owner` and dedicated temporary PostgreSQL tools. Expect the sibling to stay stopped, 101 USDT reserved before late delivery, a single additional fill and no new order on the final release. Never substitute a deployed Service or a personal database.
-- [Covered accounting](../plans/2.5.0/evidence/engine/09-reconcile.md) reads retained input and output evidence. [Portfolio stdio](../plans/2.5.0/evidence/engine/08-portfolio-returns.md) compares a disposable registration with the earlier window. Neither exercises native Copy. A Copy test requires a separate disposable clipboard. Stop if the private station cannot be created.
+- Core selections cover cross-account isolation and both current Candle readers. Independently verify the archived producer with the S08 procedure. Its historical failure indicator describes the retained log.
+- With the recorded Runtime features select `paper_pending_cycle`, `rc4_isolation_symbol_local_alias_never_proves_the_other_purchase` and `shared_paper_rechecks_original_files_after_queue_before_first_byte`. Require the sealed Worker case on current source. Verify both fresh and previous approval pairs, the original deployment, full replay, separate order owners and both durable ends.
+- The process command was recorded with `$root` pointing to the absolute development `plans/2.5.0/work` directory. Supply only matching local peers, the test-enabled Runtime test executable for `--test-owner` and dedicated temporary PostgreSQL tools. Expect the sibling to stay stopped, 101 USDT reserved before late delivery, a single additional fill and no new order on the final release. Never substitute a deployed Service or a personal database.
+- Covered accounting reads retained input and output evidence. Portfolio stdio compares a disposable registration with the earlier window. Neither exercises native Copy. A Copy test requires a separate disposable clipboard. Stop if the private station cannot be created.
 
 ## 2.5.0 · Live record navigation
 
-Run [the focused checks](../plans/2.5.0/work/joined-dev-0804/orders-02/command.txt) with the isolated output and environment of the [account-order fixture](desktop/tests/check_account_orders.py). TypeScript and offline Chromium cover order ownership, original-contract return, filtering and manual history. For the private 0804 follow-up, [qa_records_navigation.py](../plans/2.5.0/harness/qa_records_navigation.py) takes a fresh two-digit trial, verifies the 0803 inventory delta and opens the staged Windows program with a temporary read-only Journal. Check My orders, My contracts, Live trading records, Fills and return. Preserve completed trials. The [full records exercise](../plans/2.5.0/harness/qa_records_window.py) retains its original route for older builds.
+Run the focused checks with the isolated output and environment of the [account-order fixture](desktop/tests/check_account_orders.py). TypeScript and offline Chromium cover order ownership, original-contract return, filtering and manual history. For the private 0804 follow-up, qa_records_navigation.py takes a fresh two-digit trial, verifies the 0803 inventory delta and opens the staged Windows program with a temporary read-only Journal. Check My orders, My contracts, Live trading records, Fills and return. Preserve completed trials. The full records exercise retains its original route for older builds.
 
 ## 2.5.0 · Verification after the scope review
 
-Use the private Windows checkout with the original offline Rust 1.100.1 toolchain and isolated test interpreter. Apply the affected checks in [the review record](../plans/2.5.0/evidence/engine/review-08.md). Do not use an earlier executable after a source change. Test mutable account scenarios only with disposable PostgreSQL and synthetic loopback peers.
+Use the private Windows checkout with the original offline Rust 1.100.1 toolchain and isolated test interpreter. Apply the affected checks in the review record. Do not use an earlier executable after a source change. Test mutable account scenarios only with disposable PostgreSQL and synthetic loopback peers.
 
-- [Capital and listing selectors](../plans/2.5.0/work/pre08-01/capital-03/command.txt) cover dispute propagation, delivery and rate selection. After an additional opening-lot check use the [focused selector](../plans/2.5.0/work/pre08-01/capital-04/command.txt).
-- [Runtime and control selectors](../plans/2.5.0/work/pre08-01/runtime-03/command.txt) cover local ownership, recurring pause, installed writer selection and stopped archive boundaries. [Ownership helpers](../plans/2.5.0/harness/selection_ownership.ps1) load functions without invoking the installer.
-- [Portfolio and CLI checks](../plans/2.5.0/work/joined-dev-0803/m11-focus-01/command.txt) use synthetic documents, temporary directories and the existing local TypeScript dependencies. The [worked example](../plans/2.5.0/work/joined-dev-0803/portfolio-example.py) reads the published JSON bodies. A rendered component is separate from Tauri interaction.
-- The [PAPER history driver](../plans/2.5.0/harness/qa_paper_review.py) and the [forward comparison driver](../plans/2.5.0/harness/qa_forward_closed.py) require individually pinned programs. Only the actual results in [validation](VALIDATION-2.5.0.md) establish which checks ran. Do not infer an installation or an account permission.
+- Capital and listing selectors cover dispute propagation, delivery and rate selection. After an additional opening-lot check use the focused selector.
+- Runtime and control selectors cover local ownership, recurring pause, installed writer selection and stopped archive boundaries. Ownership helpers load functions without invoking the installer.
+- Portfolio and CLI checks use synthetic documents, temporary directories and the existing local TypeScript dependencies. The worked example reads the published JSON bodies. A rendered component is separate from Tauri interaction.
+- The PAPER history driver and the forward comparison driver require individually pinned programs. Only the actual results in [validation](VALIDATION-2.5.0.md) establish which checks ran. Do not infer an installation or an account permission.
 
 ## 29 December 2026 UTC · Build 08 review and later source fixes
 
@@ -155,41 +266,41 @@ Focused selectors include `b1_paper_`, `shutdown_handoff_`, `controlled_permissi
 
 ## 29 December 2026 · Build 07 stopped after targeted acceptance
 
-[The impact selection](../plans/2.5.0/harness/qa_combined.py) supports `--after-06` and a subset via `--only`. From the checkout root, `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/qa_combined.py 07 01 --after-06` prints the original selection without starting programs. The consumer uses a prepared directory and skips the ten unchanged comparisons. Do not reuse consumed trial directories. The [separate sender](../plans/2.5.0/harness/qa_joined_sender.py) uses a disposable loopback cluster. Read the [two setup failures](../plans/2.5.0/evidence/engine/joined-07.md#two-unresolved-checks) before considering another trial. Testing stopped by operator request.
+The impact selection supports `--after-06` and a subset via `--only`. From the checkout root, `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/qa_combined.py 07 01 --after-06` prints the original selection without starting programs. The consumer uses a prepared directory and skips the ten unchanged comparisons. Do not reuse consumed trial directories. The separate sender uses a disposable loopback cluster. Read the two setup failures before considering another trial. Testing stopped by operator request.
 
 ## 29 December 2026 · Safety fixes after Build 06
 
-The [targeted record](../plans/2.5.0/evidence/engine/post06-safety.md) lists exact inputs, results and limitations. Reuse the successful Build 06 groups. Select affected tests only when their input or behavior changes.
+The targeted record lists exact inputs, results and limitations. Reuse the successful Build 06 groups. Select affected tests only when their input or behavior changes.
 
-- For Core and Service, use the retained [Cargo filters](../plans/2.5.0/work/post06-repair-01/rust-01/command.txt) with the same offline tooling and a private target. Use the [development build command](../plans/2.5.0/work/post06-repair-01/build-01/command.txt) for the two programs under `plans/2.5.0/work/post06-repair-01/target/debug`.
-- For the [registered interruption exercise](../plans/2.5.0/harness/qa_replacement_publication.py), use the isolated Windows checkout, pinned listener and original synthetic tapes. From the checkout root use `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/qa_replacement_publication.py N` with a new numeric trial N. Keep both temporary clusters isolated. Expect exits 86, 1, 86 and 0, a paused successor, the unchanged SQL prefix and refused resume with the old authority.
+- For Core and Service, use the retained Cargo filters with the same offline tooling and a private target. Use the development build command for the two programs under `plans/2.5.0/work/post06-repair-01/target/debug`.
+- For the registered interruption exercise, use the isolated Windows checkout, pinned listener and original synthetic tapes. From the checkout root use `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/qa_replacement_publication.py N` with a new numeric trial N. Keep both temporary clusters isolated. Expect exits 86, 1, 86 and 0, a paused successor, the unchanged SQL prefix and refused resume with the old authority.
 - From `source/desktop` run `node tests/check_paper_record_scope.mjs` with the local test browser and Playwright Core available. The [fixture](desktop/tests/check_paper_record_scope.mjs) uses synthetic IPC. It makes no native window or save-dialog claim.
-- From the checkout root use [selection_ownership.ps1](../plans/2.5.0/harness/selection_ownership.ps1) under a permitted PowerShell host. This fixture extracts helper definitions only. No install or removal action is required. The [physical fixture procedures](#windows-selection-and-recovery-controls) are separate.
+- From the checkout root use selection_ownership.ps1 under a permitted PowerShell host. This fixture extracts helper definitions only. No install or removal action is required. The [physical fixture procedures](#windows-selection-and-recovery-controls) are separate.
 - From `source` run `python -B tests/test_license_inventory.py LicenseInventory.test_same_version_in_distinct_products_requires_both_attributions` and `python -B tools/collect_third_party_licenses.py --check`. The second command requires the existing notice tree and checks it without regenerating files.
 
 ## 29 December 2026 · Build 06 combined local results
 
-The [combined driver](../plans/2.5.0/harness/qa_combined.py) lists groups by default. The [Build 06 combined results](../plans/2.5.0/evidence/engine/combined-06.md) record the completed 06 01 trial. Keep it intact. After a relevant change use a fresh suffix for the affected case only. Preserve the independent [matcher checks](../plans/2.5.0/evidence/engine/slippage.md) and [supervised drain](../plans/2.5.0/evidence/engine/supervised-drain.md).
+The combined driver lists groups by default. The Build 06 combined results record the completed 06 01 trial. Keep it intact. After a relevant change use a fresh suffix for the affected case only. Preserve the independent matcher checks and supervised drain.
 
 ## 29 December 2026 · Development build 05 and deferred fees
 
-Use the separate command lists for [Build 05](../plans/2.5.0/evidence/engine/joined-05.md) and [both K93Z listings](../plans/2.5.0/evidence/engine/listing-charges.md). Keep the ordinary parity and consumption profile separate from the controlled CLI substitution and late-fee owner. Preserve the prior build inputs and use new directories for further results.
+Use the separate command lists for Build 05 and both K93Z listings. Keep the ordinary parity and consumption profile separate from the controlled CLI substitution and late-fee owner. Preserve the prior build inputs and use new directories for further results.
 
 ## 29 December 2026 · Optimized development build 04
 
-For [delayed publication](../plans/2.5.0/evidence/engine/paper-book-recovery.md#delayed-publication-on-one-history), use the paired handoff driver with `--case delayed-publication` and a fresh output directory. Require heads 9, 13, 17 and 18. The first replacement must retain the unresolved reserve. The last adds no fills.
+For delayed publication, use the paired handoff driver with `--case delayed-publication` and a fresh output directory. Require heads 9, 13, 17 and 18. The first replacement must retain the unresolved reserve. The last adds no fills.
 
-Use the [isolated build 04 procedures](../plans/2.5.0/evidence/engine/joined-04.md#reuse-and-boundaries) for local consumption, cash response loss and visible fee precision. The [funding window procedure](../plans/2.5.0/evidence/engine/inventory-exit.md#connected-desktop-return) requires a separate controlled operator tree. Preserve the ordinary package manifest and use new output suffixes.
+Use the isolated build 04 procedures for local consumption, cash response loss and visible fee precision. The funding window procedure requires a separate controlled operator tree. Preserve the ordinary package manifest and use new output suffixes.
 
 ## 29 December 2026 · Reserved funds on an interrupted PAPER lane
 
-Use the [paired handoff procedure](../plans/2.5.0/evidence/engine/paper-book-recovery.md) with a current private test owner, the retained loopback peers and dedicated temporary PostgreSQL. The missing and late cases compare filtered `strategy-status` with each owner's book at the durable head. The existing `check_account_orders.py` fixture checks the notice, sibling switch, incomplete prefix and refresh without sending a trading command.
+Use the paired handoff procedure with a current private test owner, the retained loopback peers and dedicated temporary PostgreSQL. The missing and late cases compare filtered `strategy-status` with each owner's book at the durable head. The existing `check_account_orders.py` fixture checks the notice, sibling switch, incomplete prefix and refresh without sending a trading command.
 
 ## 29 December 2026 · Returning revoked Spot inventory
 
-The current connected scenario also verifies funding preview and two confirmations with one submission. For [adapter and UI evidence](../plans/2.5.0/evidence/engine/inventory-exit.md#funding-page-follow-up), use the existing offline test shell and run `& $py -X utf8 -B -m unittest source.desktop.bridge.tests.test_funding_bridge.ReviewBoundary.test_revoked_inventory_is_reviewed_in_base_units_and_retry_reads_receipt`. Run `node source/desktop/tests/check_funding_form.cjs` with the existing desktop dependencies.
+The current connected scenario also verifies funding preview and two confirmations with one submission. For adapter and UI evidence, use the existing offline test shell and run `& $py -X utf8 -B -m unittest source.desktop.bridge.tests.test_funding_bridge.ReviewBoundary.test_revoked_inventory_is_reviewed_in_base_units_and_retry_reads_receipt`. Run `node source/desktop/tests/check_funding_form.cjs` with the existing desktop dependencies.
 
-For the [G4 check](../plans/2.5.0/evidence/engine/inventory-exit.md), use the disposable Windows environment, a synthetic loopback peer and an empty, dedicated PostgreSQL test root. Use only the private controlled programs with `capital-controlled-fixtures`. From the checkout root in the isolated shell, with `$work` set to the full `plans/2.5.0/work` path, run the single connected scenario.
+For the G4 check, use the disposable Windows environment, a synthetic loopback peer and an empty, dedicated PostgreSQL test root. Use only the private controlled programs with `capital-controlled-fixtures`. From the checkout root in the isolated shell, with `$work` set to the full `plans/2.5.0/work` path, run the single connected scenario.
 
 ```powershell
 $bins = "$work/controlled-inventory-return-01/target/debug"
@@ -200,7 +311,7 @@ Check the one setup purchase, two resulting positions, unchanged sibling princip
 
 ## 29 December 2026 · Personal recovery and focused desktop checks
 
-Use the isolated checkout, the local test interpreter and the offline Chromium setup already described below. [Recovery scope](../plans/2.5.0/evidence/engine/records-development.md) separates the original settlement label and read-only account details from writer verification. Use unittest discovery for the selected methods. The UI fixture also checks the exact headline fee, mixed fee assets, unsettled amounts and an interrupted PAPER launch. Executing the registration file as a script runs no tests.
+Use the isolated checkout, the local test interpreter and the offline Chromium setup already described below. Recovery scope separates the original settlement label and read-only account details from writer verification. Use unittest discovery for the selected methods. The UI fixture also checks the exact headline fee, mixed fee assets, unsettled amounts and an interrupted PAPER launch. Executing the registration file as a script runs no tests.
 
 ```powershell
 $py = (Resolve-Path '..\testpy\Scripts\python.exe').Path
@@ -217,11 +328,11 @@ The two relevant Rust tests can share one ordinary offline build. In the existin
 cargo +1.100.1 test --manifest-path source/native/Cargo.toml --frozen -p myrmeon-runtime -j 2 --features interval,candle,polymarket-native --lib -- shared_paper_receipt_distinguishes_interrupted_launch_from_verified_recovery shared_paper_receipt_requires_complete_confirmed_head_and_launch_receipt --test-threads=1
 ```
 
-For an identified optimized build, `qa_joined_consumer.py BUILD CHECK --consumer-only` checks the staged tree and isolated consumer without repeating strategy parity. `qa_records_window.py BUILD CHECK TRIAL` opens the matching staged desktop against a read-only disposable copy of the retained synthetic Spot Journal. Run the [consumer](../plans/2.5.0/harness/qa_joined_consumer.py) and [WebView driver](../plans/2.5.0/harness/qa_records_window.py) from the checkout root via the same test interpreter. Substitute two-digit identifiers. Keep each new check and trial in an unused directory. The first command requires source files matching the build inputs, dedicated PostgreSQL and the existing isolated test environment. The second requires a passing check, the local 3.12 window driver and a stopped fixture. Preserve the recorded evidence when advancing development.
+For an identified optimized build, `qa_joined_consumer.py BUILD CHECK --consumer-only` checks the staged tree and isolated consumer without repeating strategy parity. `qa_records_window.py BUILD CHECK TRIAL` opens the matching staged desktop against a read-only disposable copy of the retained synthetic Spot Journal. Run the consumer and WebView driver from the checkout root via the same test interpreter. Substitute two-digit identifiers. Keep each new check and trial in an unused directory. The first command requires source files matching the build inputs, dedicated PostgreSQL and the existing isolated test environment. The second requires a passing check, the local 3.12 window driver and a stopped fixture. Preserve the recorded evidence when advancing development.
 
 ## Order history and bounded shutdown · 29 December 2026
 
-Run from the original checkout with the existing offline dependencies and [isolated local environment](../plans/2.5.0/evidence/engine/first-capacity.md#reproduction). The [native inventory and scope](../plans/2.5.0/evidence/engine/live-records-view.md) identify the debug control binary and the stopped synthetic Spot cluster. `qa_live_records.py` reads a disposable copy. Use the local `PLAYWRIGHT_CORE` and cached `CHROMIUM_PATH` for offline UI checks.
+Run from the original checkout with the existing offline dependencies and isolated local environment. The native inventory and scope identify the debug control binary and the stopped synthetic Spot cluster. `qa_live_records.py` reads a disposable copy. Use the local `PLAYWRIGHT_CORE` and cached `CHROMIUM_PATH` for offline UI checks.
 
 ```powershell
 $b = 'plans/2.5.0/work/supervised-pressure-build-01'
@@ -232,179 +343,179 @@ $b = 'plans/2.5.0/work/supervised-pressure-build-01'
 & $py -X utf8 -B plans/2.5.0/harness/qa_listing_loss.py --trial 01 --review
 ```
 
-Use the retained [drain](../plans/2.5.0/evidence/engine/supervised-drain.md), [listing](../plans/2.5.0/evidence/engine/listing-owner.md) and [capacity](../plans/2.5.0/evidence/engine/capacity-joined.md) results when those inputs are unchanged. The listing review is offline. To create a fresh listing case use a new trial number and omit `--review`. The isolated pg-held WebView driver is prepared only. Its optional `--client-sources` selects a matching historical control client and both sibling files for that one case, checked against joined-dev-01. No live profile or existing database may be used.
+Use the retained drain, listing and capacity results when those inputs are unchanged. The listing review is offline. To create a fresh listing case use a new trial number and omit `--review`. The isolated pg-held WebView driver is prepared only. Its optional `--client-sources` selects a matching historical control client and both sibling files for that one case, checked against joined-dev-01. No live profile or existing database may be used.
 
 ## Competing shared PAPER resume commands · 29 December 2026
 
-Use the [mixed recovery procedure](../plans/2.5.0/evidence/engine/mixed-resume.md#reproduction-and-limits). The two reviews are prepared before launch. Check that the second command consumes neither approval and leaves the original registry and Worker unchanged. Only the first target can act on the next new input.
+Use the mixed recovery procedure. The two reviews are prepared before launch. Check that the second command consumes neither approval and leaves the original registry and Worker unchanged. Only the first target can act on the next new input.
 
 ## Spot disclosure after fills and lost settlement reply · 29 December 2026
 
-Use [the controlled procedure](../plans/2.5.0/evidence/engine/deferred-settlement.md#scope-and-reproduction) for `--scenario parallel-receipt-revoke --deferred-receipts`. The relay checks the durable SQL row while the Service still reports the previous prefix. The test requires two additional stopped owners with no duplicate settlement. It is separate from the original receipt-first run.
+Use the controlled procedure for `--scenario parallel-receipt-revoke --deferred-receipts`. The relay checks the durable SQL row while the Service still reports the previous prefix. The test requires two additional stopped owners with no duplicate settlement. It is separate from the original receipt-first run.
 
 ## Joined development checks and controlled payout · 29 December 2026
 
-Use the [joined comparison](../plans/2.5.0/evidence/engine/joined-development.md#recheck-and-reproduction) to match the staged inventory, raw strategy receipts, controlled consumer and two separate WebView2 runs. Check [the two sealed listing definitions](../plans/2.5.0/evidence/engine/independent-listing.md#recheck) before comparing [managed handoff and SQL](../plans/2.5.0/evidence/engine/listing-owner.md). Use the [separate controlled payout driver](../plans/2.5.0/evidence/engine/claim-return.md#reproduction-and-scope) for native and Python strategies. The Python case needs the retained desktop CPython 3.12 environment to create its own profile. Preserve the restricted token and the existing finality checks.
+Use the joined comparison to match the staged inventory, raw strategy receipts, controlled consumer and two separate WebView2 runs. Check the two sealed listing definitions before comparing managed handoff and SQL. Use the separate controlled payout driver for native and Python strategies. The Python case needs the retained desktop CPython 3.12 environment to create its own profile. Preserve the restricted token and the existing finality checks.
 
 ## One ACK after two handoffs · 29 December 2026
 
-Use [the paired handoff procedure](../plans/2.5.0/evidence/engine/pair-handoff.md#reproduction-and-limits) for lost versus delayed delivery. Require two writer handoffs, one ACK and a durable original prefix of nine before interrupting the Service. Compare both replacement epochs to the independent simulator statement. The missing case must leave one reservation in its original book. A delayed delivery must post the second trade only once.
+Use the paired handoff procedure for lost versus delayed delivery. Require two writer handoffs, one ACK and a durable original prefix of nine before interrupting the Service. Compare both replacement epochs to the independent simulator statement. The missing case must leave one reservation in its original book. A delayed delivery must post the second trade only once.
 
 ## Mixed orders, verified history pages and supervised shutdown · 29 December 2026
 
-Use [mixed Spot](../plans/2.5.0/evidence/engine/mixed-resume.md#reproduction-and-limits) for released reservations followed by a smaller order across a shared pause. Verify [Trading Records](../plans/2.5.0/evidence/engine/desk-history-peer.md) against a local Spot peer and SQL, and [supervised drain](../plans/2.5.0/evidence/engine/supervised-drain.md) against delayed durability. The former requires a matching controlled profile. The latter uses ordinary Windows debug binaries.
+Use mixed Spot for released reservations followed by a smaller order across a shared pause. Verify Trading Records against a local Spot peer and SQL, and supervised drain against delayed durability. The former requires a matching controlled profile. The latter uses ordinary Windows debug binaries.
 
 ## Simulated writer contention, registered settlement and history selection · 29 December 2026
 
-Use the [stream writer procedure](../plans/2.5.0/evidence/engine/stream-writers.md#reproduction) for independent risk domains, a colliding empty stream across Journal replacement and simulator file aliases. Run the [T5–T7 review](../plans/2.5.0/evidence/engine/t567-continuity.md#reproduction-and-limits) offline against retained evidence before considering a new cluster run. The [bridge check](../plans/2.5.0/evidence/engine/desk-report.md) exercises the registered read handler with synthetic replies. It does not drive a window.
+Use the stream writer procedure for independent risk domains, a colliding empty stream across Journal replacement and simulator file aliases. Run the T5–T7 review offline against retained evidence before considering a new cluster run. The bridge check exercises the registered read handler with synthetic replies. It does not drive a window.
 
 ## Execution after proven risk refusals · 29 December 2026
 
-Run the [shared pause and interruption controls](../plans/2.5.0/evidence/engine/paired-resume.md#reproduction) against the same test owner. Compare both receipts and reservation releases to their original proposals. Expect `paper_unsent_coverage` only for a complete history of risk refusals. Require a new market update and a new order identity after launch. Check the next stopped owner and verify that the separate interrupted run preserves both obligations.
+Run the shared pause and interruption controls against the same test owner. Compare both receipts and reservation releases to their original proposals. Expect `paper_unsent_coverage` only for a complete history of risk refusals. Require a new market update and a new order identity after launch. Check the next stopped owner and verify that the separate interrupted run preserves both obligations.
 
 ## Concurrent PAPER purchases · 29 December 2026
 
-Use the [two-Worker procedure](../plans/2.5.0/evidence/engine/paired-writer.md#reproduction) with a disposable owner and a fresh temporary PostgreSQL database per case. Check both installations before transport, then compare both strategy books, the simulator statement and the durable order identities after each restart. An unknown outcome must preserve both holds. Repeated observations must not add a debit. Use the native fee cases separately because the process fixture uses zero fees.
+Use the two-Worker procedure with a disposable owner and a fresh temporary PostgreSQL database per case. Check both installations before transport, then compare both strategy books, the simulator statement and the durable order identities after each restart. An unknown outcome must preserve both holds. Repeated observations must not add a debit. Use the native fee cases separately because the process fixture uses zero fees.
 
 ## Cash reader compatibility · 29 December 2026
 
-From the checkout root follow [the three-reader comparison](../plans/2.5.0/evidence/engine/cash-readers.md) with pinned binaries, original witness logs and an unused directory name. Require the exact RC01 unsupported-option diagnostic and the corrected account refusal. A generic process failure cannot count as either result.
+From the checkout root follow the three-reader comparison with pinned binaries, original witness logs and an unused directory name. Require the exact RC01 unsupported-option diagnostic and the corrected account refusal. A generic process failure cannot count as either result.
 
 ## Isolated delay, fee and displayed size · 29 December 2026
 
-Use `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/check_arrival_deltas.py 02` with an unused numeric suffix from the checkout root. The [comparison](../plans/2.5.0/evidence/engine/arrival-deltas.md) requires nine matching BACKTEST and isolated PAPER pairs, rejection of six incompatible packets and exact restoration of both baselines.
+Use `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/check_arrival_deltas.py 02` with an unused numeric suffix from the checkout root. The comparison requires nine matching BACKTEST and isolated PAPER pairs, rejection of six incompatible packets and exact restoration of both baselines.
 
 ## First-write balance in callback strategies · 29 December 2026
 
-[Compare six retained cases](../plans/2.5.0/evidence/engine/callback-holds.md#reproduction) with `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/rv5_spot_holds.py` from the checkout root. The interleaved three-fill probe now accepts `--first-capacity watch-exact` and `watch-short` after a confirmed NO_ORDER. On a shortage require the exact release in callback memory and no change to the original fill and terminal list. The same script now checks [three more shortage histories](../plans/2.5.0/evidence/engine/short-restart.md#reproduction) with two stopped replacements each. Require the specific checkpoint and gateway refusals after the paused depth refresh.
+Compare six retained cases with `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/rv5_spot_holds.py` from the checkout root. The interleaved three-fill probe now accepts `--first-capacity watch-exact` and `watch-short` after a confirmed NO_ORDER. On a shortage require the exact release in callback memory and no change to the original fill and terminal list. The same script now checks three more shortage histories with two stopped replacements each. Require the specific checkpoint and gateway refusals after the paused depth refresh.
 
 ## Current STOP proof after first-write interruption · 29 December 2026
 
-Use the [local cases and filters](../plans/2.5.0/evidence/engine/stop-replay.md#reproduction) with the same private Runtime for both original connections and the clean gap control. Require an unchanged historical proof, no current completion for a pending resume, a fresh account observation per replacement and zero new sends. A valid later clean STOP must retain its own proof.
+Use the local cases and filters with the same private Runtime for both original connections and the clean gap control. Require an unchanged historical proof, no current completion for a pending resume, a fresh account observation per replacement and zero new sends. A valid later clean STOP must retain its own proof.
 
 ## Connected prediction order history · 29 December 2026
 
-Use [the controlled fixture](../plans/2.5.0/evidence/engine/prediction-window.md) and a fresh numeric folder. Keep both restricted callbacks and loopback allowance verification enabled. Compare the strategy owner and order reference with SQL, then compare the retained shares, cost and fee against the local fill. Verify one POST overall and no cancel or new submission during inspection. Do not change the installed interpreter or the frozen packages. For [RC6 admission](../plans/2.5.0/evidence/engine/pm-admission.md), obtain two independent valid previews before the outage. Check actual submission replies, activity, the original reserve, SQL and the peer log. After explicit recovery, compare the two unchanged previews and exclude deferred delivery.
+Use the controlled fixture and a fresh numeric folder. Keep both restricted callbacks and loopback allowance verification enabled. Compare the strategy owner and order reference with SQL, then compare the retained shares, cost and fee against the local fill. Verify one POST overall and no cancel or new submission during inspection. Do not change the installed interpreter or the frozen packages. For RC6 admission, obtain two independent valid previews before the outage. Check actual submission replies, activity, the original reserve, SQL and the peer log. After explicit recovery, compare the two unchanged previews and exclude deferred delivery.
 
 ## Static USD-M order history · 29 December 2026
 
-[Fixed USD-M receipts](../plans/2.5.0/evidence/engine/perp-receipt.md) lists the private inputs and expected calls. Run the bridge tests for `test_perp_contract_ledger`, `test_account_orders` and `test_contract_ledger` together. Use `node source/desktop/tests/check_contract_economics.mjs` with the existing ledger file and its exact SHA-256. Replay the two pinned inputs with [the driver](../plans/2.5.0/harness/x01_perp_window.py) in `ui` mode. Check the original order, margin and fill at the matched cut. For the earlier cut require a warning and no margin or realized totals. Neither return should identify a new submission. Keep the frozen inputs for UI-only verification. [Running USD-M](../plans/2.5.0/evidence/engine/perp-receipt.md#running-service-and-moving-history) uses the same driver in `joined` mode with a fresh numeric folder. Check the order reference and each digest against the matching SQL prefix. A stopped gateway can coexist with new events. Verify that a changed first page withholds its rows until the selected order and that section are refreshed. Confirm two peer submissions in total and no new sends.
+Fixed USD-M receipts lists the private inputs and expected calls. Run the bridge tests for `test_perp_contract_ledger`, `test_account_orders` and `test_contract_ledger` together. Use `node source/desktop/tests/check_contract_economics.mjs` with the existing ledger file and its exact SHA-256. Replay the two pinned inputs with the driver in `ui` mode. Check the original order, margin and fill at the matched cut. For the earlier cut require a warning and no margin or realized totals. Neither return should identify a new submission. Keep the frozen inputs for UI-only verification. Running USD-M uses the same driver in `joined` mode with a fresh numeric folder. Check the order reference and each digest against the matching SQL prefix. A stopped gateway can coexist with new events. Verify that a changed first page withholds its rows until the selected order and that section are refreshed. Confirm two peer submissions in total and no new sends.
 
 ## Registered Spot backtests and contract history · 29 December 2026
 
-Use [catalog and window checks](../plans/2.5.0/evidence/engine/registered-window.md) with a fresh local profile and the existing managed research service. Run `desktop/tests/verify_registrations.py` and `desktop/tests/check_research_submission.mjs` with the retained test interpreters. For an actual submission select the registered input, version and target in Custom, check one command and one task, then open both trades. Compare only verified input paths and retain all timing exclusions. Avoid repeating the other clients when the saved hashes match.
+Use catalog and window checks with a fresh local profile and the existing managed research service. Run `desktop/tests/verify_registrations.py` and `desktop/tests/check_research_submission.mjs` with the retained test interpreters. For an actual submission select the registered input, version and target in Custom, check one command and one task, then open both trades. Compare only verified input paths and retain all timing exclusions. Avoid repeating the other clients when the saved hashes match.
 
-The [contract checks](../plans/2.5.0/evidence/engine/x01-products-window.md) separate Runtime responses, fixture metadata, desktop interaction and the distinct USD-M authorization. For the [joined Spot scenario](../plans/2.5.0/evidence/engine/x01-products-window.md#running-spot-service), use the test interpreter with `-X utf8 -B`, `source/tools` on the Python path and [the dedicated driver](../plans/2.5.0/harness/x01_optimized_joined.py). The fixture uses only disposable loopback PostgreSQL. Compare the two original bindings, charges, paged decisions and SQL history at the same prefix. Confirm that inspection creates no additional send.
+The contract checks separate Runtime responses, fixture metadata, desktop interaction and the distinct USD-M authorization. For the joined Spot scenario, use the test interpreter with `-X utf8 -B`, `source/tools` on the Python path and the dedicated driver. The fixture uses only disposable loopback PostgreSQL. Compare the two original bindings, charges, paged decisions and SQL history at the same prefix. Confirm that inspection creates no additional send.
 
 ## Binary resolution identity · 29 December 2026
 
-Run the [combined offline adapter filters](../plans/2.5.0/evidence/engine/outcome-identity.md#reproduction-and-limits). Keep the indexed collection replies bound to the canonical finalized block. Require rejection of swapped IDs for both unresolved and determined CTF observations and of mixed PositionManager conditions before a result exists.
+Run the combined offline adapter filters. Keep the indexed collection replies bound to the canonical finalized block. Require rejection of swapped IDs for both unresolved and determined CTF observations and of mixed PositionManager conditions before a result exists.
 
 ## Claim simulation and delivery disputes · 29 December 2026
 
-[Scoped claim comparison](../plans/2.5.0/evidence/engine/t3-paper.md) and [registered delivery disputes](../plans/2.5.0/evidence/engine/delivery-liability.md) include the local commands. Check the settlement at and beyond the visibility boundary. Compare full ledgers and ensure the unscoped PAPER request still fails. The registered comparison requires fresh disposable clusters and the retained parent archive. Require an empty target after every refusal and no order against unsettled proceeds.
+Scoped claim comparison and registered delivery disputes include the local commands. Check the settlement at and beyond the visibility boundary. Compare full ledgers and ensure the unscoped PAPER request still fails. The registered comparison requires fresh disposable clusters and the retained parent archive. Require an empty target after every refusal and no order against unsettled proceeds.
 
 ## Direct Spot gap through stopped replay · 29 December 2026
 
-Run the [paired PAPER process checks](../plans/2.5.0/evidence/engine/book-gap-process.md#reproduction-and-limits) when changing shared first-write risk or unsent fee replay. Check the quality input independently of the accepted receipt. The gap must leave four samples, one release and no new trade. The connected control must settle one sale.
+Run the paired PAPER process checks when changing shared first-write risk or unsent fee replay. Check the quality input independently of the accepted receipt. The gap must leave four samples, one release and no new trade. The connected control must settle one sale.
 
 ## Direct Spot PAPER gap · 29 December 2026
 
-Use the [offline filters](../plans/2.5.0/evidence/engine/book-gap.md#reproduction) for changes to book recovery or queued risk grants. Verify that reconnect and compact cuts cannot restore stale references. Check zero sends for the queued placement and one handoff for a fresh placement without a new approval.
+Use the offline filters for changes to book recovery or queued risk grants. Verify that reconnect and compact cuts cannot restore stale references. Check zero sends for the queued placement and one handoff for a fresh placement without a new approval.
 
 ## Original shared PAPER sessions · 29 December 2026
 
-The [selected writer tests](../plans/2.5.0/evidence/engine/first-session-review.md) cover closed sessions, retry, zero bytes and an uncertain positive write. Run [the process checks](../plans/2.5.0/evidence/engine/first-session.md#reproduction-and-limits) for changes to the approved release, first placement or session disconnect handling. The Reader case must keep the approval records current and prove zero sends. For [Worker loss](../plans/2.5.0/evidence/engine/first-worker-loss.md), use `--first-authority watch-worker` with a private Windows Worker copy and verify full capacity despite the outside hold. The connected control must match the original sale.
+The selected writer tests cover closed sessions, retry, zero bytes and an uncertain positive write. Run the process checks for changes to the approved release, first placement or session disconnect handling. The Reader case must keep the approval records current and prove zero sends. For Worker loss, use `--first-authority watch-worker` with a private Windows Worker copy and verify full capacity despite the outside hold. The connected control must match the original sale.
 
 ## Interrupted cancellation and import · 29 December 2026
 
-The [controlled USD-M procedure](../plans/2.5.0/evidence/engine/partial-history.md#reproduction) covers the Core receipt controls and original filled child on the changed build. Use [the partial driver](../plans/2.5.0/evidence/engine/partial-process.md#local-evidence-and-reproduction) for the lost cancellation reply. Check residual margin, position and wallet independently after the terminal and require zero replacement sends. The [registered delivery procedure](../plans/2.5.0/evidence/engine/registered-delivery-cut.md#reproduction-and-scope) uses separate retained PAPER images. Compare the interrupted imports to the matching prefixes of the final stream.
+The controlled USD-M procedure covers the Core receipt controls and original filled child on the changed build. Use the partial driver for the lost cancellation reply. Check residual margin, position and wallet independently after the terminal and require zero replacement sends. The registered delivery procedure uses separate retained PAPER images. Compare the interrupted imports to the matching prefixes of the final stream.
 
 ## Selected recovery and financial comparisons · 29 December 2026
 
-Use the [commands and feature sets](../plans/2.5.0/evidence/engine/qa-joined.md#reproduction) for changes to recovery eligibility, cancellation readback or market accounting. [USD-M](../plans/2.5.0/evidence/engine/qa-usdm.md#reproduction) uses `--replace-journal` for interruption after the durable writer event, retries of the original command and a new cancellation request. [RC6](../plans/2.5.0/evidence/engine/qa-pm.md#reproduction-and-scope) exercises a newly present account file. Set `STOP_REVIEW_CASES` as in the [rendered account procedure](../plans/2.5.0/evidence/engine/qa-desk.md#reproduction) to check bilingual recovery detail, stale writer and epoch changes alongside the existing STOP fixture.
+Use the commands and feature sets for changes to recovery eligibility, cancellation readback or market accounting. USD-M uses `--replace-journal` for interruption after the durable writer event, retries of the original command and a new cancellation request. RC6 exercises a newly present account file. Set `STOP_REVIEW_CASES` as in the rendered account procedure to check bilingual recovery detail, stale writer and epoch changes alongside the existing STOP fixture.
 
 ## Account recovery display · 29 December 2026
 
-Run `tests/personal_recovery.py`, `tests/personal_account_projection.py`, `tests/test_live_owner_lock.py` and `desktop/bridge/tests/test_account_stop.py` with the test interpreter. Run `node desktop/tests/check_recovery_evidence.mjs` and the desktop TypeScript project with `--noEmit` from `source`. The [controlled checks](../plans/2.5.0/evidence/engine/unsent-account.md) require no operator profile.
+Run `tests/personal_recovery.py`, `tests/personal_account_projection.py`, `tests/test_live_owner_lock.py` and `desktop/bridge/tests/test_account_stop.py` with the test interpreter. Run `node desktop/tests/check_recovery_evidence.mjs` and the desktop TypeScript project with `--noEmit` from `source`. The controlled checks require no operator profile.
 
 ## Personal account conflict retention · 29 December 2026
 
-[Unsent account review](../plans/2.5.0/evidence/engine/unsent-account.md) uses private Runtime library filters `unsent_review_`, `recovery::tests::liability_`, `recovery::tests::narrow_scope_`, `recovery::tests::rc4_cold_history`, `recovery::tests::account_witness_`, `service::personal::tests::` and `recovery::tests::missing_venue_tape`. Preserve the separate result for the earlier deferred Reader.
+Unsent account review uses private Runtime library filters `unsent_review_`, `recovery::tests::liability_`, `recovery::tests::narrow_scope_`, `recovery::tests::rc4_cold_history`, `recovery::tests::account_witness_`, `service::personal::tests::` and `recovery::tests::missing_venue_tape`. Preserve the separate result for the earlier deferred Reader.
 
 ## Stopped input comparison and native conditional cancellation · 29 December 2026
 
 Use [paper_postsync.py](tools/paper_postsync.py) with `--bin-dir`, `--pg-bin`, `--test-owner` and a fresh `--evidence` path per run. Compare `--prior-checkpoints`, `--check-stopped --replace-workers` and `--detached-owner-pin` with the test owner's SHA-256. These three modes require separate disposable PAPER lanes.
 
-Run the Runtime library filters `stopped_suffix`, `shared_paper_receipt`, `usdm_cancel_`, `usd_m_cancel_`, `usd_m_algo_cancel`, `usdm_execution_close_` and `cold_trigger_handoff` plus Core `rc5_missing_strategy_cancel` and `cancel_refusal_controls::`. [Earlier idle checkpoints](../plans/2.5.0/evidence/engine/idle-input-gap.md) and [USD-M conditional cancellation](../plans/2.5.0/evidence/engine/cancel-readback.md) record the measured scope.
+Run the Runtime library filters `stopped_suffix`, `shared_paper_receipt`, `usdm_cancel_`, `usd_m_cancel_`, `usd_m_algo_cancel`, `usdm_execution_close_` and `cold_trigger_handoff` plus Core `rc5_missing_strategy_cancel` and `cancel_refusal_controls::`. Earlier idle checkpoints and USD-M conditional cancellation record the measured scope.
 
 ## Missing simulator ACK · 29 December 2026
 
-Run [check_cash_receipt_review.py](../plans/2.5.0/harness/check_cash_receipt_review.py) with a private Replay executable and an absent scratch directory. The harness reads the retained `r4-offline-cash` data. For [T8 SQL capture and review](../plans/2.5.0/evidence/engine/t8-stream.md#reproduction), supply the optional T8 directory after the new scratch path. The opaque listing adds two cross-listing refusals per mode for 19 in total. For T4 expect four boundaries and 17 refusals per mode, including [five changes applied to both observation copies](../plans/2.5.0/evidence/engine/prior-ack.md#verification). Use Runtime library filter `simulation::committed::tests::` for [multiple owners and partial execution](../plans/2.5.0/evidence/engine/offline-cash.md).
+Run check_cash_receipt_review.py with a private Replay executable and an absent scratch directory. The harness reads the retained `r4-offline-cash` data. For T8 SQL capture and review, supply the optional T8 directory after the new scratch path. The opaque listing adds two cross-listing refusals per mode for 19 in total. For T4 expect four boundaries and 17 refusals per mode, including five changes applied to both observation copies. Use Runtime library filter `simulation::committed::tests::` for multiple owners and partial execution.
 
 ## Product-aware contract settlement · 29 December 2026
 
-Run the Runtime filters `x01_replacement_history_keeps_late_fills_with_the_original_order`, `position_transfer_refreshes_manual_and_enables_inventory_only_recipient_at_current_bid` and `operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction` with controlled capital fixtures. Use [the ledger tests](desktop/bridge/tests/test_contract_ledger.py) and [desktop checks](desktop/tests/check_contract_economics.mjs) with the ledger path, digest and `--require-settlement` from [the recorded inputs](../plans/2.5.0/evidence/engine/contract-ledger.md).
+Run the Runtime filters `x01_replacement_history_keeps_late_fills_with_the_original_order`, `position_transfer_refreshes_manual_and_enables_inventory_only_recipient_at_current_bid` and `operator_binance_spot_and_one_way_perp_require_a_matched_bounded_reduction` with controlled capital fixtures. Use [the ledger tests](desktop/bridge/tests/test_contract_ledger.py) and [desktop checks](desktop/tests/check_contract_economics.mjs) with the ledger path, digest and `--require-settlement` from the recorded inputs.
 
 ## Transferred shares · 29 December 2026
 
-Run the `capital_management` Core integration target with filter `desk::` and the features recorded in [the comparison](../plans/2.5.0/evidence/engine/transfer-observer.md). Run [check_transfer_comparison.py](../plans/2.5.0/harness/check_transfer_comparison.py) with the private control executable, `economic.json` and the three `TRANSFER_SEALED` values in recorded order. No database or control endpoint is required.
+Run the `capital_management` Core integration target with filter `desk::` and the features recorded in the comparison. Run check_transfer_comparison.py with the private control executable, `economic.json` and the three `TRANSFER_SEALED` values in recorded order. No database or control endpoint is required.
 
 ## After interruption · 29 December 2026
 
-Run [check_archive_recheck.py](../plans/2.5.0/harness/check_archive_recheck.py) with a private control binary, original archive directory, separately retained copy digest and absent scratch directory. [Measured inputs](../plans/2.5.0/evidence/engine/closed-copy.md) include the preserved source digest.
+Run check_archive_recheck.py with a private control binary, original archive directory, separately retained copy digest and absent scratch directory. Measured inputs include the preserved source digest.
 
 ## Covered balances · 29 December 2026
 
-Run [check_fx_performance.py](../plans/2.5.0/harness/check_fx_performance.py) with the private Replay executable and an absent isolated work directory, in that order. The test includes the security sale and actual Python bridge.
+Run check_fx_performance.py with the private Replay executable and an absent isolated work directory, in that order. The test includes the security sale and actual Python bridge.
 
 ## PAPER pointer tests · 29 December 2026
 
-Use the [three isolated PostgreSQL cases](../plans/2.5.0/evidence/engine/pointer.md) for the optional publisher. Preserve the differing pointer and both slot paths as evidence after refusal.
+Use the three isolated PostgreSQL cases for the optional publisher. Preserve the differing pointer and both slot paths as evidence after refusal.
 
 ## Original historical inputs · 29 December 2026
 
-Use [check_closed_archive.py](../plans/2.5.0/harness/check_closed_archive.py) with the rebuilt control executable, `plans/2.5.0/work/closed-archive-01/source-fixture.json` and an empty private scratch directory, in that order. Run with the isolated test interpreter. The fixture uses the retained private peer hashes and Replay from the PAPER pressure comparison. Keep the original directory immutable. Check [the role and schema limits](docs/closed-copy.md) before interpreting results.
+Use check_closed_archive.py with the rebuilt control executable, `plans/2.5.0/work/closed-archive-01/source-fixture.json` and an empty private scratch directory, in that order. Run with the isolated test interpreter. The fixture uses the retained private peer hashes and Replay from the PAPER pressure comparison. Keep the original directory immutable. Check [the role and schema limits](docs/closed-copy.md) before interpreting results.
 
 ## Competing claims before settlement · 29 December 2026
 
-Use the controlled Runtime library filters native_open_, cold_trigger_handoff, incomplete_denial_blocks, startup_collisions_preserve, binance::tests::rejection_tests:: and cold_failure_keeps_a_competing. [Scope](../plans/2.5.0/evidence/engine/competing-children.md). Distinguish a withheld candidate from a posted execution.
+Use the controlled Runtime library filters native_open_, cold_trigger_handoff, incomplete_denial_blocks, startup_collisions_preserve, binance::tests::rejection_tests:: and cold_failure_keeps_a_competing. Scope. Distinguish a withheld candidate from a posted execution.
 
 ## Emergency STOP with a full PAPER queue · 29 December 2026
 
-Use a fresh `run-NN` directory under `plans/2.5.0/work/report-pressure-01` as the isolated profile and TEMP. Copy the private Runtime test executable with `service::paper_recovery_cuts::run_owner` to that empty directory as `owner.exe`. Run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pressure_shutdown.py` with the recorded private peer directory and dedicated temporary PostgreSQL tools. The harness verifies peer hashes, stages the matching Worker and requires the first drain and premature commit to fail. Expect 99 reports and two unique executions before the final commit. [Observed sequence](../plans/2.5.0/evidence/engine/origin-and-control.md).
+Use a fresh `run-NN` directory under `plans/2.5.0/work/report-pressure-01` as the isolated profile and TEMP. Copy the private Runtime test executable with `service::paper_recovery_cuts::run_owner` to that empty directory as `owner.exe`. Run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pressure_shutdown.py` with the recorded private peer directory and dedicated temporary PostgreSQL tools. The harness verifies peer hashes, stages the matching Worker and requires the first drain and premature commit to fail. Expect 99 reports and two unique executions before the final commit. Observed sequence.
 
 ## Pending decisions inside managed checkpoints · 29 December 2026
 
-For the private Runtime library select worker_checkpoint, durable_worker_tests, catch_up_checkpoint_ and task03_worker_background_final_checkpoint. Verify sealed variants with fresh ACKs. Include the Core closed-copy test for record terminators. [Measured filters and results](../plans/2.5.0/evidence/engine/worker-suffix-integrity.md).
+For the private Runtime library select worker_checkpoint, durable_worker_tests, catch_up_checkpoint_ and task03_worker_background_final_checkpoint. Verify sealed variants with fresh ACKs. Include the Core closed-copy test for record terminators. Measured filters and results.
 
 ## Forward reconstruction on a private copy · 29 December 2026
 
-Use the Core test `closed_copy_requires_the_sealed_producer_cut_and_original_bytes` and the [offline input contract](docs/closed-copy.md). Check a separately retained pre-loss digest. Compare the earlier verification and the digest of the recovered terminal comparison. Wrong framing, sequence or outside facts must produce no output. [Private results](../plans/2.5.0/evidence/engine/closed-copy.md).
+Use the Core test `closed_copy_requires_the_sealed_producer_cut_and_original_bytes` and the [offline input contract](docs/closed-copy.md). Check a separately retained pre-loss digest. Compare the earlier verification and the digest of the recovered terminal comparison. Wrong framing, sequence or outside facts must produce no output. Private results.
 
 ## Local security returns and replay identity · 29 December 2026
 
-From the checkout run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/check_security_performance.py plans/2.5.0/work/usdm-link-01 plans/2.5.0/work/security-sale-repeat` with an unused output directory and an isolated environment. The first argument must contain the tested private Replay under `bin`. The [two-book comparison](../plans/2.5.0/evidence/engine/platform.md) expects a sale pending at the first cut and two missing marks at delivery. Verify the desktop bridge and TypeScript separately.
+From the checkout run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/check_security_performance.py plans/2.5.0/work/usdm-link-01 plans/2.5.0/work/security-sale-repeat` with an unused output directory and an isolated environment. The first argument must contain the tested private Replay under `bin`. The two-book comparison expects a sale pending at the first cut and two missing marks at delivery. Verify the desktop bridge and TypeScript separately.
 
 ## Consistent market availability · 29 December 2026
 
-Run `..\testpy\Scripts\python.exe -X utf8 -B source/desktop/tests/verify_local_markets.py` from the checkout with a dedicated temporary directory. This uses a simulated Replay response. Keep the [real SDK queries](../plans/2.5.0/evidence/engine/platform.md) separate.
+Run `..\testpy\Scripts\python.exe -X utf8 -B source/desktop/tests/verify_local_markets.py` from the checkout with a dedicated temporary directory. This uses a simulated Replay response. Keep the real SDK queries separate.
 
 ## Closed-copy verification · 29 December 2026
 
-Use the Runtime and Core library filters `closed_copy_requires`, `shutdown_boundary_replays` and `shutdown_both_exits` with the private features below. Compile the control binary alongside them. Preserve distinct evidence for [the offline command](docs/closed-copy.md) and [the simulated boundary](../plans/2.5.0/evidence/engine/closed-copy.md).
+Use the Runtime and Core library filters `closed_copy_requires`, `shutdown_boundary_replays` and `shutdown_both_exits` with the private features below. Compile the control binary alongside them. Preserve distinct evidence for [the offline command](docs/closed-copy.md) and the simulated boundary.
 
 ## Worker input recovery · 29 December 2026
 
-For [Worker input integrity](../plans/2.5.0/evidence/engine/worker-suffix-integrity.md), use the private Runtime library features below with filters `task02_service_suffix_`, `task02_service_replacement_keeps_unflushed`, `paper_pending_`, `stopped_suffix_observation`, `task03_abnormal_crash_or_missing_suffix`, `task03_cross_service_clean_restore` and `round9_final_adoption_verified_file`. Use disposable test roots. Keep conflicting originals intact.
+For Worker input integrity, use the private Runtime library features below with filters `task02_service_suffix_`, `task02_service_replacement_keeps_unflushed`, `paper_pending_`, `stopped_suffix_observation`, `task03_abnormal_crash_or_missing_suffix`, `task03_cross_service_clean_restore` and `round9_final_adoption_verified_file`. Use disposable test roots. Keep conflicting originals intact.
 
 ## Competing native child orders · 29 December 2026
 
-For the [identity comparison](../plans/2.5.0/evidence/engine/competing-children.md), use the Runtime library feature set below with filters `list_child_identity_conflicts`, `cold_failure_keeps_a_competing_claim`, `cold_trigger_handoff`, `startup_collisions_`, `mixed_signed_gets_keep` and `b1_reverse_key_`. The scripted peers are local. Require an independent symbol with a repeated numeric ID to settle and both competing claimants to stay quarantined.
+For the identity comparison, use the Runtime library feature set below with filters `list_child_identity_conflicts`, `cold_failure_keeps_a_competing_claim`, `cold_trigger_handoff`, `startup_collisions_`, `mixed_signed_gets_keep` and `b1_reverse_key_`. The scripted peers are local. Require an independent symbol with a repeated numeric ID to settle and both competing claimants to stay quarantined.
 
 ## Spot ownership and interrupted control · 29 December 2026
 
-For [contract history and partial control](../plans/2.5.0/evidence/engine/origin-and-control.md), select `x01_replacement_history_keeps_late_fills` and `position_transfer_neutralizes_each_owner` together in the private Runtime library suite with `interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures,paper-fee-fixtures,controlled-usdm-history`. Reuse the settlement checker below with the pinned window export. The new rows in the client test are constructed. For the synthetic STOP scenario use the pinned USD-M comparison programs, dedicated PostgreSQL tools and a fresh PowerShell profile directory under the private checkout.
+For contract history and partial control, select `x01_replacement_history_keeps_late_fills` and `position_transfer_neutralizes_each_owner` together in the private Runtime library suite with `interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures,paper-fee-fixtures,controlled-usdm-history`. Reuse the settlement checker below with the pinned window export. The new rows in the client test are constructed. For the synthetic STOP scenario use the pinned USD-M comparison programs, dedicated PostgreSQL tools and a fresh PowerShell profile directory under the private checkout.
 
 ```powershell
 $dir = (New-Item -ItemType Directory -Path "plans/2.5.0/work/rv4-frame-$([guid]::NewGuid())").FullName
@@ -418,7 +529,7 @@ Retain the approval refusal in the separate report pressure fixture. Do not trea
 
 ## Revoked desk return and interrupted OCO
 
-Use the [Spot sibling and prediction cases](../plans/2.5.0/evidence/engine/sibling-exit.md), [Spot list cases](../plans/2.5.0/evidence/engine/oco-cancel-recovery.md#procedure) and [offline USD-M close](../plans/2.5.0/evidence/engine/usdm-child-cut.md#reproduction-and-limits). The connected checks use nine pinned controlled programs and dedicated loopback PostgreSQL clusters. Run from the checkout root with the retained local toolchains. Use a fresh PowerShell process.
+Use the Spot sibling and prediction cases, Spot list cases and offline USD-M close. The connected checks use nine pinned controlled programs and dedicated loopback PostgreSQL clusters. Run from the checkout root with the retained local toolchains. Use a fresh PowerShell process.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -458,7 +569,7 @@ Require exactly one durable exit receipt through two stopped replacements. An ab
 
 ## Registered strategy clients on the retained RC01 programs
 
-The [two research profiles](../plans/2.5.0/evidence/engine/rc01-strategy-clients.md) used the original and corrected panel separately. Check saved results and the corrected tree without a new submission using the command below. The evidence record also gives both fresh-run commands. The desktop bridge test does not open a window.
+The two research profiles used the original and corrected panel separately. Check saved results and the corrected tree without a new submission using the command below. The evidence record also gives both fresh-run commands. The desktop bridge test does not open a window.
 
 ```powershell
 & ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/rc01_strategy_clients.py 01 --compare-fixed 02
@@ -466,7 +577,7 @@ The [two research profiles](../plans/2.5.0/evidence/engine/rc01-strategy-clients
 
 ## Recovery of partial cancellations and capital reservations
 
-Use the same private Cargo environment as the cancellation tests below. This selection covers the [loopback and capital comparison](../plans/2.5.0/evidence/engine/cancel-remainder.md) with synthetic local endpoints. The capital integration test and the two library targets share a build. The controlled features are for tests only.
+Use the same private Cargo environment as the cancellation tests below. This selection covers the loopback and capital comparison with synthetic local endpoints. The capital integration test and the two library targets share a build. The controlled features are for tests only.
 
 ```powershell
 & cargo +1.100.1 test --manifest-path source/native/Cargo.toml --frozen -p myrmeon-core -p myrmeon-runtime --no-fail-fast --lib --test capital_management -j 3 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures,paper-fee-fixtures,controlled-usdm-history -- cancel_tests:: operator_sim::cancel_refusal_tests:: cancel_ownership_tests:: rc5_ g4_ managed_approval_cursor capital_management:: desk:: --test-threads=2 --nocapture
@@ -474,7 +585,7 @@ Use the same private Cargo environment as the cancellation tests below. This sel
 
 ## Interrupted cancellation and ordinary PAPER cash
 
-Run from the checkout root with a private Cargo target and temporary directory. The Runtime selection uses controlled test features. The guarded X01 case requires a disposable cluster and runs separately. See [RC5 results and scope](../plans/2.5.0/evidence/engine/native-cancel-tails.md) and [cash inputs](../plans/2.5.0/evidence/engine/ordinary-cash.md). The review command reads existing evidence. A fresh cash comparison requires the retained RC01 programs and creates two temporary loopback clusters in succession.
+Run from the checkout root with a private Cargo target and temporary directory. The Runtime selection uses controlled test features. The guarded X01 case requires a disposable cluster and runs separately. See RC5 results and scope and cash inputs. The review command reads existing evidence. A fresh cash comparison requires the retained RC01 programs and creates two temporary loopback clusters in succession.
 
 ```powershell
 & cargo +1.100.1 test --manifest-path source/native/Cargo.toml --frozen -p myrmeon-core --lib -j 3 -- --nocapture
@@ -485,7 +596,7 @@ Run from the checkout root with a private Cargo target and temporary directory. 
 
 ## Concurrent orders against one wallet
 
-From the checkout root with an isolated test target and temporary directory, run the [controlled resource comparison](../plans/2.5.0/evidence/engine/competing-orders.md). Use the existing offline toolchain. Each scenario owns its in-memory Core, Journal acknowledgements and recording transport.
+From the checkout root with an isolated test target and temporary directory, run the controlled resource comparison. Use the existing offline toolchain. Each scenario owns its in-memory Core, Journal acknowledgements and recording transport.
 
 ~~~powershell
 $features = 'interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures,paper-fee-fixtures,controlled-usdm-history'
@@ -502,7 +613,7 @@ cargo +1.100.1 check --frozen --manifest-path source/native/Cargo.toml -p myrmeo
 
 Check both positive first-byte counts and the identities of the refused attempts. Clearing an account restriction or observing a previously ambiguous attempt must leave the parked order refused. A fresh order under the same valid lease must still reach the peer once. Preserve the three earlier external Spot cases and the unrelated prediction sale as controls. This procedure does not start a desktop or use an external account.
 
-If the queue grant changes, also run [the isolated writer and drain tests](../plans/2.5.0/evidence/engine/competing-orders.md#writer-shutdown) with the same features. Restrict the ignored test selection to the synthetic writer. Check ordered starts and handoffs, zero in-flight work, STOP before the first byte, the final callback and the last worker exit.
+If the queue grant changes, also run the isolated writer and drain tests with the same features. Restrict the ignored test selection to the synthetic writer. Check ordered starts and handoffs, zero in-flight work, STOP before the first byte, the final callback and the last worker exit.
 
 ~~~powershell
 $env:MYRMEON_SOAK_SECONDS = '0'
@@ -511,7 +622,7 @@ cargo +1.100.1 test --manifest-path source/native/Cargo.toml --frozen -p myrmeon
 
 ## Running Service and two Spot contract generations
 
-Use [the joined driver](../plans/2.5.0/harness/x01_joined_window.py) only in the original isolated development checkout. The first interpreter starts a disposable loopback PostgreSQL cluster and supervises a synthetic TLS peer. The driver delegates the WebView2 visit to the existing private Python 3.12 environment. Close other Myrmeon windows before the test. The desktop host and its embedded bundle are pinned in [the window driver](../plans/2.5.0/harness/x01_ledger_window.py).
+Use the joined driver only in the original isolated development checkout. The first interpreter starts a disposable loopback PostgreSQL cluster and supervises a synthetic TLS peer. The driver delegates the WebView2 visit to the existing private Python 3.12 environment. Close other Myrmeon windows before the test. The desktop host and its embedded bundle are pinned in the window driver.
 
 ~~~powershell
 $features = 'interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures,paper-fee-fixtures,controlled-usdm-history'
@@ -535,7 +646,7 @@ cargo +1.100.1 test --manifest-path $manifest --frozen -p myrmeon-runtime --lib 
 & ..\testpy\Scripts\python.exe -X utf8 -B source/native/myrmeon-runtime/tests/binance_fixture/verify_redemption.py --bin $bins --pg-bin D:\myrmeon-pg-win\pgsql\bin --output $evidence
 ~~~
 
-Use the observation-only path selected by the PostgreSQL binary directory. Require no broadcasts, one durable fact per case, a stopped owner and refusal without the external account statement. Only the successful burn should reconcile with the supplied statement. The reverted fee remains unresolved. See the [T3 evidence](../plans/2.5.0/evidence/engine/redemption-recovery.md).
+Use the observation-only path selected by the PostgreSQL binary directory. Require no broadcasts, one durable fact per case, a stopped owner and refusal without the external account statement. Only the successful burn should reconcile with the supplied statement. The reverted fee remains unresolved. See the T3 evidence.
 
 ## PAPER perpetual breach recovery
 
@@ -548,17 +659,17 @@ $runner = 'source/tools/verify_paper_perp_maintenance.py'
 & ..\testpy\Scripts\python.exe -X utf8 -B $runner --bins $bins --pg-config $pgConfig --output "$out/crash" --case disconnect-and-crash --empty-recovery-db missing_head
 ~~~
 
-Require [one retained breach](../plans/2.5.0/evidence/engine/perp-breach.md) across restart and a blocked changed-policy restore in every case. Verify the crash correction, both stop flags and refusal of the empty recovery source. Close the private cluster after the checks.
+Require one retained breach across restart and a blocked changed-policy restore in every case. Verify the crash correction, both stop flags and refusal of the empty recovery source. Close the private cluster after the checks.
 
 ## Post-RC01 desktop and controlled writer checks
 
-For the [embedded contract summary](../plans/2.5.0/evidence/engine/contract-spot-history.md#embedded-window-and-history-freshness), run `plans/2.5.0/work/verify312/Scripts/python.exe -X utf8 -B plans/2.5.0/harness/x01_cursor_window.py` in the original checkout. Expect a refresh warning with the order still visible, then four verified summaries after refresh. The second generation must show only its own fill. Reuse the same pinned private host below. The launcher checks its embedded script name. It no longer serves local frontend replacements.
+For the embedded contract summary, run `plans/2.5.0/work/verify312/Scripts/python.exe -X utf8 -B plans/2.5.0/harness/x01_cursor_window.py` in the original checkout. Expect a refresh warning with the order still visible, then four verified summaries after refresh. The second generation must show only its own fill. Reuse the same pinned private host below. The launcher checks its embedded script name. It no longer serves local frontend replacements.
 
-The [running Service window](../plans/2.5.0/evidence/engine/contract-spot-history.md#running-service-and-journal) uses an isolated debug host and a local synthetic fill. From the checkout root run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/x01_service_window.py`. Require one stopped Service, three matching history pages and no subsequent order submission. Use the separate two-generation fixture for replacement contracts.
+The running Service window uses an isolated debug host and a local synthetic fill. From the checkout root run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/x01_service_window.py`. Require one stopped Service, three matching history pages and no subsequent order submission. Use the separate two-generation fixture for replacement contracts.
 
-Use the [RC01 client procedure](../plans/2.5.0/evidence/engine/rc01-clients.md#reproduction) with the preserved consumer. The original window mode reports an inventory failure after the UI checks. The separate library mode verifies the corrected child environment. Keep executable trees and account state isolated.
+Use the RC01 client procedure with the preserved consumer. The original window mode reports an inventory failure after the UI checks. The separate library mode verifies the corrected child environment. Keep executable trees and account state isolated.
 
-The [recovered writer](../plans/2.5.0/evidence/engine/recovered-funding.md) and [contract history](../plans/2.5.0/evidence/engine/contract-spot-history.md) shared a controlled Runtime test owner. Reuse the retained images from the checkout root. Check the Worker and owner against the recorded pins before starting the local funding driver. Run each experiment only when its inputs or required observations change.
+The recovered writer and contract history shared a controlled Runtime test owner. Reuse the retained images from the checkout root. Check the Worker and owner against the recorded pins before starting the local funding driver. Run each experiment only when its inputs or required observations change.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -584,7 +695,7 @@ The X01 profile reads temporary PostgreSQL with the Journal writer stopped. The 
 
 ## Windows PAPER wallet contention
 
-Use matching controlled Service and Worker images. Build into a fresh directory. The [driver](../plans/2.5.0/harness/check_pool_writers.py) requires the earlier pinned Replay oracle and a new output directory. The [recorded comparison](../plans/2.5.0/evidence/engine/pool-writers.md) used the same pair for both launches.
+Use matching controlled Service and Worker images. Build into a fresh directory. The driver requires the earlier pinned Replay oracle and a new output directory. The recorded comparison used the same pair for both launches.
 
 ```powershell
 $batch = New-Item -ItemType Directory -Path ("plans/2.5.0/work/pool-" + [guid]::NewGuid().ToString('N'))
@@ -600,9 +711,9 @@ Require one winner, three refusals for the competing wallet, two final portfolio
 
 ### Registered PAPER wallets
 
-For [the cold reopen comparison](../plans/2.5.0/evidence/engine/registered-pools.md#cold-reopen-comparison), append `--reopen-only` to the SQL command below to omit the separate append and ACK interruptions. Both drivers must refuse a mismatched intermediate wallet row and a broken predecessor before resuming the valid paused history. The checked files are disposable test inputs. Preserve both original histories in any actual investigation.
+For the cold reopen comparison, append `--reopen-only` to the SQL command below to omit the separate append and ACK interruptions. Both drivers must refuse a mismatched intermediate wallet row and a broken predecessor before resuming the valid paused history. The checked files are disposable test inputs. Preserve both original histories in any actual investigation.
 
-Use the preceding controlled build on Windows. The [file comparison](../plans/2.5.0/harness/check_registered_pools.py) provisions an isolated registry with declared aliases. The [SQL comparison](../plans/2.5.0/harness/check_registered_journal.py) also requires the retained [private listener](../plans/2.5.0/evidence/engine/covered-journal.md) and dedicated PostgreSQL tools. Both require a new destination, enabled Python assertions and the retained inline Replay oracle. Never point either at an existing installation.
+Use the preceding controlled build on Windows. The file comparison provisions an isolated registry with declared aliases. The SQL comparison also requires the retained private listener and dedicated PostgreSQL tools. Both require a new destination, enabled Python assertions and the retained inline Replay oracle. Never point either at an existing installation.
 
 ```powershell
 $service = "$batch/target/debug/myrmeon-trading-service.exe"
@@ -612,22 +723,22 @@ if ($LASTEXITCODE) { throw 'Registered PAPER ownership failed' }
 if ($LASTEXITCODE) { throw 'Registered PAPER Journal failed' }
 ```
 
-Compare all 14 events, the independent wallet, stale and missing lane refusals, and the pre-purchase change of registration. Require 17 published positions on the completed SQL path. At the interrupted seventh event require a frozen owner, six or seven SQL events according to the cut, and no continuation from the previous pause. See [evidence and limits](../plans/2.5.0/evidence/engine/registered-pools.md).
+Compare all 14 events, the independent wallet, stale and missing lane refusals, and the pre-purchase change of registration. Require 17 published positions on the completed SQL path. At the interrupted seventh event require a frozen owner, six or seven SQL events according to the cut, and no continuation from the previous pause. See evidence and limits.
 
 ### Registered replacement before and after delivery
 
-The [registered delivery driver](../plans/2.5.0/harness/check_registered_delivery.py) verifies the measured controlled images and requires the retained 11-event reference. Use the previously built registered-pools-03 pair, private listener and local PostgreSQL tools. Supply a new run name under the private registered-delivery-01 work directory.
+The registered delivery driver verifies the measured controlled images and requires the retained 11-event reference. Use the previously built registered-pools-03 pair, private listener and local PostgreSQL tools. Supply a new run name under the private registered-delivery-01 work directory.
 
 ~~~powershell
 & ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/check_registered_delivery.py ([guid]::NewGuid().ToString('N')) --pg-bin 'D:\myrmeon-pg-win\pgsql\bin'
 if ($LASTEXITCODE) { throw 'Registered delivery failed' }
 ~~~
 
-Require [the recorded sequence](../plans/2.5.0/evidence/engine/registered-delivery.md) with three distinct clusters, 18 wallet publications, five refused histories, two rejected installation attempts, two stale approval failures and matching AAPL, SPY, USD and EUR balances.
+Require the recorded sequence with three distinct clusters, 18 wallet publications, five refused histories, two rejected installation attempts, two stale approval failures and matching AAPL, SPY, USD and EUR balances.
 
 ## Registered portfolios
 
-Use a private copy of the four [controlled binaries](../plans/2.5.0/evidence/engine/registered-portfolio.md) in the checkout and the dedicated PostgreSQL tools. Both drivers require enabled Python assertions. The second creates and removes disposable clusters. Compare the program digest with the reviewed fixture before opening a new owner.
+Use a private copy of the four controlled binaries in the checkout and the dedicated PostgreSQL tools. Both drivers require enabled Python assertions. The second creates and removes disposable clusters. Compare the program digest with the reviewed fixture before opening a new owner.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -643,9 +754,9 @@ if ((Get-FileHash $program).Hash -ne $pin) { throw 'review program' }
 if ($LASTEXITCODE) { throw 'portfolio recovery' }
 ```
 
-Expect two fills, two postings and 251.902 USD. Check the earlier [paused-only probe](../plans/2.5.0/harness/check_dataset_portfolio_journal.py) separately when changing receipt persistence.
+Expect two fills, two postings and 251.902 USD. Check the earlier paused-only probe separately when changing receipt persistence.
 
-Use the [independent cash procedure](../plans/2.5.0/evidence/engine/unseen-cash.md) against the same Replay copy. Preserve the initial off-step refusal separately from the valid 520 allocation.
+Use the independent cash procedure against the same Replay copy. Preserve the initial off-step refusal separately from the valid 520 allocation.
 
 ## Frozen dataset delivery
 
@@ -668,11 +779,11 @@ foreach ($name in 'dataset_delivery','dataset_fx') {
 }
 ```
 
-Check [eight due and retry pairs](../plans/2.5.0/evidence/engine/dataset-delivery.md). Expect a deliberate client exit 86 after native completion, two fresh reconciliations and the same ledger after direct delivery. The CLI accepts `--settle-local-market SHA256 SCOPE EXPECTED ID MODE PRIOR_SHA256 [CLOCK_NS ...] AT_NS` and the unchanged catalog on stdin. Use the SDK for registered data to include archive and revision checks.
+Check eight due and retry pairs. Expect a deliberate client exit 86 after native completion, two fresh reconciliations and the same ledger after direct delivery. The CLI accepts `--settle-local-market SHA256 SCOPE EXPECTED ID MODE PRIOR_SHA256 [CLOCK_NS ...] AT_NS` and the unchanged catalog on stdin. Use the SDK for registered data to include archive and revision checks.
 
 ## Registered snapshot strategies
 
-From the checkout root use the existing private Replay executable and a new temporary directory. The [strategy fixture](../plans/2.5.0/harness/check_dataset_strategy.py) creates four synthetic JSON Lines sources. The other checks cover Agent discovery and the existing static catalog.
+From the checkout root use the existing private Replay executable and a new temporary directory. The strategy fixture creates four synthetic JSON Lines sources. The other checks cover Agent discovery and the existing static catalog.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -685,11 +796,11 @@ foreach ($name in 'dataset_strategy','market_tables','market_sources') {
 }
 ```
 
-Expect three visible snapshots per source, identical selected economics across modes and a refused result when the registration is hidden before return. Check the [amounts and limits](../plans/2.5.0/evidence/engine/dataset-strategy.md).
+Expect three visible snapshots per source, identical selected economics across modes and a refused result when the registration is hidden before return. Check the amounts and limits.
 
 ## Manual order shutdown and replacement
 
-For the [controlled comparisons](../plans/2.5.0/evidence/engine/multiple-handoff.md), run from the private checkout in a new PowerShell process. Require the dual fixture features and retained controlled binaries. Allow one isolated temporary profile and local PostgreSQL cluster per case.
+For the controlled comparisons, run from the private checkout in a new PowerShell process. Require the dual fixture features and retained controlled binaries. Allow one isolated temporary profile and local PostgreSQL cluster per case.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -711,7 +822,7 @@ The close marker must contain all original clients. The Supervisor must wait for
 
 ## Controlled USD-M child history
 
-Run in a new local PowerShell process from the checkout root. Use the [retained controlled build](../plans/2.5.0/evidence/engine/usdm-linked-history.md). The Service requires the private controlled-usdm-history feature. The original no-history test above selects its own earlier programs. The following test verifies the new nine-program manifest and uses a new isolated loopback PostgreSQL cluster. The version 1 order-loss case also requires the existing manifest validator in the examples subdirectory.
+Run in a new local PowerShell process from the checkout root. Use the retained controlled build. The Service requires the private controlled-usdm-history feature. The original no-history test above selects its own earlier programs. The following test verifies the new nine-program manifest and uses a new isolated loopback PostgreSQL cluster. The version 1 order-loss case also requires the existing manifest validator in the examples subdirectory.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -746,11 +857,11 @@ $env:CARGO_NET_OFFLINE = 'true'
 
 ## Two ordinary PAPER strategies on T4 and T8
 
-Use the [two-Worker procedure](../plans/2.5.0/evidence/engine/ordinary-cash-pair.md#reproduction-and-limits) with the retained original optimized programs. Check the two opening prices, the sibling purchase, both recovery statements and the resumed sale. The active sibling must prevent pause. A missing Gateway approval must prevent resumption. Only the approved Worker may sell. Recheck the retained SQL and venue logs offline without reopening a database.
+Use the two-Worker procedure with the retained original optimized programs. Check the two opening prices, the sibling purchase, both recovery statements and the resumed sale. The active sibling must prevent pause. A missing Gateway approval must prevent resumption. Only the approved Worker may sell. Recheck the retained SQL and venue logs offline without reopening a database.
 
 ## Controlled USD-M history comparison
 
-Use PowerShell 7, the post-RC01 [controlled binaries](../plans/2.5.0/evidence/engine/usdm-custody.md) and the existing loopback PostgreSQL tools. Each [harness](tools/check_owner_perp_funding.py) invocation owns a separate synthetic peer and temporary database. Only the fixture database gets the committed-head observer. Keep all outputs. Do not use external configuration or actual account material.
+Use PowerShell 7, the post-RC01 controlled binaries and the existing loopback PostgreSQL tools. Each [harness](tools/check_owner_perp_funding.py) invocation owns a separate synthetic peer and temporary database. Only the fixture database gets the committed-head observer. Keep all outputs. Do not use external configuration or actual account material.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -765,13 +876,13 @@ if ($LASTEXITCODE) { throw 'USD-M order loss' }
 if ($LASTEXITCODE) { throw 'USD-M closed positions' }
 ```
 
-The parent writes `execution-custody.json` before original writer loss. The two query arrays and index must agree even in the common omission and unbooked fee controls. Both controls must report `USD_M_HISTORY_UNVERIFIED` on the original pre-order prefix. Removing the parent pin or substituting another account must also block the intact copy. Preserve the separate [older comparison](../plans/2.5.0/evidence/engine/usdm-history.md) with its original scope.
+The parent writes `execution-custody.json` before original writer loss. The two query arrays and index must agree even in the common omission and unbooked fee controls. Both controls must report `USD_M_HISTORY_UNVERIFIED` on the original pre-order prefix. Removing the parent pin or substituting another account must also block the intact copy. Preserve the separate older comparison with its original scope.
 
 Expect two and then one missing terminal identities at the two actual pre-order heads. Native ID assignments vary with execution order. The missing order, altered fee and reindexed fee must each block the complete local copy. Both books must retain funding through the two intact stopped restarts. The flat comparison must include four filled orders, zero final margin and two rejected stale cutoffs. Check `worker-exit.json` for the original unnegotiated EOF after durable scoped STOP, then four replacement reports without a Worker. A clean exit requires separate proof. Read public mark refusals separately from signed private requests. The original feature set and peer remain paired for the earlier procedure without `--reverse-history`.
 
 ## Recover a frozen PAPER history
 
-Run in PowerShell 7 from the private checkout. Copy the [three measured test images](../plans/2.5.0/evidence/engine/frozen-custody.md) into a new directory. The [driver](../plans/2.5.0/harness/check_covered_custody.py) creates its own disposable loopback clusters. It captures full evidence before each source goes away and starts a separate copy of the Service with no Worker or management directory. The parent holds the original digest independently in memory.
+Run in PowerShell 7 from the private checkout. Copy the three measured test images into a new directory. The driver creates its own disposable loopback clusters. It captures full evidence before each source goes away and starts a separate copy of the Service with no Worker or management directory. The parent holds the original digest independently in memory.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -791,7 +902,7 @@ Require matching reports at inputs 6, 8 and 13 with receipt cursors 5, 7 and 13.
 
 ## Managed local cash handoff
 
-Use an isolated Windows PowerShell process in the private checkout. The [T4 and T8 evidence](../plans/2.5.0/evidence/engine/cash-handoff.md) identifies the retained binaries. Only use the supplied synthetic fixtures. Each invocation creates fresh UUID directories. Keep both owners and all prior lanes unchanged.
+Use an isolated Windows PowerShell process in the private checkout. The T4 and T8 evidence identifies the retained binaries. Only use the supplied synthetic fixtures. Each invocation creates fresh UUID directories. Keep both owners and all prior lanes unchanged.
 
 ~~~powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -815,11 +926,11 @@ Use the same isolated PowerShell session settings and three copied test images a
 if ($LASTEXITCODE) { throw 'Joint delivery failed' }
 ~~~
 
-Require [these results](../plans/2.5.0/evidence/engine/joint-delivery.md), including four distinct clusters, eight rejected histories, stale deployment refusal, no premature spending or stale opening trade, and the five matched deliveries. Inspect only the new lane and sibling captures. Keep previous evidence unchanged.
+Require these results, including four distinct clusters, eight rejected histories, stale deployment refusal, no premature spending or stale opening trade, and the five matched deliveries. Inspect only the new lane and sibling captures. Keep previous evidence unchanged.
 
 ## Replace a paused PAPER Journal
 
-Run in PowerShell 7 from the original private checkout. Use only the [measured test images](../plans/2.5.0/evidence/engine/paused-transfer.md) and disposable loopback PostgreSQL. The driver uses an existing pinned reference image, creates new UUID lanes and discards each isolated cluster before the next. Never point it at a running account or database.
+Run in PowerShell 7 from the original private checkout. Use only the measured test images and disposable loopback PostgreSQL. The driver uses an existing pinned reference image, creates new UUID lanes and discards each isolated cluster before the next. Never point it at a running account or database.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -839,13 +950,13 @@ Require two blocked partial targets including one with zero events, refusals of 
 
 ## Post-freeze process and market comparisons
 
-Review the [T3 partial exit and redemption cases](../plans/2.5.0/evidence/engine/t3-continuity.md) with `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/t3_continuity.py t3-continuity-01 --review`. Expect 16 scenarios and 92 retained files. Check that the late report keeps the shares reserved and credits no payout.
+Review the T3 partial exit and redemption cases with `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/t3_continuity.py t3-continuity-01 --review`. Expect 16 scenarios and 92 retained files. Check that the late report keeps the shares reserved and credits no payout.
 
-The [deferred Reader case](../plans/2.5.0/evidence/engine/reader-return.md) uses the earlier controlled binaries without the closed receipt feature. The [market matrix](../plans/2.5.0/evidence/engine/market-economics.md) uses RC01 Replay, saved packets and prior process evidence. Its PAPER cases run inside Replay. The [isolated receipt copy](../plans/2.5.0/evidence/engine/stopped-copy.md) uses the pinned test owner below. Preserve the original evidence and use a new output directory for each run.
+The deferred Reader case uses the earlier controlled binaries without the closed receipt feature. The market matrix uses RC01 Replay, saved packets and prior process evidence. Its PAPER cases run inside Replay. The isolated receipt copy uses the pinned test owner below. Preserve the original evidence and use a new output directory for each run.
 
 ## Controlled prediction receipt custody
 
-Use the dedicated post-RC01 private profile for the [closed comparison](../plans/2.5.0/evidence/engine/claim-custody.md). The older comparison below keeps its own profile. From the checkout root use a fresh target or the preserved images.
+Use the dedicated post-RC01 private profile for the closed comparison. The older comparison below keeps its own profile. From the checkout root use a fresh target or the preserved images.
 
 ```powershell
 $work = (Resolve-Path plans/2.5.0/work/rv1-claim).Path
@@ -879,7 +990,7 @@ if ($LASTEXITCODE) { throw 'Working order comparison failed' }
 if ($LASTEXITCODE) { throw 'Late recovery comparison failed' }
 ```
 
-Check [the expected observations](../plans/2.5.0/evidence/engine/prediction-logs.md). The empty trade listing must still reveal a verified wallet execution when the log and receipt agree. An unavailable receipt or unstable log set must not produce a clean count. Keep both stops in force. Compare the order projection from the control response with the status file at the same writer and sequence.
+Check the expected observations. The empty trade listing must still reveal a verified wallet execution when the log and receipt agree. An unavailable receipt or unstable log set must not produce a clean count. Keep both stops in force. Compare the order projection from the control response with the status file at the same writer and sequence.
 
 ## Controlled history of completed prediction orders
 
@@ -898,7 +1009,7 @@ foreach ($mode in @('--closed-history','--wallet-inventory')) {
 if ($LASTEXITCODE) { throw 'Prediction history recheck failed' }
 ```
 
-Compare with [the five closed-order cases](../plans/2.5.0/evidence/engine/prediction-history.md). The original wallet-only snapshot remains separate. A closed order with a missing Journal record must yield a single external fill even with duplicate transaction rows. The unavailable-history control must refuse recovery even when balances and the local receipt agree.
+Compare with the five closed-order cases. The original wallet-only snapshot remains separate. A closed order with a missing Journal record must yield a single external fill even with duplicate transaction rows. The unavailable-history control must refuse recovery even when balances and the local receipt agree.
 
 ## Prediction wallet inventory
 
@@ -914,19 +1025,19 @@ $proof = Join-Path $root ("wallet-proof-" + [guid]::NewGuid().ToString("N"))
 if ($LASTEXITCODE) { throw 'Late GTC wallet proof failed' }
 ```
 
-Check the [expected results](../plans/2.5.0/evidence/engine/prediction-wallet.md). The same zero-fill order must appear as external twice, match its original ID with the intact Journal, fail on missing, duplicate and cyclic pages, then match again on a clean replica. Every replacement must stay stopped with no placement, cancel or redemption broadcast.
+Check the expected results. The same zero-fill order must appear as external twice, match its original ID with the intact Journal, fail on missing, duplicate and cyclic pages, then match again on a clean replica. Every replacement must stay stopped with no placement, cancel or redemption broadcast.
 
 ## Stopped PAPER and contract economics
 
-For the [first-write capacity comparison](../plans/2.5.0/evidence/engine/first-capacity.md#reproduction), use the pinned test owner and a separate temporary cluster per case. Combine `--first-capacity` with the approved built-in hold. Only exact capacity should produce a fill. Both refusals must release the same order and attempt without changing the venue tape.
+For the first-write capacity comparison, use the pinned test owner and a separate temporary cluster per case. Combine `--first-capacity` with the approved built-in hold. Only exact capacity should produce a fill. Both refusals must release the same order and attempt without changing the venue tape.
 
-The [outside BTC hold procedure](../plans/2.5.0/evidence/engine/external-hold.md#reproduction) needs a later test owner and the retained local peers. Use watch-exact, watch-short and watch-mismatch with the built-in Worker. Require one matched sale, two unsent attempts, an unchanged outside hold through STOP and no sale on either stopped replacement.
+The outside BTC hold procedure needs a later test owner and the retained local peers. Use watch-exact, watch-short and watch-mismatch with the built-in Worker. Require one matched sale, two unsent attempts, an unchanged outside hold through STOP and no sale on either stopped replacement.
 
-Use the [first-write authority procedure](../plans/2.5.0/evidence/engine/first-authority.md#reproduction) with its own pinned test binary. Choose one of `--first-authority lease` and `--first-authority gateway` instead of the capacity option. Both require an accepted sell following the initial hold, a transport refusal with the specific cause, reservation release and unchanged books. Check the actual Worker checkpoint separately from the economic commit. A failed gateway file review stops the Worker. Verify the exact saved hold, pending proposal or matching receipt according to the observed input cursor.
+Use the first-write authority procedure with its own pinned test binary. Choose one of `--first-authority lease` and `--first-authority gateway` instead of the capacity option. Both require an accepted sell following the initial hold, a transport refusal with the specific cause, reservation release and unchanged books. Check the actual Worker checkpoint separately from the economic commit. A failed gateway file review stops the Worker. Verify the exact saved hold, pending proposal or matching receipt according to the observed input cursor.
 
-For a managed checkpoint after an exited Service use the separate [detached PAPER procedure](../plans/2.5.0/evidence/engine/detached-refusal.md#reproduction-and-exclusions) and the pinned library test executable there. The `--detached-owner-pin` case requires an intact captured suffix, a new temporary lane and two stopped restores. It excludes the isolated copy, torn-tail and running Worker replacement modes. Require both interrupted commits, refusal of both contenders, two idempotent retries and zero additional sends.
+For a managed checkpoint after an exited Service use the separate detached PAPER procedure and the pinned library test executable there. The `--detached-owner-pin` case requires an intact captured suffix, a new temporary lane and two stopped restores. It excludes the isolated copy, torn-tail and running Worker replacement modes. Require both interrupted commits, refusal of both contenders, two idempotent retries and zero additional sends.
 
-Use a new PowerShell session from the development checkout with the existing toolchains and synthetic peers only. The two Service snapshots are distinct. This test uses the [stopped observer](../plans/2.5.0/evidence/engine/stopped-observation.md) with the prior Worker and peer set. The last two checks use the frozen [contract pages](../plans/2.5.0/evidence/engine/contract-ledger.md) and an isolated debug window.
+Use a new PowerShell session from the development checkout with the existing toolchains and synthetic peers only. The two Service snapshots are distinct. This test uses the stopped observer with the prior Worker and peer set. The last two checks use the frozen contract pages and an isolated debug window.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -961,7 +1072,7 @@ Expect two stopped Services per PAPER case. The consumed case has no outstanding
 
 ## Contract history and recovery cuts
 
-Use the frozen private binaries, existing desktop dependencies and dedicated test PostgreSQL tools. Run from the checkout root in a fresh PowerShell process with local `PLAYWRIGHT_CORE` and `CHROMIUM_PATH` as described below. The last step opens only the isolated debug window. It requires the retained export and host described in [contract history](../plans/2.5.0/evidence/engine/contract-ledger.md). Keep the frozen input separate from the fresh cluster, whose IDs and timestamps can vary.
+Use the frozen private binaries, existing desktop dependencies and dedicated test PostgreSQL tools. Run from the checkout root in a fresh PowerShell process with local `PLAYWRIGHT_CORE` and `CHROMIUM_PATH` as described below. The last step opens only the isolated debug window. It requires the retained export and host described in contract history. Keep the frozen input separate from the fresh cluster, whose IDs and timestamps can vary.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -998,11 +1109,11 @@ if ($LASTEXITCODE) { throw 'Frozen pages' }
 if ($LASTEXITCODE) { throw 'Debug window' }
 ```
 
-Check that the first replacement replays one refusal and the second replays zero. Both subsequent Services must remain stopped. The undelivered control must retain input 7. Expect [one consumed copy](../plans/2.5.0/evidence/engine/receipt-consumption.md), [six blocked starts](../plans/2.5.0/evidence/engine/perpetual-order-loss.md), four blocked funding histories, and two versions of strategy A. The earlier contract shows 701 and 702. The later one shows 703. Neither the test copy nor the desktop fixture can grant permission to submit orders.
+Check that the first replacement replays one refusal and the second replays zero. Both subsequent Services must remain stopped. The undelivered control must retain input 7. Expect one consumed copy, six blocked starts, four blocked funding histories, and two versions of strategy A. The earlier contract shows 701 and 702. The later one shows 703. Neither the test copy nor the desktop fixture can grant permission to submit orders.
 
 ## Account order attribution and stopped receipt checks
 
-From the checkout root use existing local desktop dependencies, Playwright Core and its cached Chromium. When the module is outside the default search path, set `PLAYWRIGHT_CORE` to its absolute package directory and `CHROMIUM_PATH` to the matching local executable. The browser fixture handles all requests locally. The last command uses the separate Runtime test owner and immutable [capture](../plans/2.5.0/evidence/engine/missing-records.md). Run in a fresh PowerShell process.
+From the checkout root use existing local desktop dependencies, Playwright Core and its cached Chromium. When the module is outside the default search path, set `PLAYWRIGHT_CORE` to its absolute package directory and `CHROMIUM_PATH` to the matching local executable. The browser fixture handles all requests locally. The last command uses the separate Runtime test owner and immutable capture. Run in a fresh PowerShell process.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1028,7 +1139,7 @@ Expect the original contract version, separate manual and strategy labels, no mi
 
 ## Funding continuity, redemption gaps and delivery cuts
 
-Run from the development checkout with the two existing [funding](../plans/2.5.0/evidence/engine/funding-history.md) and [recovery](../plans/2.5.0/evidence/engine/missing-records.md) snapshots. Use only disposable PostgreSQL and synthetic peers. Keep the test owner separate from the normal Service.
+Run from the development checkout with the two existing funding and recovery snapshots. Use only disposable PostgreSQL and synthetic peers. Keep the test owner separate from the normal Service.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1059,7 +1170,7 @@ Check for four blocked funding histories plus one stale cutoff, both stale cutof
 
 ## Pending refusal durability
 
-Use the [controlled snapshot](../plans/2.5.0/evidence/engine/durable-pending-refusals.md) and the retained incomplete comparison. These checks require loopback peers and disposable PostgreSQL. Each run needs a new destination. The pinned owner is a Runtime test executable.
+Use the controlled snapshot and the retained incomplete comparison. These checks require loopback peers and disposable PostgreSQL. Each run needs a new destination. The pinned owner is a Runtime test executable.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1095,7 +1206,7 @@ The review above uses the saved pinned samples. For an independent new capture, 
 
 ## Perpetual mode comparison
 
-Use the local [process evidence](../plans/2.5.0/evidence/engine/perpetual-mode-comparison.md). The private binaries and pinned reviewer below belong to this snapshot. Use fresh directories for each process run. The last command reopens two saved captures in a separate read-only test process.
+Use the local process evidence. The private binaries and pinned reviewer below belong to this snapshot. Use fresh directories for each process run. The last command reopens two saved captures in a separate read-only test process.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1128,7 +1239,7 @@ Require 507.57198 USDT in both mode results. For the full exit require a net fun
 
 ## Controlled funding and redemption
 
-Use only the local [funding and redemption fixtures](../plans/2.5.0/evidence/engine/service-funding-and-redemption.md) with the specified private build. The two Python checks create their own loopback PostgreSQL clusters. A new output directory is required. The observed redemption mode supplies the hash of a synthetic transaction and has no transaction sender.
+Use only the local funding and redemption fixtures with the specified private build. The two Python checks create their own loopback PostgreSQL clusters. A new output directory is required. The observed redemption mode supplies the hash of a synthetic transaction and has no transaction sender.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1159,7 +1270,7 @@ Verify both strategies from the recorded fill prices, margin, fees and actual wa
 
 ## Perpetual funding and prediction claims
 
-From the checkout, use a private debug target and local synthetic fixtures. The following commands exercise the [economic tests](../plans/2.5.0/evidence/engine/perpetual-and-claims.md) and check default binaries without running a service.
+From the checkout, use a private debug target and local synthetic fixtures. The following commands exercise the economic tests and check default binaries without running a service.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1176,7 +1287,7 @@ Require 52 and 48 USDT after the first offsetting pair. Refuse an overlapping wi
 
 ## Local market discovery
 
-Run from the checkout in a fresh PowerShell session. Use the [retained private binaries](../plans/2.5.0/evidence/engine/platform.md). The first command exercises the real Replay process, SDK, temporary operator layout, stdio MCP and desktop bridge. The window command opens and closes an isolated Tauri window with synthetic data. The example output must be a new file.
+Run from the checkout in a fresh PowerShell session. Use the retained private binaries. The first command exercises the real Replay process, SDK, temporary operator layout, stdio MCP and desktop bridge. The window command opens and closes an isolated Tauri window with synthetic data. The example output must be a new file.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1205,15 +1316,15 @@ $desktopPython = 'plans/2.5.0/work/verify312/Scripts/python.exe'
 if ($LASTEXITCODE) { throw 'Desktop comparison failed' }
 ```
 
-The [batch probe](../plans/2.5.0/harness/check_bar_batches.py) uses a temporary synthetic file and a temporary normalized stream. Expect every row to retain its timestamp and volume. Reject duplicate or overlapping periods, backwards visibility, changed digests and incomplete final records before reading any output. Omit `--count 1000000` for an 8,191-row check.
+The batch probe uses a temporary synthetic file and a temporary normalized stream. Expect every row to retain its timestamp and volume. Reject duplicate or overlapping periods, backwards visibility, changed digests and incomplete final records before reading any output. Omit `--count 1000000` for an 8,191-row check.
 
 Require matching reports, a six to seven to six transition in one MCP session, equal economics per simulated listing and rejection of stale selections. Check that both source files round-trip, that unused fields remain searchable and that a removed receipt cannot be read until restored. A visible listing can be observation-only. A pending dated delivery still needs its value date.
 
-The [library probe](../plans/2.5.0/harness/check_bar_library.py) uses a long-lived stdio client. Check both sides of the 4,095-row boundary and the final offset. The [publication probe](../plans/2.5.0/harness/check_bar_commit.py) expects a child to exit with code 72 inside the SQLite transaction. It verifies the absence of a typed receipt after interruption, revoked access or a hidden input. Only a subsequent valid attempt publishes it.
+The library probe uses a long-lived stdio client. Check both sides of the 4,095-row boundary and the final offset. The publication probe expects a child to exit with code 72 inside the SQLite transaction. It verifies the absence of a typed receipt after interruption, revoked access or a hidden input. Only a subsequent valid attempt publishes it.
 
 ## Shared PAPER interruption before terminal acknowledgement
 
-Use the [controlled owner and comparison](../plans/2.5.0/evidence/engine/ack-proof.md). Keep the surviving-owner control separate. Each process uses synthetic peers and a new disposable PostgreSQL cluster.
+Use the controlled owner and comparison. Keep the surviving-owner control separate. Each process uses synthetic peers and a new disposable PostgreSQL cluster.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1243,11 +1354,11 @@ foreach ($cut in 'interrupted','waiting') {
 }
 ```
 
-At the interruption require acknowledged sequence 28, SQL 30, two stopped replacements, four fills and one charge for t3. Both new approval pairs must remain unused. The [concurrent refusal probe](../plans/2.5.0/evidence/engine/service-funding-and-redemption.md#concurrent-paper-refusals) compares the flushed suffix with the separate Worker checkpoint. Exclude the last buffered frame from the durable count. In the waiting control only the original owner receives the acknowledgement and a new decision can sell once.
+At the interruption require acknowledged sequence 28, SQL 30, two stopped replacements, four fills and one charge for t3. Both new approval pairs must remain unused. The concurrent refusal probe compares the flushed suffix with the separate Worker checkpoint. Exclude the last buffered frame from the durable count. In the waiting control only the original owner receives the acknowledgement and a new decision can sell once.
 
 ## Shared PAPER zero-byte placement
 
-Use the [retained test owner](../plans/2.5.0/evidence/engine/zero-prefix.md) and its separate local peers. Each invocation creates a temporary PostgreSQL cluster. The owner injects one zero-byte result before the first resumed simulated write. The waiting, withdrawal and interruption cases hold the terminal ACK on the Journal transport thread. Use the newer owner above for the interruption. These switches are exclusive to the test owner. The built-in test rule accepts the same price with a later EMA above its original threshold.
+Use the retained test owner and its separate local peers. Each invocation creates a temporary PostgreSQL cluster. The owner injects one zero-byte result before the first resumed simulated write. The waiting, withdrawal and interruption cases hold the terminal ACK on the Journal transport thread. Use the newer owner above for the interruption. These switches are exclusive to the test owner. The built-in test rule accepts the same price with a later EMA above its original threshold.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1277,7 +1388,7 @@ Require one durable unsent result and release. Only the approved and waiting cas
 
 ## Interleaved signal stream
 
-Run from the private checkout using the retained [measured binaries](../plans/2.5.0/evidence/engine/signal-stream.md). The previous reader checks finite compatibility and refusal of the stream. The intermediate reader recomputes each reference prefix. Use the final executable for the behavior under test.
+Run from the private checkout using the retained measured binaries. The previous reader checks finite compatibility and refusal of the stream. The intermediate reader recomputes each reference prefix. Use the final executable for the behavior under test.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1302,9 +1413,9 @@ Require the same portfolio, receipts and simulated trade facts in both modes aft
 
 ## Shared write review
 
-For the [three Worker comparison](../plans/2.5.0/evidence/engine/rv5-spot-matrix.md), run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/rv5_spot_matrix.py` on the retained files first. Include the three risk-01 logs under plans/2.5.0/work/r5s. Require the [paired reservation balances](../plans/2.5.0/evidence/engine/rv5-spot-matrix.md#concurrent-reservations-during-pause) in all nine logs and sale counts of 1, 0 and 0 for exact, short and conflict. To check only the Rust approval withdrawal, initialize the variables and function below, then run `Invoke-SharedWriteReview --test-owner $owner @callback @rust --after-no-order worker` in place of the loop and sale tests. Expect the Journal to stay at the first NO_ORDER with four existing fills and no new send. For [natural expiry](../plans/2.5.0/evidence/engine/rv5-spot-matrix.md#natural-expiry-after-a-hold) use `Invoke-SharedWriteReview --test-owner $owner @flags --builtin-snapshot --after-no-order idle-expiry`. Require unchanged approval bytes, a live original pause deadline and APPROVAL_REJECTED.
+For the three Worker comparison, run `..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/rv5_spot_matrix.py` on the retained files first. Include the three risk-01 logs under plans/2.5.0/work/r5s. Require the paired reservation balances in all nine logs and sale counts of 1, 0 and 0 for exact, short and conflict. To check only the Rust approval withdrawal, initialize the variables and function below, then run `Invoke-SharedWriteReview --test-owner $owner @callback @rust --after-no-order worker` in place of the loop and sale tests. Expect the Journal to stay at the first NO_ORDER with four existing fills and no new send. For natural expiry use `Invoke-SharedWriteReview --test-owner $owner @flags --builtin-snapshot --after-no-order idle-expiry`. Require unchanged approval bytes, a live original pause deadline and APPROVAL_REJECTED.
 
-Use the original Windows checkout and a fresh test directory per case. The [retained images](../plans/2.5.0/evidence/engine/write-review.md) mix the new test owner with the earlier shared PAPER peers. Run only against the disposable local clusters created by the harness. Keep assertions enabled. The earlier owner runs the intermediate callback and handoff cuts. The new owner runs the deferred placement comparisons.
+Use the original Windows checkout and a fresh test directory per case. The retained images mix the new test owner with the earlier shared PAPER peers. Run only against the disposable local clusters created by the harness. Keep assertions enabled. The earlier owner runs the intermediate callback and handoff cuts. The new owner runs the deferred placement comparisons.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1338,7 +1449,7 @@ Require two stopped restarts per interrupted run. The hold and sale must agree w
 
 ## Strategy fee observations
 
-Run from the checkout root using PowerShell 7 and the retained [private test images](../plans/2.5.0/evidence/engine/program-fees.md). Keep the older pinned inline reference used by the refusal test. Each Service lane creates its own temporary loopback cluster. Copy only the four executables into a fresh directory.
+Run from the checkout root using PowerShell 7 and the retained private test images. Keep the older pinned inline reference used by the refusal test. Each Service lane creates its own temporary loopback cluster. Copy only the four executables into a fresh directory.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1364,7 +1475,7 @@ Require the 24-input correction and a frozen observation at 20 with receipt 19. 
 
 ## Interrupted publication
 
-Run from the original checkout in PowerShell 7. Use fresh copies of the [measured images](../plans/2.5.0/evidence/engine/publication.md) with the original pinned inline reference and retained archive. The three drivers use dedicated temporary loopback clusters. The final driver deliberately holds back a commit response, interrupts an inspecting process and deletes the event rows of its own disposable cluster. The parent retains original synthetic evidence in new `publication-custody-<lane>` directories under the plan work area. Do not pass an existing database or account.
+Run from the original checkout in PowerShell 7. Use fresh copies of the measured images with the original pinned inline reference and retained archive. The three drivers use dedicated temporary loopback clusters. The final driver deliberately holds back a commit response, interrupts an inspecting process and deletes the event rows of its own disposable cluster. The parent retains original synthetic evidence in new `publication-custody-<lane>` directories under the plan work area. Do not pass an existing database or account.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -1386,7 +1497,7 @@ Require two recorded and two absent observations in each four-cut comparison. Th
 
 ## Dated Service with a private Journal
 
-Use PowerShell 7 in the original checkout. The [driver](../plans/2.5.0/harness/check_covered_journal.py) needs the three [measured images](../plans/2.5.0/evidence/engine/covered-journal.md), the retained inline reference and the existing PostgreSQL tools. Copy only those images into a **new** directory for each reproduction. It creates separate loopback clusters, generates fixture reviews and deliberately interrupts its own processes. It deletes one event only from its completed temporary cluster. Keep the saved lanes and independent event arrays. Do not supply a running database or a live configuration.
+Use PowerShell 7 in the original checkout. The driver needs the three measured images, the retained inline reference and the existing PostgreSQL tools. Copy only those images into a **new** directory for each reproduction. It creates separate loopback clusters, generates fixture reviews and deliberately interrupts its own processes. It deletes one event only from its completed temporary cluster. Keep the saved lanes and independent event arrays. Do not supply a running database or a live configuration.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -1403,7 +1514,7 @@ if ($LASTEXITCODE) { throw 'Dated Service Journal comparison failed' }
 
 Require the original 14-event archive and four interrupted runs with 3, 4, 6 and 7 SQL rows. Each incomplete publication must reject two replacement processes. The listener is a gated library test. The regular Journal executable does not accept these research events.
 
-For the separate per-event Worker comparison using the same recorded Core, run the [pinned driver](../plans/2.5.0/harness/pg_run.py) with the retained test owner and Worker. Each mode deliberately replaces the entire database twice. It does not transfer a paused Service.
+For the separate per-event Worker comparison using the same recorded Core, run the pinned driver with the retained test owner and Worker. Each mode deliberately replaces the entire database twice. It does not transfer a paused Service.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -1420,7 +1531,7 @@ Expect 14 proposals, 14 acknowledgments and 32 inspections per mode.
 
 ## Controlled dated Service
 
-Use PowerShell 7 from the original checkout and the [retained binary pair](../plans/2.5.0/evidence/engine/covered-service.md). Both capital-controlled-fixtures and client-range-fixtures are required. The [driver](../plans/2.5.0/harness/check_covered_service.py) creates fresh UUID directories next to the executables and retains them. It starts and interrupts its own processes, uses generated fixture reviews and reads the pinned inline reference under r4-program-stream. Never supply an existing account, approval file or live config. There is no PostgreSQL dependency for this comparison.
+Use PowerShell 7 from the original checkout and the retained binary pair. Both capital-controlled-fixtures and client-range-fixtures are required. The driver creates fresh UUID directories next to the executables and retains them. It starts and interrupts its own processes, uses generated fixture reviews and reads the pinned inline reference under r4-program-stream. Never supply an existing account, approval file or live config. There is no PostgreSQL dependency for this comparison.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -1433,7 +1544,7 @@ Expect a hold at event 8, a sale at 10, 4.915 USD net, three premature pause ref
 
 ## Isolated program Worker
 
-Use PowerShell 7 from the repository root with the [retained Windows binaries](../plans/2.5.0/evidence/engine/program-worker.md). The child-process check verifies the direct child and its path before each intentional interruption. The PostgreSQL harness starts a dedicated disposable cluster for each phase. It uses a fixed test owner alongside the controlled Worker.
+Use PowerShell 7 from the repository root with the retained Windows binaries. The child-process check verifies the direct child and its path before each intentional interruption. The PostgreSQL harness starts a dedicated disposable cluster for each phase. It uses a fixed test owner alongside the controlled Worker.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -1455,7 +1566,7 @@ Expect six local streams, 62 matching prefixes and ten successful restorations p
 
 ## Incremental programs and listing calendars
 
-Use PowerShell 7 in the original checkout. Use the [isolated toolchain](#incremental-cash-and-restart), the retained CLI snapshots and the [evidence pins](../plans/2.5.0/evidence/engine/program-stream.md). These synthetic tests read no external feed. The calendar check needs the first controlled stream executable. The entry and exit observer uses the default third CLI. Keep both references separate from the mutable test build.
+Use PowerShell 7 in the original checkout. Use the [isolated toolchain](#incremental-cash-and-restart), the retained CLI snapshots and the evidence pins. These synthetic tests read no external feed. The calendar check needs the first controlled stream executable. The entry and exit observer uses the default third CLI. Keep both references separate from the mutable test build.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -1481,7 +1592,7 @@ Check the two warmup samples, two trades, 0.085 USD fees and 4.915 USD net. Veri
 
 ## Native programs and dated delivery
 
-Use the repository root, PowerShell 7 and the isolated tools in [the incremental procedure](#incremental-cash-and-restart). Keep the controlled, default, Worker and opt-in Journal builds separate. The observer checks its binary against the [retained identities](../plans/2.5.0/evidence/engine/program.md).
+Use the repository root, PowerShell 7 and the isolated tools in [the incremental procedure](#incremental-cash-and-restart). Keep the controlled, default, Worker and opt-in Journal builds separate. The observer checks its binary against the retained identities.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -1501,15 +1612,15 @@ foreach ($case in 'program_pg_paper','program_pg_backtest') {
 }
 ```
 
-Expect matching program digests across the four buy cases and no repeated buy before delivery. The managed test separately requires the original Worker and both Replay references in the [harness](../plans/2.5.0/harness/managed_cash.py). Check the clean restoration and the missing coverage refusal. Each program database procedure requires three empty disposable clusters, twelve confirmed reads and identical earlier rows at both imports. Only simulated local inputs are authorized.
+Expect matching program digests across the four buy cases and no repeated buy before delivery. The managed test separately requires the original Worker and both Replay references in the harness. Check the clean restoration and the missing coverage refusal. Each program database procedure requires three empty disposable clusters, twelve confirmed reads and identical earlier rows at both imports. Only simulated local inputs are authorized.
 
 ## Controlled revocation and transfer
 
-For the [replacement Journal comparison](../plans/2.5.0/evidence/engine/transfer-journal.md#evidence-and-reproduction), supply the three observer arguments and `--replace-transfer-journal` in the isolated transfer-revoke scenario. Require different cluster identifiers, an unchanged Service configuration, two stopped starts and exactly two peer orders including the original buy.
+For the replacement Journal comparison, supply the three observer arguments and `--replace-transfer-journal` in the isolated transfer-revoke scenario. Require different cluster identifiers, an unchanged Service configuration, two stopped starts and exactly two peer orders including the original buy.
 
-Use the [read-only transfer comparison](../plans/2.5.0/evidence/engine/transfer-observer.md#evidence-and-reproduction) for the measured lot quantities, costs and residual fee after database cleanup. It reuses a witnessed original and does not need a new desk or database.
+Use the read-only transfer comparison for the measured lot quantities, costs and residual fee after database cleanup. It reuses a witnessed original and does not need a new desk or database.
 
-Use the variables above and only synthetic loopback peers. The [revocation](../plans/2.5.0/evidence/engine/revocation.md) scenario needs an isolated original database plus a separate stopped observer. The transfer scenario retains the original Journal.
+Use the variables above and only synthetic loopback peers. The revocation scenario needs an isolated original database plus a separate stopped observer. The transfer scenario retains the original Journal.
 
 ```powershell
 $desk = 'source/tools/check_desk_funding.py'
@@ -1523,7 +1634,7 @@ Require four original ACKs, a seventh capital link, no grant or writes on replac
 
 ## Incremental cash and restart
 
-Start at the repository root in PowerShell 7. Use an isolated scratch Cargo target for the desired feature set, the existing test interpreter and locked offline dependencies. The [stream harness](../plans/2.5.0/harness/check_local_stream.py) runs only local child processes. It sends raw rows one at a time and closes the final input before reading COMPLETE.
+Start at the repository root in PowerShell 7. Use an isolated scratch Cargo target for the desired feature set, the existing test interpreter and locked offline dependencies. The stream harness runs only local child processes. It sends raw rows one at a time and closes the final input before reading COMPLETE.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.100.1'
@@ -1539,7 +1650,7 @@ $replay = "$work/r4-late-manual/stream-02/myrmeon-replay.exe"
 cargo test --manifest-path $manifest -p myrmeon-runtime --lib --locked --offline -j 4 --features $features -- local_spot_probe:: local_depth:: spot_archive:: --nocapture --test-threads=1
 ```
 
-For a fresh comparison build the Replay binary using `cargo build --manifest-path $manifest -p myrmeon-runtime --bin myrmeon-replay --locked --offline -j 4 --features $features`. Use the resulting executable in place of the retained path. Omit the feature argument for the separate default run. Require byte-identical interrupted cursors, equal portfolios, no historical submissions and no terminal output on a trailing frame. The ignored database entries use the [dedicated local replacement procedure](#fresh-input-after-a-local-replacement). See [scope and outcomes](../plans/2.5.0/evidence/engine/stream.md).
+For a fresh comparison build the Replay binary using `cargo build --manifest-path $manifest -p myrmeon-runtime --bin myrmeon-replay --locked --offline -j 4 --features $features`. Use the resulting executable in place of the retained path. Omit the feature argument for the separate default run. Require byte-identical interrupted cursors, equal portfolios, no historical submissions and no terminal output on a trailing frame. The ignored database entries use the [dedicated local replacement procedure](#fresh-input-after-a-local-replacement). See scope and outcomes.
 
 ## Later desk bid after allocation
 
@@ -1560,11 +1671,11 @@ $probe = 'source/tools/check_desk_funding.py'
 cargo test --manifest-path $manifest -p myrmeon-core --lib --features interval,client-range-fixtures --locked --offline -j 4 -- spot_
 ```
 
-Verify [the retained binary identities](../plans/2.5.0/evidence/engine/late-manual.md) first. Require separate origin checks for the two desk bids, two EXTERNAL orders after genuine response loss and one after a complete capture. Both cases preserve the earlier allocation receipt and the later desk hold. All replacement starts stay blocked.
+Verify the retained binary identities first. Require separate origin checks for the two desk bids, two EXTERNAL orders after genuine response loss and one after a complete capture. Both cases preserve the earlier allocation receipt and the later desk hold. All replacement starts stay blocked.
 
 ## Interrupted incremental cash input
 
-Use the same isolated target, repository root, test interpreter, PostgreSQL tools and four features above. Check both [reference binaries](../plans/2.5.0/evidence/engine/stream-pg.md#retained-inputs) before running. The [observer](../plans/2.5.0/harness/cursor_pg.py) requires Python assertions and a separate throwaway cluster for every invocation. It rejects a substituted reference.
+Use the same isolated target, repository root, test interpreter, PostgreSQL tools and four features above. Check both reference binaries before running. The observer requires Python assertions and a separate throwaway cluster for every invocation. It rejects a substituted reference.
 
 ```powershell
 & $py -X utf8 -B plans/2.5.0/harness/test_pg_evidence.py -v
@@ -1578,7 +1689,7 @@ Require six cuts at 1, 2, 6, 7, 8 and 9, four read-only client checks and a sepa
 
 ## Audit retained cash cuts
 
-Use the same PowerShell variables. The [offline comparison](../plans/2.5.0/harness/check_local_audit.py) needs the retained [reference, logs and six original bindings per mode](../plans/2.5.0/evidence/engine/offline-cash.md). Run after PostgreSQL cleanup and with Python assertions enabled. It reads the original witness from each log and checks the exported copy separately. Keep the observer records in independent custody.
+Use the same PowerShell variables. The offline comparison needs the retained reference, logs and six original bindings per mode. Run after PostgreSQL cleanup and with Python assertions enabled. It reads the original witness from each log and checks the exported copy separately. Keep the observer records in independent custody.
 
 ```powershell
 $audit = "$work/r4-offline-cash"
@@ -1592,7 +1703,7 @@ The retained export is single-use. Do not overwrite it. In a fresh test area the
 
 ## Delayed quote fees and corrections
 
-Use the [offline setup](#revision-4-local-readers-and-stopped-recovery) and [six Core test targets](#multi-level-covered-execution). The levels target includes the [signed allocation and combined delivery tests](native/myrmeon-core/tests/levels/reported.rs). Run the [two-mode CLI comparison](LOCAL-CASH.md#confirm-or-correct-a-fee-after-execution) first. For recovery, keep the retained `r4-reported` Replay file and its SHA-256 pin in [the observer](../plans/2.5.0/harness/epoch_pg.py). Use the [private PostgreSQL environment](#restore-covered-generations-after-database-loss) and PowerShell 7. Do not change the measured inputs during these runs.
+Use the [offline setup](#revision-4-local-readers-and-stopped-recovery) and [six Core test targets](#multi-level-covered-execution). The levels target includes the [signed allocation and combined delivery tests](native/myrmeon-core/tests/levels/reported.rs). Run the [two-mode CLI comparison](LOCAL-CASH.md#confirm-or-correct-a-fee-after-execution) first. For recovery, keep the retained `r4-reported` Replay file and its SHA-256 pin in the observer. Use the [private PostgreSQL environment](#restore-covered-generations-after-database-loss) and PowerShell 7. Do not change the measured inputs during these runs.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.100.1'
@@ -1607,11 +1718,11 @@ foreach ($mode in 'paper','backtest') {
 if ($LASTEXITCODE -ne 0) { throw 'Failed reported fee comparison' }
 ```
 
-Use one model selector per run and leave Python assertions enabled. Require six audited cuts, three fresh databases and exact confirmation loss at steps 14 and 19. Five first reports and one correction must carry a fee effect. Three duplicates must have no fee effect. Check that a first zero report changes the revision even when no cash moves. Verify [results and limitations](../plans/2.5.0/evidence/engine/reported.md) separately from the managed Worker tests.
+Use one model selector per run and leave Python assertions enabled. Require six audited cuts, three fresh databases and exact confirmation loss at steps 14 and 19. Five first reports and one correction must carry a fee effect. Three duplicates must have no fee effect. Check that a first zero report changes the revision even when no cash moves. Verify results and limitations separately from the managed Worker tests.
 
 ## Recover multiple prices after database loss
 
-Use the [covered replacement environment](#restore-covered-generations-after-database-loss) with the retained [multi-level Replay executable](../plans/2.5.0/evidence/engine/levels.md). Keep the source tree unchanged during each run. Use Python assertions, a new log directory and the existing disposable PostgreSQL harness. The example writes only new logs.
+Use the [covered replacement environment](#restore-covered-generations-after-database-loss) with the retained multi-level Replay executable. Keep the source tree unchanged during each run. Use Python assertions, a new log directory and the existing disposable PostgreSQL harness. The example writes only new logs.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.100.1'
@@ -1626,7 +1737,7 @@ foreach ($mode in 'paper','backtest') {
 if ($LASTEXITCODE -ne 0) { throw 'Failed multi-price comparison' }
 ```
 
-Use PowerShell 7 with UTF-8 logs. Check the six audited cuts, two empty replacements, five interrupted imports, three listener interruptions during import and two commit-before-ACK losses per mode. The final check also compares the account with the 20-input CLI tape. See [the clock difference and measured evidence](../plans/2.5.0/evidence/engine/levels-pg.md).
+Use PowerShell 7 with UTF-8 logs. Check the six audited cuts, two empty replacements, five interrupted imports, three listener interruptions during import and two commit-before-ACK losses per mode. The final check also compares the account with the 20-input CLI tape. See the clock difference and measured evidence.
 
 ## Restore covered generations after database loss
 
@@ -1642,7 +1753,7 @@ foreach ($case in 'dated_epochs_paper','dated_epochs_backtest') {
 }
 ```
 
-The external process must remain alive across all three isolated databases. Verify ends 13, 18 and 21 and stream generation counts 1, 2 and 3. Require two EPOCH_IMPORT markers at 13 and 18 before their successors run, with two and three importer interruptions and one and two Journal kills respectively. Verify the two EPOCH_FENCE markers, three LIVE_PG DATED_SPLIT summaries, three confirmed cleanups and DATED_SPLIT_VERIFIED. Compare the final custody and report digests against the [retained results](../plans/2.5.0/evidence/engine/reentry.md). Do not start the internal import, reader or listener children directly.
+The external process must remain alive across all three isolated databases. Verify ends 13, 18 and 21 and stream generation counts 1, 2 and 3. Require two EPOCH_IMPORT markers at 13 and 18 before their successors run, with two and three importer interruptions and one and two Journal kills respectively. Verify the two EPOCH_FENCE markers, three LIVE_PG DATED_SPLIT summaries, three confirmed cleanups and DATED_SPLIT_VERIFIED. Compare the final custody and report digests against the retained results. Do not start the internal import, reader or listener children directly.
 
 ## Check covered writer turnover
 
@@ -1658,11 +1769,11 @@ foreach ($case in 'dated_epochs_paper','dated_epochs_backtest') {
 }
 ```
 
-Require the observer to verify all six producer, capture and audit boundaries at 11, 13, 14, 18, 19 and 21. At 14 and 19 require EPOCH_FENCE with four stale refusals each. The final LIVE_PG DATED_EPOCHS marker must include two missing statements and twelve disputes per mode. Require DATED_EPOCHS_VERIFIED and cleanup. The [evidence](../plans/2.5.0/evidence/engine/epochs.md) distinguishes this single-cluster test from the [three-cluster replacement](#rebuild-pending-covered-deliveries). Never run ignored producer or listener children directly.
+Require the observer to verify all six producer, capture and audit boundaries at 11, 13, 14, 18, 19 and 21. At 14 and 19 require EPOCH_FENCE with four stale refusals each. The final LIVE_PG DATED_EPOCHS marker must include two missing statements and twelve disputes per mode. Require DATED_EPOCHS_VERIFIED and cleanup. The evidence distinguishes this single-cluster test from the [three-cluster replacement](#rebuild-pending-covered-deliveries). Never run ignored producer or listener children directly.
 
 ## Rebuild pending covered deliveries
 
-Use the [private checkout variables](#revision-4-local-readers-and-stopped-recovery) with the existing Rust 1.100.1, isolated Python and PostgreSQL tools. Keep the pinned, earlier Replay executable at `plans/2.5.0/work/r4-cursor/myrmeon-replay.exe`. The [observer](../plans/2.5.0/harness/dated_pg.py) refuses a different digest. Add the private feature only for this experiment.
+Use the [private checkout variables](#revision-4-local-readers-and-stopped-recovery) with the existing Rust 1.100.1, isolated Python and PostgreSQL tools. Keep the pinned, earlier Replay executable at `plans/2.5.0/work/r4-cursor/myrmeon-replay.exe`. The observer refuses a different digest. Add the private feature only for this experiment.
 
 ```powershell
 $dated = "$features,local-covered-journal"
@@ -1676,11 +1787,11 @@ foreach ($case in 'dated_pg_paper','dated_pg_backtest') {
 }
 ```
 
-Use only the guarded selectors. Each starts three fresh loopback clusters in sequence and disposes of their directories. Require ordered DATED_CUT and DATED_READ markers, three LIVE_PG DATED summaries at 13, 18 and 21, three successful cleanups and DATED_VERIFIED with 22 reads. Check the [balances and evidence limits](../plans/2.5.0/evidence/engine/dated.md). The application has no corresponding database import command.
+Use only the guarded selectors. Each starts three fresh loopback clusters in sequence and disposes of their directories. Require ordered DATED_CUT and DATED_READ markers, three LIVE_PG DATED summaries at 13, 18 and 21, three successful cleanups and DATED_VERIFIED with 22 reads. Check the balances and evidence limits. The application has no corresponding database import command.
 
 ## Reconstruct committed local cash
 
-Run from the original private checkout with the [existing local variables](#revision-4-local-readers-and-stopped-recovery). Keep the retained [signal reference](../plans/2.5.0/evidence/engine/signal.md#evidence-and-limits) at `plans/2.5.0/work/r4-signal/reviewed.exe`. Its digest is checked before comparing database rows. Use the installed offline Cargo 1.100.1 toolchain, existing Python environment and disposable loopback PostgreSQL tools. The harness selects a fresh directory and cluster for each invocation.
+Run from the original private checkout with the [existing local variables](#revision-4-local-readers-and-stopped-recovery). Keep the retained signal reference at `plans/2.5.0/work/r4-signal/reviewed.exe`. Its digest is checked before comparing database rows. Use the installed offline Cargo 1.100.1 toolchain, existing Python environment and disposable loopback PostgreSQL tools. The harness selects a fresh directory and cluster for each invocation.
 
 ```powershell
 & $py -X utf8 -B plans/2.5.0/harness/test_pg_evidence.py
@@ -1691,7 +1802,7 @@ foreach ($case in 'partial_pg_paper','signal_pg_paper','cursor_pg_backtest','par
 }
 ```
 
-The seven ignored entries in the focused Rust suite require the guarded parent. The six selectors exercise both modes and start their own Journal helper. Do not invoke an ignored child directly. Require CASH_WITNESS before each cut, CASH_AUDIT after each recovered row, CASH_REOPENED after the original test exits, CASH_VERIFIED, nine stored events, one stream and successful cleanup. Compare the [documented amounts, cuts and limitations](../plans/2.5.0/evidence/engine/committed.md). A successful test does not grant a running Worker permission to resume.
+The seven ignored entries in the focused Rust suite require the guarded parent. The six selectors exercise both modes and start their own Journal helper. Do not invoke an ignored child directly. Require CASH_WITNESS before each cut, CASH_AUDIT after each recovered row, CASH_REOPENED after the original test exits, CASH_VERIFIED, nine stored events, one stream and successful cleanup. Compare the documented amounts, cuts and limitations. A successful test does not grant a running Worker permission to resume.
 
 ## Local signal and cursor comparison
 
@@ -1707,7 +1818,7 @@ cargo +1.100.1 test --offline --locked --manifest-path $manifest -p myrmeon-runt
 & $py -X utf8 -B plans/2.5.0/harness/check_cash_extension.py $exe
 ```
 
-Repeat the five [covered session CLI checks](#covered-session-matching) with the two paths above. Require the [signal and financial revision results](../plans/2.5.0/evidence/engine/signal.md), including a retained positive signal with missing depth, no retry after risk refusal, unchanged legacy digests and a valid third decision after the empty one.
+Repeat the five [covered session CLI checks](#covered-session-matching) with the two paths above. Require the signal and financial revision results, including a retained positive signal with missing depth, no retry after risk refusal, unchanged legacy digests and a valid third decision after the empty one.
 
 ## Multi-level covered execution
 
@@ -1720,7 +1831,7 @@ cargo +1.100.1 build --offline --locked --manifest-path $manifest -p myrmeon-run
 cargo +1.100.1 check --locked --offline --manifest-path $manifest -p myrmeon-runtime --lib --bin myrmeon-replay --bin myrmeon-trading-service --bin myrmeon-strategy-worker -j 2
 ```
 
-Run the [two-mode CLI comparison](LOCAL-CASH.md#match-several-prices-on-one-order) with the new build and the previous binary. Also run `& $py -X utf8 -B plans/2.5.0/harness/check_covered_session.py $new` using those paths. Verify three-price fixed charges and minima at each scope, eight-level depth, one-share admission at the exact balance and refusal one atom short, FIFO sale attribution, terminal fee closure, repeated books and signed quote rounding. The [three-generation Core test](native/myrmeon-core/tests/covered_matching/epochs.rs) reimports a complete witnessed archive by epoch and rejects a missing fee fact even when the statement is resealed. The 4,095 versus 4,096 case exercises Core directly. See [the measured scope](../plans/2.5.0/evidence/engine/levels.md).
+Run the [two-mode CLI comparison](LOCAL-CASH.md#match-several-prices-on-one-order) with the new build and the previous binary. Also run `& $py -X utf8 -B plans/2.5.0/harness/check_covered_session.py $new` using those paths. Verify three-price fixed charges and minima at each scope, eight-level depth, one-share admission at the exact balance and refusal one atom short, FIFO sale attribution, terminal fee closure, repeated books and signed quote rounding. The [three-generation Core test](native/myrmeon-core/tests/covered_matching/epochs.rs) reimports a complete witnessed archive by epoch and rejects a missing fee fact even when the statement is resealed. The 4,095 versus 4,096 case exercises Core directly. See the measured scope.
 
 ## Covered session matching
 
@@ -1737,7 +1848,7 @@ cargo +1.100.1 test --locked --offline --manifest-path $manifest -p myrmeon-core
 & $py -X utf8 -B plans/2.5.0/harness/check_local_depth.py $exe
 ```
 
-Check [all nine prefixes and controls](../plans/2.5.0/evidence/engine/matching.md). The child interruption test runs in the delivery target. Each CLI invocation is a fresh process with a caller-held report. Keep these two measurements separate.
+Check all nine prefixes and controls. The child interruption test runs in the delivery target. Each CLI invocation is a fresh process with a caller-held report. Keep these two measurements separate.
 
 ## Account-free session observations
 
@@ -1753,11 +1864,11 @@ cargo +1.100.1 test --locked --offline --manifest-path $manifest -p myrmeon-core
 cargo +1.100.1 check --locked --offline --manifest-path $manifest -p myrmeon-runtime --lib --bin myrmeon-replay -j 2
 ```
 
-Require the [recorded results](../plans/2.5.0/evidence/engine/observation.md) for session statuses, input refusals, zero simulation rights, paired CLI outputs and unchanged delivery digests. See the controlled Replay build below.
+Require the recorded results for session statuses, input refusals, zero simulation rights, paired CLI outputs and unchanged delivery digests. See the controlled Replay build below.
 
 ## Covered delivery and historical comparison
 
-Use the [private toolchain](#revision-4-local-readers-and-stopped-recovery) and the checkout root. The combined command includes synthetic interruption tests and diagnostic copies. Keep the output target separate from production. The [two executable comparison](../plans/2.5.0/evidence/engine/delivery.md#cross-build-regression) uses retained binaries. To test a replacement, substitute its path for $candidate and keep the old executable unchanged.
+Use the [private toolchain](#revision-4-local-readers-and-stopped-recovery) and the checkout root. The combined command includes synthetic interruption tests and diagnostic copies. Keep the output target separate from production. The two executable comparison uses retained binaries. To test a replacement, substitute its path for $candidate and keep the old executable unchanged.
 
 ```powershell
 cargo +1.100.1 test --locked --offline --manifest-path $manifest -p myrmeon-core -j 2 --test profile_compat --test listing --test migration --test legacy_manual_240 --test financial_mode_equivalence --test perp_domain --test prediction_budget --test prediction_redemption --test multi_strategy_spot --test realized_performance --test durable_replay --test position_limits --test multi_domain --test multi_r1_domains --test consumed_origin_regression --test decision_contract --test delivery --test trading_calendar --test valuation --test fee_rules -- --test-threads=1 --nocapture
@@ -1794,7 +1905,7 @@ $pg = 'D:\myrmeon-pg-win\pgsql\bin'
 & $py -X utf8 -B source/tools/check_spot_archive_service.py --bin-dir $bin --test-owner $owner --pg-bin $pg --faults --interrupt
 ```
 
-Require identical historical v1 bytes, unchanged earlier v2 actions and refusal of different full inputs. For [fresh decisions](../plans/2.5.0/evidence/engine/fresh.md) require T4_EMPTY, two matching T4_PATH observations against the reference, zero recovery sends, exactly two fresh sends per cluster and matching T4_NEXT at 28. For [later funding](../plans/2.5.0/evidence/engine/origin.md#a-later-allocation-while-three-bids-remain-open) keep C at 100 and the copied alias external. Require zero recovery writes on all three paths. Use the [example](LOCAL-CASH.md) to inspect the supported definition changes.
+Require identical historical v1 bytes, unchanged earlier v2 actions and refusal of different full inputs. For fresh decisions require T4_EMPTY, two matching T4_PATH observations against the reference, zero recovery sends, exactly two fresh sends per cluster and matching T4_NEXT at 28. For later funding keep C at 100 and the copied alias external. Require zero recovery writes on all three paths. Use the [example](LOCAL-CASH.md) to inspect the supported definition changes.
 
 ## Verified cash continuation
 
@@ -1811,9 +1922,9 @@ cargo +1.100.1 test --lib --offline --locked --manifest-path $manifest -p myrmeo
 & $py -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 2 --features $features --local-replacement --ignored-lib local_pg_backtest_loss
 ```
 
-The [CLI check](../plans/2.5.0/harness/check_local_simulation.py) sends the example bytes directly, calculates expected balances with Decimal and compares complete results with new processes at rows 1, 2 and 3. Require identical same-mode reports except invocation submissions, zero extra submissions on repetition, fee-only and depth-only controls and an empty stdout on refusal. The [input contract](TROUBLESHOOTING.md#continue-a-synthetic-cash-run) describes both lines.
+The CLI check sends the example bytes directly, calculates expected balances with Decimal and compares complete results with new processes at rows 1, 2 and 3. Require identical same-mode reports except invocation submissions, zero extra submissions on repetition, fee-only and depth-only controls and an empty stdout on refusal. The [input contract](TROUBLESHOOTING.md#continue-a-synthetic-cash-run) describes both lines.
 
-The [replacement harness](../plans/2.5.0/harness/local_replacement.py) must receive the evidence through its pipe before the first interrupted writer exits. Require confirmation of cleanup before the second cluster starts, `T4_EMPTY` at the replacement, two original simulator calls, zero replacement calls and the same complete Journal and image digest at sequence 15. Each cluster must end at 15 events and three stream epochs. See [the result and scope](../plans/2.5.0/evidence/engine/continuation.md).
+The replacement harness must receive the evidence through its pipe before the first interrupted writer exits. Require confirmation of cleanup before the second cluster starts, `T4_EMPTY` at the replacement, two original simulator calls, zero replacement calls and the same complete Journal and image digest at sequence 15. Each cluster must end at 15 events and three stream epochs. See the result and scope.
 
 ## Revision 4 local readers and stopped recovery
 
@@ -1834,7 +1945,7 @@ cargo +1.100.1 test --offline --locked --manifest-path $manifest -p myrmeon-runt
 cargo +1.100.1 build --offline --locked --manifest-path $manifest -p myrmeon-runtime --bins --features $features -j 2
 ```
 
-[The register](../plans/2.5.0/evidence/engine/register.md) checks entry dispositions only. [Migration](../plans/2.5.0/evidence/engine/migration.md) interrupts child test processes writing private diagnostic copies. A successful comparison permits no writer switch. Keep source bytes and earlier checkpoints intact.
+The register checks entry dispositions only. Migration interrupts child test processes writing private diagnostic copies. A successful comparison permits no writer switch. Keep source bytes and earlier checkpoints intact.
 
 Use a copy of the nine programs and the exact Runtime test executable printed by Cargo. For the retained private `controlled-04` copy use the following variables. In a new run substitute the matching build paths. Each harness starts disposable PostgreSQL and isolated peers. Never point these scripts at an existing cluster or a personal profile.
 
@@ -1849,11 +1960,11 @@ $fixture = @('--bin-dir',$bin,'--pg-bin',$pg,'--test-owner',$owner)
 & $py -X utf8 -B source/tools/check_spot_archive_service.py @fixture --faults --interrupt
 ```
 
-The [stopped Worker](../plans/2.5.0/evidence/engine/worker.md) must show one blocked record on the original strategy after both replacements. Match identity and cursors against the checkpoint and the interrupted epoch. Require unknown delivery, unchanged sibling and zero new submissions. For [Spot](../plans/2.5.0/evidence/engine/origin.md), the test parents retain the original commitments and supply them to each observer. Never reconstruct the launch proof from a replacement directory. Check eight capital refusals and four custody refusals, the overlap with the closed original Journal, the excluded suffix and zero recovery writes. Both Service scenarios use a 250 ms local synthetic depth source with timestamps assigned at emission. The original freshness limits still apply. The earlier procedures below describe their historical build paths.
+The stopped Worker must show one blocked record on the original strategy after both replacements. Match identity and cursors against the checkpoint and the interrupted epoch. Require unknown delivery, unchanged sibling and zero new submissions. For Spot, the test parents retain the original commitments and supply them to each observer. Never reconstruct the launch proof from a replacement directory. Check eight capital refusals and four custody refusals, the overlap with the closed original Journal, the excluded suffix and zero recovery writes. Both Service scenarios use a 250 ms local synthetic depth source with timestamps assigned at emission. The original freshness limits still apply. The earlier procedures below describe their historical build paths.
 
 ### Managed PAPER first fee
 
-The [managed comparison](../plans/2.5.0/evidence/engine/managed-fee.md) adds a controlled first charge to the [Core test](#first-quote-fee-on-a-paper-buy). Use only the original private checkout, isolated loopback peers, the named test executables and a fresh temporary PostgreSQL database per process case. Keep Python assertions enabled. The test entry is absent from the normal Service. The historical control, callback and test owner have separate provenance. Check the recorded digests before reusing a retained file. For a new build use the controlled features below on a separate private target, copy the resulting owner and history executable to a fresh directory with the other eight peers and update the paths. Do not replace the evidence or use an installed executable.
+The managed comparison adds a controlled first charge to the [Core test](#first-quote-fee-on-a-paper-buy). Use only the original private checkout, isolated loopback peers, the named test executables and a fresh temporary PostgreSQL database per process case. Keep Python assertions enabled. The test entry is absent from the normal Service. The historical control, callback and test owner have separate provenance. Check the recorded digests before reusing a retained file. For a new build use the controlled features below on a separate private target, copy the resulting owner and history executable to a fresh directory with the other eight peers and update the paths. Do not replace the evidence or use an installed executable.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.100.1'
@@ -1950,11 +2061,11 @@ cargo check --manifest-path $manifest --locked --offline -j 2 -p myrmeon-runtime
 if ($LASTEXITCODE) { throw 'Default runtime check failed' }
 ```
 
-Check the ordinary zero fill under both profiles. A default reader must refuse the explicit hold. The feature case must reproduce it, preserve the scope and reject a balance mismatch before a charge can publish. A cut after the fee and before the wallet event must replay only the missing observation. Keep these fixtures separate from the [managed controls](#compare-the-three-managed-workers), which confirm a fee already paid. [Evidence](../plans/2.5.0/evidence/engine/first-fee.md) tracks both builds.
+Check the ordinary zero fill under both profiles. A default reader must refuse the explicit hold. The feature case must reproduce it, preserve the scope and reject a balance mismatch before a charge can publish. A cut after the fee and before the wallet event must replay only the missing observation. Keep these fixtures separate from the [managed controls](#compare-the-three-managed-workers), which confirm a fee already paid. Evidence tracks both builds.
 
 ### Compare the three managed Workers
 
-From the repository root in PowerShell 7, use the retained private [binary set](../plans/2.5.0/evidence/engine/builtin.md). The new test owner is separate from the nine programs and the [Rust example](#compare-a-managed-rust-process). Each process creates an isolated loopback test with temporary PostgreSQL. Keep Python assertions enabled. Use the same binaries for each fresh pair.
+From the repository root in PowerShell 7, use the retained private binary set. The new test owner is separate from the nine programs and the [Rust example](#compare-a-managed-rust-process). Each process creates an isolated loopback test with temporary PostgreSQL. Keep Python assertions enabled. Use the same binaries for each fresh pair.
 
 ```powershell
 $py = '..\testpy\Scripts\python.exe'
@@ -2017,7 +2128,7 @@ foreach ($language in 'python','rust') {
 if ($LASTEXITCODE) { throw 'Callback comparison failed' }
 ```
 
-For each Rust interruption or withdrawal case, use `@fixture @options @rust` with one fault selection from the next section. Omit the reference on those runs. Require rejection of a same-length replacement before admission, an intact stopped sibling and a single settlement of each execution. See [the record](../plans/2.5.0/evidence/engine/rust-fills.md) for the exact SDK build, results and scope.
+For each Rust interruption or withdrawal case, use `@fixture @options @rust` with one fault selection from the next section. Omit the reference on those runs. Require rejection of a same-length replacement before admission, an intact stopped sibling and a single settlement of each execution. See the record for the exact SDK build, results and scope.
 
 ### Compare interleaved PAPER delivery
 
@@ -2049,7 +2160,7 @@ For separate fault runs, keep `@fixture @options` and omit `--reference`. Use on
 - Use `--after-no-order` with `approved`, `gateway` or `worker`. Only the intact pair permits the later sale.
 - Use `--fee-dispute other-trade` to check a balanced statement with the wrong native trade. Preserve the previous head and both stopped strategies.
 
-See [the run record](../plans/2.5.0/evidence/engine/interleaved.md) for builds, failures and exclusions.
+See the run record for builds, failures and exclusions.
 
 ### Stop an acknowledged PAPER order before first delivery
 
@@ -2072,7 +2183,7 @@ if ($LASTEXITCODE) { throw 'STOP with delayed delivery failed' }
 if ($LASTEXITCODE) { throw 'STOP followed by owner loss failed' }
 ```
 
-Require a durable ACK before scoped STOP. The first path releases the report after clean STOP. The second terminates the test owner and lets an ordinary Service recover t1 from the original tape. Both use two ordinary replacement owners. Verify the original sealed files, one accepted order, one fill and one terminal. The second replacement can report a settlement proof even though the Worker has no pause. Neither replacement may launch or send. See the [process evidence](../plans/2.5.0/evidence/engine/sibling.md).
+Require a durable ACK before scoped STOP. The first path releases the report after clean STOP. The second terminates the test owner and lets an ordinary Service recover t1 from the original tape. Both use two ordinary replacement owners. Verify the original sealed files, one accepted order, one fill and one terminal. The second replacement can report a settlement proof even though the Worker has no pause. Neither replacement may launch or send. See the process evidence.
 
 ### Confirm an existing fee after a managed pause
 
@@ -2112,7 +2223,7 @@ if ($LASTEXITCODE) { throw 'Zero-fee partial comparison failed' }
 if ($LASTEXITCODE) { throw 'Whole-order comparison failed' }
 ```
 
-Expect a single account confirmation of the existing 0.0202 USDT t3 commission, even with two copies in each statement. The status of a disputed replacement must be `BLOCKED` for the specific fee history mismatch. A successful sale must leave 299.2985 USDT in the target. Check both stopped restarts after the sale separately from those after an interruption. See [the evidence and limits](../plans/2.5.0/evidence/engine/confirmation.md).
+Expect a single account confirmation of the existing 0.0202 USDT t3 commission, even with two copies in each statement. The status of a disputed replacement must be `BLOCKED` for the specific fee history mismatch. A successful sale must leave 299.2985 USDT in the target. Check both stopped restarts after the sale separately from those after an interruption. See the evidence and limits.
 
 ### Native partial fills on a paused Worker
 
@@ -2151,7 +2262,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Repeated report control failed' }
 if ($LASTEXITCODE -ne 0) { throw 'Interrupted repeated report failed' }
 ```
 
-Require the two 0.2 BTC trades to have different native IDs and the same order, time and price. Check 80.8 USDT reserved after the first posting and 60.6 after the second. The 0.6 BTC trade completes the other order while the history cursor is open. The staged callback must see three fills and two terminals. A fresh non-sale book is published through the local Reader before launch. Keep the normal deadline checks. At each volatile cut require the original candidate file. At handoff require the verified replacement. Compare two later ordinary starts to the stored launch receipt and both strategy accounts. See [observed results and limitations](../plans/2.5.0/evidence/engine/partial.md).
+Require the two 0.2 BTC trades to have different native IDs and the same order, time and price. Check 80.8 USDT reserved after the first posting and 60.6 after the second. The 0.6 BTC trade completes the other order while the history cursor is open. The staged callback must see three fills and two terminals. A fresh non-sale book is published through the local Reader before launch. Keep the normal deadline checks. At each volatile cut require the original candidate file. At handoff require the verified replacement. Compare two later ordinary starts to the stored launch receipt and both strategy accounts. See observed results and limitations.
 
 ### Interrupt a managed callback before publication
 
@@ -2175,7 +2286,7 @@ foreach ($cut in 'before-callback','first-fill','first-terminal','second-fill','
 if ($LASTEXITCODE -ne 0) { throw 'Uninterrupted callback control failed' }
 ```
 
-At each of the first five cuts require the managed PID, exact partial Python memory digest, unchanged source and candidate files, launch receipt, both consumed approvals, unchanged Journal and a stopped gateway. Once the Worker exits, retire both interruption signals before starting the ordinary Services. At handoff require the verified replacement image instead. Inspect the stopped status, original receipt and new approval refusal on both restarts. See [measured outcomes and scope](../plans/2.5.0/evidence/engine/window.md).
+At each of the first five cuts require the managed PID, exact partial Python memory digest, unchanged source and candidate files, launch receipt, both consumed approvals, unchanged Journal and a stopped gateway. Once the Worker exits, retire both interruption signals before starting the ordinary Services. At handoff require the verified replacement image instead. Inspect the stopped status, original receipt and new approval refusal on both restarts. See measured outcomes and scope.
 
 ### Paused Python fill policy
 
@@ -2205,7 +2316,7 @@ foreach ($review in 'approved','worker','gateway') {
 }
 ```
 
-For this initial synthetic stream only, use 750 ms between updates to keep cold interpreter start separate from the stale-position test. Refuse any unexpected historical rejection. Match any single outstanding checkpoint proposal at freeze to its own accepted no-order in PostgreSQL. Require the actual pause to drain all proposals. Check four ordered observations on the original target and no market or accepted-decision cursor advance during catch-up. At a 100.5 bid two fills should suffice for one sale with threshold two, while threshold three should accept a no-order. The [independent oracle](tools/paper_paused_fills.py) compares raw engine contents and callback digests with Journal-derived history. See [the evidence and limits](../plans/2.5.0/evidence/engine/fills.md).
+For this initial synthetic stream only, use 750 ms between updates to keep cold interpreter start separate from the stale-position test. Refuse any unexpected historical rejection. Match any single outstanding checkpoint proposal at freeze to its own accepted no-order in PostgreSQL. Require the actual pause to drain all proposals. Check four ordered observations on the original target and no market or accepted-decision cursor advance during catch-up. At a 100.5 bid two fills should suffice for one sale with threshold two, while threshold three should accept a no-order. The [independent oracle](tools/paper_paused_fills.py) compares raw engine contents and callback digests with Journal-derived history. See the evidence and limits.
 
 ### Managed PAPER input continuity and observations
 
@@ -2236,11 +2347,11 @@ foreach ($review in 'approved','worker','gateway') {
 if ($LASTEXITCODE -ne 0) { throw 'Ordinary split control failed' }
 ```
 
-Require the [independent projection](tools/paper_paused_observer.py) to match exactly two fills and two terminals on the paused target alone. The five original market fields must survive the account refresh. Changing the old checkpoint must leave the installation paused and the new approval pair unused. Replacing the observed count in a newer pending generation must block first admission. Retain the two ordinary replacements after a lost handoff. In the delayed placement runs, require a durable no-order before retaining or removing a review, then match the trade to the simulator tape or the refusal to an unchanged book. See [the controlled evidence](../plans/2.5.0/evidence/engine/managed.md).
+Require the [independent projection](tools/paper_paused_observer.py) to match exactly two fills and two terminals on the paused target alone. The five original market fields must survive the account refresh. Changing the old checkpoint must leave the installation paused and the new approval pair unused. Replacing the observed count in a newer pending generation must block first admission. Retain the two ordinary replacements after a lost handoff. In the delayed placement runs, require a durable no-order before retaining or removing a review, then match the trade to the simulator tape or the refusal to an unchanged book. See the controlled evidence.
 
 ### Paused Worker progress by Journal position
 
-Use the same four controlled features and offline toolchain as [the stopped recovery procedure](#revision-4-local-readers-and-stopped-recovery). Run the library selection and build all nine programs. Copy the matching library test executable reported by Cargo as `test-owner.exe` alongside the nine programs in a new `plans/2.5.0/work/r4-callback/controlled-NN` directory. Keep an adjacent `controlled-NN.json` array of ten `file` and SHA-256 `Hash` pairs and `controlled-NN-native.json` containing the result of `integrated.content(integrated.SOURCE / "native")` from the plan harness. The driver compares both manifests, native files, the private staged executables and callback dependencies. A different source tree requires a new build. The [retained results](../plans/2.5.0/evidence/engine/callback.md) identify the input versions.
+Use the same four controlled features and offline toolchain as [the stopped recovery procedure](#revision-4-local-readers-and-stopped-recovery). Run the library selection and build all nine programs. Copy the matching library test executable reported by Cargo as `test-owner.exe` alongside the nine programs in a new `plans/2.5.0/work/r4-callback/controlled-NN` directory. Keep an adjacent `controlled-NN.json` array of ten `file` and SHA-256 `Hash` pairs and `controlled-NN-native.json` containing the result of `integrated.content(integrated.SOURCE / "native")` from the plan harness. The driver compares both manifests, native files, the private staged executables and callback dependencies. A different source tree requires a new build. The retained results identify the input versions.
 
 Run from the checkout root against disposable loopback PostgreSQL. The label below illustrates one new retained set. Replace it with an unused number. Leave old evidence intact. Keep assertions enabled.
 
@@ -2267,11 +2378,11 @@ foreach ($binding in @('python','rust_process','builtin')) {
 & $py -X utf8 -B plans/2.5.0/harness/check_rv5_steps.py "$work/python-new.log" "$work/rust_process-new.log" "$work/builtin-new.log"
 ```
 
-For each binding, compare every step and the first decision with its own uninterrupted reference. Verify two reads per acknowledgement, all original anchors, independent capture and restore PIDs, full service readback, no second fee and no peer request. The built-in receives no callbacks. A source change after the build, missing preparation, altered candidate, blocked confirmation, loss of the final Journal pin or incorrect rejection must fail. The [retained harness](../plans/2.5.0/harness/pg_run.py) never grants a send lease. Its [separate comparison](../plans/2.5.0/harness/check_rv5_steps.py) checks the three logs against each other.
+For each binding, compare every step and the first decision with its own uninterrupted reference. Verify two reads per acknowledgement, all original anchors, independent capture and restore PIDs, full service readback, no second fee and no peer request. The built-in receives no callbacks. A source change after the build, missing preparation, altered candidate, blocked confirmation, loss of the final Journal pin or incorrect rejection must fail. The retained harness never grants a send lease. Its separate comparison checks the three logs against each other.
 
 ### Paused PAPER snapshot and concurrent delivery
 
-Keep the environment and controlled builds from [the stopped recovery procedure](#revision-4-local-readers-and-stopped-recovery). Run from the checkout root. Use a separate copy of the nine executables and matching Runtime test binary for a fresh run. The retained selection below is specific to this [private experiment](../plans/2.5.0/evidence/engine/overlap.md). Keep assertions enabled and PostgreSQL disposable. Run the process cases in sequence.
+Keep the environment and controlled builds from [the stopped recovery procedure](#revision-4-local-readers-and-stopped-recovery). Run from the checkout root. Use a separate copy of the nine executables and matching Runtime test binary for a fresh run. The retained selection below is specific to this private experiment. Keep assertions enabled and PostgreSQL disposable. Run the process cases in sequence.
 
 ```powershell
 cargo +1.100.1 test --locked --offline --manifest-path $manifest -p myrmeon-runtime --lib --features $features -j 2 -- shared_paper_ catch_up_checkpoint_ recovery::overlap:: service::lifecycle::resume:: worker::tests:: task02_service task03_ service::tests::task0 --test-threads=1
@@ -2305,7 +2416,7 @@ $fixture = @('--bin-dir',$bin,'--pg-bin',$pg,'--test-owner',"$bin/test-owner.exe
 
 Keep Python assertions enabled. The [parent](tools/paper_held_rejection.py) must witness the frame held before socket delivery, verify the live Worker executable and derive the final unclean checkpoint before using it. Require a failed read after the first cut, a single synced publication at the second cut, a lock conflict for both competing processes at each cut and two identical reads per replacement. Match the original approval use, stopped Service, balances, sibling, tape, historical command reply and Journal. An ordinary restart without the extra switch stays diagnostic. For the separate clean route repeat the three [first placement checks](#shared-paper-first-placement-after-no-order) using this same retained directory.
 
-Run `check_local_depth.py`, `check_local_simulation.py`, `check_cash_extension.py`, `check_signal_target.py` and `check_covered_session.py` under `plans/2.5.0/harness` with the same interpreter and the retained `myrmeon-replay.exe` as the only argument. [Scope and results](../plans/2.5.0/evidence/engine/receipt.md) distinguish the synthetic markets from the shared Worker test.
+Run `check_local_depth.py`, `check_local_simulation.py`, `check_cash_extension.py`, `check_signal_target.py` and `check_covered_session.py` under `plans/2.5.0/harness` with the same interpreter and the retained `myrmeon-replay.exe` as the only argument. Scope and results distinguish the synthetic markets from the shared Worker test.
 
 ### Shared PAPER first placement after no order
 
@@ -2326,7 +2437,7 @@ Require the approved case to use the economic revision of the durable no-order r
 
 ### Local cash depth and interrupted simulation
 
-Use the variables above. The [inspection check](../plans/2.5.0/harness/check_local_depth.py) passes a byte-pinned request on standard input, checks the effective role and repeats the same query. The two isolated database runs each use a fresh cluster. Run them separately. The ignored Journal child is started by its parent only.
+Use the variables above. The inspection check passes a byte-pinned request on standard input, checks the effective role and repeats the same query. The two isolated database runs each use a fresh cluster. Run them separately. The ignored Journal child is started by its parent only.
 
 ```powershell
 cargo +1.100.1 check --offline --locked --manifest-path $manifest -p myrmeon-runtime --lib --bin myrmeon-replay -j 2
@@ -2337,7 +2448,7 @@ cargo +1.100.1 test --offline --locked --manifest-path $manifest -p myrmeon-runt
 & $py -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 2 --features $features --ignored-lib local_pg_backtest_loss
 ```
 
-Compare [the four economic traces](../plans/2.5.0/evidence/engine/spot.md) and both PostgreSQL cuts. The unclaimed observers must retain 80.08 USD twice at sequence 12. Only with the original response and matching history can the recovery harness post the partial through 14 and cancellation through 15. Require zero new simulator orders, unchanged earlier epochs, two cold comparisons and cleanup. The simulator parent, strategy test process and Journal are separate. This does not exercise a product Service restart or a real strategy Worker takeover.
+Compare the four economic traces and both PostgreSQL cuts. The unclaimed observers must retain 80.08 USD twice at sequence 12. Only with the original response and matching history can the recovery harness post the partial through 14 and cancellation through 15. Require zero new simulator orders, unchanged earlier epochs, two cold comparisons and cleanup. The simulator parent, strategy test process and Journal are separate. This does not exercise a product Service restart or a real strategy Worker takeover.
 
 ## Native transport measurements
 
@@ -2351,7 +2462,7 @@ cargo test --manifest-path source/native/Cargo.toml --features interval,polymark
 
 Check complete and fragmented ticket delivery separately from unsolicited HTTP bytes, expiry and ambiguous replies. A refused first write must send zero request bytes. A possible write must never trigger automatic resubmission.
 
-Use the [loopback latency procedure](../plans/2.5.0/evidence/phase0/transport-pair.md#current-controlled-transport) for the optional four-policy comparison. It uses an ignored test in the controlled Runtime library. Allow five minutes after compilation for actual 60-second intervals. The separate two-order baseline check uses its own pinned inputs.
+Use the loopback latency procedure for the optional four-policy comparison. It uses an ignored test in the controlled Runtime library. Allow five minutes after compilation for actual 60-second intervals. The separate two-order baseline check uses its own pinned inputs.
 
 ## Private 2.5.0 controlled integration
 
@@ -2384,11 +2495,11 @@ $fixture = @("--bin-dir",$bin,"--pg-bin","D:\myrmeon-pg-win\pgsql\bin","--test-o
 & $py -B $probe @fixture --batch --loss --split --first-cut two-inputs-approved --receipt-restart
 ```
 
-[Process evidence](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#two-pending-orders-in-shared-paper) includes the delivery split, stopped replacements and refusal controls. The split option requires batch and loss. Check PostgreSQL before the first interruption, both ledger allocations and the approval registry. The incremental directory is not a release snapshot.
+Process evidence includes the delivery split, stopped replacements and refusal controls. The split option requires batch and loss. Check PostgreSQL before the first interruption, both ledger allocations and the approval registry. The incremental directory is not a release snapshot.
 
 ### Historical Spot ownership after order loss
 
-For [original Service receipts](../plans/2.5.0/evidence/phase3/resource-fence.md#original-service-placement-receipts), use the same controlled `$bin` and `$py` as above. The test directory must support hard links. Include the freshly built four-feature trading service. These checks run private supervised Workers, a loopback peer and separate disposable database clusters.
+For original Service receipts, use the same controlled `$bin` and `$py` as above. The test directory must support hard links. Include the freshly built four-feature trading service. These checks run private supervised Workers, a loopback peer and separate disposable database clusters.
 
 ```powershell
 $pg = "D:\myrmeon-pg-win\pgsql\bin"
@@ -2396,9 +2507,9 @@ $pg = "D:\myrmeon-pg-win\pgsql\bin"
 & $py -X utf8 -B source/tools/check_desk_funding.py $bin $pg --scenario parallel-receipts
 ```
 
-The first case stops the original Service after acceptance of the third POST and before response headers. Expect five capital links, two ACKs and four holds totaling 21.021 USDT. The second case tests an earlier four-link copy and a complete import. Expect eight rejections of altered inputs, 18.9189 USDT held through fee confirmation and 10.5105 after the ninth observation. Check the [two-book settlement](../plans/2.5.0/evidence/phase3/resource-fence.md#settlement-after-contract-activation), three operator lease refusals across both commands, zero recovery writes and two exhausted replays per import.
+The first case stops the original Service after acceptance of the third POST and before response headers. Expect five capital links, two ACKs and four holds totaling 21.021 USDT. The second case tests an earlier four-link copy and a complete import. Expect eight rejections of altered inputs, 18.9189 USDT held through fee confirmation and 10.5105 after the ninth observation. Check the two-book settlement, three operator lease refusals across both commands, zero recovery writes and two exhausted replays per import.
 
-With the four-feature test owner and `$py` and `$fixture` defined above, run the [quarantined Service case](../plans/2.5.0/evidence/phase3/resource-fence.md#quarantined-replacement-service) separately. The command creates a temporary writer, local HTTPS peer, isolated credential profile and disposable PostgreSQL cluster. It deliberately kills its own test processes. Use the library test executable from the matching controlled build.
+With the four-feature test owner and `$py` and `$fixture` defined above, run the quarantined Service case separately. The command creates a temporary writer, local HTTPS peer, isolated credential profile and disposable PostgreSQL cluster. It deliberately kills its own test processes. Use the library test executable from the matching controlled build.
 
 ```powershell
 & $py -X utf8 -B source/tools/check_spot_archive_service.py @fixture --faults --interrupt
@@ -2406,22 +2517,22 @@ With the four-feature test owner and `$py` and `$fixture` defined above, run the
 
 Require a killed six-placement writer, rejection of an altered owner before compilation and six rejected Service starts. Each of 18 committed observations must be interrupted before the Service applies its Journal reply. Expect 21 blocked boots with fresh Journal processes, zero recovery writes, a terminal prefix of 18 and two unchanged final replays. The independent Journal test below instead interrupts the client before it reads the reply.
 
-From the checkout root run the [controlled receipt and history cases](../plans/2.5.0/evidence/phase3/resource-fence.md#historical-spot-ownership-after-order-loss) against the existing isolated test targets. The opt-in PostgreSQL command below selects only the Runtime library. It needs the local PostgreSQL tools and the existing harness environment. The harness creates and removes a disposable loopback database.
+From the checkout root run the controlled receipt and history cases against the existing isolated test targets. The opt-in PostgreSQL command below selects only the Runtime library. It needs the local PostgreSQL tools and the existing harness environment. The harness creates and removes a disposable loopback database.
 
 ```powershell
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/test_pg_evidence.py
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures --ignored-lib rv1_pg_origins
 ```
 
-Require a rejected absent watermark, a verified epoch-one zero and seventeen commits with unread replies. At prefix seven expect two fills on 701, a canceled 702, open 703 and 704 and fees of 0.004 and 0.006 USDT. Require 36.036 USDT held after terminal identification and 26.026 after separate [unfilled cancellation confirmation](../plans/2.5.0/evidence/phase3/resource-fence.md#confirming-unfilled-cancellations). After [posting 701](../plans/2.5.0/evidence/phase3/resource-fence.md#posting-after-order-loss), require 19.99 USDT and 0.1 BTC in A, unchanged siblings, and 20.02 USDT still held. The Journal and Gateway checks do not exercise the desktop.
+Require a rejected absent watermark, a verified epoch-one zero and seventeen commits with unread replies. At prefix seven expect two fills on 701, a canceled 702, open 703 and 704 and fees of 0.004 and 0.006 USDT. Require 36.036 USDT held after terminal identification and 26.026 after separate unfilled cancellation confirmation. After posting 701, require 19.99 USDT and 0.1 BTC in A, unchanged siblings, and 20.02 USDT still held. The Journal and Gateway checks do not exercise the desktop.
 
-Continue through [the later batches](../plans/2.5.0/evidence/phase3/resource-fence.md#successive-spot-postings). Require the manual purchase at prefix nine, the open strategy sale at ten and the settled sale at twelve. At this intermediate cut only 704 stays held. Verify the remaining A lot references 9002 and the desk owns its separate 0.1 BTC. The earlier prefix-seven figures describe the intermediate cut.
+Continue through the later batches. Require the manual purchase at prefix nine, the open strategy sale at ten and the settled sale at twelve. At this intermediate cut only 704 stays held. Verify the remaining A lot references 9002 and the desk owns its separate 0.1 BTC. The earlier prefix-seven figures describe the intermediate cut.
 
-Advance through [partial terminals](../plans/2.5.0/evidence/phase3/resource-fence.md#partial-terminals-after-order-loss). Require 17 replacements with unread replies, 18 events and 19 streams. After prefix 18 only 704 remains held. Require the six original signed POSTs and no replacement writes. For an exact full page, the separate signed history scanner must recheck the origin even after an empty successor. The missing-tail case must still reach the closing wallet and fail reconciliation. With both fixture features, verify 11 complete 12-request reads plus the additional 702 omission. Change only one digest per refusal and require an unchanged ledger before the positive payment.
+Advance through partial terminals. Require 17 replacements with unread replies, 18 events and 19 streams. After prefix 18 only 704 remains held. Require the six original signed POSTs and no replacement writes. For an exact full page, the separate signed history scanner must recheck the origin even after an empty successor. The missing-tail case must still reach the closing wallet and fail reconciliation. With both fixture features, verify 11 complete 12-request reads plus the additional 702 omission. Change only one digest per refusal and require an unchanged ledger before the positive payment.
 
 ### Existing controlled integration procedures
 
-Run from the private checkout with assertions enabled, a Visual Studio x64 developer prompt, the harness Python with pg8000 and disposable PostgreSQL. See [shutdown replies](../plans/2.5.0/evidence/phase1/drain.md#withheld-close-acknowledgement-and-simultaneous-writers) for controlled features and expected D values. Never substitute these binaries for product builds.
+Run from the private checkout with assertions enabled, a Visual Studio x64 developer prompt, the harness Python with pg8000 and disposable PostgreSQL. See shutdown replies for controlled features and expected D values. Never substitute these binaries for product builds.
 
 ```powershell
 $bin = "plans/2.5.0/work/integrated-27-window/bin"
@@ -2430,13 +2541,13 @@ $pg = "D:\myrmeon-pg-win\pgsql\bin"
 ..\testpy\Scripts\python.exe -B source/tools/check_desk_funding.py $bin $pg --scenario auto-renew --renewal-boundary two-occurrences
 ```
 
-For [private Grants](../plans/2.5.0/evidence/phase4/authority.md#explicit-controlled-renewal-watcher) check each independent switch, cold replay and original receipts. The two-occurrence watcher test has short wall-clock deadlines. Check both PostgreSQL intent and confirmation pairs, command identities, unchanged generation and the hard end cap. A timeout is inconclusive.
+For private Grants check each independent switch, cold replay and original receipts. The two-occurrence watcher test has short wall-clock deadlines. Check both PostgreSQL intent and confirmation pairs, command identities, unchanged generation and the hard end cap. A timeout is inconclusive.
 
-[Window verification](../plans/2.5.0/evidence/phase7/desktop-reports.md#reopening-a-native-report-in-webview2) requires a custom-protocol debug application with a private identifier, a staged consumer, CPython 3.12 and separate Playwright test dependencies. Run [desktop_window.py](../plans/2.5.0/harness/desktop_window.py) with the consumer directory and `--research`, then the same consumer and `--reopen <sandbox path>`. Check task identity and both fill rows in the second window.
+Window verification requires a custom-protocol debug application with a private identifier, a staged consumer, CPython 3.12 and separate Playwright test dependencies. Run desktop_window.py with the consumer directory and `--research`, then the same consumer and `--reopen <sandbox path>`. Check task identity and both fill rows in the second window.
 
 ### Shared PAPER and simultaneous orders
 
-From the private checkout root, run [the delayed attribution probe](../plans/2.5.0/evidence/phase3/resource-fence.md#postgresql-commit-without-a-client-acknowledgement) with the local disposable cluster harness. Without a snapshot this selection uses only the incremental checkout library under work/settle10. It does not certify an executable suite.
+From the private checkout root, run the delayed attribution probe with the local disposable cluster harness. Without a snapshot this selection uses only the incremental checkout library under work/settle10. It does not certify an executable suite.
 
 ```powershell
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures --ignored-lib rc3_pg_attribution
@@ -2446,7 +2557,7 @@ Require commits 28 and 30, two Journal restarts, zero new order writes, 30 datab
 
 The shared13 commands below describe a historical build. Substitute a matching current snapshot and owner for new runs. The snapshot guard rejects stale sources. Exclude incomplete shared14. With current binaries also run the settlement probe with `--loss --disputed-timeline` to check rejection before any fill posting.
 
-For [shared pause before fill delivery](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#shared-pause-before-fill-delivery) use a pinned four-feature controlled build with its matching library test owner. The first owner holds delivery after SimVenue's write. The first replacement exposes both actual ledgers. The activation owner is ordinary except during the explicit receipt interruption. Two further ordinary owners in that case must stay stopped.
+For shared pause before fill delivery use a pinned four-feature controlled build with its matching library test owner. The first owner holds delivery after SimVenue's write. The first replacement exposes both actual ledgers. The activation owner is ordinary except during the explicit receipt interruption. Two further ordinary owners in that case must stay stopped.
 
 ```powershell
 $py = "..\testpy\Scripts\python.exe"
@@ -2469,13 +2580,13 @@ $fixture = @("--bin-dir",$bin,"--pg-bin",$pg,"--test-owner",$owner)
 
 Use `--replay-terminal` only with `--loss`. The probe appends one duplicate after the terminal in each of two private copies. One repeats the occurrence time and the other changes it by one nanosecond. Require SimVenue to exit before READY for the specific closed-order conflict. The clean lane resumes from the untouched tape. For `--disputed-service` the simulator uses the original and the replacement Service sees the disputed copy. Require a blocked recovery, no new fill or terminal in PostgreSQL, the held purchase still open, unchanged approval use and zero sends. This probe ends at that replacement.
 
-For [delayed attribution and earlier history](../plans/2.5.0/evidence/phase3/resource-fence.md#delayed-spot-placement-receipts), select `rc3_`, `rc4_`, `spot_history_scan`, `venue::history`, `paper_terminal`, `shared_paper` and `paper_settlement` in the controlled Runtime library. Select `rc3_placement` for Core with client-range-fixtures. Run each ignored PostgreSQL probe separately in its guarded harness.
+For delayed attribution and earlier history, select `rc3_`, `rc4_`, `spot_history_scan`, `venue::history`, `paper_terminal`, `shared_paper` and `paper_settlement` in the controlled Runtime library. Select `rc3_placement` for Core with client-range-fixtures. Run each ignored PostgreSQL probe separately in its guarded harness.
 
-For [first typed admission](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#same-boundary-with-a-typed-schedule) require RESUME_FIRST_TRIGGER_CHANGED with both approvals unchanged. The test owner changes only the trigger schedule and derived digest. For [joint settlement](../plans/2.5.0/evidence/phase4/authority.md#joint-settlement-after-two-incomplete-histories) require two separately verified terminals in epoch 5. For the conflict case check each quarantined client. The original ACK remains unchanged through epochs 3 and 4 even though quantities match in epoch 4. Neither restart may write to the synthetic venue. Run desk scenarios separately from heavy builds. A stale book is a refused preview, never a completed test.
+For first typed admission require RESUME_FIRST_TRIGGER_CHANGED with both approvals unchanged. The test owner changes only the trigger schedule and derived digest. For joint settlement require two separately verified terminals in epoch 5. For the conflict case check each quarantined client. The original ACK remains unchanged through epochs 3 and 4 even though quantities match in epoch 4. Neither restart may write to the synthetic venue. Run desk scenarios separately from heavy builds. A stale book is a refused preview, never a completed test.
 
-Check that the old protocol refuses the held IOC. For both permitted deliveries, require independent receipt, order and fill identities plus the exact pre-fill and final heads. Missing, stale and downgraded evidence must fail before consuming approval. A mismatched first statement must prevent release even when the next statement is correct. A changed first market account must block the first proposal without a new decision. Preserve the originals, including the stopped sibling files. The [history guards](../plans/2.5.0/evidence/phase3/resource-fence.md#opening-wallet-time-and-cumulative-quantity) are selected by the Runtime filters `rc4_` and `spot_history_scan`.
+Check that the old protocol refuses the held IOC. For both permitted deliveries, require independent receipt, order and fill identities plus the exact pre-fill and final heads. Missing, stale and downgraded evidence must fail before consuming approval. A mismatched first statement must prevent release even when the next statement is correct. A changed first market account must block the first proposal without a new decision. Preserve the originals, including the stopped sibling files. The history guards are selected by the Runtime filters `rc4_` and `spot_history_scan`.
 
-For new controlled builds use [target isolation](../plans/2.5.0/evidence/joined.md#controlled-target-isolation). Retain legacy names below only to identify historical runs. Do not use shared8 or the retired matrix target. A matching manifest alone cannot certify an older shared build. The owner check compiles a separate temporary controlled client. Its normal branch never opens a desktop window.
+For new controlled builds use target isolation. Retain legacy names below only to identify historical runs. Do not use shared8 or the retired matrix target. A matching manifest alone cannot certify an older shared build. The owner check compiles a separate temporary controlled client. Its normal branch never opens a desktop window.
 
 ```powershell
 $py = "..\testpy\Scripts\python.exe"
@@ -2486,9 +2597,9 @@ if ($LASTEXITCODE) { throw "Controlled build failed" }
 & $py -B source/tools/check_desk_funding.py "$root/bin" D:\myrmeon-pg-win\pgsql\bin --scenario parallel-external
 ```
 
-For [the external bid](../plans/2.5.0/evidence/phase4/authority.md#missing-external-bid-and-fee-retention), require exactly three signed POSTs and five read-only replacements. Check the first refused observation, four inventory digests, null usable funds and the retained 20 bps fee floor after the rate returns to 10. Local reservations must stay at 15.76575 USDT.
+For the external bid, require exactly three signed POSTs and five read-only replacements. Check the first refused observation, four inventory digests, null usable funds and the retained 20 bps fee floor after the rate returns to 10. Local reservations must stay at 15.76575 USDT.
 
-Use the private Windows checkout. The [integrated harness](../plans/2.5.0/harness/integrated.py) takes a fresh source snapshot for each build and checks all nine controlled executables. Preserve existing snapshots. For another build choose an unused `integrated-*` name under the same private work directory. Use the matching four-feature Runtime library test executable for the four explicit interruption modes. Never run a normal Service in its place.
+Use the private Windows checkout. The integrated harness takes a fresh source snapshot for each build and checks all nine controlled executables. Preserve existing snapshots. For another build choose an unused `integrated-*` name under the same private work directory. Use the matching four-feature Runtime library test executable for the four explicit interruption modes. Never run a normal Service in its place.
 
 ```powershell
 $bin = "plans/2.5.0/work/integrated-27-shared5/bin"
@@ -2520,11 +2631,11 @@ $owner7 = "plans/2.5.0/work/shared-07-test-owner.exe"
 & $py -B $pair --bin-dir $bin7 --pg-bin $pg --mode receipt-restart --test-owner $owner7
 ```
 
-The [GTC probe](../plans/2.5.0/evidence/phase4/authority.md#complementary-gaps-across-restarted-owners) expects three signed POSTs, three concurrent holds, two opposite single-trade omissions, full B retention until one complete response and exactly one settlement per trade. The [history check](../plans/2.5.0/evidence/phase3/resource-fence.md#cross-checking-recent-spot-history) separately exercises recent and forward arrays in the RC4 synthetic account. Do not infer complete venue history from point queries.
+The GTC probe expects three signed POSTs, three concurrent holds, two opposite single-trade omissions, full B retention until one complete response and exactly one settlement per trade. The history check separately exercises recent and forward arrays in the RC4 synthetic account. Do not infer complete venue history from point queries.
 
-The [dual gap](../plans/2.5.0/evidence/phase4/authority.md#two-unknown-gtc-histories) requires two simultaneous unknowns, complementary incomplete trade pages and B settling before A. The [in-flight checks](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#shared-ioc-delivery-after-scoped-stop) hold the second simulated IOC after the venue tape write. Require shared pause refusal, scoped STOP, a 101 USDT hold and either delivery or original owner loss. Check each ledger independently with the instrumented library owner at both restarts. Leave both strategies stopped. For first-expiry hold the first proposal past the common approval expiry with both approvals still present. A run that misses the pre-expiry marker is inconclusive.
+The dual gap requires two simultaneous unknowns, complementary incomplete trade pages and B settling before A. The in-flight checks hold the second simulated IOC after the venue tape write. Require shared pause refusal, scoped STOP, a 101 USDT hold and either delivery or original owner loss. Check each ledger independently with the instrumented library owner at both restarts. Leave both strategies stopped. For first-expiry hold the first proposal past the common approval expiry with both approvals still present. A run that misses the pre-expiry marker is inconclusive.
 
-Use the [shared9 owner](../plans/2.5.0/evidence/joined.md#shared9-controlled-snapshot) for the two [reviewer changes](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#changing-one-reviewer-before-the-first-decision). Both consumed references must remain present. Require only the selected approval digest to change and no post-pause decision after both replacement owners close.
+Use the shared9 owner for the two reviewer changes. Both consumed references must remain present. Require only the selected approval digest to change and no post-pause decision after both replacement owners close.
 
 ```powershell
 foreach ($mode in "first-worker-change","first-gateway-change") {
@@ -2533,11 +2644,11 @@ foreach ($mode in "first-worker-change","first-gateway-change") {
 }
 ```
 
-With `parallel-equal`, the personal order and both strategy bids are each 0.05 BTC at 105. Require three different native order IDs and 15.76575 USDT held. The optional switch matrix opens four independent synthetic accounts. The Task and both contracts remain bounded in all four. Verify each [capital and transport record](../plans/2.5.0/evidence/phase4/authority.md#three-identical-bids). With `receipt-restart`, lose the first resumed sale receipt after settlement and require a replacement Worker to restore it. Stop that Worker. Start two more ordinary Services. Replay the same authorization command and market prefix and supply one fresh depth update to each Service. Require the original launch receipt, both STOPs and zero new postings other than recovery observations. See [post-sale recovery](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#stopped-restarts-after-a-shared-sale).
+With `parallel-equal`, the personal order and both strategy bids are each 0.05 BTC at 105. Require three different native order IDs and 15.76575 USDT held. The optional switch matrix opens four independent synthetic accounts. The Task and both contracts remain bounded in all four. Verify each capital and transport record. With `receipt-restart`, lose the first resumed sale receipt after settlement and require a replacement Worker to restore it. Stop that Worker. Start two more ordinary Services. Replay the same authorization command and market prefix and supply one fresh depth update to each Service. Require the original launch receipt, both STOPs and zero new postings other than recovery observations. See post-sale recovery.
 
 For `parallel-external` leave all three bids open. The synthetic account adds order 9904 with A's client ID and no matching local installation. First withhold both wallet commission fields and require refusal. Next supply the 10 basis point rates and verify one account-level inventory event. Omit 9904 on the next page. Require the original liability to survive and compare the independently reconstructed projection with the Journal digest. All owners must remain stopped after the initial placements. This case performs no external placement or cancellation.
 
-For [shared authorization](docs/adr/0068-shared-paper-restart.md), begin each case with two managed installations, settled purchases and an explicit sibling STOP. Verify the original approval, a separate Gateway approval, two uses recorded for one command, the first durable decision and unchanged sibling evidence. Expect a missing terminal to prevent launch despite matching balances. After a second sibling STOP and writer loss require both fences at the fourth owner. The sale should produce a single new fill and 299.5 USDT for the target. The sibling keeps 1 BTC and 99 USDT. At first admission, withdraw only Gateway approval, withdraw only Worker approval or change one byte of the stopped sibling checkpoint. Require a new PAUSED_RESUME_BLOCKED record for the target and the exact reason after the hold. After both owners exit, verify the two stream prefixes and query for zero decision, order, fill and transport records in both epochs. The receipt interruption replaces the Worker after the durable sale. See [process results](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#shared-paper-restart-with-two-approvals).
+For [shared authorization](docs/adr/0068-shared-paper-restart.md), begin each case with two managed installations, settled purchases and an explicit sibling STOP. Verify the original approval, a separate Gateway approval, two uses recorded for one command, the first durable decision and unchanged sibling evidence. Expect a missing terminal to prevent launch despite matching balances. After a second sibling STOP and writer loss require both fences at the fourth owner. The sale should produce a single new fill and 299.5 USDT for the target. The sibling keeps 1 BTC and 99 USDT. At first admission, withdraw only Gateway approval, withdraw only Worker approval or change one byte of the stopped sibling checkpoint. Require a new PAUSED_RESUME_BLOCKED record for the target and the exact reason after the hold. After both owners exit, verify the two stream prefixes and query for zero decision, order, fill and transport records in both epochs. The receipt interruption replaces the Worker after the durable sale. See process results.
 
 ### Additional connected checks
 
@@ -2558,13 +2669,13 @@ $desk = "source/tools/check_desk_funding.py"
 ..\testpy\Scripts\python.exe -B $desk $bin $pg --scenario auto-renew --renewal-boundary cancel-after-receipt
 ```
 
-The first two commands require four separate switch combinations, each with a single manual order, two funded Tasks, and either a cancelled hold or an attributed IOC fill. The restart variant keeps both Tasks funded, so no principal returns should mask an erroneous balance. The extension variant requires both running Workers to survive a review made before a manual reservation. The watcher case requires the cancelled rule to remain cancelled after receipt reconciliation. See [controlled authority](../plans/2.5.0/evidence/phase4/authority.md).
+The first two commands require four separate switch combinations, each with a single manual order, two funded Tasks, and either a cancelled hold or an attributed IOC fill. The restart variant keeps both Tasks funded, so no principal returns should mask an erroneous balance. The extension variant requires both running Workers to survive a review made before a manual reservation. The watcher case requires the cancelled rule to remain cancelled after receipt reconciliation. See controlled authority.
 
-Both overlap cases require Worker trades 22 and 33 while the manual bid holds 10.1101 USDT. The ordinary case cancels the bid after both fills. The cut case kills the disposable process tree before B receives the response and retains the bid. Check the signed requests, contract pages, balances and durable events after two stopped restarts. The settlement case repeats a manual IOC across all four switch combinations. Require the same PostgreSQL prefix before and after losing the first recovery collector, then one settlement and no further writes. See [Spot interruption evidence](../plans/2.5.0/evidence/phase4/authority.md#spot-interruptions-and-overlapping-orders).
+Both overlap cases require Worker trades 22 and 33 while the manual bid holds 10.1101 USDT. The ordinary case cancels the bid after both fills. The cut case kills the disposable process tree before B receives the response and retains the bid. Check the signed requests, contract pages, balances and durable events after two stopped restarts. The settlement case repeats a manual IOC across all four switch combinations. Require the same PostgreSQL prefix before and after losing the first recovery collector, then one settlement and no further writes. See Spot interruption evidence.
 
-The [shared PAPER check](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#shared-paper-authorization-boundaries) requires two active sessions to retain their original authority after pause refusal. Its second database checks resume refusal after adding a managed name at restart. A third database keeps the lane exclusive and compares the first authorized decision with the uninterrupted baseline. Keep the synthetic approval and native Replay wrapper confined to the disposable fixture.
+The shared PAPER check requires two active sessions to retain their original authority after pause refusal. Its second database checks resume refusal after adding a managed name at restart. A third database keeps the lane exclusive and compares the first authorized decision with the uninterrupted baseline. Keep the synthetic approval and native Replay wrapper confined to the disposable fixture.
 
-Use the [database selections](../plans/2.5.0/evidence/joined.md#default-libraries-and-journal-fault-checks) with a dedicated debug target. For the last command, build the matching debug control client first and prepare the [private Tauri window](../plans/2.5.0/evidence/phase7/desktop-reports.md#reopening-a-native-report-in-webview2). Keep the locked Python 3.12 runtime and the separate Playwright test environment available.
+Use the database selections with a dedicated debug target. For the last command, build the matching debug control client first and prepare the private Tauri window. Keep the locked Python 3.12 runtime and the separate Playwright test environment available.
 
 ```powershell
 $env:CARGO_TARGET_DIR = (Resolve-Path plans/2.5.0/work/joined-native).Path
@@ -2575,9 +2686,9 @@ $flags = "interval,polymarket-native,capital-controlled-fixtures,client-range-fi
 ..\testpy\Scripts\python.exe -B plans/2.5.0/harness/pg_run.py --jobs 1 --features $flags --ignored-lib x01_pg_replacement_history --x01-window
 ```
 
-The optional `--x01-refusal-profile plans/2.5.0/work/product-27b` requires the matching [optimized client and inventory](../plans/2.5.0/evidence/phase8/consumers.md#source-identity-and-the-latest-optimized-rerun) in the product target. It adds six negative control queries. The optimized program must reject the private fixture opening with code 2, no returned data and the reviewed-opening diagnostic. Only the controlled client may serve the positive WebView2 reads. See [scope and precise results](../plans/2.5.0/evidence/phase5/order-history.md#independent-review-and-the-product-boundary).
+The optional `--x01-refusal-profile plans/2.5.0/work/product-27b` requires the matching optimized client and inventory in the product target. It adds six negative control queries. The optimized program must reject the private fixture opening with code 2, no returned data and the reviewed-opening diagnostic. Only the controlled client may serve the positive WebView2 reads. See scope and precise results.
 
-Require two groups of four held readers, independent heads 12 and 18, two [desktop database reads](../plans/2.5.0/evidence/phase5/order-history.md#desktop-queries-against-the-disposable-journal), an unchanged final prefix, window cleanup and cluster removal. To exercise the [two-generation layout](../plans/2.5.0/evidence/phase8/consumers.md#two-desktop-generations-in-webview2), run `selection_window.py` under the isolated 3.12 interpreter with the staged consumer and the completed research sandbox as arguments. Pass both arguments plus the printed private prefix to `selection_refusals.py`. Check normal close, replacement refusal while active, the three distinct refusal messages and exit code 1 for each refused launch.
+Require two groups of four held readers, independent heads 12 and 18, two desktop database reads, an unchanged final prefix, window cleanup and cluster removal. To exercise the two-generation layout, run `selection_window.py` under the isolated 3.12 interpreter with the staged consumer and the completed research sandbox as arguments. Pass both arguments plus the printed private prefix to `selection_refusals.py`. Check normal close, replacement refusal while active, the three distinct refusal messages and exit code 1 for each refused launch.
 
 ## Retained Windows consumers
 
@@ -2594,11 +2705,11 @@ python -I -B source/desktop/bridge/tests/test_fault_observations.py
 python -B source/tools/test_verify_cpu_affinity.py
 ```
 
-On a Windows host with eligible complete SMT cores, use a new disposable output directory and matching native executables for `python -I -B source/tools/verify_cpu_affinity.py --bin $bins --output $fresh --python $pythonExe --bridge source/desktop/bridge/workbench_bridge.py`. Require a ready and hello exchange, independent mask observation and restoration. From `source/desktop` run `node tests/check_lane_faults.cjs`. Verify real displayed run labels and account controls separately. See [Windows evidence](../plans/2.5.0/evidence/phase8/consumers.md#windows-runtime-retirement).
+On a Windows host with eligible complete SMT cores, use a new disposable output directory and matching native executables for `python -I -B source/tools/verify_cpu_affinity.py --bin $bins --output $fresh --python $pythonExe --bridge source/desktop/bridge/workbench_bridge.py`. Require a ready and hello exchange, independent mask observation and restoration. From `source/desktop` run `node tests/check_lane_faults.cjs`. Verify real displayed run labels and account controls separately. See Windows evidence.
 
 ## Windows selection and recovery controls
 
-From the private development root run each fixture under Windows PowerShell 5.1 and PowerShell 7. Use an isolated temporary directory. These checks create synthetic packages and selectors under `plans/2.5.0/work`. Never pass a product prefix. Require the [phase 8 outcomes](../plans/2.5.0/evidence/phase8/consumers.md#physical-selection).
+From the private development root run each fixture under Windows PowerShell 5.1 and PowerShell 7. Use an isolated temporary directory. These checks create synthetic packages and selectors under `plans/2.5.0/work`. Never pass a product prefix. Require the phase 8 outcomes.
 
 ```powershell
 foreach ($hostExe in 'powershell.exe','pwsh.exe') {
@@ -2617,7 +2728,7 @@ From `source/mcp` run `python -B -m unittest tests.test_session_entry tests.test
 
 With matching fixture binaries and disposable PostgreSQL, run the scenarios separately from the private development root. For the callback check repeat with `builtin` and `rust_process` in place of `python`. The peer must refuse each proposed draft, with zero sends through five owner replacements. The desk cases each require one posting after a lost response and a cold retry.
 
-Use the explicit snapshot option below for new controlled runs. See [isolated callback verification](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#isolated-shared11-callback-runs). Require a private capture path under a new rv5-pg directory, the snapshot Worker hash at every check, one contract match, two exclusions, three rejected restored proposals, 34 events and seven streams for the combined fee and handoff case. The default shared directory does not prove the same provenance.
+Use the explicit snapshot option below for new controlled runs. See isolated callback verification. Require a private capture path under a new rv5-pg directory, the snapshot Worker hash at every check, one contract match, two exclusions, three rejected restored proposals, 34 events and seven streams for the combined fee and handoff case. The default shared directory does not prove the same provenance.
 
 ```powershell
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --snapshot plans/2.5.0/work/integrated-27-shared13 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures --ignored-lib rv5_pg_paused --rv5-service --rv5-capture --rv5-contract python --rv5-fee --rv5-handoff
@@ -2630,13 +2741,13 @@ Set `$bins` to the matching debug executable directory and `$pg` to the test Pos
 
 ## Recovered controlled sale and revoked desk
 
-From the checkout root, use the [shared13 controlled snapshot](../plans/2.5.0/evidence/joined.md#shared13-controlled-snapshot) with the four additional library inputs. Use the isolated PostgreSQL harness with its local prerequisites. Run the positive case once, then repeat with one `--rc4-cut` selected from `stop`, `reader`, `gap`, `expiry`, `deficit`, `open-replaced`, `approval` and `revision`. Do not combine these ignored library cases on one database.
+From the checkout root, use the shared13 controlled snapshot with the four additional library inputs. Use the isolated PostgreSQL harness with its local prerequisites. Run the positive case once, then repeat with one `--rc4-cut` selected from `stop`, `reader`, `gap`, `expiry`, `deficit`, `open-replaced`, `approval` and `revision`. Do not combine these ignored library cases on one database.
 
 ```powershell
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --snapshot plans/2.5.0/work/integrated-27-shared13 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures --ignored-lib rc4_pg_independent_sale
 ```
 
-Require the [peer and Journal results](../plans/2.5.0/evidence/phase3/resource-fence.md#recovered-sale-through-the-first-write), including unchanged A and B identities and holds. From `source/native`, run `cargo test --locked --offline -j 1 -p myrmeon-core --test capital_management -- desk::revoked_exit:: --test-threads=1` for [revocation controls](../plans/2.5.0/evidence/phase4/authority.md#revocation-with-a-sibling-order).
+Require the peer and Journal results, including unchanged A and B identities and holds. From `source/native`, run `cargo test --locked --offline -j 1 -p myrmeon-core --test capital_management -- desk::revoked_exit:: --test-threads=1` for revocation controls.
 
 For license inputs use `python -B -I source/tests/test_license_inventory.py -v` and `python -B -I plans/2.5.0/harness/license_bytes.py --strict` from the checkout root. The non-strict mode can demonstrate refusal with incomplete inputs. Only strict mode qualifies a successful regeneration.
 
@@ -2652,11 +2763,11 @@ python -B tools/check_managed_paper_pause.py --bin-dir native/target/debug --pg-
 python -B tools/check_managed_paper_pause.py --bin-dir native/target/debug --pg-bin $PgBin --resume-cut first --test-owner $TestOwner
 ```
 
-Use the Runtime library test executable printed by Cargo for `$TestOwner`. Build it with the same features as the binaries, including `interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures` for the joined checks. The harness copies the library test executable and matching Strategy Worker into a temporary directory. The Windows interruption cases use `revoke`, `approval`, `expiry`, `owner`, `first` and `receipt`. Only the test executable holds these windows. The normal run compares a funded decision before pause with the first resumed decision. The trade variant uses a controlled depth update to sell the original BTC position. Verify one new simulated fill, the next empty decision, the final balance and clean STOP. Verify [the actual observations and exclusions](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#pinned-first-decision).
+Use the Runtime library test executable printed by Cargo for `$TestOwner`. Build it with the same features as the binaries, including `interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures` for the joined checks. The harness copies the library test executable and matching Strategy Worker into a temporary directory. The Windows interruption cases use `revoke`, `approval`, `expiry`, `owner`, `first` and `receipt`. Only the test executable holds these windows. The normal run compares a funded decision before pause with the first resumed decision. The trade variant uses a controlled depth update to sell the original BTC position. Verify one new simulated fill, the next empty decision, the final balance and clean STOP. Verify the actual observations and exclusions.
 
 ## Controlled Spot service restarts
 
-Run `..\testpy\Scripts\python.exe -B plans/2.5.0/harness/test_pg_evidence.py -v` to check the [process evidence guard](../plans/2.5.0/evidence/phase3/resource-fence.md#rejecting-an-abnormal-child-exit). RC4 and paused RV5 must have no reported child panic or fatal runtime error. RC4 also requires a single matching result and final event and stream counts of 24 and 1 for cold history, 29 and 2 for a successful independent sale, or 28 and 2 for an interrupted attempt. For independent sales, accept only the exact scenario reason and an explicit owner_exit=0 after the parent validates the final Journal digest. The child waits at the final observation for one acknowledgement byte. The cold-history test still deliberately terminates its blocked owners.
+Run `..\testpy\Scripts\python.exe -B plans/2.5.0/harness/test_pg_evidence.py -v` to check the process evidence guard. RC4 and paused RV5 must have no reported child panic or fatal runtime error. RC4 also requires a single matching result and final event and stream counts of 24 and 1 for cold history, 29 and 2 for a successful independent sale, or 28 and 2 for an interrupted attempt. For independent sales, accept only the exact scenario reason and an explicit owner_exit=0 after the parent validates the final Journal digest. The child waits at the final observation for one acknowledgement byte. The cold-history test still deliberately terminates its blocked owners.
 
 From the private root in the Windows x64 developer shell, use the disposable PostgreSQL harness and the prepared offline dependencies. The harness selects the ignored process test and removes its cluster. Keep the Rust library tests serial.
 
@@ -2664,9 +2775,9 @@ From the private root in the Windows x64 developer shell, use the disposable Pos
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures --ignored-lib rc4_pg_cold_history
 ```
 
-Use the current original-checkout library target for this case. Require a failed first archive match, nine blocked Service owners, unchanged Journal head and no sends. Substitution and changed terminal facts must report an archive conflict. Require 12 ordinary GETs per full traversal, seven for recent disagreement and zero with changed credentials. Each consistent owner repeats the traversal for a paired read, totaling 24 ordinary history GETs, 30 counted GETs and two watch GETs. Preserve the independent archive requirement during the lost-pair test. See [current evidence](../plans/2.5.0/evidence/phase3/resource-fence.md#terminal-ownership-and-archive-continuity).
+Use the current original-checkout library target for this case. Require a failed first archive match, nine blocked Service owners, unchanged Journal head and no sends. Substitution and changed terminal facts must report an archive conflict. Require 12 ordinary GETs per full traversal, seven for recent disagreement and zero with changed credentials. Each consistent owner repeats the traversal for a paired read, totaling 24 ordinary history GETs, 30 counted GETs and two watch GETs. Preserve the independent archive requirement during the lost-pair test. See current evidence.
 
-In the matching third epoch require `counted_gets=20`. The [four counted reads](../plans/2.5.0/evidence/phase3/resource-fence.md#counted-resource-checks-after-restart) exercise a valid resource comparison for C, a replaced bid, changed commission and missing trade. Require refusal when A or B uses the same ETH sale or when C's evidence expires. The other epochs must report zero counted requests. The final Runtime regression uses the same controlled features with `--lib -- clean_restore_ rc4_ rv5_paused_fills_two_replays --test-threads=1 --nocapture`. Run the PostgreSQL opt-in separately as above.
+In the matching third epoch require `counted_gets=20`. The four counted reads exercise a valid resource comparison for C, a replaced bid, changed commission and missing trade. Require refusal when A or B uses the same ETH sale or when C's evidence expires. The other epochs must report zero counted requests. The final Runtime regression uses the same controlled features with `--lib -- clean_restore_ rc4_ rv5_paused_fills_two_replays --test-threads=1 --nocapture`. Run the PostgreSQL opt-in separately as above.
 
 ## Offline Gateway writer stress
 
@@ -2697,7 +2808,7 @@ cargo test --offline --locked -j 1 --manifest-path source/native/Cargo.toml -p m
 cargo check --offline --locked -j 1 --manifest-path source/native/Cargo.toml -p myrmeon-runtime --lib
 ```
 
-Check both reader orders after replacing the capital owner. A conflicting ID, a changed known creation time or an inconsistent file pair must block the exception. The child process must load the record without an in-memory digest. Each failure at sync, rename or read-back of either file must leave a parked sale unsent and release its hold once. Confirm the positive counted control still reaches the peer. The two guarded database cases and the offline writer exercise require separate opt-ins. See [results](../plans/2.5.0/evidence/phase3/resource-fence.md#controlled-spot-order-continuity).
+Check both reader orders after replacing the capital owner. A conflicting ID, a changed known creation time or an inconsistent file pair must block the exception. The child process must load the record without an in-memory digest. Each failure at sync, rename or read-back of either file must leave a parked sale unsent and release its hold once. Confirm the positive counted control still reaches the peer. The two guarded database cases and the offline writer exercise require separate opt-ins. See results.
 
 ## Verified PAPER replacement
 
@@ -2719,7 +2830,7 @@ For [repeated read-only inspection](VALIDATION-2.5.0.md#repeated-clean-paper-att
 ..\testpy\Scripts\python.exe -X utf8 -B source/tools/check_prepared_paper_once.py --bin-dir plans/2.5.0/work/joined-native/debug --pg-bin D:\myrmeon-pg-win\pgsql\bin --restore-clean
 ```
 
-For the simulated callback control, use the same developer shell and variables. The focused selection includes the separately guarded cold history case, which Cargo skips here. The [paired fill check](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#read-only-callback-isolation) inspects the queued event and simulated Journal.
+For the simulated callback control, use the same developer shell and variables. The focused selection includes the separately guarded cold history case, which Cargo skips here. The paired fill check inspects the queued event and simulated Journal.
 
 ```powershell
 cargo test --locked --offline -j 1 --manifest-path $manifest -p myrmeon-runtime --features $features --lib -- lifecycle::tests:: catch_up_checkpoint_ managed_worker final_boundary durable_worker_tests worker_checkpoint cross_service_clean_restore rc4_books rv5_paused_fills --test-threads=1 --nocapture
@@ -2744,7 +2855,7 @@ foreach ($case in 'revoke', 'expiry', 'receipt', 'owner') {
 }
 ```
 
-Require a matching `CATCH_UP_AUTHORITY_LOST` rejection at verified generation zero after the scoped STOP. For expiry, use the fixture's shortened PAPER delegation. Require the same replacement PID on both sides of expiry without any STOP while the verified result is withheld. Require the same rejection, blocked recovery with no ready session, denied arming, zero Gateway sends and an empty tape. For the receipt case require an independent committed Journal read before terminating the identified Worker, then an equivalent restore across the held input with the same last accepted key. Require one simulated execution, unchanged receipt and tape and no duplicate Journal entries after the ordinary Service restarts. The owner case holds the same receipt while terminating the test Service. Require automatic Worker exit, a private checkpoint behind the held input and two distinct ordinary writer restarts. Count one installation, one writer start and one handoff across all epochs. On restart two, require the Reader to advance the market sequence before checking for an inactive strategy, no Worker PID and zero additional Gateway sends. PostgreSQL remains online. The [fault hooks](native/myrmeon-runtime/src/service/paper_recovery_cuts.rs) exist only in the library test build. See [run records](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#deterministic-paper-fault-windows).
+Require a matching `CATCH_UP_AUTHORITY_LOST` rejection at verified generation zero after the scoped STOP. For expiry, use the fixture's shortened PAPER delegation. Require the same replacement PID on both sides of expiry without any STOP while the verified result is withheld. Require the same rejection, blocked recovery with no ready session, denied arming, zero Gateway sends and an empty tape. For the receipt case require an independent committed Journal read before terminating the identified Worker, then an equivalent restore across the held input with the same last accepted key. Require one simulated execution, unchanged receipt and tape and no duplicate Journal entries after the ordinary Service restarts. The owner case holds the same receipt while terminating the test Service. Require automatic Worker exit, a private checkpoint behind the held input and two distinct ordinary writer restarts. Count one installation, one writer start and one handoff across all epochs. On restart two, require the Reader to advance the market sequence before checking for an inactive strategy, no Worker PID and zero additional Gateway sends. PostgreSQL remains online. The [fault hooks](native/myrmeon-runtime/src/service/paper_recovery_cuts.rs) exist only in the library test build. See run records.
 
 ## Independent sale and paused Worker checks
 
@@ -2767,7 +2878,7 @@ cargo test --locked --offline -j 1 --manifest-path $manifest -p myrmeon-runtime 
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --features $features --ignored-lib x01_pg_replacement_history
 ```
 
-The Runtime filter includes the [13 signed-history cases](../plans/2.5.0/evidence/phase3/resource-fence.md#signed-spot-history) plus five scanner and ten [ordinary array cases including pagination](../plans/2.5.0/evidence/phase3/resource-fence.md#signed-pagination). In the [Service variant](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#trading-service-process-recovery) require three distinct owner processes, matching snapshots at 24 and 27, three `RV5_PEER` results with zero observed bytes, and a reverified boundary at 31. Both PostgreSQL variants must print `RV5_FRESH` for each SDK with six restored paths, one new input, an unchanged accepted cursor, seven duplicate refusals and `PG_CLEANUP stopped=true removed=true`. Verify the two origins separately.
+The Runtime filter includes the 13 signed-history cases plus five scanner and ten ordinary array cases including pagination. In the Service variant require three distinct owner processes, matching snapshots at 24 and 27, three `RV5_PEER` results with zero observed bytes, and a reverified boundary at 31. Both PostgreSQL variants must print `RV5_FRESH` for each SDK with six restored paths, one new input, an unchanged accepted cursor, seven duplicate refusals and `PG_CLEANUP stopped=true removed=true`. Verify the two origins separately.
 
 | Option | Pause checkpoint | Required first draft |
 | --- | --- | --- |
@@ -2776,9 +2887,9 @@ The Runtime filter includes the [13 signed-history cases](../plans/2.5.0/evidenc
 
 The Core selection includes five [late Spot fee regressions](native/myrmeon-core/tests/account_observations/late_spot_fee.rs). Check both orders of a malformed duplicate, an early cutoff, a reused ID, wrong fee evidence and exact redelivery after replay. In each Service run require `RV5_COMPONENT anchor` at 23 before the first owner starts, `first` at 27 and `handoff` at 29 or 31 for the fee case. Require `RV5_BUILTIN` with EMA samples 1 and 2, zero callbacks, accepted cursor 17 and ten rejected controls. Only the two external SDKs are parked during the handoff.
 
-The [order continuity cases](../plans/2.5.0/evidence/phase3/resource-fence.md#order-identity-across-refreshes) cover both reader orders and a failed refresh. Require matching order IDs regardless of list order and check creation time against the first observed update. A refusal must leave the recording peer at three requests.
+The order continuity cases cover both reader orders and a failed refresh. Require matching order IDs regardless of list order and check creation time against the first observed update. A refusal must leave the recording peer at three requests.
 
-Add `--rv5-capture` only to a Service run. The [managed PAPER case](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#managed-paper-checkpoints) requires three `RV5_CAPTURE` markers before the first owner. Require three new Worker processes and `RV5_RESTORE` markers after the reference decision. Check equivalent restore and the intermediate file while input 2 waits in the Worker queue. Require silence before verification, then a matching proposal and a clean file after rejection. All three retain accepted cursor 17. The ordinary Worker communicates with a synthetic owner. Require zero venue writes throughout.
+Add `--rv5-capture` only to a Service run. The managed PAPER case requires three `RV5_CAPTURE` markers before the first owner. Require three new Worker processes and `RV5_RESTORE` markers after the reference decision. Check equivalent restore and the intermediate file while input 2 waits in the Worker queue. Require silence before verification, then a matching proposal and a clean file after rejection. All three retain accepted cursor 17. The ordinary Worker communicates with a synthetic owner. Require zero venue writes throughout.
 
 Select one original Worker with `--rv5-contract` during capture. The default is `builtin`. The commands above select the Python and Rust artifacts for the fee and handoff variants. The activation records the manifest and program before any order is seeded. Check the `RV5_CONTRACT` line for one match and two exclusions after the final owner read. All three Workers are still comparison processes. No proposal has execution authority.
 
@@ -2788,11 +2899,11 @@ The extra `--rv5-handoff` option requires `--rv5-service`. Require a fourth owne
 
 For both origins require fills 901, 902 and 903 exactly once in committed state and a single draft of 0.0524693 BTC at 101. Neither the initial no-order evaluation nor the first post-pause draft may submit a decision.
 
-Check [the fourth receipt and first-write controls](../plans/2.5.0/evidence/phase3/resource-fence.md#independent-sale-under-ambiguity). Require both SDK results and successful cleanup for [paused observations](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#external-worker-interruptions). A Rust library test alone omits the external Worker checks. The disposable SDK build uses the [example lockfile](examples/custom-strategy/process/Cargo.lock) with the temporary package name. Keep external trading and live credentials out of these runs.
+Check the fourth receipt and first-write controls. Require both SDK results and successful cleanup for paused observations. A Rust library test alone omits the external Worker checks. The disposable SDK build uses the [example lockfile](examples/custom-strategy/process/Cargo.lock) with the temporary package name. Keep external trading and live credentials out of these runs.
 
 ## Focused 2.5.0 recovery and replay checks
 
-From the private checkout root use the same offline toolchain and test environment as the joined checks below. Keep these runs serial. The [paused fill selection](../plans/2.5.0/evidence/phase5/worker-checkpoint.md#paused-fill-selection) uses simulated Journal acknowledgments. A passing select does not establish Worker callback durability. The [scheduled execution checks](../plans/2.5.0/evidence/phase6/replay.md) include the two replay front ends. Compare principal and fees by order across depth splits.
+From the private checkout root use the same offline toolchain and test environment as the joined checks below. Keep these runs serial. The paused fill selection uses simulated Journal acknowledgments. A passing select does not establish Worker callback durability. The scheduled execution checks include the two replay front ends. Compare principal and fees by order across depth splits.
 
 ```powershell
 $manifest = 'source/native/Cargo.toml'
@@ -2824,7 +2935,7 @@ For the lost cancellation and placement controls, use the same shell and isolate
 ..\testpy\Scripts\python.exe -X utf8 -B plans/2.5.0/harness/pg_run.py --jobs 1 --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures --filter venue_tail:: recovery_crash_pg
 ```
 
-The `venue_tail::` group includes the [five strategy Service cases](../plans/2.5.0/evidence/phase2/cancel-tail.md#strategy-service-restarts). Use `--filter rc5_service_` for those cases alone. Require a LIVE_PG marker per case and verify both recovery epochs, peer writes and teardown. A skipped test without the database is insufficient. The older missing-placement control passes when it reproduces the legacy collision.
+The `venue_tail::` group includes the five strategy Service cases. Use `--filter rc5_service_` for those cases alone. Require a LIVE_PG marker per case and verify both recovery epochs, peer writes and teardown. A skipped test without the database is insufficient. The older missing-placement control passes when it reproduces the legacy collision.
 
 For the [Service's own writer](tools/check_strategy_writer_recovery.py), use the four-feature executable set built by the preceding PostgreSQL command. The script launches a supervised Journal, Service, Worker and synthetic TLS peer. The missing cancellation and first-event cases select a [controlled test Worker](native/myrmeon-runtime/examples/rc5_strategy_cancel.rs) for the initial proposal only. They restore the reviewed graph Worker on both restarts. The harness terminates the fixture tree at peer receipt. Cases with stalled inserts lock the private table and can cancel a blocked backend in that disposable database. Run the builds and individual cases sequentially. Use the private checkout root with the isolated test Python. Leave assertions enabled. Adjust the PostgreSQL binary directory to the prepared local installation.
 
@@ -2851,11 +2962,11 @@ foreach ($case in $cases) {
 }
 ```
 
-Require two distinct cold recovery epochs, exact closed prefixes, signed reads only after interruption, unchanged write counts and one cleanup marker per [scenario](../plans/2.5.0/evidence/phase2/cancel-tail.md#service-writer-interruption). A refused witness leaves external evidence required. A timeout before the page must preserve independently verified order monitoring. Inspect the recovery diagnostics and the durable Journal independently of the boot flag.
+Require two distinct cold recovery epochs, exact closed prefixes, signed reads only after interruption, unchanged write counts and one cleanup marker per scenario. A refused witness leaves external evidence required. A timeout before the page must preserve independently verified order monitoring. Inspect the recovery diagnostics and the durable Journal independently of the boot flag.
 
-For the paired Runtime library checks use the same features and `--lib -- binance:: recovery:: history:: cancel_ownership_tests:: rc4_ e3_ b1_ --test-threads=1 --nocapture`. The in-memory replacement test uses simulated acknowledgments. The opt-in database test appends the controlled events to a real Journal. Require the LIVE_PG marker, native and bridge comparisons and cleanup. Confirm a changed digest across different cuts even for an unchanged row. The B1 database check exercises the event envelope and the empty predecessor separately from economic replay. The [first-event scenario](../plans/2.5.0/evidence/phase2/cancel-tail.md#first-event-spot-quarantine) requires a prior zero watermark, one account observation, no strategy attribution and two blocked restarts.
+For the paired Runtime library checks use the same features and `--lib -- binance:: recovery:: history:: cancel_ownership_tests:: rc4_ e3_ b1_ --test-threads=1 --nocapture`. The in-memory replacement test uses simulated acknowledgments. The opt-in database test appends the controlled events to a real Journal. Require the LIVE_PG marker, native and bridge comparisons and cleanup. Confirm a changed digest across different cuts even for an unchanged row. The B1 database check exercises the event envelope and the empty predecessor separately from economic replay. The first-event scenario requires a prior zero watermark, one account observation, no strategy attribution and two blocked restarts.
 
-In the same isolated shell run the following from the private repository root. The [inventory test](native/myrmeon-core/src/spot_inventory_tests.rs) checks per-order fee shortfalls and historical replay. Compare scoped totals and original revisions in the [history evidence](../plans/2.5.0/evidence/phase5/order-history.md).
+In the same isolated shell run the following from the private repository root. The [inventory test](native/myrmeon-core/src/spot_inventory_tests.rs) checks per-order fee shortfalls and historical replay. Compare scoped totals and original revisions in the history evidence.
 
 ```powershell
 cargo test --manifest-path source/native/Cargo.toml --offline --locked -j 1 -p myrmeon-core --lib --test personal_request -- --test-threads=1
@@ -2866,7 +2977,7 @@ cargo test --manifest-path source/native/Cargo.toml --offline --locked -j 1 -p m
 
 From `source/desktop`, run `node tests/check_order_history.mjs`, `node tests/check_contract_labels.mjs` and the Chromium STOP fixture below. Set `CHROMIUM_PATH` to the local headless shell when the default browser is absent. Verify the incomplete-page warning and restart using the original receipt.
 
-For the [manual Spot crash test](tools/check_owner_cancel_recovery.py), use the same isolated shell, the controlled build of Supervisor, Service, Journal, Reader, Control, Replay and Worker with the four features above, and a PostgreSQL bin directory on PATH. From `source`, run `python -B tools/check_owner_cancel_recovery.py BIN_DIR PG_BIN --scenario canceled`. Repeat serially with `open`, `missing`, `trade-gap`, `post-open` and `post-canceled`. Use absolute directory arguments. The harness terminates only its own Windows test trees. Require the [observed order and recovery sequences](../plans/2.5.0/evidence/phase2/cancel-tail.md#manual-spot-owner-restarts), no extra signed writes and no release on incomplete evidence. The joined Runtime selection also requires the [paired checkpoint checks](../plans/2.5.0/evidence/phase5/worker-checkpoint.md) and [external bid](../plans/2.5.0/evidence/phase3/resource-fence.md#one-external-bid).
+For the [manual Spot crash test](tools/check_owner_cancel_recovery.py), use the same isolated shell, the controlled build of Supervisor, Service, Journal, Reader, Control, Replay and Worker with the four features above, and a PostgreSQL bin directory on PATH. From `source`, run `python -B tools/check_owner_cancel_recovery.py BIN_DIR PG_BIN --scenario canceled`. Repeat serially with `open`, `missing`, `trade-gap`, `post-open` and `post-canceled`. Use absolute directory arguments. The harness terminates only its own Windows test trees. Require the observed order and recovery sequences, no extra signed writes and no release on incomplete evidence. The joined Runtime selection also requires the paired checkpoint checks and external bid.
 
 For the G1 and G5 checks, require the controlled catalogue, late ACK, full outbox, competing consent, fill and cross-language markers. The [Python extension adapter](native/myrmeon-runtime/tests/extension_review.py) accepts an in-memory owner projection and checks the original receipt against both financial revisions. Run `node tests/check_funding_form.cjs` and `node node_modules/typescript/bin/tsc --noEmit` from `source/desktop` for form rendering and type checking. These checks do not operate an installed desktop.
 
@@ -2874,13 +2985,13 @@ For the cross-language G2 test the harness sets `MYRMEON_TEST_PYTHON` to the sam
 
 The Gateway suite leaves the separate observer case ignored. Pass the absolute test executable path printed by this run and a fresh output directory under `plans/2.5.0/work` to [verify_gateway_partial_stop.py](tools/verify_gateway_partial_stop.py) as its two positional arguments. Check the frame prefix, post-ACK body length, unrelated delivery, reservation and test binary digest in `result.json`.
 
-Check [the five cuts](../plans/2.5.0/evidence/phase2/cancel-tail.md), the retained legacy collision and cleanup separately. The joined suites also cover the [resource controls](../plans/2.5.0/evidence/phase3/resource-fence.md), [grant and receipt checks](../plans/2.5.0/evidence/phase4/authority.md) and [scoped STOP](../plans/2.5.0/evidence/phase5/scoped-stop.md). A reproduction of the old collision is expected to pass its test while keeping release blocked.
+Check the five cuts, the retained legacy collision and cleanup separately. The joined suites also cover the resource controls, grant and receipt checks and scoped STOP. A reproduction of the old collision is expected to pass its test while keeping release blocked.
 
-The guarded Python command covers desk, funding and personal policy. The capacity harness creates and removes its own PostgreSQL cluster and selects the controlled Runtime features. Check the named fixtures, skip diagnostics and cleanup marker. See the [joined log](../plans/2.5.0/evidence/joined.md) for scope, failed attempts and retests. A backend test cannot verify a packaged desktop interaction.
+The guarded Python command covers desk, funding and personal policy. The capacity harness creates and removes its own PostgreSQL cluster and selects the controlled Runtime features. Check the named fixtures, skip diagnostics and cleanup marker. See the joined log for scope, failed attempts and retests. A backend test cannot verify a packaged desktop interaction.
 
 ## Strategy recovery and contract evidence
 
-Use the same isolated test interpreter and the joined build directory. From `source/native`, run `cargo test --offline --locked -j 1 -p myrmeon-runtime --test adaptive_strategy --test depth_quality_recovery --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures -- --test-threads=1`. Include both the mismatched repair and the valid sibling repair. The Core selection includes five [mixed spread comparisons](../plans/2.5.0/evidence/phase7/strategy-state.md). The Runtime selection sets `MYRMEON_TEST_PYTHON` and requires the native [STOP adapter](native/myrmeon-runtime/tests/strategy_stop_receipt.py), [trace reader](native/myrmeon-runtime/tests/paper_trace_page.py) and Worker identity checks.
+Use the same isolated test interpreter and the joined build directory. From `source/native`, run `cargo test --offline --locked -j 1 -p myrmeon-runtime --test adaptive_strategy --test depth_quality_recovery --features interval,polymarket-native,capital-controlled-fixtures,client-range-fixtures -- --test-threads=1`. Include both the mismatched repair and the valid sibling repair. The Core selection includes five mixed spread comparisons. The Runtime selection sets `MYRMEON_TEST_PYTHON` and requires the native [STOP adapter](native/myrmeon-runtime/tests/strategy_stop_receipt.py), [trace reader](native/myrmeon-runtime/tests/paper_trace_page.py) and Worker identity checks.
 
 From `source/mcp`, run these synthetic selections with the prepared interpreter. The first test file uses temporary PAPER registries and trace files. The staging tests use temporary methods and candidate folders.
 
@@ -2890,7 +3001,7 @@ python -X utf8 -B -m unittest discover -s tests -p test_candidate_staging.py -v
 python -X utf8 -B -m unittest discover -s tests -p test_session_entry.py -k existing_workspace_and_reviewer_rollback -v
 ```
 
-From `source/desktop`, run `node tests/check_strategy_stop.mjs` with Playwright Core and its local Chromium available. Set `PLAYWRIGHT_CORE` if the module is outside normal resolution. Run `node node_modules/typescript/bin/tsc --noEmit`. The [STOP fixture](../plans/2.5.0/evidence/phase5/desktop-evidence.md) uses intercepted IPC. Separately verify the actual installed inspector with an unavailable Service, an outstanding order and a changed registration.
+From `source/desktop`, run `node tests/check_strategy_stop.mjs` with Playwright Core and its local Chromium available. Set `PLAYWRIGHT_CORE` if the module is outside normal resolution. Run `node node_modules/typescript/bin/tsc --noEmit`. The STOP fixture uses intercepted IPC. Separately verify the actual installed inspector with an unavailable Service, an outstanding order and a changed registration.
 
 ## Callbacks and experimental learning
 
@@ -2904,7 +3015,7 @@ cargo test --offline --locked -j 1 -p myrmeon-runtime --test mc_worker_e2e -- or
 Pop-Location
 ```
 
-Compare the EMA checkpoint and ordered proposal digests from both builds. Repeat the `ordinary_ema_restores_without_learning_or_adoption` filter for timing comparisons. These are local synthetic CPU checks. See [scope and results](../plans/2.5.0/evidence/phase7/callbacks-and-refits.md).
+Compare the EMA checkpoint and ordered proposal digests from both builds. Repeat the `ordinary_ema_restores_without_learning_or_adoption` filter for timing comparisons. These are local synthetic CPU checks. See scope and results.
 
 The Python and Rust fixtures require the test Python interpreter and the external Rust SDK example. Build the latter offline in an isolated copy of `source/tools/research/rust-strategy` with `cargo build --offline -j 1 --example economic_callback`. The local check seeded that copy with the workspace lock for cached versions. Set `MYRMEON_TEST_ECONOMIC_CALLBACK` to the resulting executable and `MYRMEON_TEST_PYTHON` to the absolute interpreter path. From `source/native` run the following selection.
 
@@ -2946,7 +3057,7 @@ try {
 }
 ```
 
-Use a dedicated target for `source/desktop/src-tauri` and run `cargo test --offline --locked -j 1 --lib -- --test-threads=1` from that directory in an x64 MSVC environment. From `source/desktop` run `node node_modules/typescript/bin/tsc --noEmit` and direct Vite to a new isolated output path. Check for unexpected maps. The [report record](../plans/2.5.0/evidence/phase7/desktop-reports.md) distinguishes browser interactions from required Windows clipboard, native picker, cancellation and packaged-host checks.
+Use a dedicated target for `source/desktop/src-tauri` and run `cargo test --offline --locked -j 1 --lib -- --test-threads=1` from that directory in an x64 MSVC environment. From `source/desktop` run `node node_modules/typescript/bin/tsc --noEmit` and direct Vite to a new isolated output path. Check for unexpected maps. The report record distinguishes browser interactions from required Windows clipboard, native picker, cancellation and packaged-host checks.
 
 ## Isolation across source copies
 

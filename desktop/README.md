@@ -4,11 +4,21 @@
 
 In Settings, check the account connection, current local Service, active STOP and retained orders separately. A history retry can coexist with individual order review. See [lane operations](../docs/lane-operations.md).
 
-In Market data, select a product and instrument in Markets. Choose fields and depth in Data sources and check the connection or subscribe explicitly. Refresh to see later observations when automatic refresh is disabled. Pause or detach the desktop consumer independently. Captures starts and stops recording separately, so stop the recording explicitly even after detaching a viewer. Inspect gaps and integrity in Captures or Imports before selecting a matching period in Markets. A fresh feed alone does not establish backtest coverage or a trading grant.
+## Markets & feeds
 
-## Market overview
+For book data, choose a preset or enter a whole number up to the displayed source limit. This controls retained levels per side. It does not change exchange snapshot requests. Use the same depth to find a recording again.
 
-**Market data** opens on **Markets**. Select a product to inspect capability checks and local account status. Use **Data sources** to inspect public, reference or local inputs. A connected reader alone does not confirm a fresh quote. Unavailable observations remain unknown. **Captures** and **Imports** retain their existing workspaces. Market discovery cannot resume an account or submit an order.
+Open **Market data** to compare public recording fields, Backtest, Paper and Live capabilities. A check describes platform support. Open the account link for connection, local service and grant status. A reference-only feed cannot route orders. Select **Setup** on a market. Choose a known symbol or enter the venue identifier. For prediction markets choose a verified question and outcome when available. The verified identifier remains available for bindings without a title.
+
+Choose channels and book depth where offered. **Test connection** is optional. **Start recording** starts only the selected stream. A matching active stream can be located without starting another one. A reader may remain attached after you stop a recording. Refresh the list when automatic refresh is off. Check last receipt and gaps before relying on a recording. If another process replaced the recording, inspect the new task before stopping it.
+
+**Data library** brings together public recordings, Reader sessions and imported records. The time zone is shown on the page. A session span or two receipt timestamps cannot establish uninterrupted coverage. Expand the row to inspect integrity and available detail. **Copy data reference** copies the data description to the clipboard. **Reuse settings** fills a form for a compatible source and leaves recording off until you start it. Keep the existing import revision when moving or restoring a record.
+
+For a stopped public recording, expand the row and confirm **Move to Trash**. Open **Source → Trash** to restore the recording or confirm **Delete permanently** to reclaim storage. Previously copied references may then be unusable. Each action checks the archive identity and revision. A stale confirmation cannot operate on a replacement. Reader history, imported data and order journals are separate.
+
+## Order follow-up
+
+In **My orders**, compare waiting requests by original terms and request ID. Verify the identity before withdrawing a specific request. Missing historical terms stay unavailable. A verified refusal of cancellation can leave an open remainder. Inspect that order and confirm a new cancellation if still authorized. A refusal alone never releases reserved funds. A pending cancellation still requires reconciliation.
 
 Private, local-first desktop workbench. It covers capture, reports, packaged/custom
 Backtest submission, strategies and settings. It reads

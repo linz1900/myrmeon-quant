@@ -9,6 +9,7 @@ import funding_view
 
 
 def attach(args, bridge, cli, identity, amount):
+    args.initial_amount = amount
     args.initial_flow = partial(_flow, bridge, cli, identity, amount)
 
 
@@ -22,7 +23,9 @@ def activation_record(cli, folder, identity, original, binding):
     if (activation["review_sha256"] != _digest(binding, book)
             or book["strategy"] != original["strategy"]
             or book["funding"]["allocation_id"] != original["funding"]["allocation_id"]
-            or book["funding"]["grant_sha256"] != original["funding"]["grant_sha256"]):
+            or book["funding"]["grant_sha256"] != original["funding"]["grant_sha256"]
+            or any(book["funding"].get(key) != original["funding"].get(key)
+                   for key in ("account_task_v1", "shared_quote_v1", "config_digest"))):
         raise ValueError("Activation differs from the confirmed allocation")
     return book, activation["review_sha256"]
 
@@ -214,6 +217,23 @@ def _renewal_revision(ctx, first, allocation):
     return after
 
 
+def _account_limit(cli, svc, balance):
+    # A personal wallet can have a placeholder ceiling. Never turn it into
+    # unlimited authority or treat a pending balance as spendable.
+    if (balance["funding_evidence_ready"] is not True or balance["book"] != "desk-tickets"
+            or balance["asset"] != svc["quote"]):
+        raise ValueError("Verified account balance required")
+    limits = [balance["free"], svc["capital"]["cap"]]
+    if "funding_limit" in balance or svc["domain"]["product"] == "PREDICTION_CLAIM":
+        if "funding_limit" not in balance:
+            raise ValueError("Verified venue limit required")
+        limits.append(balance["funding_limit"])
+    limit = min(map(cli.decimal_cash, limits))
+    if not 0 < limit < cli.decimal_cash(cli.PERSONAL_UNBOUNDED):
+        raise ValueError("请先核对可用余额和授权上限。 / Check available funds and grant limits first.")
+    return format(limit.normalize(), "f")
+
+
 def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expires, status, owner, binding, task=None):
     folder = args.input.parent
     pointer = folder / ("pending-" + binding + ".json")
@@ -242,22 +262,35 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
     zh = args.language == "zh"
     if not args.confirm:
         balance = (status.get("capital") or status)["source_balance"]
+        account_task, legacy_shared = None, False
         if positions:
+            dest, previous = cli._desk_strategy_rows(status["capital"], strategy)
+            if dest:
+                account_task, legacy_shared = cli._desk_book_mode(dest[0], previous)
             grant, allocation, first = _positions(cli, context(), lane, intent, status, strategy,
                                                    instrument, identity, owner, expires // 1000000)
             amount = "0"
         else:
-            if amount is None:
-                return dict(status="FUNDING_REQUIRED", funding_required=True, asset=svc["quote"],
-                            available=balance["free"], summary=strategy)
+            account = amount is None
+            if account and task is not None:
+                # The existing grant already names the strategy. Preflight the
+                # activation directly, with no intervening capital operation.
+                return None
+            if account:
+                limit = _account_limit(cli, svc, balance)
+                amount = "0"
+            else:
+                limit = amount
             if cli.decimal_cash(amount) > cli.decimal_cash(balance["free"]):
                 raise ValueError("Manual 可用资金不足 / Insufficient available funds in Manual")
             ctx = context()
             allocation = dict(action="allocate", allocation_id="book-" + identity, task_id=task or "task-" + identity,
                               strategy_id=strategy, amount=amount, allow_additional_principal=False)
             if task is None:
-                data = dict(action="authorize", grant_id="grant-" + identity, max_principal=amount,
-                            task_id=allocation["task_id"], task_limit=amount, strategy_ids=[strategy],
+                if account and ctx["status"].get("source_balance") != balance:
+                    raise ValueError("Account balance changed. Refresh the review.")
+                data = dict(action="authorize", grant_id="grant-" + identity, max_principal=limit,
+                            task_id=allocation["task_id"], task_limit=limit, strategy_ids=[strategy],
                             allow_rotation=False, allow_additional_principal=False, expires_at_ms=str(expires // 1000000))
                 if instrument != svc["domain"]["instrument"]:
                     data["instrument"] = instrument
@@ -265,6 +298,9 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
                 plan = funding._review(ctx, first["review_id"])["plan"]["request"]
                 grant = {k:v for k,v in plan.items() if k not in ("action", "command_id")}
                 grant.update(principal="private-operator", credential_binding=owner, revoked=False)
+                if account:
+                    allocation = dict(action="account", task_id=allocation["task_id"], strategy_id=strategy,
+                                      allocation_id=cli._account_book_id(owner, grant, allocation["task_id"], strategy))
             else:
                 grant = cli._confirmed_desk_grant(status, owner)
                 if grant != cli._confirmed_desk_grant(ctx["status"], owner):
@@ -278,9 +314,20 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
             payload["position_transfer"] = intent["position_transfer"]
         if "wind_down" in intent:
             payload["wind_down"] = intent["wind_down"]
-        cli.capital_contract(payload, svc["mode"], desk_limits=dict(max_order=intent["max_order"]))
+        if "restart_policy_v1" in intent:
+            payload["restart_policy_v1"] = intent["restart_policy_v1"]
+        if allocation["action"] == "account":
+            account_task = allocation["task_id"]
+        exact = cli.capital_contract(payload, svc["mode"], desk_limits=dict(max_order=intent["max_order"]),
+                                     account_task=account_task, legacy_shared=legacy_shared)
         terms = dict(action="DESK_INITIAL", grant_sha256=cli._desk_digest(grant), owner=owner,
                      allocation_id=allocation["allocation_id"], allocation=allocation, first=first)
+        if legacy_shared:
+            terms.update(shared_quote_v1="ACCOUNT_FREE")
+        if account_task is not None:
+            terms.update(account_task_v1=account_task, config_digest=exact["contract"]["config_digest"])
+            if not positions:
+                terms["balance_sha256"] = cli._desk_digest(balance)
         book = dict(contract=ref, strategy=strategy, funding=terms)
         lines = [f"{svc['domain']['account']} · {instrument} · {strategy}",
                  ("本次从 Manual 划拨 " if zh else "Transfer from Manual: ") + amount + " " + svc["quote"],
@@ -314,9 +361,24 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
                                  + ("合同代次 " if zh else "generation ") + str(row["generation"]))
                 lines.append("划拨失败也不会撤销授权替换或恢复合同。" if zh else
                              "A failed transfer will not undo the replacement or reopen retired contracts.")
+        elif account_task is not None:
+            lines[1] = "资金来源 · 账户可用余额" if zh else "Funding source · Available account balance"
+            lines.append((f"仅授权本策略，授权和任务上限均为 {limit} {svc['quote']}，不预划本金，按订单预占。" if zh else
+                          f"Authorize only this strategy. Grant and task cap {limit} {svc['quote']}. "
+                          "Reserve per order without prefunding."))
+            lines.append(("后续策略可在各自的合同中确认加入本任务，共用现有额度和期限。" if zh else
+                          "You can add another strategy when confirming its own contract. "
+                          "It shares this task’s limits and grant expiry."))
+            lines.append(("激活失败不会撤销已确认的授权。" if zh else
+                          "A failed activation leaves the confirmed grant in place."))
+            lines.append(cli.ticket_risk_summary(svc, zh).strip())
+            lines.append("Config SHA-256 " + terms["config_digest"])
         elif task is None:
             lines.append("仅授权此策略使用本次划拨金额，不自动追加。" if zh else
                          "Funding is limited to this strategy and this transfer. No automatic top-ups.")
+        lines.append(cli._continuous_permissions(intent, zh, shared_cash=account_task is not None or legacy_shared))
+        if "fee_upper_bps" in intent:
+            lines.append(("合同费率上限 " if zh else "Contract fee limit ") + str(intent["fee_upper_bps"]) + " bps")
         if "market" in intent:
             lines.append(f"{intent['outcome']} · {intent['asset_id']}")
         if "wind_down" in intent:
@@ -329,9 +391,13 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
     if (args.confirm != _digest(binding, book) or terms["owner"] != owner
             or book["contract"] != "desk-" + identity or book["strategy"] != strategy):
         raise ValueError("Confirmed funding changed")
+    account_opening = terms["allocation"]["action"] == "account"
     pending = dict(id=identity, review_sha256=args.confirm,
                    summary=("正在核对原划拨和激活记录" if zh else "Checking the original transfer and activation")
                    + " · " + strategy + " · " + terms["allocation"].get("amount", "0") + " " + svc["quote"])
+    if account_opening:
+        pending.update(summary=("正在核对原授权和激活记录" if zh else "Checking the original grant and activation")
+                       + " · " + strategy, account_funded=True)
     if pointer.exists():
         if cli.document(pointer) != pending:
             raise ValueError("Another confirmation is pending")
@@ -350,6 +416,10 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
     ctx = context()
     if ctx is None:
         return waiting
+    if (account_opening and not (funding._folder(ctx) / (first["review_id"] + ".attempt.json")).exists()
+            and (ctx["status"].get("status") != "UNBOUND"
+                 or cli._desk_digest(ctx["status"].get("source_balance")) != terms["balance_sha256"])):
+        return _outcome("STALE")
     if (positions and first["action"] == "renew"
             and not (funding._folder(ctx) / (first["review_id"] + ".attempt.json")).exists()):
         try:
@@ -378,7 +448,7 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
                     activation_requested=False, order_sent=False)
     if stage != "DURABLE":
         return _transfer_outcome(reply) if first["action"] == "transfer_position" else _outcome(stage)
-    if first["action"] in ("authorize", "renew"):
+    if first["action"] in ("authorize", "renew") and not account_opening:
         ctx = context()
         if ctx is None:
             return waiting
@@ -422,6 +492,7 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
     child = copy(args)
     del child.initial_flow
     child.confirm = None
+    child.require_existing_book = not account_opening
     child.begin_submission = lambda: None
     activation = folder / (identity + ".activation.json")
     if not activation.exists():
@@ -430,6 +501,14 @@ def _flow(bridge, cli, identity, amount, args, lane, svc, intent, request, expir
         except cli.DeskFundingPending:
             return waiting
         except ValueError:
+            return _outcome("STALE")
+        inner = preview["book"]
+        reviewed = inner["funding"]
+        if (account_opening and inner["generation"] != 1
+                or reviewed["allocation_id"] != terms["allocation_id"]
+                or reviewed["grant_sha256"] != terms["grant_sha256"]
+                or any(reviewed.get(key) != terms.get(key)
+                       for key in ("account_task_v1", "shared_quote_v1", "config_digest"))):
             return _outcome("STALE")
         funding._record(activation, dict(book=preview["book"], review_sha256=preview["review_sha256"]))
     inner, digest = activation_record(cli, folder, identity, book, binding)

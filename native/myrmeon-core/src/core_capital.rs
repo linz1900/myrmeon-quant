@@ -25,6 +25,43 @@ const SCHEMA: &str = "myrmeon-capital-management/6";
 const AUTHORIZATION: &str = "myrmeon-capital-authorization/1";
 const SWITCHED_AUTHORIZATION: &str = "myrmeon-capital-authorization/2";
 
+/// Activation of a zero-principal attribution book changes authority only.
+/// The contract/grant gates still apply. Never infer this for an unknown
+/// schema, a market registration, a transfer or a funded allocation.
+pub(super) fn unfunded_activation(payload: &Json) -> bool {
+    let Some(effect) = payload.get("effect") else { return false };
+    payload.str_field("schema") == Ok(SCHEMA)
+        && payload.get("command").is_some_and(|cmd| cmd.str_field("action") == Ok("ACTIVATE_CONTRACT"))
+        && effect.get("registered_symbol").is_none()
+        && effect.get("credits").and_then(Json::as_array).is_some_and(|rows| rows.is_empty())
+        && effect.get("affected_allocations").and_then(Json::as_array).is_some_and(|rows| {
+            let [book] = rows.as_slice() else { return false };
+            let Some(owner) = book.get("strategy_id").and_then(Json::as_str) else { return false };
+            book.str_field("principal") == Ok("0")
+                && book.get("revolving").is_some_and(|r| r.bool_field("account_free_v1") == Ok(true))
+                && effect.get("net_inflow_by_strategy").and_then(Json::as_object)
+                    .is_some_and(|flows| flows.len() == 1 && flows.get(owner).and_then(Json::as_str) == Some("0"))
+        })
+}
+
+#[test]
+fn asset_versions_unfunded_activation_requires_unchanged_balances() {
+    let effect = Json::parse(r#"{"affected_allocations":[{"strategy_id":"b","principal":"0","revolving":{"account_free_v1":true}}],"credits":[],"net_inflow_by_strategy":{"b":"0"}}"#).unwrap();
+    let activation = |row| Json::object().set("schema", Json::str(SCHEMA))
+        .set("command", Json::object().set("action", Json::str("ACTIVATE_CONTRACT")))
+        .set("effect", row);
+    assert!(unfunded_activation(&activation(effect.clone())));
+    for (key, value) in [
+        ("registered_symbol", Json::str("NEW")),
+        ("credits", Json::array(vec![Json::object().set("amount", Json::str("1"))])),
+        ("net_inflow_by_strategy", Json::object().set("b", Json::str("1"))),
+        ("affected_allocations", Json::Null),
+    ] {
+        assert!(!unfunded_activation(&activation(effect.clone().set(key, value))));
+    }
+    assert!(!unfunded_activation(&activation(effect).set("schema", Json::str("unknown"))));
+}
+
 struct CapitalPosting {
     market: Option<(InstrumentId, AssetId, Json)>,
     grant: Option<CapitalGrant>,
@@ -184,6 +221,19 @@ impl EconomicCore {
         grant.validate_new_principal_limits(self.config.capital.cap)
     }
 
+    // Both a new review and its later commit must preserve the public
+    // cancellation address of every held order, regardless of how the
+    // previous generation ended. Already journaled handoffs replay their
+    // original economics through stage_capital without retroactive refusal.
+    fn stage_new_capital(&self, command: &CapitalCommand, now_ms: u64) -> Result<CapitalPosting> {
+        if let CapitalAction::ActivateContract { contract, .. } = &command.action {
+            if self.desk_source_active() && self.desk_contract_id_held(contract) {
+                return Err(EconError::Conflict { what: "retiring contract still has order obligations" });
+            }
+        }
+        self.stage_capital(command, now_ms)
+    }
+
     pub fn preflight_capital_command(&self, command: &CapitalCommand, now_ms: u64) -> Result<()> {
         if CapitalCommand::from_json(&command.to_json())? != *command || now_ms > i64::MAX as u64 {
             return Err(EconError::InvalidInput(
@@ -199,7 +249,7 @@ impl EconomicCore {
             });
         }
         self.seq.checked_add(1).ok_or(EconError::Overflow("capital event sequence"))?;
-        self.stage_capital(command, now_ms)
+        self.stage_new_capital(command, now_ms)
             .map(|_| ())
     }
 
@@ -240,7 +290,7 @@ impl EconomicCore {
             .financial_revision
             .checked_add(1)
             .ok_or(EconError::Overflow("capital financial revision"))?;
-        let mut posting = self.stage_capital(command, now_ms)?;
+        let mut posting = self.stage_new_capital(command, now_ms)?;
         let payload = if matches!(command.action, CapitalAction::Authorize(_)) {
             self.authorization_payload(command_json, now_ms, &mut posting, revision)?
         } else {
@@ -348,9 +398,12 @@ impl EconomicCore {
             event_id: event.event_id,
             effect: posting.effect,
         };
+        let adding = matches!(&command.action,
+            CapitalAction::ActivateContract { contract, .. } if contract.adds_strategy());
         if waiting {
             self.capital.pending = Some(PendingCapital {
                 command_id: command.command_id.clone(),
+                prior_membership: if adding { self.capital.grant.clone().map(Box::new) } else { None },
                 affected_strategies: posting.affected,
                 all_managed: posting.all_managed,
                 credits: posting.credits,
@@ -358,11 +411,17 @@ impl EconomicCore {
             });
         }
         if let Some(grant) = posting.grant {
-            self.capital.extension_intent = None;
+            if adding {
+                // The grant generation, clocks and all older leases are unchanged.
+                self.capital.strategy_additions.push(command.clone());
+            } else {
+                self.capital.extension_intent = None;
+            }
             if self.capital.grant().is_some_and(|old| old.generation != grant.generation) {
                 self.capital.retire_grant_contracts();
             }
             if matches!(command.action, CapitalAction::Authorize(_)) {
+                self.capital.strategy_additions.clear();
                 self.capital.switched_authorization = grant.has_disabled_limit()
                     .then(|| Box::new(command.clone()));
             }
@@ -390,6 +449,8 @@ impl EconomicCore {
         }
         if let Some((grant, contract)) = posting.contract {
             self.capital.expired_fixed.remove(&contract.strategy);
+            self.capital.activations.entry(contract.strategy.clone()).or_default()
+                .insert(receipt.sequence, command.command_id.clone());
             if let Some(id) = &contract.execution_id {
                 self.capital.executions.insert(id.clone(), None);
             }
@@ -454,7 +515,7 @@ impl EconomicCore {
             return Err(EconError::InvalidInput("invalid desk expiry clock".into()));
         }
         let sequence = self.seq.checked_add(1).ok_or(EconError::Overflow("capital event sequence"))?;
-        let Some(payload) = self.close_expired_desk(strategy, now_ms, None)? else {
+        let Some(payload) = self.close_expired_desk(strategy, now_ms, sequence, None)? else {
             return Ok(false);
         };
         self.seq = sequence;
@@ -527,7 +588,7 @@ impl EconomicCore {
             return Ok(false);
         }
         let sequence = self.seq.checked_add(1).ok_or(EconError::Overflow("capital event sequence"))?;
-        let payload = self.end_contract(strategy, contract, command, None)?;
+        let payload = self.end_contract(strategy, contract, command, sequence, None)?;
         self.seq = sequence;
         let event = self.issue_event(DomainEventType::CapitalManagementInstalled, payload,
             None, None, None, None, logical, mono);
@@ -535,7 +596,7 @@ impl EconomicCore {
         Ok(true)
     }
 
-    fn end_contract(&mut self, strategy: &StrategyId, digest: Digest, command: Digest,
+    fn end_contract(&mut self, strategy: &StrategyId, digest: Digest, command: Digest, sequence: u64,
                     replay: Option<&Json>) -> Result<Json> {
         let invalid = || EconError::Conflict {what: "contract end identity mismatch"};
         let contract = self.capital.confirmed_contract(strategy).ok_or_else(invalid)?;
@@ -549,13 +610,40 @@ impl EconomicCore {
             .set("contract_digest", Json::str(digest.hex()))
             .set("stop_command_digest", Json::str(command.hex()));
         if replay.is_some_and(|row| *row != payload) { return Err(invalid()); }
+        let activation = self.closing_activation(contract)?;
+        if activation.is_some() && self.capital.contract_ends.contains_key(&command) {
+            return Err(invalid());
+        }
         self.close_generation(strategy)?;
+        if let Some(activation) = activation {
+            self.capital.contract_ends.insert(command, (sequence, activation));
+        }
         Ok(payload)
+    }
+
+    fn closing_activation(&self, contract: &CapitalContract) -> Result<Option<CapitalCommand>> {
+        if !self.desk_source_active() { return Ok(None); }
+        let invalid = || EconError::Conflict { what: "closing activation identity mismatch" };
+        let strategy = &contract.strategy;
+        let (_, id) = self.capital.activations.get(strategy)
+            .and_then(|m| m.last_key_value()).ok_or_else(invalid)?;
+        let activation = CapitalCommand {
+            command_id: id.clone(),
+            action: CapitalAction::ActivateContract {
+                grant: self.capital.contracts.get(strategy).ok_or_else(invalid)?.0.clone(),
+                contract: contract.clone(),
+            },
+            reviewed_replacement_digest: None,
+        };
+        if self.capital.receipt(id).is_none_or(|r| r.command_digest != Digest::of_json(&activation.to_json())) {
+            return Err(invalid());
+        }
+        Ok(Some(activation))
     }
 
     // This fact closes one generation. It is neither a cash posting nor a user command.
     fn close_expired_desk(
-        &mut self, strategy: &StrategyId, now_ms: u64, replay: Option<&Json>,
+        &mut self, strategy: &StrategyId, now_ms: u64, sequence: u64, replay: Option<&Json>,
     ) -> Result<Option<Json>> {
         if self.capital.pending.is_some() && !self.grant_extension_pending() {
             return Ok(None);
@@ -575,7 +663,11 @@ impl EconomicCore {
         if replay.is_some_and(|row| *row != payload) {
             return Err(EconError::Conflict { what: "desk expiry does not match current contract" });
         }
+        let activation = self.closing_activation(contract)?;
         self.close_generation(strategy)?;
+        if let Some(activation) = activation {
+            self.capital.desk_expiries.insert(sequence, (now_ms, activation));
+        }
         Ok(Some(payload))
     }
 
@@ -635,12 +727,12 @@ impl EconomicCore {
             let row = &event.payload;
             return self.end_contract(&StrategyId::new(row.str_field("strategy_id")?)?,
                 Digest::parse_hex(row.str_field("contract_digest")?)?,
-                Digest::parse_hex(row.str_field("stop_command_digest")?)?, Some(row)).map(|_| ());
+                Digest::parse_hex(row.str_field("stop_command_digest")?)?, event.sequence, Some(row)).map(|_| ());
         }
         if schema == DESK_EXPIRY {
             let strategy = StrategyId::new(event.payload.str_field("strategy_id")?)?;
             let now_ms = event.payload.uint_field("authority_time_ms")?;
-            return self.close_expired_desk(&strategy, now_ms, Some(&event.payload))?
+            return self.close_expired_desk(&strategy, now_ms, event.sequence, Some(&event.payload))?
                 .map(|_| ()).ok_or(EconError::Conflict { what: "no matching expired desk contract" });
         }
         let authorization = matches!(schema, AUTHORIZATION | SWITCHED_AUTHORIZATION);
@@ -1087,7 +1179,37 @@ impl EconomicCore {
                 self.stage_position_lots(&mut posting, record, sources)?;
             }
             CapitalAction::ActivateContract { grant, contract } => {
-                let mut allocation = self.capital_allocation(&contract.allocation_id)?.clone();
+                // Only an approved account contract may open its own attribution
+                // book. A retry, handoff or dedicated allocation cannot recreate
+                // or change that book, even if its current balance is zero.
+                let existing = capital.allocation(&contract.allocation_id);
+                let mut allocation = match existing {
+                    Some(book) if book.revolving.as_ref().is_some_and(|r| r.account_free)
+                        == contract.account_task().is_some() => book.clone(),
+                    None if desk && contract.account_task().is_some() => {
+                        self.check_unused_capital_owner(&contract.strategy)?;
+                        if contract.adds_strategy() {
+                            let current = current_grant.expect("verified desk grant");
+                            posting.grant = Some(current.with_added_strategy(contract)?);
+                            posting.effect = posting.effect
+                                .set("add_strategy_v1", field(&contract.definition, "add_strategy_v1")?.clone())
+                                .set("grant_generation", Json::int(current.generation as i64));
+                        }
+                        posting.cash.strategy_cash.insert(contract.strategy.clone(), Cash::ZERO);
+                        CapitalAllocation {
+                            allocation_id: contract.allocation_id.clone(),
+                            task_id: contract.account_task().expect("checked task").to_owned(),
+                            strategy: contract.strategy.clone(),
+                            principal: Cash::ZERO,
+                            allow_additional_principal: false,
+                            principal_sources: CapitalPrincipalSources::default(),
+                            revolving: Some(RevolvingBook { account_free: true, ..Default::default() }),
+                            bound_instrument: None,
+                            unattributed_cost_cut: cost_cut,
+                        }
+                    }
+                    _ => return Err(EconError::Conflict { what: "missing or incompatible capital book" }),
+                };
                 self.capital_task(&allocation.task_id)?;
                 contract.check_execution_scope(self.config.descriptor.mode)?;
                 if !capital.task_commitment_covered(&allocation.task_id) {
@@ -1108,7 +1230,8 @@ impl EconomicCore {
                     .zip(self.ledger.strategy(&contract.strategy))
                     .is_some_and(|(asset, book)| book.assets.balance(asset).free.is_positive());
                 if allocation.strategy != contract.strategy
-                    || !(capital.trading_limit(&allocation)?.is_positive() || position_funded)
+                    || !(capital.trading_limit(&allocation)?.is_positive() || position_funded
+                        || contract.account_task().is_some())
                     || !desk && contract.definition.get("desk_limits_v2").is_some()
                     || contract.expires_at_ms <= now_ms
                     || current_grant.expires_at_ms.is_some_and(|deadline| contract.expires_at_ms > deadline)
@@ -1190,7 +1313,9 @@ impl EconomicCore {
                         observed: contract.generation,
                     });
                 }
-                self.require_capital_book_clear(&contract.strategy, false)?;
+                if existing.is_some() {
+                    self.require_capital_book_clear(&contract.strategy, false)?;
+                }
                 if let Some(id) = contract.execution_id.as_ref() {
                     if capital.executions.contains_key(id) {
                         return Err(EconError::DuplicateConflict { key: id.clone() });
@@ -1532,6 +1657,13 @@ impl EconomicCore {
                 cash_json(free.min(trading_limit.checked_sub(deployed)?.max(Cash::ZERO))),
             );
         if let Some(revolving) = &allocation.revolving {
+            if revolving.account_free {
+                let capacity = if self.capital.confirmed_contract(strategy).is_some() {
+                    self.order_cash_capacity(strategy)?
+                } else { Cash::ZERO };
+                row = row.set("account_task_v1", Json::str(&allocation.task_id))
+                    .set("order_cash_capacity", cash_json(capacity));
+            }
             let managed = allocation.managed_principal()?;
             let realized = if !self.capital_domain_uncertain()
                 && !self.settlement_blocked(strategy)
@@ -1708,7 +1840,11 @@ impl EconomicCore {
                 what: "perpetual margin and funding require one attributable strategy book",
             });
         }
-        let existing_assets = self.ledger.strategy(&spec.strategy).is_some_and(|book| {
+        self.check_unused_capital_owner(&spec.strategy)
+    }
+
+    fn check_unused_capital_owner(&self, owner: &StrategyId) -> Result<()> {
+        let existing_assets = self.ledger.strategy(owner).is_some_and(|book| {
             !book.lots.is_empty()
                 || book
                     .assets
@@ -1722,7 +1858,7 @@ impl EconomicCore {
             || self
                 .orders
                 .obligations()
-                .any(|order| order.strategy == spec.strategy)
+                .any(|order| &order.strategy == owner)
         {
             return Err(EconError::Conflict {
                 what: "legacy capital or financial history already owns the target strategy book",
@@ -1918,8 +2054,10 @@ impl EconomicCore {
         &self,
         owner: &StrategyId,
         proof: Option<&independent_spot::Proof>,
+        decision: &str,
+        reducing: bool,
     ) -> bool {
-        if self.desk_source_active() && (!self.desk_risk_clear()
+        if self.desk_source_active() && (!self.desk_placement_clear(owner, decision, reducing)
             || self.account_observations.unattributed_cost_count() != 0) {
             return false;
         }
@@ -1987,8 +2125,10 @@ impl EconomicCore {
             || (!receipt.order_refs.is_empty()
                 && event.strategy_instance.as_ref().is_some_and(|owner| {
                     self.capital.allocation_for_strategy(owner).is_some()
-                        && !self.managed_placement_open(owner,
-                            proof,
+                        && !self.managed_placement_open(owner, proof, &receipt.decision_key,
+                            matches!(receipt.order_refs.as_slice(), [order] if order.native_order.is_some()
+                                && if order.product == Product::Perpetual { order.perp_options.reduce_only }
+                                    else { order.side == Side::Sell }),
                         )
                 }))
         {
@@ -2038,6 +2178,11 @@ impl EconomicCore {
                 });
             }
             return Ok(());
+        }
+        if state.contract_ends.values().any(|(seq, _)| *seq > self.seq)
+            || state.desk_expiries.keys().any(|seq| *seq > self.seq)
+        {
+            return Err(EconError::Conflict { what: "contract end ahead of economic state" });
         }
         self.check_desk_state()?;
         self.check_extension_snapshot()?;

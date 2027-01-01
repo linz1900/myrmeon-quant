@@ -26,7 +26,8 @@ pub(super) fn view_with(
         .filter(|o| owner.is_none_or(|s| s == &o.strategy))
     {
         count += 1;
-        if o.state == OrderState::Unknown {
+        let held = o.is_open() && order_isolation::retained(rt, o.client_order_id.as_str());
+        if o.state == OrderState::Unknown || held {
             unknown += 1
         }
         if o.state.is_terminal() && !o.terminal_fills_complete() {
@@ -38,7 +39,7 @@ pub(super) fn view_with(
                     .set("order_id", Json::str(o.id.hex()))
                     .set("strategy", Json::str(o.strategy.as_str()))
                     .set("instrument", Json::str(o.instrument.as_str()))
-                    .set("state", Json::str(o.state.as_str()))
+                    .set("state", Json::str(if held { "UNKNOWN" } else { o.state.as_str() }))
                     .set("reserved_cash", money(o.reserved_cash))
                     .set("reserved_qty", money(o.reserved_qty))
                     .set("reserved_fee", money(o.reserved_fee))
@@ -49,6 +50,7 @@ pub(super) fn view_with(
     let ledger = core.ledger();
     let mut positions = Vec::new();
     let mut reserves = Vec::new();
+    let mut reserve_count = 0usize;
     let mut position_count = 0;
     let mut certain = true;
     let scoped = owner.and_then(|s| ledger.strategy(s));
@@ -73,6 +75,9 @@ pub(super) fn view_with(
             certain = false;
             continue;
         };
+        if !locked.is_zero() {
+            reserve_count += 1;
+        }
         if !locked.is_zero() && reserves.len() < LIMIT {
             reserves.push(
                 Json::object()
@@ -114,7 +119,9 @@ pub(super) fn view_with(
     let uncertain = !certain
         || rt.backpressure
         || rt.gateway_disconnected
-        || !rt.economic_restore_complete
+        || !rt.economic_restore_complete && !owner.is_some_and(|id|
+            operator::reviewed_book(rt, id) && protection.restart_matched(rt)
+                && protection.holds_verified(rt, None))
         || rt.historical_read_pending
         || protection.uncertain(rt);
     let order_state = if count > 0 || owner.is_none() && core.pending_installations() > 0 {
@@ -138,6 +145,8 @@ pub(super) fn view_with(
        .set("orders_state",Json::str(order_state)).set("economic_state",Json::str(economic))
        .set("order_count",Json::int(count)).set("unknown_count",Json::int(unknown)).set("terminal_missing",Json::int(missing))
        .set("orders",Json::array(rows)).set("positions",Json::array(positions)).set("position_count",Json::int(position_count))
+       .set("reserve_count", if certain { Json::int(reserve_count as i64) } else { Json::Null })
+       .set("reserves_complete",Json::Bool(certain && reserve_count == reserves.len()))
        .set("reserved",Json::array(reserves)).set("settlement_pending",Json::Bool(settlement))
        .set("detail_limit",Json::int(LIMIT as i64)).set("journal_durable",Json::int(durable as i64)).set("economic_sequence",Json::int(core.seq() as i64))
        .set("strategy_position_limit",money(limits.max_position_notional))

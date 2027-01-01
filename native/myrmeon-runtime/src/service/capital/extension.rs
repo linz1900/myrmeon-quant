@@ -43,7 +43,7 @@ pub(super) fn dispatch(rt: &mut Runtime, session: u64, raw: &Json) -> Result<()>
         return Err(invalid("DESK_CAPITAL_NOT_ENABLED"));
     }
     let owner = rt.capital_owner.as_mut().expect("bound owner");
-    if owner.verifying {
+    if owner.verification_busy() {
         return Err(invalid("CAPITAL_VERIFICATION_BUSY"));
     }
     owner.verifying = true;

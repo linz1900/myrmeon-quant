@@ -45,21 +45,34 @@ An MCP host can discover markets, compose a strategy, run historical research, m
 
 ## AI access model (current)
 
-The user-facing permission surface is **Desktop → Settings → AI 权限**: three global switches in `grants.json` managed only by the desktop bridge. Do not ask users to edit raw scopes, approvals or deadlines.
+The user-facing permission surface is **Desktop → Settings → AI 权限**: four global switches in `grants.json` managed only by the desktop bridge. Do not ask users to edit raw scopes, approvals or deadlines.
 
 | Switch | Allows | Does not allow |
 | --- | --- | --- |
 | 行情与回测 (`research`) | Public markets/data, dataset operations, strategy composition and validation, Backtests and research experiments | `propose_contract`, Paper management, trading accounts or capital |
-| Paper 策略管理 (`paper`) | Compose/install/activate/view/stop PAPER strategies, relevant task/status reads. It automatically enables `research` | Live strategies, accounts, capital, risk selection or recovery |
+| Paper 策略管理 (`paper`) | Manage the prepared Paper service and compose/install/activate/view/pause/resume/stop PAPER strategies, relevant task/status reads. It automatically enables `research` | Live strategies, accounts, capital, risk selection or recovery |
+| Live read (`live_read`) | Selected local account, activity, pending review and contract observations | Credentials, venue refresh, grants, service control or live writes |
 | 提交实盘提案 (`live_proposal`) | Only `propose_contract` to the existing Agent proposals inbox | Confirmation, live-authorize, sending orders, accounts, credentials, control, capital or risk |
 
-`get_session_context`, `get_local_activity` and `open_workbench` are base tools. Grant state is re-read for every call; turning a switch off rejects new calls immediately, while an already running Paper strategy is stopped only by the operator or its native STOP gate. Research and Paper are on by default; live proposals are off by default. The ordinary legacy research/data profile migrates to the same defaults; other old scopes never upgrade to Paper or live_proposal and should be re-selected in the switch panel (the old file is backed up).
+`get_session_context`, `get_local_activity` and `open_workbench` are base tools. Grant state is re-read for every call; turning a switch off rejects new calls immediately, while an already running Paper strategy is stopped only by the operator or its native STOP gate. Research and Paper are on by default; live proposals and live reads are independently off by default. The ordinary legacy research/data profile migrates to the same defaults; other old scopes never upgrade to Paper or live_proposal and should be re-selected in the switch panel (the old file is backed up).
 
 The old `deploy`, `control`, `execute_once`, `capital_use`, `capital_manage`, `risk_select` and capital-tool sections below are retired from ordinary MCP `tools/list` and are not part of the user path. They remain only as operator/internal compatibility references. Native validation, ledger idempotency, limits, STOP gates, account isolation, desktop confirmation and staging are unchanged.
 
 For fees, cost sensitivity, virtual order arrival, account valuation and data-window conventions, see the [research parameter reference](../docs/research-parameters.md).
 
 The activity report reads the permission file once and evaluates every capability at the same time. `capability_grants` lists the matching active grant IDs and expiry times by capability. It distinguishes managed grants, legacy migration and fresh-install defaults. A revoked grant or one expiring at the check time contributes no permission. For overlapping grants, a capability lasts until its last active grant expires. The combined deadline is the earliest of those capability deadlines. With all capabilities off the report has no authorization deadline.
+
+## Tools added for 2.5.1
+
+Reconnect the client after replacing the selected installation. Settings → AI permissions shows the selection and the last ordinary MCP observation. After 120 seconds of inactivity, process exit or installation mismatch, recheck from the client. A standalone ZIP lacks installed selection evidence. Rechecking never replays a write.
+
+| Permission | Tools | Workflow |
+| --- | --- | --- |
+| Research | `check_market_feed`, `start_market_recording`, `stop_market_recording` | Discover a supported source via `market_overview`. Pass source_id, instrument, channels and optional depth. For DEPTH, use a whole number from 1 through the source max_depth. The four presets are shortcuts. Current book feeds can retain up to 20 verified levels per side. Thin books may contain fewer levels. Quote and trade reference feeds have no selectable book. Check without saving. Give each mutation its own request_id. Stop the exact expected_capture_id. Independent observers continue. |
+| Paper | `start_paper_service`, `shutdown_paper_service`, `pause_paper_strategy`, `resume_paper_strategy` | Use the prepared lane. Pass request_id and, for pause or resume, strategy_id. Review the returned target, then pass the same request_id with confirmed_digest. Resume needs a recovered installation and the required operator approval references. A pause receipt alone does not establish recovery. Check local Paper status if review returns RESUME_RECONCILED_EXCLUSIVE_LANE_REQUIRED. Shutdown requires a durable STOP for the current Paper lane. Reuse the request ID after disconnect. Check actual state separately. A confirmed refusal requires a new review after conditions change. Check the current STOP state and approval usage first. A refusal can follow a partial transition. |
+| Live read | `get_live_account`, `get_live_activity`, `get_live_pending_review`, `get_live_contract` | Supply the local account alias. For activity and pending review use limit 1–25 and follow next_cursor even on empty pages. For a contract pass exactly one receipt_id or a verifiably associated proposal_id. Older or edited drafts may require the receipt. Inspect `reserves_complete` before using `recorded_reserves` as a full list. The Service returns at most 32 rows and reports the total when known. For a continuous contract, `order_scope` and `status_complete` describe the current view. It excludes full order history. |
+
+For example, `{"source_id":"adapter:binance-spot","instrument":"BTCUSDT","channels":["DEPTH"],"depth":1}` checks a public stream with `check_market_feed`. It makes a public data request. A local live read never refreshes the venue or changes an order. Missing balance evidence remains unavailable. A dismissed review may still be unresolved. The desktop controls the four switches. Older three-switch saves leave live reads disabled.
 
 ## Connect a client
 

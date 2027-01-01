@@ -548,6 +548,36 @@ fn recovered_spot_trades(
 }
 
 #[test]
+fn r6_signed_partial_needs_all_native_trades_and_no_terminal() {
+    for product in [Product::Spot, Product::Perpetual] {
+        let scope = scope(product);
+        let mut order = approved(product);
+        order.native_order = Some(myrmeon_core::native_order::NativeOrder {
+            order_type: "LIMIT".into(), time_in_force: Some("GTC".into()), ..Default::default()
+        });
+        let mut tracked = Tracker::new(NativeOrder::parse(
+            &protocol::approved_venue_order(&order, "attempt"), &scope).unwrap());
+        let row = Json::parse(r#"{"symbol":"BTCUSDT","clientOrderId":"fixture-1","orderId":29,
+            "price":"100","origQty":"1","side":"BUY","type":"LIMIT","timeInForce":"GTC",
+            "executedQty":"0.4","status":"PARTIALLY_FILLED","positionSide":"BOTH",
+            "reduceOnly":false,"orderListId":-1,"updateTime":2010}"#).unwrap();
+        let page = Json::parse(r#"[{"symbol":"BTCUSDT","orderId":29,"id":103,"price":"99",
+            "qty":"0.4","quoteQty":"39.6","commission":"0.01","commissionAsset":"USDT",
+            "time":2010,"side":"BUY","positionSide":"BOTH","isBuyer":true}]"#).unwrap();
+        let mut reports = Vec::new();
+        tracked.order_query_response(&scope, &row, &mut reports).unwrap();
+        assert!(tracked.verified_partial_fills(&scope).is_none());
+        tracked.trade_page(&scope, &page, &mut reports).unwrap();
+        let proof = tracked.verified_partial_fills(&scope).unwrap();
+        assert_eq!(proof.len(), 1);
+        assert_eq!(proof.first(), reports.last());
+        assert_eq!(proof[0].fee, Cash::parse("0.01").unwrap());
+        tracked.required_terminal = Some((Kind::Canceled, tracked.cumulative));
+        assert!(tracked.verified_partial_fills(&scope).is_none());
+    }
+}
+
+#[test]
 fn recovery_order_evidence_reads_usdm_user_trades_without_reclassifying_them() {
     let scope = scope(Product::Perpetual);
     let core_native = myrmeon_core::native_order::NativeOrder {

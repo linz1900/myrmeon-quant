@@ -45,13 +45,21 @@ fn try_leased_sell(rt: &mut Runtime, slot: u32, quantity: &str, leg: &str, lease
 
 #[test]
 fn operator_guard_rechecks_worker_and_lease_after_journal_ack() {
-    for case in ["valid","replaced","missing","new_worker"] {
+    for case in ["valid","replaced","missing","new_worker","late_lease"] {
         let mut sim = Sim::product_fixture(Product::Spot,false,
             Some((Cash::parse("1").unwrap(),Cash::parse("90").unwrap())),true);
         let hash = Digest::of(b"test-lease");
+        // Production binds the Worker lease before it can propose a sale.
+        // A lease installed only after the reservation must not revive it.
+        let owner = binance_limit(&sim.rt, 0, Side::Sell, "1", false).strategy_instance;
+        sim.rt.worker_by_strategy.insert(owner.clone(), 42);
+        let bind = |rt: &Runtime| rt.gateway.bind_capital_lease(
+            &owner, hash, crate::jsonutil::now_ns() + 5_000_000_000, None,
+        );
+        if case != "late_lease" { bind(&sim.rt); }
         let order = try_leased_sell(&mut sim.rt,0,"1","TAKE",Some((42,hash))).unwrap();
-        sim.rt.worker_by_strategy.insert(order.strategy_instance.clone(),if case=="new_worker"{43}else{42});
-        sim.rt.gateway.bind_capital_lease(&order.strategy_instance,hash,crate::jsonutil::now_ns()+5_000_000_000,None);
+        if case == "late_lease" { bind(&sim.rt); }
+        if case == "new_worker" { sim.rt.worker_by_strategy.insert(owner.clone(), 43); }
         flush_core_events(&mut sim.rt);
         exit_guard::release_with(&mut sim.rt, |_,_,_|Some(hash));
         assert_eq!(sim.rt.gateway.attempted_count(),0);

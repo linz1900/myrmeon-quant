@@ -1,5 +1,4 @@
 use super::*;
-use myrmeon_core::core::LocalNotSentReason::*;
 use std::collections::BTreeMap;
 
 // Never expose free-form provenance or exchange payloads to the desktop.
@@ -11,7 +10,7 @@ fn rejection(value: &str) -> Option<Json> {
     if code != "NONE" && code.parse::<i32>().is_err() { return None; }
     let category = fields.next().unwrap_or("UNKNOWN");
     if fields.next().is_some() || category.len()>48 || !category.bytes().all(|c| c.is_ascii_uppercase() || c==b'_') {return None;}
-    Some(Json::object().set("source",Json::str(venue)).set("code",Json::str(code)).set("category",Json::str(category)))
+    Some(Json::object().set("stage", Json::str("VENUE")).set("source",Json::str(venue)).set("code",Json::str(code)).set("category",Json::str(category)))
 }
 
 // Preserve the venue's exact decimal identity without copying free-form
@@ -40,15 +39,7 @@ pub(super) fn orders_page(
                 && e.payload.str_field("personal_book") == Ok(owner.as_str())) {continue;}
         let p=&e.payload;
         let kind=if e.event_type==DomainEventType::TransportInstalled {
-            let stage=p.str_field("kind").unwrap_or("TRANSPORT_INSTALLED");
-            if stage=="PROVEN_NOT_SENT" {
-                for cause in [WriterQueueFull,WriterChannelClosed,SealedBeforeHandoff] {
-                    if p.str_field("wire_digest").ok()==Some(cause.wire_digest().hex().as_str()) {
-                        *reason=Some(Json::object().set("source",Json::str("local")).set("category",Json::str(cause.as_str())));
-                    }
-                }
-            }
-            stage
+            p.str_field("kind").unwrap_or("TRANSPORT_INSTALLED")
         } else {e.event_type.as_str()};
         let mut row=Json::object().set("stage",Json::str(kind))
             .set("sequence",Json::str(e.sequence.to_string()))
@@ -74,8 +65,9 @@ pub(super) fn orders_page(
         let (timeline,reason,omitted)=index.remove(*id).unwrap_or_default();
         let mut row=o.to_state_json();
         if let Json::Object(fields)=&mut row {fields.remove("fills");}
-        with_order_facts(row, core, o).set("timeline",Json::array(timeline)).set("omitted_events",Json::int(omitted))
-            .set("failure",reason.unwrap_or(Json::Null))
+        let rejection = reason.filter(|_| o.state == myrmeon_core::oms::OrderState::Rejected);
+        with_order_facts(row.set("failure", rejection.unwrap_or(Json::Null)), core, o)
+            .set("timeline", Json::array(timeline)).set("omitted_events", Json::int(omitted))
     }).collect();
     let end=offset.saturating_add(limit);
     (Json::array(rows),if end<orders.len(){Json::int(end as i64)}else{Json::Null})

@@ -227,6 +227,15 @@ impl Fence {
     }
     // None asks for account-wide restrictions only, without inventing a strategy.
     pub(crate) fn scope_restriction(&self, strategy: Option<&StrategyId>, reduction: bool, now: i64, generation: u64) -> Option<&'static str> {
+        self.check_restrictions(strategy, reduction, false, now, generation)
+    }
+    // A dispatch ticket precedes the decision. A durable drain can solicit
+    // a reduction, but is not itself an observed reduction. Keep every
+    // freshness, loss, mark and resource check active until the order exists.
+    pub(crate) fn worker_lease_restriction(&self, strategy: &StrategyId, draining: bool, now: i64, generation: u64) -> Option<&'static str> {
+        self.check_restrictions(Some(strategy), false, draining, now, generation)
+    }
+    fn check_restrictions(&self, strategy: Option<&StrategyId>, reduction: bool, draining: bool, now: i64, generation: u64) -> Option<&'static str> {
         if self.conflict { return Some("ACCOUNT_CONFLICT"); }
         if let Some(resource) = &self.resources {
             if resource.conflict.is_some() { return Some("ACCOUNT_RESOURCE_CONFLICT"); }
@@ -241,7 +250,7 @@ impl Fence {
             }
         }
         if reduction { return None; }
-        if strategy.is_some_and(|s| self.manual_reducing.as_ref() == Some(s) || self.reducing_books.contains(s)) {
+        if !draining && strategy.is_some_and(|s| self.manual_reducing.as_ref() == Some(s) || self.reducing_books.contains(s)) {
             return Some("REDUCE_ONLY");
         }
         if self.loss { return Some("ACCOUNT_LOSS_PROTECTION"); }
@@ -338,8 +347,7 @@ impl Fence {
             if let Some(dependencies) = self.managed_dependencies(o) {
                 if dependencies.is_empty()
                     || resource
-                        .dependency_reason(&dependencies, o.auth_generation, now)
-                        .is_some()
+                        .reserved_dependencies_block(&dependencies, o, now)
                 {
                     return true;
                 }
@@ -498,6 +506,9 @@ pub(crate) struct ResourceOrder {
     pub worst_unreflected: Cash,
     /// The order identity was already present in the observation-cut Core state.
     pub reflected: bool,
+    // Gaps are latched within a single observation. A new or changed debit
+    // cannot claim that it was reserved before an existing provisional gap.
+    prior_gaps: usize,
 }
 
 // Account-scoped policy helpers. Wire to verified Core inputs before use.
@@ -520,6 +531,15 @@ pub(crate) struct ResourceView {
     pub(crate) external: std::sync::Arc<pm_external::Projection>,
     pub stamp: ResourceStamp,
     pub assets: BTreeMap<AssetId, ResourceAsset>,
+    // Local settlements since this observation. These amounts never increase
+    // spendable capacity or replace the adapter's proof of reflected debits.
+    cut: Option<Arc<BalanceCut>>,
+    booked: BTreeMap<AssetId, Cash>,
+    incoming: BTreeSet<AssetId>,
+    gap_index: BTreeMap<AssetId, usize>,
+    // Signed current claims minus observed total, separate from the
+    // high-water mark that continues to block new spending.
+    current_difference: BTreeMap<AssetId, Cash>,
     pub owner_free: BTreeMap<StrategyId, BTreeMap<AssetId, Cash>>,
     // Build the immutable order map and per-asset index in the same projection.
     orders: BTreeMap<LogicalOrderId, ResourceOrder>,
@@ -600,6 +620,27 @@ impl ResourceView {
         match previous.filter(|v| v.stamp == stamp) {
             Some(value) => {
                 view.external = value.external.clone();
+                view.booked.clone_from(&value.booked);
+                view.incoming.clone_from(&value.incoming);
+                view.gap_index.clone_from(&value.gap_index);
+                // An unexplained difference cannot become eligible again
+                // through a later fill on this same observation.
+                view.gap_index.retain(|asset, _| value.covered_difference(asset));
+                for asset in view.shortages.keys() {
+                    if !value.shortages.contains_key(asset) {
+                        view.gap_index.insert(asset.clone(), view.shortages.len());
+                    }
+                }
+                if !view.gap_index.is_empty() {
+                    for (id, hold) in &mut view.orders {
+                        if let Some(old) = value.orders.get(id).filter(|old|
+                            old.owner == hold.owner && old.asset == hold.asset
+                                && old.worst_unreflected == hold.worst_unreflected && old.reflected == hold.reflected)
+                        {
+                            hold.prior_gaps = old.prior_gaps;
+                        }
+                    }
+                }
                 view.versions = value.versions.clone();
                 view.stale = value.stale.clone();
             }
@@ -609,8 +650,65 @@ impl ResourceView {
         Ok(view)
     }
 
+    // A booked inflow is newer than the observation, not evidence that
+    // previously held assets vanished. Use the exact posted quantity, gross
+    // and fee. The old observation still caps all outgoing commitments.
+    pub(crate) fn posted_since_cut(&mut self, core: &EconomicCore,
+        events: &[myrmeon_core::event::DomainEvent], observed_shortages: &BTreeMap<AssetId, Cash>) -> Result<()> {
+        use myrmeon_core::event::DomainEventType::FillApplied;
+        let cut = self.stamp.end_sequence;
+        for event in events.iter().filter(|e| e.event_type == FillApplied && e.sequence > cut) {
+            let order = event.order_ref.and_then(|id| core.order(&id)).ok_or_else(unavailable)?;
+            let fill = order.has_fill(event.payload.str_field("native_trade_id")?).ok_or_else(unavailable)?;
+            let base = core.instrument_base(&order.instrument).ok_or_else(unavailable)?;
+            let quote = &core.config().quote;
+            let Some(gross) = fill.gross_quote else { continue; };
+            let (units, cash) = match order.side {
+                Side::Buy => (fill.qty, gross.checked_neg()?),
+                Side::Sell => (fill.qty.checked_neg()?, gross),
+            };
+            for (asset, mut delta) in [(base, units), (quote, cash)] {
+                if &fill.fee_asset == asset { delta = delta.checked_sub(fill.fee)?; }
+                self.post_delta(asset, delta, observed_shortages)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn post_delta(&mut self, asset: &AssetId, delta: Cash,
+        observed_shortages: &BTreeMap<AssetId, Cash>) -> Result<()> {
+        let net = self.booked.entry(asset.clone()).or_default();
+        *net = net.checked_add(delta)?;
+        if (net.is_positive() || self.incoming.contains(asset)) && !observed_shortages.contains_key(asset) {
+            self.incoming.insert(asset.clone());
+        } else {
+            self.incoming.remove(asset);
+        }
+        Ok(())
+    }
+
+    // An authenticated balance renewal may incorporate settlements already
+    // counted locally. Never absorb an unexplained movement, lock or rebind.
+    pub(crate) fn continuous_asset(&self, next: &Self, asset: &AssetId) -> bool {
+        let (Some(old), Some(new)) = (self.assets.get(asset), next.assets.get(asset)) else { return false; };
+        if old == new { return true; }
+        let Some(delta) = self.booked.get(asset) else { return false; };
+        self.cut.as_ref().zip(next.cut.as_ref()).is_some_and(|(a, b)|
+            a.wallet == b.wallet && a.chain_id == b.chain_id && a.block_number < b.block_number
+                && a.claims.get(asset.as_str()) == b.claims.get(asset.as_str()))
+            && next.stamp.observed_ns > self.stamp.observed_ns
+            && old.locked == new.locked && old.total.checked_add(*delta).ok() == Some(new.total)
+            && old.available.checked_add(*delta).ok() == Some(new.available)
+    }
+
     pub(crate) fn inventory_liabilities_known(&self, asset: &AssetId) -> bool {
         self.unreflected(asset, None).is_some()
+    }
+
+    /// Sparse per-asset observations for display after a successful ceiling check.
+    /// Preserve absent entries instead of inferring a fee from the principal.
+    pub(crate) fn external_reserves(&self, asset: &AssetId) -> (Option<Cash>, Option<Cash>) {
+        (self.external.holds.get(asset).copied(), self.external.fee_bounds.get(asset).copied())
     }
 
     /// External orders are not local reservations. Keep their full debit
@@ -618,6 +716,31 @@ impl ResourceView {
     pub(crate) fn desk_draw_limit(&self, owner: &StrategyId, asset: &AssetId, free: Cash) -> Option<Cash> {
         let room = free.checked_sub(self.external.required(asset)?).ok()?.max(Cash::ZERO);
         Some(room.min(self.ceiling_for_new(owner, asset)?))
+    }
+
+    // A provisional difference caused by a local credit is not a debit.
+    // Keep only reservations that predate it, with no new spending capacity.
+    // The debit must still fit the original available balance including
+    // every local and external obligation, even if the credit is larger.
+    fn covered_difference(&self, asset: &AssetId) -> bool {
+        self.incoming.contains(asset) && self.booked.get(asset).zip(self.current_difference.get(asset))
+            .is_some_and(|(net, difference)| net >= difference)
+    }
+
+    fn reserved_gap_covered(&self, hold: &ResourceOrder, asset: &AssetId) -> bool {
+        self.covered_difference(asset)
+            && self.gap_index.get(asset).is_some_and(|index| hold.prior_gaps < *index)
+            && self.assets.get(asset).zip(self.unreflected(asset, None))
+                .is_some_and(|(old, required)| old.available >= required)
+    }
+
+    fn reserved_dependencies_block(&self, assets: &[AssetId], order: &ApprovedOrderRef, now: i64) -> bool {
+        let Some(hold) = self.orders.get(&order.logical_order_id) else { return true; };
+        assets.iter().any(|asset| {
+            let reason = self.dependency_reason(std::slice::from_ref(asset), order.auth_generation, now);
+            reason.is_some() && !(reason == Some("ACCOUNT_RESOURCE_SHORTAGE")
+                && self.reserved_gap_covered(hold, asset))
+        })
     }
 
     /// Readiness of every asset a single action depends on (the outcome token
@@ -728,11 +851,9 @@ impl ResourceView {
         if self.stale.contains(&order.asset) {
             return false;
         }
-        if self
-            .shortages
-            .get(&order.asset)
-            .is_some_and(|v| v.is_positive())
-            || order.worst_unreflected.is_negative()
+        if order.worst_unreflected.is_negative()
+            || self.shortages.get(&order.asset).is_some_and(|v| v.is_positive())
+                && !self.reserved_gap_covered(order, &order.asset)
         {
             return false;
         }
@@ -760,6 +881,7 @@ impl ResourceView {
         baseline: &BTreeMap<LogicalOrderId, Cash>,
         current: &BTreeMap<LogicalOrderId, ResourceExposure>,
         local_debits: &mut BTreeMap<AssetId, Option<Cash>>,
+        prior_gaps: usize,
     ) -> BTreeMap<LogicalOrderId, ResourceOrder> {
         let mut orders = BTreeMap::new();
         for (id, exposure) in current {
@@ -786,6 +908,7 @@ impl ResourceView {
                     asset: exposure.asset.clone(),
                     worst_unreflected: worst,
                     reflected,
+                    prior_gaps,
                 },
             );
         }
@@ -934,6 +1057,7 @@ impl ResourceView {
         let mut assets = BTreeMap::new();
         // An omitted asset is not evidence that its shortage was resolved.
         let mut shortages = prior_shortages.clone();
+        let mut current_difference = BTreeMap::new();
         // Every unusable fact is named with its asset so two different
         // conflicts that share a reason code cannot collapse into one value
         // that later confirms itself.
@@ -966,6 +1090,7 @@ impl ResourceView {
                 .max(Cash::ZERO)
                 .max(excess);
             if carried.is_positive() {
+                current_difference.insert(asset.clone(), owned.checked_sub(total)?);
                 shortages.insert(asset, carried);
             }
         }
@@ -980,11 +1105,16 @@ impl ResourceView {
             conflict_facts.join(";")
         });
         let mut local_debits = BTreeMap::new();
-        let orders = Self::classify_orders(baseline, current, &mut local_debits);
+        let orders = Self::classify_orders(baseline, current, &mut local_debits, shortages.len());
         Ok(Self {
             external: Default::default(),
             stamp,
             assets,
+            cut: snapshot.pm_cut.clone().map(Arc::new),
+            booked: BTreeMap::new(),
+            incoming: BTreeSet::new(),
+            gap_index: BTreeMap::new(),
+            current_difference,
             owner_free,
             orders,
             local_debits,
@@ -3402,6 +3532,86 @@ mod tests {
             reserved_fee: Cash::ZERO,
         }
     }
+    #[test]
+    fn reserved_debit_uses_only_pre_fill_capacity_for_cash_and_inventory() {
+        for (name, instrument, side) in [("pUSD", "NO", Side::Buy), ("YES", "YES", Side::Sell)] {
+            let debit = asset(name);
+            let order = inventory_order("existing", instrument, side);
+            let id = order.logical_order_id;
+            let owner = &order.strategy_instance;
+            let mut snap = Snapshot::default();
+            snap.available_balance(name, c("100"), c("25"), c("75")).unwrap();
+            snap.available_balance("NO", c("1"), c("1"), Cash::ZERO).unwrap();
+            let mut inputs = ResourceInputs {
+                owner_free: owners(owner, &debit, "80"),
+                owned_claims: claims(&debit, "100"),
+                current: BTreeMap::from([
+                    (id, exposure(owner, &debit, "10")),
+                    (self::id("other"), exposure(owner, &debit, "10")),
+                ]),
+                ..Default::default()
+            };
+            let external = Arc::make_mut(&mut inputs.external);
+            external.holds.insert(debit.clone(), c("4"));
+            external.fee_bounds.insert(debit.clone(), c("1"));
+            let mut reads = ObservedShortages::default();
+            let before = reads.observe(stamp(1), &snap, &inputs, 150, 1).unwrap();
+            assert!(before.order_allows(&id, 150, 1));
+            let project = |data: &ResourceInputs, old: &ResourceView| ResourceView::project_local(
+                stamp(1), &snap, data.clone(), &data.baseline, &before.shortages, Some(old)).unwrap();
+            inputs.owned_claims = claims(&debit, "102");
+            let mut after = project(&inputs, &before);
+            assert!(!after.order_allows(&id, 150, 1));
+            after.post_delta(&debit, c("2"), &before.shortages).unwrap();
+            let allows = |view: &ResourceView| {
+                let fence = Fence { inventory_quote: Some(asset("pUSD")), resources: Some(view.clone()),
+                    inventory: Some(current_resources::inventory::InventoryGuard::restore("dom", 1, &[]).unwrap()),
+                    ..Default::default() };
+                !fence.order(&order, 150)
+            };
+            assert!(allows(&after));
+            assert!(!after.allows_new(owner, &debit, c("1"), 150, 1));
+            assert!(after.ceiling_for_new(owner, &debit).is_none());
+            assert!(allows(&project(&inputs, &after)));
+            let mut short = after.clone();
+            short.post_delta(&debit, c("-0.01"), &before.shortages).unwrap();
+            assert!(!allows(&short));
+            let mut movement = inputs.clone();
+            movement.owned_claims = claims(&debit, "101");
+            movement.current.insert(self::id("other"), exposure(owner, &debit, "9"));
+            let mut first_credit = project(&movement, &after);
+            first_credit.post_delta(&debit, c("-1"), &before.shortages).unwrap();
+            assert_eq!(first_credit.shortages[&debit], c("2"));
+            assert!(allows(&first_credit));
+            assert!(first_credit.ceiling_for_new(owner, &debit).is_none());
+            let mut unexplained = project(&movement, &short);
+            unexplained.post_delta(&debit, c("1"), &before.shortages).unwrap();
+            assert!(!allows(&unexplained));
+            movement.owned_claims = claims(&debit, "99");
+            let mut first_debit = project(&movement, &before);
+            first_debit.post_delta(&debit, c("-1"), &before.shortages).unwrap();
+            movement.owned_claims = claims(&debit, "101");
+            let mut last_credit = project(&movement, &first_debit);
+            last_credit.post_delta(&debit, c("2"), &before.shortages).unwrap();
+            assert!(allows(&last_credit));
+            let mut observed = after.clone();
+            observed.post_delta(&debit, c("1"), &claims(&debit, "1")).unwrap();
+            assert!(!allows(&observed));
+            let mut excess = after.clone();
+            Arc::make_mut(&mut excess.external).fee_bounds.insert(debit.clone(), c("1.01"));
+            assert!(!allows(&excess));
+            inputs.current.insert(self::id("other"), exposure(owner, &debit, "10.01"));
+            assert!(!allows(&project(&inputs, &after)));
+            inputs.current.remove(&self::id("other"));
+            let late = self::id("late");
+            inputs.current.insert(late, exposure(owner, &debit, "1"));
+            let projected = project(&inputs, &after);
+            assert!(allows(&projected) && !projected.order_allows(&late, 150, 1));
+            inputs.current.insert(id, exposure(owner, &debit, "11"));
+            assert!(!allows(&project(&inputs, &after)));
+        }
+    }
+
     #[test]
     fn localized_gap_blocks_old_sell_and_same_market_buy_but_not_independent_buy() {
         let fence = inventory_fence("YES", false);

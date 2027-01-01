@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { contractStages, operatorContract, stopStrategy, submittedContracts, type OperatorOrder, type OperatorStatus } from "../../api";
+import { contractStages, operatorAccountStop, operatorContract, stopStrategy, submittedContracts,
+  type OperatorAccountStop, type OperatorOrder, type OperatorStatus } from "../../api";
 import { fundingView } from "../../fundingApi";
 import type { Language } from "../../i18n";
 import { faultMessage } from "../../personalAccounts";
 import { useEconomicRefresh } from "../../refresh";
-import { ContractHistory, label as orderLabel, liabilityText, orderProgress, transportText } from "./OrderActivity";
+import { ContractHistory, label as orderLabel, liabilityText, orderProgress, transportText, OrderRefusal } from "./OrderActivity";
 import { groupBlocker, inspectRetirements, reviewRetirements, type GroupPhase, type RetirementRow } from "./retirement";
-import { afterStop, matchesSubmission, stopEvidence, type StopEvidence } from "./strategyStop";
+import { afterStop, contractActionReady, matchesSubmission, stopEvidence, type StopEvidence } from "./strategyStop";
 import {
   amountTone, buildMonitorItems, classifyContract, displayAmount, fromNanoseconds, isStrategyReceipt,
   closedFundingReceipt, receiptFallbackState, type MonitorStateKind, type StrategyMonitorItem,
@@ -45,10 +46,12 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
   const [state, setState] = useState<OperatorStatus>();
   const [selected, select] = useState("");
   const [stop, setStop] = useState<StopEvidence>();
+  const [accountStop, setAccountStop] = useState<OperatorAccountStop>();
   const proof = stop?.receipt;
 
   function setSelected(id: string) {
     if (id !== selected) setStop(undefined);
+    setAccountStop(undefined);
     select(id);
   }
   const [pending, setPending] = useState<Confirmation>();
@@ -95,7 +98,12 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
   });
   const view = fundingQuery.data;
   const fundingVerified = fundingQuery.isSuccess && !fundingQuery.isError && view?.stage === "READY";
-  const allReceipts = submittedQuery.data ?? [];
+  const damagedIds = useMemo(() => new Set((submittedQuery.data ?? [])
+    .filter(row => row.receipt === "RECEIPT_UNAVAILABLE").map(row => row.id)), [submittedQuery.data]);
+  const allReceipts = useMemo(() => (submittedQuery.data ?? [])
+    .filter(row => !damagedIds.has(row.id)), [submittedQuery.data, damagedIds]);
+  const draftBlocked = !!draft && (submittedQuery.isPending || damagedIds.has(draft.id));
+  const groupBlocked = group.some(id => damagedIds.has(id));
   const items = useMemo<StrategyMonitorItem[]>(() => account
     ? buildMonitorItems(account, allReceipts, view?.books ?? []).sort((a, b) =>
       (b.current?.submitted ?? 0) - (a.current?.submitted ?? 0) || a.strategyId.localeCompare(b.strategyId))
@@ -201,7 +209,20 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
   }, []);
 
   useEffect(() => {
-    if (!draft) return;
+    if (damagedIds.has(selected)) {
+      setSelected("");
+      setState(undefined);
+      setPending(undefined);
+      setError("");
+    }
+    if (groupBlocked) {
+      setGroup(previous => previous.filter(id => !damagedIds.has(id)));
+      clearGroupView();
+    }
+  }, [damagedIds, selected, groupBlocked]);
+
+  useEffect(() => {
+    if (!draft || draftBlocked) return;
     let current = true;
     setBusy(true);
     setSelected(draft.id);
@@ -211,11 +232,12 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
     operatorContract(request).then(row => {
       if (!current) return;
       const order = row?.orders?.find(o => o.id === draft.order);
-      if (!matchesSubmission(row, draft.id) || (account && row.account !== account) ||
+      if (!matchesSubmission(row, draft.id, allReceipts.find(receipt => receipt.id === draft.id), request.order)
+        || (account && row.account !== account) ||
         row.revision !== draft.revision || row.stopped ||
         (draft.operation === "CANCEL" && (!order || !orderProgress(order, zh).canCancel || order.revision !== draft.order_revision)) ||
-        (draft.operation === "REDUCE_ONLY" && row.reducing) ||
-        (draft.operation === "CLOSE_AND_STOP" && (!row.exit_supported || row.draining || !row.lease_active)) ||
+        ((draft.operation === "REDUCE_ONLY" || draft.operation === "CLOSE_AND_STOP") &&
+          !contractActionReady(row, draft.operation)) ||
         (!row.restored && draft.operation !== "EMERGENCY_STOP")) {
         setError(t("提案已失效或操作不可用，请重新核对合同。", "Stale or unavailable proposal. Check the contract again."));
         return;
@@ -226,7 +248,7 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
       if (current) setError(t("无法核对提案，未执行。", "Cannot verify the proposal. No action taken."));
     }).finally(() => { if (current) setBusy(false); });
     return () => { current = false; };
-  }, [draft?.id, draft?.revision, draft?.operation, draft?.order, draft?.order_revision, draft?.origin]);
+  }, [draft?.id, draft?.revision, draft?.operation, draft?.order, draft?.order_revision, draft?.origin, draftBlocked]);
 
   const phases: Record<GroupPhase, string> = {
     CHECK: t("复核授权和合同版本", "Recheck grants and revisions"),
@@ -242,7 +264,7 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
   }
 
   async function inspectGroup(preview: boolean) {
-    if (busy || group.length < 2) return;
+    if (busy || groupBlocked || group.length < 2) return;
     setBusy(true);
     setPending(undefined);
     setError("");
@@ -267,7 +289,7 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
   }
 
   async function confirmGroup() {
-    if (!review || busy || running.current) return;
+    if (!review || busy || groupBlocked || running.current) return;
     const controller = new AbortController();
     running.current = controller;
     setBusy(true);
@@ -311,6 +333,7 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
   async function refresh(id: string, change?: Confirmation, resumeOwner = false) {
     if (busy) return;
     if (!id) { await refreshAll(); return; }
+    if (damagedIds.has(id)) return;
     setBusy(true);
     setPending(undefined);
     setError("");
@@ -340,8 +363,20 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
           return remaining;
         });
       }
-      const next = await operatorContract(request);
-      if (!matchesSubmission(next, id, original)) throw Error(t("合同不匹配。", "Contract mismatch."));
+      const next = operation === "EMERGENCY_STOP"
+        ? await operatorAccountStop(id, request.revision) : await operatorContract(request);
+      if ("schema" in next) {
+        if (operation !== "EMERGENCY_STOP" || next.schema !== "myrmeon-operator-account-stop/1"
+            || next.id !== id || !state || next.account !== state.account || next.stopped !== true
+            || next.send_control !== "PARENT_STOP" || typeof next.stop_durable !== "boolean") {
+          throw Error(t("账户停止结果未核实。", "Account stop unverified."));
+        }
+        setStop(undefined);
+        setAccountStop(next);
+        setObservations({});
+        return;
+      }
+      if (!matchesSubmission(next, id, original, request.order)) throw Error(t("合同不匹配。", "Contract mismatch."));
       if (evidence) {
         const updated = afterStop(evidence, next);
         if (!updated) throw Error(t("快照过期或范围不匹配。", "Stale or mismatched snapshot."));
@@ -453,7 +488,7 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
     ? t(`显示第 ${pageStart + 1}–${pageEnd} 项，共 ${matchingItems.length} 项`, `Showing ${pageStart + 1}–${pageEnd} of ${matchingItems.length}`)
     : t("没有匹配的合同。", "No matching contracts.");
   const selectedReceipt = allReceipts.find(receipt => receipt.id === selected);
-  const showInspector = !!selected && (!!state || !!proof || busy || !!error);
+  const showInspector = !!selected && !damagedIds.has(selected) && (!!state || !!proof || !!accountStop || busy || !!error);
   const allOtherReceipts = otherReceipts;
   function goToPage(next: number) {
     const bounded = Math.min(Math.max(1, next), pageCount);
@@ -470,14 +505,14 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
     </header> : <>
       <header className="monitor-head">
         <div><h2>{t("我的合同", "My contracts")}</h2>
-          <p className="muted">{account ? t(`账户 ${accountName} 的策略总览：运行状态、分账盈亏与数据新鲜度。仅显示已提交合同，导入草稿留在「导入策略」。`,
-            `Strategy overview for ${accountName}: running state, book P&L and data freshness. Submitted contracts only; imported drafts stay in Import Strategy.`)
+          <p className="muted">{account ? t(`${accountName} 的已提交合同。草稿请到「导入策略」查看。`,
+            `Submitted contracts for ${accountName}. Find drafts in Import Strategy.`)
             : t("请先在上方选择账户，再查看该账户的合同。", "Choose an account above to see its contracts.")}</p></div>
         <div className="monitor-toolbar">
           {onRecords && <button type="button" className="ghost" disabled={busy} onClick={onRecords}>{t("实盘记录", "Live trading records")}</button>}
           {lastUpdated && <span className="monitor-updated">{t("更新于", "Updated")} <Time ms={lastUpdated} /></span>}
           <button className="ghost" disabled={refreshing} onClick={() => void refreshAll()}>{refreshing ? t("正在刷新…", "Refreshing…") : t("刷新", "Refresh")}</button>
-          {submitted && <button className="ghost" disabled={busy || refreshing} onClick={() => void refresh(submitted)}>{t("查看刚提交的合同", "Inspect latest submission")}</button>}
+          {submitted && !submittedQuery.isPending && !damagedIds.has(submitted) && <button className="ghost" disabled={busy || refreshing} onClick={() => void refresh(submitted)}>{t("查看刚提交的合同", "Inspect latest submission")}</button>}
         </div>
       </header>
       {submittedQuery.isError && <p role="alert" className="monitor-banner">{t("合同回执不可用：", "Contract receipts unavailable: ")}{faultMessage(submittedQuery.error)}</p>}
@@ -508,6 +543,11 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
       </div>}
       <div className="monitor-grid">{cards.map(({ item, info, shownKind, observed, previousKind }) => {
         const receipt = item.current;
+        // Contract generation comes from the submitted binding, never from list order or a grant.
+        const binding = receipt?.order_binding;
+        const version = binding && binding.contract_id && binding.contract_id === contractReference(item)
+          && Number.isSafeInteger(binding.generation) && binding.generation > 0
+          ? binding.generation : "—";
         const isLatest = !!submitted && item.receipts.some(row => row.id === submitted);
         const book = item.book;
         const pnlReady = fundingVerified && !!book;
@@ -531,11 +571,17 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
               : null;
         return <article key={item.key} className={`panel monitor-card${isLatest ? " monitor-card-focus" : ""}`}>
           <div className="monitor-card-head">
-            <div className="monitor-title">
-              <h3>{item.strategyId}</h3>
-              {instances.has(item.key) && <span className="badge">{instances.get(item.key)}</span>}
-              <span className={`monitor-state ${shownKind}`}><span className="dot" aria-hidden="true" />{stateLabels[shownKind]}</span>
-              {isLatest && <span className="badge badge-warn">{t("最新提交", "Latest submission")}</span>}
+            <div className="monitor-identity">
+              <div className="monitor-title">
+                <h3>{item.strategyId}</h3>
+                <span className="monitor-version">{t("合同版本", "Contract version")} {version}</span>
+                {instances.has(item.key) && <span className="badge">{instances.get(item.key)}</span>}
+                <span className={`monitor-state ${shownKind}`}><span className="dot" aria-hidden="true" />{stateLabels[shownKind]}</span>
+                {isLatest && <span className="badge badge-warn">{t("最新提交", "Latest submission")}</span>}
+              </div>
+              <p className="monitor-market">{marketParts.length ? marketParts.join(" · ") : t("市场信息暂缺", "Market information unavailable")}</p>
+              <p className="monitor-context">{accountLabel || account} · {contractLabel(contractReference(item))}</p>
+              <p className="monitor-state-detail">{stateDetail(info.code)}</p>
             </div>
             <div className="monitor-pnl" title={t("分账级盈亏涵盖使用此分账的全部合同，不是单份合同盈亏。", "Book-level P&L covers every contract using this book, not one contract.")}>
               <span className="monitor-pnl-label">{t("分账已实现净盈亏", "Book net realized P&L")}</span>
@@ -547,9 +593,6 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
               {pnlReady && contractRefs > 1 && <span className="monitor-reuse">{t(`共享分账 · 关联 ${contractRefs} 份合同`, `Shared book · ${contractRefs} contracts`)}</span>}
             </div>
           </div>
-          <p className="monitor-market">{accountLabel || account} · {contractLabel(contractReference(item))}</p>
-          <p className="monitor-market">{marketParts.length ? marketParts.join(" · ") : t("市场信息暂缺", "Market information unavailable")}</p>
-          <p className="monitor-state-detail">{stateDetail(info.code)}</p>
           {!observed?.error && (observed?.status?.unknown_count ?? 0) > 0 &&
             <p className="monitor-error-note">{t("订单结果待核对。策略结束不代表订单已撤销。请到交易所核对挂单和成交，避免重复提交。", "Order status unconfirmed. A strategy can end while an order remains open. Check open orders and fills on the exchange before resubmitting.")}</p>}
           {observed?.error && previousKind && <p className="monitor-last-verified">{t("上一次核实：", "Last verified: ")}{stateLabels[previousKind]} · <Time ms={observed.verifiedAt} /></p>}
@@ -572,8 +615,9 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
               <div><dt>{t("合同引用", "Contract reference")}</dt><dd><code>{contractReference(item) ?? "—"}</code></dd></div>
               <div><dt>{t("分账", "Book")}</dt><dd><code>{book?.allocation_id ?? "—"}</code></dd></div>
               <div><dt>{t("授权截止", "Authorized until")}</dt><dd>{receipt?.expires_at ?? "—"}</dd></div>
-              <div><dt>{t("初始本金", "Initial principal")}</dt><dd>{book ? (displayAmount(book.initial_principal) ?? "—") : "—"} {book && asset}</dd></div>
-              <div><dt>{t("分账可用", "Book free")}</dt><dd>{book ? (pnlReady ? (displayAmount(book.free) ?? "—") : "—") : "—"} {book && asset}</dd></div>
+              {!book?.account_task_v1 && <div><dt>{t("初始本金", "Initial principal")}</dt><dd>{book ? (displayAmount(book.initial_principal) ?? "—") : "—"} {book && asset}</dd></div>}
+              {book?.account_task_v1 ? <div><dt>{t("资金来源", "Funding source")}</dt><dd>{t("账户余额，按订单预占", "Account balance reserved per order")}</dd></div>
+                : <div><dt>{t("分账可用", "Book free")}</dt><dd>{book ? (pnlReady ? (displayAmount(book.free) ?? "—") : "—") : "—"} {book && asset}</dd></div>}
               <div><dt>{t("报价币盈亏口径", "P&L basis")}</dt><dd>{t("仅分账级，不按单份合同拆分。", "Book-level only; not split per contract.")}</dd></div>
             </dl>
             {book && <p className="monitor-book-note">{t("盈亏来自账户资金快照，覆盖使用此分账的全部合同。缺失或过期时不会当作零，也不会计入任何合计。",
@@ -645,7 +689,7 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
                 row.handoff_protection ? t("撤保护单后退场", "Hand off protection") : labels.CLOSE_AND_STOP}</div>}</td>
           </tr>)}</tbody>
         </table></div>
-        {review && <div role="group">
+        {review && !groupBlocked && <div role="group">
           <strong>{t("联合平仓并停止", "Group exit and stop")} · {checks.filter(row => !row.row?.draining).length}</strong>
           <p>{t("先逐份停止开仓并核对日志，再按各自已批准的规则请求退场。各服务独立执行，可能部分成功。已生效的限制无法在这里撤回。请保持页面打开。",
             "Block opening on each contract, verify persistence, then request approved exits separately. Partial completion is possible. Restrictions cannot be reversed here. Keep this page open.")}</p>
@@ -676,16 +720,29 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
       </details>}
       {error && !showInspector && <p role="alert">{error}</p>}
     </>}
+    {[...damagedIds].filter(id => !proposalOnly || draft?.id === id).map(id =>
+      <div className="monitor-banner" role="alert" key={id}>
+        {t("本地回执无法核实，仅供查阅。请勿重复提交。", "Local receipt unavailable. Read only. Do not resubmit.")}{" "}
+        <code style={{ overflowWrap: "anywhere" }}>{id}</code>
+      </div>)}
     {showInspector && <section className="panel contract-inspector" aria-label={t("合同操作面板", "Contract controls")}>
       <div className="monitor-inspector-head">
-        <div><h3>{state ? `${state.account} · ${state.strategy}` : selectedReceipt?.strategy ?? t("合同状态", "Contract status")}</h3>
-          {!proposalOnly && selectedReceipt && <p className="muted small" style={{ overflowWrap: "anywhere" }}>
+        <div><h3>{accountStop ? accountStop.account : state ? `${state.account} · ${state.strategy}` : selectedReceipt?.strategy ?? t("合同状态", "Contract status")}</h3>
+          {!accountStop && !proposalOnly && selectedReceipt && <p className="muted small" style={{ overflowWrap: "anywhere" }}>
             {selectedReceipt.account && selectedReceipt.account === account && accountLabel && <>{accountLabel} · </>}
             {contractLabel(selectedReceipt.contract_id)}
           </p>}
           {state && <p className="muted small">{state.venue} · {state.instrument}{state.outcome ? " · " + state.outcome : ""}</p>}</div>
         <button className="ghost" disabled={busy} onClick={() => { setSelected(""); setState(undefined); setPending(undefined); setError(""); }}>{t("关闭", "Close")}</button>
       </div>
+      {accountStop && <section role={accountStop.stop_durable ? "status" : "alert"} className="monitor-notice">
+        <strong>{t("账户已紧急停止发送", "Emergency stop confirmed for this account")}</strong>
+        <p>{accountStop.stop_durable
+          ? t("停止已持久记录。", "The stop was recorded durably.")
+          : t("本次运行已停止发送，持久化未确认。重启前请核对账户。", "Sending stopped for this session. Persistence is unconfirmed. Check the account before restart.")}</p>
+        <p>{t("原合同代次无法核实，已隐藏合同详情。挂单仍可能成交，请在账户中核对。",
+          "The original contract generation could not be verified. Contract details are hidden. Working orders may still fill. Check the account.")}</p>
+      </section>}
       {proof && <section role="status" className="monitor-notice" style={{ overflowWrap: "anywhere" }}>
         <strong>{t("策略停止已持久记录", "Durable strategy stop receipt")}</strong>
         {" · "}{proof.replayed ? t("重放回执接收时间", "Replay received") : t("回执接收时间", "Received")}
@@ -742,8 +799,9 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
             : state.personal.request === "REJECTED" ? t("准入拒绝", "Admission refused")
             : state.personal.order === "REJECTED" ? t("场所拒绝", "Venue rejected")
             : state.personal.write === "CONFIRMED" ? t("已发送", "Sent") : state.personal.request}</strong>
-          <p>{state.personal.phase} · {state.personal.reason === "AWAITING_ACCOUNT_SYNC" ? t("账户同步中", "Account sync in progress") : orderLabel(state.personal.reason, language)} · {orderLabel(state.personal.order, language)}</p>
-          {state.personal.detail != null && <p>{JSON.stringify(state.personal.detail)}</p>}
+          {state.personal.failure ? <p><OrderRefusal order={state.personal} language={language} admission/></p> :
+            <p>{state.personal.phase} · {state.personal.reason === "AWAITING_ACCOUNT_SYNC" ? t("账户同步中", "Account sync in progress") : orderLabel(state.personal.reason, language)} · {orderLabel(state.personal.order, language)}</p>}
+          {!state.personal.failure && state.personal.state !== "UNKNOWN" && state.personal.detail != null && <p>{JSON.stringify(state.personal.detail)}</p>}
           <p>{t("写出", "Dispatch")} {state.personal.write} · {t("未决责任", "Liabilities")} {liabilityText(state.personal.liability, zh)} · Journal {state.personal.journal_sequence ?? "—"}</p>
           {state.personal.withdraw && <button disabled={busy} onClick={() => setPending({ operation: "WITHDRAW" })}>{labels.WITHDRAW}</button>}
           <button disabled={busy} onClick={() => void refresh(state.id)}>{t("核对原请求", "Refresh request")}</button>
@@ -767,9 +825,9 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
           {state.balances?.map(balance => <div key={balance.asset}>{balance.asset} · {t("可用", "Free")} {balance.free} · {t("预留", "Reserved")} {balance.reserved} · {t("待补", "Due")} {balance.settlement_due ?? "0"}</div>)}
           <div className="monitor-actions">
             {state.continuous && <button className="ghost" disabled={busy || !state.restored || state.stopped} onClick={() => setPending({ operation: "STOP_STRATEGY" })}>{labels.STOP_STRATEGY}</button>}
-            <button className="ghost" disabled={busy || state.additional_book || !state.restored || state.reducing || state.stopped} onClick={() => setPending({ operation: "REDUCE_ONLY" })}>{labels.REDUCE_ONLY}</button>
-            <button className="ghost" disabled={busy || !state.exit_supported || !state.restored || !state.lease_active || state.draining || state.stopped} onClick={() => setPending({ operation: "CLOSE_AND_STOP" })}>{labels.CLOSE_AND_STOP}</button>
-            <button className="ghost danger" disabled={busy || (state.stopped && state.stop_durable === true)} onClick={() => setPending({ operation: "EMERGENCY_STOP" })}>{labels.EMERGENCY_STOP}</button>
+            <button className="ghost" disabled={busy || !contractActionReady(state, "REDUCE_ONLY")} onClick={() => setPending({ operation: "REDUCE_ONLY" })}>{labels.REDUCE_ONLY}</button>
+            <button className="ghost" disabled={busy || !contractActionReady(state, "CLOSE_AND_STOP")} onClick={() => setPending({ operation: "CLOSE_AND_STOP" })}>{labels.CLOSE_AND_STOP}</button>
+            <button className="ghost danger" disabled={busy || (state.stopped && state.send_control === "PARENT_STOP" && state.stop_durable === true)} onClick={() => setPending({ operation: "EMERGENCY_STOP" })}>{labels.EMERGENCY_STOP}</button>
             <button className="ghost" disabled={busy} onClick={() => void refresh(state.id)}>{t("刷新合同状态", "Refresh contract")}</button>
           </div>
           {!state.exit_supported && <small>{t("合同未批准退场流程，不自动卖出。", "No managed exit approved. No automatic liquidation.")}</small>}
@@ -784,11 +842,22 @@ function ScopedManagement({ language, submitted, draft, account, accountLabel, s
         {state.orders?.map(order => {
           const { progress, canCancel } = orderProgress(order, zh);
           return <div key={order.id} className="monitor-order" style={{ overflowWrap: "anywhere" }}>
-            <p>{order.side} {order.order_type} {order.time_in_force} {order.position_side} {order.reduce_only && t("只减仓", "Reduce only")} · {order.price} · {t("已成交", "Filled")} {order.filled}{order.quantity !== null && " / " + order.quantity} · {orderLabel(order.state, language)}</p>
+            <div className="monitor-order-line">
+              <strong>{order.instrument || "—"}</strong>
+              <span>{order.side} @ {order.price ?? "—"}</span>
+              <span>{t("已成交", "Filled")} {order.filled ?? "—"}{order.quantity != null && " / " + order.quantity}
+                {order.buy_budget && <small>{t("原始预算", "Original budget")} {order.buy_budget.total_pusd} pUSD</small>}
+                {order.quote_budget && <small>{t("原始预算", "Original budget")} {order.quote_budget.total} {order.budget_asset}</small>}
+              </span>
+              <strong>{orderLabel(order.state, language)}</strong>
+            </div>
+            <p>{order.order_type} {order.time_in_force} {order.position_side} {order.reduce_only && t("只减仓", "Reduce only")}</p>
+            {(order.state === "PROVEN_NOT_SENT" || order.state === "REJECTED") &&
+              <p><OrderRefusal order={order} language={language}/></p>}
             {transportText(order, zh) && <p>{transportText(order, zh)}</p>}
             {progress && <p>{progress}</p>}
             <p>{liabilityText(order.liability, language === "zh")} · {t("预留资金 / 数量", "Reserved cash / quantity")} {order.reserved_cash ?? "—"} / {order.reserved_qty ?? "—"} · {t("单独预留手续费", "Separate fee hold")} {order.reserved_fee ?? "—"} · {t("已释放", "Released")} {order.released ?? "—"}</p>
-            <code>{order.id}</code>{" "}
+            <span className="monitor-order-id">{t("订单编号", "Order ID")} <code>{order.id}</code></span>{" "}
             {canCancel && <button className="ghost" disabled={busy} onClick={() => setPending({ operation: "CANCEL", order })}>{labels.CANCEL}</button>}
           </div>;
         })}

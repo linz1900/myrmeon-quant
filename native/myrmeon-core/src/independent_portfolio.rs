@@ -629,6 +629,7 @@ impl EconomicCore {
             let quote = &self.config.quote;
             if let Some(a) = self.capital.allocation_for_strategy(id) {
                 if a.net_inflow()?
+                    .checked_add(self.shared_flow(id))?
                     .checked_add(f.sold)?
                     .checked_sub(f.bought)?
                     .checked_sub(f.fees)?
@@ -730,6 +731,7 @@ impl EconomicCore {
     pub(super) fn independent_portfolio(
         &self,
         owner: &StrategyId,
+        decision: &str,
         instrument: &InstrumentId,
         side: Side,
         price: Price,
@@ -763,7 +765,8 @@ impl EconomicCore {
             || self.has_unresolved_settlement()
             || self.account_observations.unattributed_cost_count() != 0
             || self.external_order_obligations().len() != 0
-            || !self.desk_risk_clear()
+            // The independent portfolio protocol never supplies a drain permission.
+            || !self.desk_placement_clear(owner, decision, false)
             || !price.is_positive()
             || !qty.is_positive()
             || !(1..10_000).contains(&self.config.fee_bps.0)

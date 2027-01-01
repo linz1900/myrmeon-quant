@@ -31,13 +31,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCOPES = ("research", "data", "deploy", "capital", "control", "execute_once", "capital_use", "capital_manage", "risk_select", "paper", "live_proposal")
+SCOPES = ("research", "data", "deploy", "capital", "control", "execute_once", "capital_use", "capital_manage", "risk_select", "paper", "live_proposal", "live_read")
 CAPITAL_SCOPES = frozenset({"capital_use", "capital_manage", "risk_select"})
 
 #: The only AI capabilities exposed to users.  The older names remain readable
 #: for migration/audit only and never grant a new capability by themselves.
-CAPABILITIES = ("research", "paper", "live_proposal")
-DEFAULT_CAPABILITIES = {"research": True, "paper": True, "live_proposal": False}
+CAPABILITIES = ("research", "paper", "live_proposal", "live_read")
+DEFAULT_CAPABILITIES = {"research": True, "paper": True, "live_proposal": False, "live_read": False}
 CAPABILITY_GRANT_ID = "ai-access"
 CAPABILITY_SOURCE = "desktop-ai-access"
 LEGACY_SCOPES = frozenset(set(SCOPES) - set(CAPABILITIES))
@@ -338,9 +338,16 @@ class ApprovalStore:
         raise PolicyError("APPROVAL_UNKNOWN", "external approval verification failed")
 
 
+MARKET_RECORDING_TOOLS = ("start_market_recording", "stop_market_recording", "check_market_feed")
+PAPER_LIFECYCLE_TOOLS = ("start_paper_service", "shutdown_paper_service", "pause_paper_strategy", "resume_paper_strategy")
+LIVE_READ_TOOLS = frozenset({"get_live_account", "get_live_activity", "get_live_contract", "get_live_pending_review"})
+
 #: The exact scopes each v2 tool requires. This table is the machine-readable
 #: permission matrix exported to evidence and asserted by the SDK probe.
 TOOL_SCOPES: dict[str, tuple[str, ...]] = {
+    **{name: ("research",) for name in MARKET_RECORDING_TOOLS},
+    **{name: ("paper",) for name in PAPER_LIFECYCLE_TOOLS},
+    **{name: ("live_read",) for name in LIVE_READ_TOOLS},
     # research
     "list_components": ("research",),
     "market_overview": ("research",),
@@ -372,7 +379,8 @@ TOOL_SCOPES: dict[str, tuple[str, ...]] = {
 }
 
 #: Tools that mutate something and therefore require a caller idempotency key.
-WRITE_TOOLS = ("submit_strategy_plan", "submit_backtest", "cancel_backtest", "request_stop", "request_recovery")
+WRITE_TOOLS = ("submit_strategy_plan", "submit_backtest", "cancel_backtest", "request_stop", "request_recovery",
+               "start_market_recording", "stop_market_recording", *PAPER_LIFECYCLE_TOOLS)
 
 #: Tools whose side effect is a durable management task (safe to resolve from the task
 #: record after a crash); control commands are not safely retryable.
@@ -413,7 +421,7 @@ RESEARCH_TOOLS = frozenset({
     "run_interval_backtest", "read_interval_result",
     "discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
     "list_datasets", "get_dataset_quality", "read_market_history", "get_market_snapshot",
-    "list_market_captures", "read_market_capture", "read_recent_market",
+    "list_market_captures", "read_market_capture", "read_recent_market", *MARKET_RECORDING_TOOLS,
     "get_strategy_language", "compose_strategy", "generate_contract", "get_component_plan",
     "list_backtest_versions", "list_backtest_runs", "prepare_backtest_data",
     "read_backtest_result", "register_research_experiment", "list_research_experiments",
@@ -425,7 +433,7 @@ RESEARCH_TOOLS = frozenset({
 
 #: Paper management is PAPER-only.  get_task is handled dynamically by task type.
 PAPER_TOOLS = frozenset({
-    "submit_strategy_plan", "request_paper_activation", "get_paper_strategy",
+    *PAPER_LIFECYCLE_TOOLS, "submit_strategy_plan", "request_paper_activation", "get_paper_strategy",
     "get_strategy_versions", "get_task", "status", "system_status", "request_stop",
 })
 
@@ -435,6 +443,7 @@ CAPABILITY_TOOLS = {
     "research": RESEARCH_TOOLS,
     "paper": PAPER_TOOLS,
     "live_proposal": LIVE_PROPOSAL_TOOLS,
+    "live_read": LIVE_READ_TOOLS,
 }
 
 #: Tool -> acceptable capabilities (any one).  ``get_task`` is narrowed per task type
@@ -485,9 +494,13 @@ def set_capability_state(path: Path, principal: str, values: dict[str, bool], *,
     """
     from myrmeon_mcp_ledger import atomic_write_text, file_lock
 
+    # Legacy desktop clients replace the entire selection. An omitted
+    # private read permission must never grant or silently retain access.
+    if isinstance(values, dict) and set(values) == {"research", "paper", "live_proposal"}:
+        values = {**values, "live_read": False}
     if not isinstance(values, dict) or set(values) != set(CAPABILITIES) or any(
             type(values.get(capability)) is not bool for capability in CAPABILITIES):
-        raise PolicyError("INVALID_CAPABILITIES", "Provide boolean research, paper and live_proposal values")
+        raise PolicyError("INVALID_CAPABILITIES", "Provide boolean research, paper, live_proposal and live_read values")
     normalized = {capability: values[capability] for capability in CAPABILITIES}
     if normalized["paper"] and not normalized["research"]:
         normalized["research"] = True

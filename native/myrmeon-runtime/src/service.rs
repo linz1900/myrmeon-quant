@@ -302,6 +302,7 @@ pub struct ServiceConfig {
     pub capital: CapitalAuthorization,
     pub(crate) opening_book: Option<OpeningBook>,
     pub(crate) controlled_spot_digest: Option<Digest>,
+    pub(crate) controlled_prediction_digest: Option<Digest>,
     #[cfg(feature = "capital-controlled-fixtures")]
     pub(crate) capital_fixture: Option<(Digest, PathBuf)>,
     pub client_namespace: String,
@@ -521,6 +522,17 @@ impl ServiceConfig {
         self.mode == Mode::Live && self.principal_desk_owner()
             && self.live_config_digest.is_some() && self.live_opening_digest.is_some()
             && self.live_credential_ref().is_some()
+    }
+
+    pub(crate) fn controlled_desk_digest(&self) -> Option<Digest> {
+        if self.mode != Mode::LiveControlled || !self.principal_desk_owner() {
+            return None;
+        }
+        match self.product {
+            Product::Spot => self.controlled_spot_digest,
+            Product::PredictionClaim if self.controlled_prediction_manual() => self.controlled_prediction_digest,
+            _ => None,
+        }
     }
 
     pub(crate) fn accepts_principal_grant(&self, grant: &myrmeon_core::capital::CapitalGrant) -> bool {
@@ -971,6 +983,7 @@ impl ServiceConfig {
             capital: myrmeon_core::state::capital_from_json(capital)?,
             opening_book: None,
             controlled_spot_digest,
+            controlled_prediction_digest: None,
             #[cfg(feature = "capital-controlled-fixtures")]
             capital_fixture,
             client_namespace: jsonutil::string(&value, "client_namespace")?,
@@ -1095,6 +1108,11 @@ impl ServiceConfig {
             // financial limits. Legacy openings without scope remain restricted.
             // Each observed change still needs a unique Manual owner and a
             // fresh finalized cut at application time.
+            // Only a fully validated private opening can identify the prediction
+            // peer for a bounded operator grant. Never reuse a Spot or LIVE pin.
+            if parsed.controlled_prediction_manual() && parsed.principal_desk_owner() {
+                parsed.controlled_prediction_digest = Some(lane_identity);
+            }
             parsed.personal_wallet_cash = parsed.managed_personal_resource_scope()
                 && policy.is_some_and(|p| p.str_field("wallet_scope") == Ok("PERSONAL"));
         }
@@ -4181,18 +4199,68 @@ struct ReaderSource {
     last_cut_sequence: u64,
     // Operational telemetry only. No freshness or execution authority.
     last_input: Option<(i64, Option<i64>)>,
+    // Indexed by this session's immutable declaration. Never carry observations
+    // to a replacement Reader, or across instruments reusing a channel alias.
+    observations: Vec<Option<(i64, QualityStatus)>>,
 }
 
 impl ReaderSource {
-    fn observed(&mut self, message: &Json) {
+    fn observed(&mut self, message: &Json, events: &[NormalizedMarketEvent], cut: Option<&MarketCut>) {
+        use myrmeon_core::market::MarketPayload;
         let received = jsonutil::now_ns();
         let delay = message.get("published_utc_ns").and_then(Json::as_i64)
             .filter(|sent| *sent > 0 && *sent <= received)
             .map(|sent| (received - sent) / 1_000_000);
         self.last_input = Some((received, delay));
+        for event in events {
+            let Some(index) = self.bindings.iter().position(|b| b.matches_event_identity(event)) else {
+                continue;
+            };
+            let complete = match &event.payload {
+                MarketPayload::Quote { bid, ask } => matches!((bid, ask), (Some(b), Some(a)) if b < a),
+                MarketPayload::Book { .. } => cut.is_some_and(|book| {
+                    book.cut_ref.source_identity == event.native_occurrence_id
+                        && book.cut_ref.received_at_ns == event.received_at_ns
+                        && !book.bids.is_empty() && !book.asks.is_empty()
+                        && book.bids[0].price < book.asks[0].price
+                }),
+                MarketPayload::Empty => false,
+                _ => true,
+            };
+            let quality = match event.continuity.status {
+                QualityStatus::Complete if !complete => QualityStatus::Partial,
+                status => status,
+            };
+            self.observations[index] = Some((event.received_at_ns, quality));
+        }
     }
 
-    fn to_json(&self) -> Json {
+    fn binding_status(&self, runtime: &Runtime, index: usize, b: &SourceBinding) -> Json {
+        let book_gap = matches!(b.channel, ChannelKind::BookSnapshot | ChannelKind::BookDelta)
+            && ((runtime.config.product == b.product && runtime.execution_gaps.blocked(&b.instrument))
+                || self.book_gaps.iter().any(|(venue, product, instrument, scope, _)| {
+                    *venue == b.venue && *product == b.product && *instrument == b.instrument
+                        && *scope == b.authorized_scope
+                }));
+        let users = runtime.sessions.values().filter_map(|session| {
+            let strategy = session.strategy.as_ref()?;
+            session.subscriptions.iter().any(|s| {
+                s.alias == b.alias && s.instrument == b.instrument && s.channel == b.channel
+                    && s.venue == b.venue && s.product == b.product
+                    && s.schema_version == b.schema_version && s.authorized_scope == b.authorized_scope
+            }).then(|| Json::str(strategy.as_str()))
+        }).collect();
+        b.to_json()
+            .set("subscribers", Json::array(users))
+            .set("book_gap", Json::Bool(book_gap))
+            .set("observation", self.observations[index].map_or(Json::Null, |(at, quality)| {
+                Json::object()
+                    .set("received_at_ns", Json::str(at.to_string()))
+                    .set("quality", Json::str(quality.as_str()))
+            }))
+    }
+
+    fn to_json(&self, status: Option<&Runtime>) -> Json {
         Json::object()
             .set("feed", Json::str(self.feed.clone()))
             .set("capability", self.capability.to_json())
@@ -4215,7 +4283,8 @@ impl ReaderSource {
             .set("open_book_gaps", Json::int(self.book_gaps.len() as i64))
             .set(
                 "bindings",
-                Json::array(self.bindings.iter().map(SourceBinding::to_json).collect()),
+                Json::array(self.bindings.iter().enumerate()
+                    .map(|(i, b)| status.map_or_else(|| b.to_json(), |rt| self.binding_status(rt, i, b))).collect()),
             )
     }
 }
@@ -4502,6 +4571,7 @@ enum Event {
     CapitalUsdMFunding(u64, Result<Json>),
     CapitalWorkerLaunched(StrategyId, String, std::io::Result<std::process::Child>),
     VenueReport(VenueReport, MonoTime),
+    RestoredPartialOpen(recovery::PartialOpen),
     /// An authenticated Journal session opened (WELCOME). The Runtime adopts its identity.
     JournalWelcome(Json),
     RiskRecorded(Result<u64>),
@@ -4660,7 +4730,7 @@ struct SingleExecution {
     armed_until_ns: Option<i64>,
     paper_deadline_mono_ns: Option<i64>,
     receipt: Option<DecisionReceipt>,
-    pending: Option<(myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>)>,
+    pending: Option<(myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<gateway::PersonalFence>)>,
 }
 
 fn paper_single_quantity(execution: &Json, pin: Digest) -> Result<Qty> {
@@ -4827,7 +4897,7 @@ struct Runtime {
     operator_cancel: Option<(u64, myrmeon_core::cancel::CancelIntent, bool)>,
     // Only controlled rolling series. Never replay this transient send queue.
     #[cfg(feature = "interval")]
-    pending_series: VecDeque<(u64, (myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<Digest>))>,
+    pending_series: VecDeque<(u64, (myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<Digest>, Option<gateway::PersonalFence>))>,
     execution_books: BTreeMap<InstrumentId,MarketCut>,
     execution_gaps: execution_gaps::ExecutionGaps,
     paper_mark: Option<paper_margin::ReaderMark>,
@@ -4919,6 +4989,12 @@ fn valuation_time(cut: &myrmeon_core::event::ExactCutRef, timeline: &TimelineId,
         .then_some(expiry_clock)
 }
 
+// Only the active writer records a span of accepted NoOrder decisions.
+// A gap, a financial change or a new writer requires the current revision.
+fn review_revision_current(reviewed: u64, current: u64, idle: Option<(u64, u64)>) -> bool {
+    reviewed == current || idle.is_some_and(|(from, end)| end == current && (from..end).contains(&reviewed))
+}
+
 impl Runtime {
     fn risk_time(&self, cut: &myrmeon_core::event::ExactCutRef, mono: i64) -> Option<i64> {
         let observed = self.start_wall.saturating_add(mono.saturating_sub(self.start_mono));
@@ -4938,7 +5014,22 @@ impl Runtime {
         LogicalTime::new(self.timeline.clone(),self.logical_horizon)
     }
     fn admit_scoped(&mut self, session: &AuthenticatedSession, proposal: &DecisionProposal, logical: &LogicalTime, mono: &MonoTime, reference: &BTreeMap<InstrumentId, Price>, books: &BTreeMap<InstrumentId, MarketCut>, deadline:Option<i64>) -> Result<DomainAdmission> {
-        self.gateway.invalidate_independent_spot();
+        if let Some(prior) = self.core().decision(&proposal.decision_key.as_string()) {
+            if proposal.auth_generation == self.core().auth_generation()
+                && prior.payload_digest != proposal.payload_digest()
+            {
+                // The authenticated original owns an identity conflict. A
+                // legacy decision without an owner cannot be narrowed safely.
+                self.domains.route_authenticated(session, proposal)?;
+                self.gateway.review_placements(|order, _| prior.strategy.as_ref()
+                    .is_some_and(|id| id != &order.strategy_instance));
+            }
+        }
+        order_isolation::update(self, |rt|
+            rt.admit_order_turn(session, proposal, logical, mono, reference, books, deadline))
+    }
+
+    fn admit_order_turn(&mut self, session: &AuthenticatedSession, proposal: &DecisionProposal, logical: &LogicalTime, mono: &MonoTime, reference: &BTreeMap<InstrumentId, Price>, books: &BTreeMap<InstrumentId, MarketCut>, deadline:Option<i64>) -> Result<DomainAdmission> {
         // Authenticate before spending a private exit attempt. Ordinary traffic
         // still uses the original single routing pass.
         let exit = if self.protection.reducing(&proposal.strategy_instance) {
@@ -4949,7 +5040,8 @@ impl Runtime {
         if denied || (exit && !operator::attempt(self,proposal,logical,mono)?) {
             let risk_domain=self.domains.route_authenticated(session,proposal)?;
             let detail = if denied { self.protection.restriction(proposal,mono) } else { "EXIT_POLICY_BLOCKED" };
-            let admission=self.core_mut().record_rejection(proposal,"RISK_RESTRICTED",detail,logical,mono)?;
+            let admission=self.domains.core_mut(&risk_domain).ok_or(EconError::NotFound{what:"risk domain"})?
+                .record_rejection(proposal,"RISK_RESTRICTED",detail,logical,mono)?;
             return Ok(DomainAdmission {risk_domain,admission});
         }
         let deadline = if exit && proposal.actions.iter().any(Action::is_placement) {
@@ -5019,11 +5111,16 @@ impl Runtime {
             .expect("installed economic lane")
     }
 
+    #[cfg(test)]
     fn apply_venue_report(&mut self, domain: &RiskDomainId, report: &VenueReport,
         logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
-        // Revoke the old queue stamp under the first-write mutex before
-        // changing economic state, even if the shared block remains set.
-        self.gateway.invalidate_independent_spot();
+        // Direct fixture calls have no counted delivery.
+        self.gateway.invalidate_placement_proofs();
+        self.apply_fenced_report(domain, report, logical, mono)
+    }
+
+    fn apply_fenced_report(&mut self, domain: &RiskDomainId, report: &VenueReport,
+        logical: &LogicalTime, mono: &MonoTime) -> Result<()> {
         #[cfg(all(test, feature = "paper-fee-fixtures"))]
         if crate::recovery::paper_first_adapter::deferred(report) {
             return self.domains.apply_paper_buy_awaiting_fee(domain, report, logical, mono);
@@ -5038,11 +5135,34 @@ impl Runtime {
         self.domains.apply_report(domain, report, logical, mono)
     }
 
+    // Unrestricted economic changes can touch grants, transfers or risk
+    // controls. Local order input uses order_isolation::update instead.
     fn core_mut(&mut self) -> &mut EconomicCore {
-        self.gateway.invalidate_independent_spot();
+        self.gateway.invalidate_placement_proofs();
         self.domains
             .core_mut(&self.risk_domain)
             .expect("installed economic lane")
+    }
+
+    // For observer records only, after publishing the applicable veto in
+    // the writer gate. Journaling that veto must not widen its scope. A
+    // recording failure still invalidates all outstanding placement cuts.
+    fn record_fenced_observation(&mut self, scope: &str, expected: u64,
+        reason: &str, value: Json) -> Result<u64> {
+        self.record_observation_as(scope, expected, "account-observer", reason, value)
+    }
+
+    fn record_observation_as(&mut self, scope: &str, expected: u64,
+        actor: &str, reason: &str, value: Json) -> Result<u64> {
+        let mono = self.authority.now();
+        let logical = self.visible_time(&mono, None);
+        self.gateway.invalidate_independent_spot();
+        let result = self.domains.core_mut(&self.risk_domain).expect("installed economic lane")
+            .change_risk(scope, expected, actor, reason, None, value, &logical, &mono);
+        if result.is_err() {
+            self.gateway.invalidate_placement_proofs();
+        }
+        result
     }
 }
 
@@ -5303,7 +5423,7 @@ fn attach_observability(runtime: &Runtime, status: Json) -> Json {
                         runtime
                             .reader_sources
                             .values()
-                            .map(ReaderSource::to_json)
+                            .map(|reader| reader.to_json(Some(runtime)))
                             .collect(),
                     ),
                 )
@@ -5858,7 +5978,7 @@ fn handle_journal_welcome(runtime: &mut Runtime, welcome: &Json) {
 /// The Journal session is gone: keep every retained raw copy, stop trusting its R (reset to
 /// the verified absolute D) and clear the session identity.
 fn handle_journal_session_lost(runtime: &mut Runtime) {
-    runtime.gateway.invalidate_independent_spot();
+    runtime.gateway.invalidate_placement_proofs();
     let retained = runtime.journal.session_lost();
     runtime.journal_awaiting_ack = None;
     runtime.journal_blocked = true;
@@ -5873,7 +5993,7 @@ fn handle_journal_session_lost(runtime: &mut Runtime) {
 }
 
 fn handle_journal_error(runtime: &mut Runtime, reason: &'static str) {
-    runtime.gateway.invalidate_independent_spot();
+    runtime.gateway.invalidate_placement_proofs();
     runtime.journal_blocked = true;
     runtime.journal_awaiting_ack = None;
     if matches!(reason, "CONFLICT" | "EPOCH_MISMATCH" | "STALE_EPOCH_STATE" | "BAD_APPEND") {
@@ -5889,6 +6009,67 @@ fn handle_journal_error(runtime: &mut Runtime, reason: &'static str) {
 /// The ONLY path that validates a Journal ACK and applies its progress. Invalid/malformed
 /// ACKs never move the trusted watermarks, never change the retained raw copies and never
 /// clear a block; a legal ACK releases exactly the PG-verified `D+1..=new_D` prefix.
+// A Journal ACK is still durable when it races a registered batch. Keep
+// ownership in the original queues. Never re-admit or refresh a deadline.
+fn defer_placements(rt: &mut Runtime) -> bool {
+    let defer = rt.shutdown.reports_pending() && !rt.shutdown.rejected_input()
+        && !rt.shutdown.active() && !rt.stopped && !rt.gateway_disconnected && !rt.backpressure;
+    rt.shutdown.placements_deferred |= defer;
+    defer
+}
+
+// A producer can register a batch between queue selection and the last
+// permit check. The Service is the only consumer, so the batch cannot
+// finish inside this call. Keep the same review, ticket and queue position.
+fn defer_selected(rt: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef) -> bool {
+    if !rt.shutdown.reports_pending() || rt.shutdown.rejected_input() || rt.shutdown.active()
+        || rt.gateway_disconnected || rt.backpressure || rt.core().is_stopped()
+        || rt.authority.now().ticks_ns >= order.deadline_mono_ns
+        || rt.stopped_strategies.contains(&order.strategy_instance)
+        || rt.gateway.auth_generation() != order.auth_generation
+    { return false; }
+    let keep = !rt.stopped && !rt.gateway.is_stopped()
+        || capital::restart::waiting_for_report(rt, &order.strategy_instance);
+    rt.shutdown.placements_deferred |= keep;
+    keep
+}
+
+fn release_durable_placements(runtime: &mut Runtime) {
+    order_isolation::release_confirmed(runtime);
+    personal_gateway::release_confirmed(runtime);
+    exit_guard::release(runtime);
+    if let Some(state) = runtime.single_execution.as_mut() {
+        if state.receipt.as_ref().is_some_and(|receipt| receipt.accepted_cursor <= runtime.journal.durable_prefix()) {
+            if let Some((order, ticket, fence)) = state.pending.take() {
+                let now = runtime.authority.now().ticks_ns;
+                release_placement(runtime, &order, ticket, now, None, fence);
+                flush_core_events(runtime);
+            }
+        }
+    }
+    #[cfg(feature = "interval")]
+    while let Some((order, ticket, lease, fence)) = take_durable_series(
+        &mut runtime.pending_series, runtime.journal.durable_prefix(),
+    ) {
+        // A still-valid account observation cannot clear an unresolved venue report.
+        if runtime.core().capital_domain_uncertain() {
+            runtime.gateway.fence_series_risk(&order.strategy_instance, std::iter::once(order.logical_order_id));
+        }
+        // Original market ticket and absolute order deadline still apply.
+        let now = runtime.authority.now().ticks_ns;
+        release_placement(runtime, &order, ticket, now, lease, fence);
+        flush_core_events(runtime);
+    }
+}
+
+fn resume_deferred_placements(rt: &mut Runtime) {
+    if !rt.shutdown.placements_deferred || rt.shutdown.reports_pending() && !rt.shutdown.rejected_input() { return; }
+    rt.shutdown.placements_deferred = false;
+    capital::release_sends(rt);
+    operator::release_ready_exits(rt);
+    release_durable_placements(rt);
+}
+
 fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
     #[cfg(all(test, feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
     if runtime.config.archive_only() {
@@ -5932,35 +6113,15 @@ fn handle_journal_ack_frame(runtime: &mut Runtime, frame: &Json) {
             if progress.durable_advanced > 0 {
                 if runtime.core().archived_order_count() > 0 {
                     let durable = runtime.journal.durable_prefix();
-                    runtime.core_mut().release_durable_archives(durable);
+                    // Discard only the in-transit copies now owned by the
+                    // durable archive. This ACK need not change any balance.
+                    runtime.gateway.invalidate_independent_spot();
+                    runtime.domains.core_mut(&runtime.risk_domain).expect("installed economic lane")
+                        .release_durable_archives(durable);
                 }
                 operator::release_confirmed(runtime);
                 independent_spot::release_confirmed(runtime);
-                order_isolation::release_confirmed(runtime);
-                personal_gateway::release_confirmed(runtime);
-                exit_guard::release(runtime);
-                if let Some(state) = runtime.single_execution.as_mut() {
-                    if state.receipt.as_ref().is_some_and(|receipt| receipt.accepted_cursor <= runtime.journal.durable_prefix()) {
-                        if let Some((order, ticket)) = state.pending.take() {
-                            let now = runtime.authority.now().ticks_ns;
-                            submit_placement(runtime, &order, ticket, now);
-                            flush_core_events(runtime);
-                        }
-                    }
-                }
-                #[cfg(feature = "interval")]
-                while let Some((order, ticket, lease)) = take_durable_series(
-                    &mut runtime.pending_series, runtime.journal.durable_prefix(),
-                ) {
-                    // A still-valid account observation cannot clear an unresolved venue report.
-                    if runtime.core().capital_domain_uncertain() {
-                        runtime.gateway.fence_series_risk(&order.strategy_instance, std::iter::once(order.logical_order_id));
-                    }
-                    // Original market ticket and absolute order deadline still apply.
-                    let now = runtime.authority.now().ticks_ns;
-                    submit_placement_with_capital(runtime, &order, ticket, now, lease);
-                    flush_core_events(runtime);
-                }
+                if !defer_placements(runtime) { release_durable_placements(runtime); }
                 if let Some(publisher) = &runtime.economic_publisher {
                     publisher.note_durable(frame, &verified, runtime.journal.durable_prefix());
                     if runtime.stopped { publisher.wake(); }
@@ -6095,15 +6256,120 @@ fn publish_recovery_progress(runtime: &mut Runtime) {
     write_status(runtime);
 }
 
+fn handle_venue_report(runtime: &mut Runtime, archive_lane: &mut order_archive::Lane,
+    report: VenueReport, mono: MonoTime) {
+    let logical=runtime.visible_time(&mono,Some(&report.time));
+    let replay = archive_lane.replaying_previous_writer();
+    let expected = if replay { None } else { order_isolation::delivery_order(runtime, &report) };
+    let bounded_unknown = expected.is_some_and(|id| runtime.core().order(&id)
+        .is_some_and(|o| o.state == myrmeon_core::oms::OrderState::Unknown))
+        && runtime.economic_restore_complete && !runtime.restore.personal_review_ready
+        && !runtime.protection.reservations_only() && !runtime.backpressure && !runtime.gateway_disconnected
+        && !runtime.core().capital_shared_uncertainty()
+        && matches!(order_isolation::scope(runtime), myrmeon_core::core::OrderScope::Retained { clients, .. }
+            if clients.contains(&report.client_order_id));
+    // Delivery counts the entire batch before enqueue. No reviewed writer can
+    // consume this event until its own validated prefix is published below.
+    if expected.is_some() {
+        runtime.gateway.invalidate_independent_spot();
+    } else {
+        runtime.gateway.invalidate_placement_proofs();
+    }
+    let domain = runtime.domains.resolve_report_domain(&report, &logical, &mono);
+    let prior = runtime.core().order_by_client_id(&report.client_order_id)
+        .map(|order| (order.id, order.fills.len(), order.state.as_str() == "UNKNOWN" || runtime.gateway.is_stopped()));
+    // I05: route the venue report to the lane that owns its order identity (an
+    // explicit wrong-domain report is refused by the multi-domain owner).
+    let resident = domain.as_ref().is_ok_and(|id| id == &runtime.risk_domain);
+    let result = domain.and_then(|domain| {
+        let applied = runtime.apply_fenced_report(&domain, &report, &logical, &mono);
+        runtime.domains.core(&domain)
+            .ok_or(myrmeon_core::error::EconError::NotFound { what: "report domain" })?
+            .report_outcome(&report, applied)
+    });
+    // A pending quote is safely tracked. The core still owns the
+    // reservation and blocks new risk until native proof arrives.
+    let applied = result.is_ok();
+    let verified = resident && matches!(&result, Ok(myrmeon_core::core::ReportOutcome::Applied))
+        && expected.is_some_and(|id| runtime.core().order_by_client_id(&report.client_order_id)
+            .is_some_and(|order| order.id == id && order.writer_started && order.attempt_id.is_some()
+                && (report.venue_order_id.is_empty()
+                    || order.venue_order_id.as_ref() == Some(&report.venue_order_id))));
+    if expected.is_some() && !verified {
+        runtime.gateway.invalidate_placement_proofs();
+    }
+    #[cfg(test)]
+    paper_recovery_cuts::repeated::observed(runtime, &report, applied);
+    #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
+    if applied { spot_receipts::observed(runtime, &report); }
+    if let Err(err) = result {
+        runtime.backpressure = true;
+        write_fault(runtime, runtime.faults.observe("GATEWAY", "VENUE_REPORT",
+            "BLOCKED", faults::reason(&err))
+            .set("evidence", Json::object().set("report_digest", Json::str(report.report_digest().hex()))));
+        runtime.diagnostics.post(Diagnostic::Snapshot(runtime.config.status_file.with_extension("report-error.json"),
+            protocol::error_message("REPORT_ERROR",faults::reason(&err))
+                .set("report", report.to_json())));
+    } else if let Some((order, old_fill_count, was_uncertain)) = prior {
+        if runtime.core().order(&order).is_some_and(|order| order.fills.len() > old_fill_count) {
+            paper_margin::check(runtime, Some(report.report_digest()), &logical, &mono);
+            if was_uncertain {
+                let label = if runtime.config.mode == Mode::Paper { "SIMULATED_FILL" } else { "NATIVE_VENUE_FILL" };
+                write_fault(runtime, runtime.faults.observe("GATEWAY", "LATE_VENUE_FILL",
+                    "OBSERVED", "VENUE_FILL_INSTALLED_IN_CORE")
+                    .set("order_disposition", Json::str(label))
+                    .set("last_progress", journal_progress(runtime))
+                    .set("evidence", Json::object().set("logical_order_id", Json::str(order.hex()))));
+            }
+        }
+    }
+    if let Some((order, _, was_uncertain)) = prior {
+        if !was_uncertain && report.kind == myrmeon_core::event::VenueReportKind::Unknown
+            && runtime.core().order(&order).is_some_and(|o| o.state.as_str() == "UNKNOWN") {
+            let mut evidence = Json::object().set("logical_order_id", Json::str(order.hex()));
+            if let Some(reason) = report.provenance.strip_prefix("polymarket:unresolved:") {
+                if reason.len() <= 32 && reason.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') {
+                    evidence = evidence.set("reply", Json::str(reason));
+                }
+            }
+            write_fault(runtime, runtime.faults.observe("GATEWAY", "VENUE_REPORT",
+                "OBSERVED", "VENUE_REPLY_UNRESOLVED")
+                .set("order_disposition", Json::str("UNKNOWN"))
+                .set("evidence", evidence));
+        }
+    }
+    let reported = runtime.core().order_by_client_id(&report.client_order_id).map(|o| o.id);
+    if let Some(id) = reported {
+        runtime.observe_scoped_responsibility(id);
+    }
+    archive_lane.financial_result(runtime, applied, &logical, &mono);
+    let entered_hold = verified && report.kind == myrmeon_core::event::VenueReportKind::Unknown
+        && runtime.economic_restore_complete && !runtime.restore.personal_review_ready
+        && !runtime.protection.reservations_only() && !runtime.backpressure && !runtime.gateway_disconnected
+        && !runtime.historical_read_pending && !runtime.core().capital_shared_uncertainty()
+        && matches!(order_isolation::scope(runtime), myrmeon_core::core::OrderScope::Retained { clients, .. }
+            if clients.contains(&report.client_order_id));
+    capital::refresh_after_report(runtime, verified && bounded_unknown, entered_hold);
+    flush_core_events_after_observation(runtime, reported);
+    // Finish posting, historical ownership, protection and Journal work
+    // before advancing the Service count. This count alone cannot renew a permit.
+    if !replay {
+        runtime.shutdown.applied_report(applied);
+        if verified { order_isolation::publish_delivery(runtime); }
+        resume_deferred_placements(runtime);
+    }
+}
+
 fn install_refused_cancel_open(
     runtime: &mut Runtime,
     proof: &gateway::RefusedCancelOpen,
     logical: &LogicalTime,
     mono: &MonoTime,
 ) -> bool {
-    proof.domain == runtime.risk_domain && runtime.core_mut().confirm_cancel_refusal_open(
-        proof.order, proof.attempt, &proof.native_id, proof.cumulative, logical, mono,
-    ).is_ok()
+    proof.domain == runtime.risk_domain && order_isolation::update_core(runtime, |core|
+        core.confirm_cancel_refusal_open(
+            proof.order, proof.attempt, &proof.native_id, proof.cumulative, logical, mono,
+        )).is_ok()
 }
 
 fn flush_core_events(runtime: &mut Runtime) {
@@ -6115,6 +6381,7 @@ fn flush_core_events_after_observation(
     observed: Option<myrmeon_core::ids::LogicalOrderId>,
 ) {
     if runtime.core().pending_event_count() != 0 {
+        // Draining a receipt still advances the independent Spot history cut.
         runtime.gateway.invalidate_independent_spot();
     }
     if exit_journal::sync(runtime).is_err() {
@@ -6142,7 +6409,7 @@ fn flush_core_events_after_observation(
                 }
             }
             protection::loss::financial(runtime,&batch.events);
-            protection::refresh_resource(runtime);
+            protection::refresh_resource_after(runtime, &batch.events);
             if !runtime.protection.guards.active.is_empty() {
                 for id in batch.events.iter().filter_map(|e| e.order_ref) {
                     if exit_guard::sync(runtime,id).is_err() {
@@ -6155,7 +6422,8 @@ fn flush_core_events_after_observation(
                 }
             }
             if runtime.core().pending_event_count()>0 {
-                batch.events.extend(runtime.core_mut().drain_events());
+                batch.events.extend(runtime.domains.core_mut(&runtime.risk_domain)
+                    .expect("installed economic lane").drain_events());
             }
             for e in &batch.events {
                 let Some(strategy) = &e.strategy_instance else { continue };
@@ -6314,6 +6582,7 @@ fn journal_progress(runtime: &Runtime) -> Json {
 }
 
 fn observe_journal_failure(runtime: &mut Runtime, reason: &'static str) {
+    runtime.gateway.invalidate_placement_proofs();
     independent_spot::invalidate(runtime);
     if runtime.journal_incident.is_some() {
         return;
@@ -6786,13 +7055,7 @@ fn load_strategy_stops(rt: &mut Runtime, restart: bool) -> Result<()> {
 fn capital_stop_target(rt: &Runtime, strategy: &StrategyId) -> Option<Digest> {
     rt.capital_owner.as_ref()?;
     let contract = rt.core().capital().contract(strategy)?;
-    Some(Digest::of_json(&Json::object()
-        .set("mode", Json::str(rt.config.mode.as_str()))
-        .set("scope", Json::str(rt.config.scope.as_str()))
-        .set("account", Json::str(&rt.config.account))
-        .set("risk_domain", Json::str(rt.risk_domain.as_str()))
-        .set("venue", Json::str(&rt.config.venue_name))
-        .set("contract", contract.to_json())))
+    Some(capital::stop_target(rt, contract))
 }
 
 // The same run envelope also carries the reviewed LIVE capital identity.
@@ -7813,7 +8076,8 @@ fn handle_worker_install(runtime: &mut Runtime, session_id: u64, message: &Json)
         Product::PredictionClaim => "PREDICTION_IOC",
     };
     let economic_inputs = message.get("program").is_some_and(myrmeon_core::strategy::EconomicInputs::requested);
-    if economic_inputs && runtime.core_mut().restore_managed_lot_basis(&strategy).is_err() {
+    if economic_inputs && order_isolation::update_core(runtime, |core|
+        core.restore_managed_lot_basis(&strategy)).is_err() {
         send_to_id(&runtime.sessions, session_id, &protocol::error_message("ECONOMIC_INPUT_UNAVAILABLE","book or cost basis unavailable"));
         return true;
     }
@@ -8346,6 +8610,18 @@ fn diagnostic_decision_counts_are_bounded_and_separate_from_sends() {
     assert_eq!(counts.0.values().sum::<u64>(), 503);
 }
 
+// Requests refused before admission have no Journal order. Keep a bounded
+// machine code and the actual submission identity in the existing asynchronous
+// sink. These diagnostics are never consulted for replay or authorization.
+fn record_admission_failure(rt: &Runtime, identity: Json, code: &str) -> Json {
+    let failure = crate::history::admission_failure(code);
+    rt.diagnostics.append(rt.config.status_file.with_extension("admission-refusals.jsonl"),
+        &identity.set("run", Json::str(&rt.run_id))
+            .set("observed_at_ns", Json::str(rt.authority.utc_now_ns().to_string()))
+            .set("failure", failure.clone()));
+    failure
+}
+
 /// Refuse a proposal without touching economic state (fail-closed send gate).
 fn refuse_proposal(
     runtime: &mut Runtime,
@@ -8364,6 +8640,9 @@ fn refuse_proposal(
     };
     runtime.decision_refusals.record(&receipt.disposition);
     lifecycle::resume::remember_refusal(runtime, session_id, proposal, &receipt);
+    record_admission_failure(runtime, Json::object()
+        .set("decision", Json::str(&receipt.decision_key))
+        .set("payload_digest", Json::str(proposal.payload_digest().hex())), code);
     trace_proposal(runtime, "REFUSE", proposal, None, 0, Some(code));
     #[cfg(test)]
     paper_recovery_cuts::observe_refusal(session_id, proposal, code);
@@ -8380,6 +8659,7 @@ fn refuse_proposal(
     true
 }
 
+#[cfg(test)]
 fn submit_placement(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
     ticket: Option<MarketTicket>, queued_mono_ns: i64) {
     submit_placement_with_capital(runtime, order, ticket, queued_mono_ns, None);
@@ -8403,13 +8683,70 @@ fn interval_placement_only_after_verified_prefix_once() {
     assert_eq!(take_durable_series::<&str>(&mut VecDeque::new(), 14), None);
 }
 
+// Capture at authenticated proposal admission. Delayed exits must never
+// resolve the strategy name to a later Worker at Journal release.
+struct WorkerPlacement {
+    lease: Option<(u64, Digest)>,
+    input: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl WorkerPlacement {
+    fn fence(&self, gateway: &gateway::GatewayWriter, order: &myrmeon_core::event::ApprovedOrderRef)
+        -> Option<gateway::PersonalFence> {
+        leased_fence(gateway, order, self.lease).map(|f| f.with_worker_input(self.input.clone()))
+    }
+}
+
+#[cfg(test)]
 fn submit_placement_with_capital(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
     ticket: Option<MarketTicket>, queued_mono_ns: i64, lease: Option<Digest>) {
-    // A delayed ordinary handoff (including an exit) rechecks the original
-    // placement after its Journal barrier. A seal is never a retry.
-    if order_isolation::installed_dependency(runtime, order).is_some() {
+    let binding = lease.and_then(|hash| runtime.worker_by_strategy.get(&order.strategy_instance)
+        .map(|sid| (*sid, hash)));
+    let fence = leased_fence(&runtime.gateway, order, binding);
+    release_placement(runtime, order, ticket, queued_mono_ns, lease, fence);
+}
+
+fn submit_worker_placement(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
+    ticket: Option<MarketTicket>, queued_mono_ns: i64, worker: &WorkerPlacement) {
+    let fence = worker.fence(&runtime.gateway, order);
+    release_placement(runtime, order, ticket, queued_mono_ns, worker.lease.map(|(_, lease)| lease), fence);
+}
+
+fn leased_fence(gateway: &gateway::GatewayWriter, order: &myrmeon_core::event::ApprovedOrderRef,
+    binding: Option<(u64, Digest)>) -> Option<gateway::PersonalFence> {
+    match binding {
+        Some((sid, lease)) if order.mode.uses_native_venue() =>
+            Some(gateway.review_fence(order, gateway::PlacementSource::Leased(sid, lease))),
+        _ => ordinary_fence(gateway, order),
+    }
+}
+
+fn ordinary_fence(gateway: &gateway::GatewayWriter, order: &myrmeon_core::event::ApprovedOrderRef)
+    -> Option<gateway::PersonalFence> {
+    order.mode.uses_native_venue().then(|| gateway.placement_fence(order, None))
+}
+
+fn release_placement(runtime: &mut Runtime, order: &myrmeon_core::event::ApprovedOrderRef,
+    ticket: Option<MarketTicket>, queued_mono_ns: i64, lease: Option<Digest>, fence: Option<gateway::PersonalFence>) {
+    // A delayed ordinary handoff rechecks the original placement after
+    // its Journal barrier. A seal is never a retry.
+    if order.mode.uses_native_venue() {
+        let blocker = fence.as_ref().and_then(|_| order_isolation::ordinary_blocker(runtime, order));
+        let permit = fence.filter(|_| blocker.is_none())
+            .and_then(|f| personal_gateway::Permit::strategy(runtime, order, f, lease));
+        if let Some(permit) = permit {
+            let result = runtime.gateway.submit_reviewed_placement(permit, ticket, queued_mono_ns);
+            record_placement_handoff(runtime, order, queued_mono_ns, result);
+        } else {
+            let now = runtime.authority.now();
+            exit_guard::seal_for(runtime, order.logical_order_id, &now, blocker.unwrap_or("PLACEMENT_REVIEW_INVALIDATED"));
+            flush_core_events(runtime);
+        }
+        return;
+    }
+    if let Some(reason) = order_isolation::installed_dependency(runtime, order) {
         let now = runtime.authority.now();
-        exit_guard::seal(runtime, order.logical_order_id, &now);
+        exit_guard::seal_for(runtime, order.logical_order_id, &now, reason);
         flush_core_events(runtime);
         return;
     }
@@ -8452,13 +8789,9 @@ fn record_placement_handoff(runtime: &mut Runtime, order: &myrmeon_core::event::
                 .set("queued_mono_ns", Json::int(queued_mono_ns));
             let logical=runtime.visible_time(&runtime.authority.now(),None);
             let mono = runtime.authority.now();
-            match runtime.core_mut().install_local_not_sent(
-                &order.logical_order_id,
-                reason,
-                &evidence,
-                &logical,
-                &mono,
-            ) {
+            match order_isolation::update_core(runtime, |core| core.install_local_not_sent(
+                &order.logical_order_id, reason, &evidence, &logical, &mono,
+            )) {
                 Ok(receipt) => {
                     if runtime.config.mode == Mode::Paper {
                         lifecycle::resume::record_unsent(runtime, order.logical_order_id);
@@ -8639,14 +8972,15 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
     // Other workers may have committed only empty decisions since the cut.
     // A gap (even one financial event), reattachment after restart or any
     // non-empty action invalidates this proof. All normal admission checks run.
-    let unchanged = runtime.config.personal_books() && runtime.idle_revisions
-        .is_some_and(|(from, through)| through == runtime.core().financial_revision()
-            && (from..=through).contains(&proposal.predecessor_revision));
-    if session.economic_inputs && !unchanged && proposal.predecessor_revision != runtime.core().financial_revision()
+    let unchanged = review_revision_current(proposal.predecessor_revision, runtime.core().financial_revision(),
+        runtime.idle_revisions.filter(|_| runtime.config.personal_books()));
+    if session.economic_inputs && !unchanged
         && proposal.actions.iter().any(|a|matches!(a,Action::PlaceIoc{..}|Action::PlaceNative{..}|Action::BuyFakBudget{..})) {
         return refuse_proposal(runtime,session_id,&proposal,"ECONOMIC_INPUT_CHANGED");
     }
     let capital_managed = capital::managed(runtime, &proposal.strategy_instance);
+    let native_worker_input = (!capital_managed && runtime.config.mode.uses_native_venue())
+        .then(|| session.reader_closed.clone());
     if let Some(marker) = message.get("protection_leg") {
         let single = runtime.config.single_contract.as_ref()
             .is_some_and(|contract| contract.strategy == proposal.strategy_instance)
@@ -8675,6 +9009,10 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
         && (session.ready_generation!=Some(runtime.core().auth_generation())
             || !controlled_series::worker_safe(runtime,&proposal.strategy_instance)) {
         return refuse_proposal(runtime, session_id, &proposal, "INTERVAL_REJOIN_NOT_VERIFIED");
+    }
+    if native_worker_input.as_ref().is_some_and(|input| input.load(Ordering::Acquire))
+        && proposal.actions.iter().any(Action::is_placement) {
+        return refuse_proposal(runtime, session_id, &proposal, "STALE_WORKER_SESSION");
     }
     if !lifecycle::admit(runtime,&proposal.strategy_instance,session_id){return refuse_proposal(runtime,session_id,&proposal,"STRATEGY_NOT_ACTIVE");}
     #[cfg(all(test, feature = "capital-controlled-fixtures", feature = "client-range-fixtures"))]
@@ -8761,6 +9099,9 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
         return refuse_proposal(runtime, session_id, &proposal, "CAPITAL_INPUT_PREDATES_SCOPED_RELEASE");
     }
     let capital_lease = capital_lease.filter(|_| capital_placement);
+    let worker_placement = WorkerPlacement {
+        lease: capital_lease.map(|hash| (session_id, hash)), input: native_worker_input,
+    };
     let mut deadline=validity.as_ref().map(|validity|validity.deadline_mono_ns);
     #[cfg(feature = "interval")]
     let grid_time = if let Some(pin) = runtime.interval_paper.as_mut().filter(|p| p.strategy == proposal.strategy_instance) {
@@ -8963,7 +9304,7 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
         }
         return true;
     }
-    for (symbol,price) in marks{runtime.core_mut().set_spot_position_mark(symbol,price);}
+    for (symbol, price) in marks { order_isolation::spot_mark(runtime, symbol, price); }
     // I05: route by the authenticated transport session + the proposal's own real scope
     // (venue/account/product/instrument) and the trusted per-domain authorization table. The
     // Worker never declares a risk domain; a proposal that does not belong to an authorized
@@ -8978,9 +9319,8 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
             // A stale-generation proposal can never install responsibility. Keep the Core as
             // the authority for that business rejection (STALE_AUTH_GENERATION receipt, as
             // before the multi-domain routing merge) instead of masking it as a route error.
-            runtime
-                .core_mut()
-                .admit_decision(&proposal, &logical, &mono, None)
+            order_isolation::update_core(runtime, |core|
+                core.admit_decision(&proposal, &logical, &mono, None))
                 .map(move |admission| myrmeon_core::multidomain::DomainAdmission {
                     risk_domain: lane_domain,
                     admission,
@@ -9084,7 +9424,7 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
                 let state = runtime.single_execution.as_mut().expect("configured single contract");
                 state.receipt = Some(receipt.clone());
                 if let [order] = submission_refs.as_slice() {
-                    state.pending = Some((order.clone(), market_tickets.get(&order.instrument).cloned()));
+                    state.pending = Some((order.clone(), market_tickets.get(&order.instrument).cloned(), ordinary_fence(&runtime.gateway, order)));
                 }
             } else if capital_single {
                 let placement = match submission_refs.as_slice() {
@@ -9112,12 +9452,14 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
                         continue;
                     }
                     let ticket = market_tickets.get(&order.instrument).cloned();
+                    // A drain has its own durable attempt and approved quantity.
+                    // Retain that review even when the account also has held orders.
+                    if operator::defer_worker_exit(runtime, order, &ticket, receipt.accepted_cursor, &worker_placement) {
+                        continue;
+                    }
                     if isolated_worker {
                         order_isolation::queue(runtime, session_id, order, ticket,
                             capital_lease.expect("checked worker lease"));
-                        continue;
-                    }
-                    if operator::defer_authorized_exit(runtime, order, &ticket, receipt.accepted_cursor,capital_lease.map(|hash|(session_id,hash))) {
                         continue;
                     }
                 #[cfg(feature = "interval")]
@@ -9135,16 +9477,16 @@ fn handle_proposal_with_history(runtime: &mut Runtime, session_id: u64, message:
                         runtime.gateway.bind_series_sessions(order.logical_order_id,[a,b,w]);
                     }else{runtime.gateway.invalidate_series_order(order.logical_order_id);}
                     let through = runtime.core().seq().max(receipt.accepted_cursor);
-                    runtime.pending_series.push_back((through, (order.clone(), ticket, capital_lease)));
+                    runtime.pending_series.push_back((through, (order.clone(), ticket, capital_lease, leased_fence(&runtime.gateway, order, capital_lease.map(|hash| (session_id, hash))))));
                     continue;
                 }
                     if let Some(leg)=message.get("protection_leg") {
-                        if exit_guard::queue(runtime,&proposal,order,leg,ticket,capital_lease.map(|hash|(session_id,hash)),&logical,&mono).is_err() {
+                        if exit_guard::queue_worker(runtime,&proposal,order,leg,ticket,&worker_placement,&logical,&mono).is_err() {
                             exit_guard::seal(runtime,order.logical_order_id,&mono);
                         }
                         continue;
                     }
-                    submit_placement_with_capital(runtime, order, ticket, queued_mono_ns, capital_lease);
+                    submit_worker_placement(runtime, order, ticket, queued_mono_ns, &worker_placement);
                 }
             }
             trace_proposal(
@@ -9336,6 +9678,7 @@ fn handle_reader_capability(runtime: &mut Runtime, session_id: u64, message: &Js
             feed: capability.feed.clone(),
             capability: capability.capability.clone(),
             bindings: capability.bindings.clone(),
+            observations: vec![None; capability.bindings.len()],
             qualification: capability.qualification.clone(),
             session_id,
             cuts: 0,
@@ -9401,7 +9744,12 @@ fn invalidate_execution_gap(runtime: &mut Runtime, session_id: u64, event: &Norm
         runtime.gateway.invalidate_shared_paper_book();
     }
     // A recovered snapshot does not revive a pending sale based on the old cut.
-    independent_spot::invalidate(runtime);
+    if runtime.config.product == Product::Spot && runtime.config.mode.uses_native_venue() {
+        independent_spot::invalidate_market(runtime, &b.instrument);
+        runtime.gateway.review_placements(|order, _| order.instrument != b.instrument);
+        runtime.domains.core_mut(&runtime.risk_domain).expect("installed economic lane")
+            .set_spot_position_mark(&b.instrument, Price::ZERO);
+    }
     runtime.execution_gaps.record(event);
     runtime.execution_books.remove(&b.instrument);
     protection::loss::price(runtime, &b.instrument);
@@ -9490,7 +9838,7 @@ fn handle_market_event(runtime: &mut Runtime, session_id: u64, message: &Json) -
         }
     }
     if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
-        reader.observed(message);
+        reader.observed(message, &events, None);
         reader.typed_frames += 1;
         reader.typed_events += events.len() as u64;
     }
@@ -9582,7 +9930,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
     runtime.market_stats.cuts_received += 1;
     let mut new_liquidity_baseline = false;
     if let Some(reader) = runtime.reader_sources.get_mut(&session_id) {
-        reader.observed(message);
+        reader.observed(message, &typed_events, Some(&cut));
         reader.cuts += 1;
         reader.last_cut_sequence = cut.cut_ref.apply_sequence;
         for event in typed_events.iter().filter(|e| e.continuity.status == QualityStatus::Complete
@@ -9617,6 +9965,7 @@ fn handle_market_cut(runtime: &mut Runtime, session_id: u64, message: &Json) -> 
             }
         }
         independent_spot::observe_mark(runtime, &cut);
+        order_isolation::observe_spot_mark(runtime, &cut);
         runtime.execution_books.insert(cut.instrument.clone(),cut.clone());
         protection::loss::price(runtime,&cut.instrument);
         #[cfg(feature="interval")]
@@ -11602,7 +11951,22 @@ fn run_lane(
     // 4. Both venue protocols feed the same economic report owner and actual Gateway.
     #[cfg(all(feature="interval",feature="polymarket-native"))]
     let mut rolling=None;
-    let delivery = Arc::new(shutdown::Delivery::default());
+    let mut gateway_config = gateway::service_writer_config(
+        // Epoch-qualified writer identity: a restarted process must never reuse the
+        // previous run's writer id (the Core enforces a monotone writer sequence per
+        // writer id, so a recycled PID must not alias an earlier writer).
+        format!("gw-{}-e{epoch}", std::process::id()),
+        config.mode,
+        config.account.clone(),
+        config.venue_addr.clone(),
+        config.rate_capacity,
+        config.rate_refill_per_second,
+        core.auth_generation(),
+        management_stopped,
+        &config.status_file,
+    );
+    let writer_gate = gateway::PreparedGate::new(&gateway_config, &authority);
+    let delivery = Arc::new(shutdown::Delivery::bound(&writer_gate));
     let venue_sink = Arc::new({
         let delivery = delivery.clone();
         let financial = archive_lane.sender.clone();
@@ -11640,6 +12004,13 @@ fn run_lane(
     let mut capital_venue_funding_verified = false;
     let mut capital_usdm_transport = None;
     let mut native_bound = None;
+    let partial_observer: Option<recovery::PartialObserver> =
+        if order_isolation::candidate(&config, &restore) {
+            let financial = archive_lane.sender.clone();
+            Some(Arc::new(move |proof| {
+                let _ = financial.send(Event::RestoredPartialOpen(proof));
+            }))
+        } else { None };
     let mut personal_binance = None;
     let mut capital_usdm_scope = None;
     let mut observer=None;
@@ -11711,7 +12082,7 @@ fn run_lane(
                 };
             }
             if restart && restore.durable_digest.is_some() {
-                venue.resume_with_constraints(&core, &startup_conflict_clients, binance_startup)?;
+                venue.resume_reviewed(&core, &startup_conflict_clients, binance_startup, partial_observer)?;
             }
             let writable = venue.credentials_allow_writes();
             (venue, None, writable)
@@ -11739,8 +12110,9 @@ fn run_lane(
                 capital_venue_funding_verified = verify_opening_funding || venue.verify_capital_claim_funding(&config).is_ok();
             }
             if restart && restore.durable_digest.is_some() {
-                let pending = venue.resume_with_resting(
+                let pending = venue.resume_reviewed(
                     &core, &startup_conflict_clients, std::mem::take(&mut prediction_startup.resting),
+                    partial_observer,
                 )?;
                 if !pending.is_empty() {
                     economic_restore_complete = false;
@@ -11879,20 +12251,9 @@ fn run_lane(
             .map_err(|e| EconError::InvalidInput(format!("durable digest: {e}")))?;
         journal_outbox.resume_from_durable(restore.durable_prefix, durable_digest)?;
     }
-    let mut gateway_config = gateway::service_writer_config(
-        // Epoch-qualified writer identity: a restarted process must never reuse the
-        // previous run's writer id (the Core enforces a monotone writer sequence per
-        // writer id, so a recycled PID must not alias an earlier writer).
-        format!("gw-{}-e{epoch}", std::process::id()),
-        config.mode,
-        config.account.clone(),
-        config.venue_addr.clone(),
-        config.rate_capacity,
-        config.rate_refill_per_second,
-        core.auth_generation(),
-        management_stopped,
-        &config.status_file,
-    );
+    // Adapter activation can change these facts after the gate is prepared.
+    gateway_config.initial_stopped = management_stopped;
+    gateway_config.initial_auth_generation = core.auth_generation();
     let writer_risk_domain = myrmeon_core::ids::RiskDomainId::new(config.risk_domain.clone())?;
     gateway_config.risk_domain = Some(writer_risk_domain);
     gateway_config.require_simulated_market = simulated_venue.is_some();
@@ -11908,8 +12269,9 @@ fn run_lane(
         .filter(|_| !config.archive_only())
         .map(|(strategy, _, _)| strategy.clone())
         .collect();
-    let gateway = gateway::GatewayWriter::spawn(
-        gateway_config,
+    let worker_gate = writer_gate.reports();
+    let gateway = gateway::GatewayWriter::spawn_on(
+        writer_gate, gateway_config,
         transport,
         authority.clone(),
         Box::new({
@@ -11969,6 +12331,7 @@ fn run_lane(
                 let urgent = urgent.clone();
                 let reader_ingress = Arc::clone(&reader_ingress);
                 let capital_auth_config = capital_auth_config.clone();
+                let worker_gate = worker_gate.clone();
                 thread::spawn(move || {
                     if set_timeouts(&stream, 600_000, 60_000).is_err() {
                         return;
@@ -12039,7 +12402,11 @@ fn run_lane(
                                 }
                             }
                             Err(_) => {
-                                closed.store(true,std::sync::atomic::Ordering::Release);
+                                if role == PeerRole::Worker {
+                                    worker_gate.worker_eof(&closed);
+                                } else {
+                                    closed.store(true, std::sync::atomic::Ordering::Release);
+                                }
                                 let _ = send(Event::SessionClosed(session_id));
                                 break;
                             }
@@ -12416,6 +12783,7 @@ fn run_lane(
                 // Retry an eligible PAPER reservation when the outbox becomes idle.
                 client_session::advance(&mut runtime, &[]);
                 recovery_review::poll(&mut runtime);
+                operator::expire_exits(&mut runtime);
                 operator::finish_if_clear(&mut runtime);
                 write_status(&runtime);
                 runtime.last_status_write = Instant::now();
@@ -12494,74 +12862,10 @@ fn run_lane(
                 handle_session_message(&mut runtime, id, &message);
                 if runtime.shutdown.committed() { break; }
             }
-            Ok(Event::VenueReport(report,mono)) => {
-                let logical=runtime.visible_time(&mono,Some(&report.time));
-                runtime.gateway.invalidate_independent_spot();
-                let domain = runtime.domains.resolve_report_domain(&report, &logical, &mono);
-                let prior = runtime.core().order_by_client_id(&report.client_order_id)
-                    .map(|order| (order.id, order.fills.len(), order.state.as_str() == "UNKNOWN" || runtime.gateway.is_stopped()));
-                // I05: route the venue report to the lane that owns its order identity (an
-                // explicit wrong-domain report is refused by the multi-domain owner).
-                let result = domain.and_then(|domain| {
-                    let applied = runtime.apply_venue_report(&domain, &report, &logical, &mono);
-                    runtime.domains.core(&domain)
-                        .ok_or(myrmeon_core::error::EconError::NotFound { what: "report domain" })?
-                        .report_outcome(&report, applied)
-                });
-                // A pending quote is safely tracked. The core still owns the
-                // reservation and blocks new risk until native proof arrives.
-                let applied = result.is_ok();
-                #[cfg(test)]
-                paper_recovery_cuts::repeated::observed(&runtime, &report, applied);
-                #[cfg(all(feature = "client-range-fixtures", feature = "capital-controlled-fixtures"))]
-                if applied { spot_receipts::observed(&mut runtime, &report); }
-                if let Err(err) = result {
-                    runtime.backpressure = true;
-                    write_fault(&runtime, runtime.faults.observe("GATEWAY", "VENUE_REPORT",
-                        "BLOCKED", faults::reason(&err))
-                        .set("evidence", Json::object().set("report_digest", Json::str(report.report_digest().hex()))));
-                    runtime.diagnostics.post(Diagnostic::Snapshot(runtime.config.status_file.with_extension("report-error.json"),
-                        protocol::error_message("REPORT_ERROR",faults::reason(&err))
-                            .set("report", report.to_json())));
-                } else if let Some((order, old_fill_count, was_uncertain)) = prior {
-                    if runtime.core().order(&order).is_some_and(|order| order.fills.len() > old_fill_count) {
-                        paper_margin::check(&mut runtime, Some(report.report_digest()), &logical, &mono);
-                        if was_uncertain {
-                            let label = if runtime.config.mode == Mode::Paper { "SIMULATED_FILL" } else { "NATIVE_VENUE_FILL" };
-                            write_fault(&runtime, runtime.faults.observe("GATEWAY", "LATE_VENUE_FILL",
-                                "OBSERVED", "VENUE_FILL_INSTALLED_IN_CORE")
-                                .set("order_disposition", Json::str(label))
-                                .set("last_progress", journal_progress(&runtime))
-                                .set("evidence", Json::object().set("logical_order_id", Json::str(order.hex()))));
-                        }
-                    }
-                }
-                if let Some((order, _, was_uncertain)) = prior {
-                    if !was_uncertain && report.kind == myrmeon_core::event::VenueReportKind::Unknown
-                        && runtime.core().order(&order).is_some_and(|o| o.state.as_str() == "UNKNOWN") {
-                        let mut evidence = Json::object().set("logical_order_id", Json::str(order.hex()));
-                        if let Some(reason) = report.provenance.strip_prefix("polymarket:unresolved:") {
-                            if reason.len() <= 32 && reason.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') {
-                                evidence = evidence.set("reply", Json::str(reason));
-                            }
-                        }
-                        write_fault(&runtime, runtime.faults.observe("GATEWAY", "VENUE_REPORT",
-                            "OBSERVED", "VENUE_REPLY_UNRESOLVED")
-                            .set("order_disposition", Json::str("UNKNOWN"))
-                            .set("evidence", evidence));
-                    }
-                }
-                let reported = runtime.core().order_by_client_id(&report.client_order_id).map(|o| o.id);
-                if let Some(id) = reported {
-                    runtime.observe_scoped_responsibility(id);
-                }
-                if !archive_lane.replaying_previous_writer() {
-                    runtime.shutdown.applied_report(applied);
-                }
-                archive_lane.financial_result(&mut runtime, applied, &logical, &mono);
-                capital::refresh_risk_fence(&mut runtime);
-                flush_core_events_after_observation(&mut runtime, reported);
-            }
+            Ok(Event::VenueReport(report, mono)) =>
+                handle_venue_report(&mut runtime, &mut archive_lane, report, mono),
+            Ok(Event::RestoredPartialOpen(proof)) =>
+                recovery_review::observed_partial(&mut runtime, proof),
             Ok(Event::RefusedCancelOpen(proof)) => {
                 // The refusal and observation share a FIFO. A fill or terminal
                 // may win the race. Recheck ownership and exact quantity now.
@@ -12581,13 +12885,13 @@ fn run_lane(
             Ok(Event::GatewayFact(fact)) => {
                 let mono=runtime.authority.now();
                 let logical=runtime.visible_time(&mono,None);
-                // I05: route the actual-writer fact to the lane that owns the logical order.
-                runtime.gateway.invalidate_independent_spot();
+                // An ambiguous attempt fences the shared cut until Core has
+                // accounted for it. A known writer fact identifies one order.
                 independent_spot::writer_observed(&mut runtime, fact.logical_order_id);
                 if runtime.config.mode == Mode::Paper && fact.kind == myrmeon_core::event::TransportKind::ProvenNotSent {
                     lifecycle::resume::close_failed_review(&mut runtime);
                 }
-                let result = runtime.domains.route_transport_fact(&fact, &logical, &mono);
+                let result = order_isolation::writer_fact(&mut runtime, &fact, &logical, &mono);
                 let applied = result.is_ok();
                 if applied && runtime.config.mode == Mode::Paper && fact.kind == myrmeon_core::event::TransportKind::ProvenNotSent {
                     lifecycle::resume::record_unsent(&mut runtime, fact.logical_order_id);
@@ -12628,18 +12932,12 @@ fn run_lane(
                                 .set("writer_sequence", Json::int(fact.writer_sequence as i64))));
                     }
                 }
-                if !archive_lane.replaying_previous_writer() {
+                let replay = archive_lane.replaying_previous_writer();
+                if !replay {
                     runtime.shutdown.applied_writer(applied, fact.writer_sequence);
                 }
                 archive_lane.financial_result(&mut runtime, applied, &logical, &mono);
-                runtime.observe_scoped_responsibility(fact.logical_order_id);
-                capital::refresh_risk_fence(&mut runtime);
-                if applied && runtime.capital_owner.is_some() && matches!(
-                    fact.kind, myrmeon_core::event::TransportKind::PossiblySent | myrmeon_core::event::TransportKind::CancelPossiblySent
-                ) {
-                    runtime.gateway.record_capital_attempt_observed(fact.attempt_id);
-                }
-                flush_core_events(&mut runtime);
+                order_isolation::finish_writer(&mut runtime, &fact, applied, replay);
             }
             Ok(Event::RiskRecorded(result)) => risk_dispatch::complete(&mut runtime, result),
             Ok(Event::JournalWelcome(welcome)) => {
@@ -12732,7 +13030,7 @@ fn run_lane(
                 if runtime.series_worker.as_ref().is_some_and(|owner|owner.id==id) {
                     if let Some(pin)=runtime.interval_paper.as_ref() {
                         runtime.gateway.fence_series_risk(&pin.strategy,
-                            runtime.pending_series.iter().map(|(_, (order,_,_))|order.logical_order_id));
+                            runtime.pending_series.iter().map(|(_, (order, ..))|order.logical_order_id));
                         runtime.protection.refresh_after_restart();
                     }
                 }
@@ -13460,6 +13758,17 @@ mod i05_merge_tests {
 
     const TIMELINE: &str = "tl-i05-service-test";
 
+    #[test]
+    fn contract_review_requires_contiguous_empty_decisions() {
+        assert!(review_revision_current(4, 4, None));
+        assert!(review_revision_current(4, 7, Some((4, 7))));
+        assert!(review_revision_current(6, 7, Some((4, 7))));
+        assert!(!review_revision_current(4, 7, None)); // new writer
+        assert!(!review_revision_current(4, 8, Some((4, 7)))); // economic event after
+        assert!(!review_revision_current(4, 8, Some((5, 8)))); // economic event before
+        assert!(!review_revision_current(9, 8, Some((4, 8))));
+    }
+
     #[cfg(feature = "polymarket-native")]
     mod prediction_registry {
         include!("service/prediction_registry_tests.rs");
@@ -13467,6 +13776,9 @@ mod i05_merge_tests {
 
     mod operator_sim {
         include!("service/operator_sim_tests.rs");
+        mod worker_eof_tests {
+            include!("service/worker_eof_tests.rs");
+        }
         mod shared_paper_stop_tests {
             include!("service/shared_paper_stop_tests.rs");
         }
@@ -13618,6 +13930,7 @@ mod i05_merge_tests {
             strategy_management: None,
             opening_book: None,
             controlled_spot_digest: None,
+            controlled_prediction_digest: None,
             #[cfg(feature = "capital-controlled-fixtures")]
             capital_fixture: None,
             market_sources: Vec::new(),

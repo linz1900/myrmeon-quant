@@ -393,6 +393,20 @@ pub enum LocalNotSentReason {
 }
 
 impl LocalNotSentReason {
+    fn evidence_code(evidence: &Json) -> Option<&str> {
+        let code = evidence.str_field("reason").ok()?;
+        (!code.is_empty() && code.len() <= 96
+            && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && matches!(evidence, Json::Object(fields) if fields.len() == 2)).then_some(code)
+    }
+
+    /// The strategy archive has no personal request binding. Accept only
+    /// the exact two-field order seal, never arbitrary diagnostic data.
+    pub fn strategy_seal_code<'a>(id: &LogicalOrderId, evidence: &'a Json) -> Option<&'a str> {
+        if evidence.str_field("order").ok()? != id.hex() { return None; }
+        Self::evidence_code(evidence)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             LocalNotSentReason::WriterQueueFull => "WRITER_QUEUE_FULL",
@@ -409,6 +423,17 @@ impl LocalNotSentReason {
             LocalNotSentReason::SealedBeforeHandoff => b"sealed-before-handoff".as_slice(),
         })
     }
+}
+
+// Diagnostic metadata is rebuilt from the verified Journal only. It is
+// deliberately absent from the economic snapshot and archive proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsentDiagnostic {
+    wire: Digest,
+    local: bool,
+    causal_ref: Option<Digest>,
+    sequence: u64,
+    detail: Option<String>,
 }
 
 /// Durable outcome of installing a locally-not-sent disposition.
@@ -559,6 +584,7 @@ mod order_scan_index {
         pub(super) removed: Option<LogicalOrderId>,
         pub(super) desk_cancel_attempts: usize,
         pub(super) desk_cancel_settled: usize,
+        pub(super) ambiguous_open_cancels: usize,
         // Restored open targets without their immutable admission. A temporary
         // remove/reinsert during report application must preserve this veto.
         pub(super) unproven_cancel_origins: BTreeSet<LogicalOrderId>,
@@ -574,6 +600,7 @@ mod order_scan_index {
                 instruments: self.instruments.clone(), fees: self.fees.clone(),
                 desk_cancel_attempts: self.desk_cancel_attempts,
                 desk_cancel_settled: self.desk_cancel_settled,
+                ambiguous_open_cancels: self.ambiguous_open_cancels,
                 unproven_cancel_origins: self.unproven_cancel_origins.clone(),
                 uncertain_cancel_tails: self.uncertain_cancel_tails.clone(),
                 managed_approvals: self.managed_approvals.clone(),
@@ -592,6 +619,7 @@ mod order_scan_index {
                 self.desk_cancel_attempts -= 1;
                 self.desk_cancel_settled -= usize::from(super::risk_records::settled_desk_cancel(entry));
             }
+            self.ambiguous_open_cancels -= usize::from(entry.ambiguous_open_cancel());
             dec(&mut self.instruments, &entry.instrument);
             for f in &entry.fills { dec(&mut self.fees, &f.fee_asset); }
         }
@@ -606,6 +634,7 @@ mod order_scan_index {
                 self.desk_cancel_attempts += 1;
                 self.desk_cancel_settled += usize::from(super::risk_records::settled_desk_cancel(entry));
             }
+            self.ambiguous_open_cancels += usize::from(entry.ambiguous_open_cancel());
             *self.instruments.entry(entry.instrument.clone()).or_default() += 1;
             for f in &entry.fills { *self.fees.entry(f.fee_asset.clone()).or_default() += 1; }
             self.revision = self.revision.checked_add(1).expect("order revision exhausted");
@@ -872,6 +901,9 @@ pub struct EconomicCore {
     /// asset at `seq`, and replay advances the touched assets from there.
     asset_versions: std::collections::BTreeMap<AssetId, u64>,
     asset_version_floor: u64,
+    // Same event stream, excluding new local holds. A later installation
+    // must never conceal a fill, write, release or other intervening change.
+    asset_non_reservation: std::collections::BTreeMap<AssetId, u64>,
     /// Active orders only. Live report/transport emitters may temporarily
     /// detach an order. Never derive event fees from the resident fill history.
     order_instruments: std::collections::BTreeMap<LogicalOrderId, InstrumentId>,
@@ -903,6 +935,9 @@ pub struct EconomicCore {
     // Derived only from full native Spot no-send facts. A key alone never
     // links a writer refusal to an approved order.
     independent_unsent: std::collections::BTreeMap<LogicalOrderId, TransportFact>,
+    // Display only. Full Journal replay rebuilds this index. A bare checkpoint
+    // or conflicting reasons cannot establish the cause of a placement failure.
+    unsent_diagnostics: std::collections::BTreeMap<LogicalOrderId, Option<UnsentDiagnostic>>,
     cancel_refusals: cancel_refusal::Evidence,
     writer_sequences: std::collections::BTreeMap<String, u64>,
     installed_reports: std::collections::BTreeSet<Digest>,
@@ -1038,6 +1073,7 @@ impl EconomicCore {
             profile,
             risk_records:None, evidence_sequence:0,
             asset_versions: Default::default(), asset_version_floor: 0,
+            asset_non_reservation: Default::default(),
             order_instruments: Default::default(),
             #[cfg(test)]
             asset_version_trace: None,
@@ -1070,6 +1106,7 @@ impl EconomicCore {
             conflict_decisions: 0,
             transport_seen: Default::default(),
             independent_unsent: Default::default(),
+            unsent_diagnostics: Default::default(),
             cancel_refusals: Default::default(),
             writer_sequences: Default::default(),
             installed_reports: Default::default(),
@@ -1467,6 +1504,23 @@ impl EconomicCore {
 
     pub fn order(&self, id: &LogicalOrderId) -> Option<&OrderEntry> {
         self.orders.get(id)
+    }
+
+    /// A verified placement refusal for display. Never used for release or retry.
+    pub fn unsent_diagnostic(&self, id: &LogicalOrderId) -> Option<Digest> {
+        self.unsent_cause(id).map(|(wire, _, _)| wire)
+    }
+
+    /// Verified wire label, Core-local writer flag and optional seal code.
+    pub fn unsent_cause(&self, id: &LogicalOrderId) -> Option<(Digest, bool, Option<&str>)> {
+        let order = self.order(id)?;
+        if order.state != OrderState::ProvenNotSent || order.writer_started || order.handed_off
+            || order.attempt_id.is_some() || order.venue_order_id.is_some() || !order.fills.is_empty()
+        {
+            return None;
+        }
+        let reason = self.unsent_diagnostics.get(id)?.as_ref()?;
+        Some((reason.wire, reason.local, reason.detail.as_deref()))
     }
 
     /// Read an existing venue binding, including a settled order outside the
@@ -1964,6 +2018,14 @@ impl EconomicCore {
             .max(self.asset_versions.get(asset).copied().unwrap_or(0))
     }
 
+    /// True only for a changed component whose intervening events were
+    /// exclusively new local reservations. Never evidence of settlement.
+    pub fn only_new_reservations_since(&self, asset: &AssetId, version: u64) -> bool {
+        version < self.asset_version(asset)
+            && self.asset_version_floor <= version
+            && self.asset_non_reservation.get(asset).copied().unwrap_or(0) <= version
+    }
+
     /// Snapshot the per-asset evidence versions for a resource read cut.
     pub fn asset_versions_for(
         &self,
@@ -2107,14 +2169,10 @@ impl EconomicCore {
                 let approval = event.payload.get("approved");
                 let rejection = event.payload.get("rejection");
                 match (event.payload.str_field("request").ok()?, approval, rejection) {
-                    ("WAITING", None, None) => {
-                        self.instrument_base(&instrument)?;
-                        Some(out)
-                    }
-                    ("REJECTED", None, Some(reason)) if !reason.str_field("code").ok()?.is_empty() => {
-                        self.instrument_base(&instrument)?;
-                        Some(out)
-                    }
+                    // Closing a request before admission cannot move a
+                    // reservation. Invalid shapes still fail closed below.
+                    ("WAITING" | "WITHDRAWN" | "EXPIRED", None, None) => Some(out),
+                    ("REJECTED", None, Some(reason)) if !reason.str_field("code").ok()?.is_empty() => Some(out),
                     ("ADMITTED", Some(order), None) => {
                         if order.str_field("instrument").ok()? != instrument.as_str() {
                             return None;
@@ -2128,6 +2186,18 @@ impl EconomicCore {
                 }
             }
             DecisionAccepted => {
+                // A verified idle receipt carries no instrument. Treating it as
+                // unknown scope invalidated every asset during a concurrent buy.
+                if event.payload.int_field("actions") == Ok(0)
+                    && event.payload.get("orders")?.as_array()?.is_empty()
+                    && event.payload.get("cancellations").is_none()
+                    && event.payload.get("receipt")?.get("order_refs")?.as_array()?.is_empty()
+                {
+                    let actions = event.payload.get("original_proposal")?.get("actions")?.as_array()?;
+                    if !actions.is_empty() && actions.iter().all(|a| a.str_field("kind") == Ok("NO_ORDER")) {
+                        return Some(out);
+                    }
+                }
                 let mut complete = true;
                 if let Some(rows) = event.payload.get("orders") {
                     for row in rows.as_array()? {
@@ -2182,7 +2252,8 @@ impl EconomicCore {
                     None
                 }
             }
-            CapitalManagementInstalled if !event.changes_valuation() => Some(out),
+            CapitalManagementInstalled if !event.changes_valuation()
+                || core_capital::unfunded_activation(&event.payload) => Some(out),
             ConflictObserved | CapitalManagementInstalled | PersonalMarketRegistered
             | IntervalPairRegistered => None,
         }
@@ -2191,7 +2262,22 @@ impl EconomicCore {
     fn note_asset_event(&mut self, event: &DomainEvent) {
         match self.event_asset_scope(event) {
             Some(assets) => {
+                use DomainEventType::*;
+                let reserve = match event.event_type {
+                    OrderInstalled => true,
+                    PersonalRequestChanged => event.payload.str_field("request") == Ok("ADMITTED"),
+                    DecisionAccepted => event.payload.get("cancellations").is_none()
+                        && event.payload.get("orders").and_then(Json::as_array).is_some_and(|ids| !ids.is_empty())
+                        && event.payload.get("original_proposal").and_then(|p| p.get("actions"))
+                            .and_then(Json::as_array).is_some_and(|actions| !actions.is_empty()
+                                && actions.iter().all(|a| matches!(a.str_field("kind"),
+                                    Ok("PLACE_NATIVE" | "PLACE_IOC" | "BUY_FAK_BUDGET")))),
+                    _ => false,
+                };
                 for asset in assets {
+                    if !reserve {
+                        self.asset_non_reservation.insert(asset.clone(), event.sequence);
+                    }
                     self.asset_versions.insert(asset, event.sequence);
                 }
             }
@@ -2670,7 +2756,10 @@ impl EconomicCore {
             });
             if placements > 0 && (!self.capital.task_commitment_covered(&allocation.task_id)
                 || !self.managed_placement_open(&proposal.strategy_instance,
-                    intake.proof,
+                    intake.proof, &proposal.decision_key.as_string(),
+                    matches!(proposal.actions.as_slice(),
+                        [Action::PlaceNative { product, side, reduce_only, .. }]
+                        if if *product == Product::Perpetual { *reduce_only } else { *side == Side::Sell }),
                 ) || (single && placements != 1) || wrong_instrument) {
                 return Ok(self.reject(proposal, "CAPITAL_CONTRACT_AUTHORITY",
                     "managed placement requires a confirmed current contract and available execution", logical, mono));
@@ -3174,36 +3263,8 @@ impl EconomicCore {
                     .map_or(Cash::ZERO, |position| position.qty);
                 let reduces = (position.is_positive() && *side == Side::Sell)
                     || (position.is_negative() && *side == Side::Buy);
-                let mut same_qty = Cash::ZERO;
-                let mut same_notional = Cash::ZERO;
-                let mut opposite = false;
-                let mut other_hedge_notional = Cash::ZERO;
-                for order in self
-                    .orders
-                    .obligations()
-                    .chain(pending.iter().map(|p| &p.entry))
-                    .filter(|o| {
-                        o.strategy == *book_key && &o.instrument == instrument
-                    })
-                {
-                    let qty_left = order.outstanding_qty()?;
-                    if qty_left.is_zero() {
-                        continue;
-                    }
-                    if order.perp_position_side()? != position_side {
-                        if !order.reduce_only {
-                            other_hedge_notional = other_hedge_notional.checked_add(order.confirmed_working_price.unwrap_or(order.price).mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
-                        }
-                        continue;
-                    }
-                    if order.side == *side {
-                        same_qty = same_qty.checked_add(qty_left)?;
-                        same_notional = same_notional
-                            .checked_add(order.confirmed_working_price.unwrap_or(order.price).mul_qty_ceil(cash_to_qty(qty_left)?)?)?;
-                    } else {
-                        opposite = true;
-                    }
-                }
+                let (same_qty, same_notional, other_hedge_notional, opposite) =
+                    self.perp_pending_exposure(book_key, instrument, position_side, *side, &pending, None)?;
                 if reduces {
                     if same_qty.checked_add(Cash::from(*qty))? > position.abs()? {
                         return Ok(reject(self,
@@ -3944,6 +4005,13 @@ impl EconomicCore {
         mono: &MonoTime,
     ) -> Result<()> {
         cancel_refusal::validate_external_writer(fact)?;
+        // Only install_local_not_sent may originate the reserved Core writer.
+        // A duplicate still goes through the full canonical digest check.
+        if fact.writer_id.ends_with(LOCAL_NOT_SENT_WRITER_SUFFIX)
+            && !self.transport_seen.contains_key(&(fact.writer_id.clone(), fact.writer_sequence))
+        {
+            return Err(EconError::Conflict { what: "reserved local disposition writer" });
+        }
         self.install_checked_transport(fact, logical, mono)
     }
 
@@ -3952,6 +4020,12 @@ impl EconomicCore {
         fact: &TransportFact,
         logical: &LogicalTime,
         mono: &MonoTime,
+    ) -> Result<()> {
+        self.install_transport_with_evidence(fact, logical, mono, None)
+    }
+
+    fn install_transport_with_evidence(
+        &mut self, fact: &TransportFact, logical: &LogicalTime, mono: &MonoTime, seal: Option<&Json>,
     ) -> Result<()> {
         let key = (fact.writer_id.clone(), fact.writer_sequence);
         let payload = fact.to_json();
@@ -3971,6 +4045,7 @@ impl EconomicCore {
             });
         }
         let order_id = fact.logical_order_id;
+        self.check_unsent_transport(fact, None)?;
         self.ensure_historical_order(order_id, logical, mono)?;
         let mut order = self
             .orders
@@ -3978,7 +4053,7 @@ impl EconomicCore {
             .ok_or_else(|| EconError::UnknownOrder {
                 id: order_id.hex(),
             })?;
-        let result = self.install_transport_fact_inner(&mut order, fact, payload, digest, logical, mono);
+        let result = self.install_transport_fact_inner(&mut order, fact, payload, digest, logical, mono, seal);
         self.orders.insert(order_id, order);
         self.update_local_position_claims(order_id);
         result
@@ -3992,6 +4067,102 @@ impl EconomicCore {
         }
     }
 
+    fn unsent_event(
+        order: &OrderEntry,
+        fact: &TransportFact,
+        event: &DomainEvent,
+    ) -> bool {
+        event.order_ref == Some(order.id)
+            && event.attempt_ref == Some(fact.attempt_id)
+            && event.strategy_instance.as_ref() == Some(&order.strategy)
+            && event.fill_ref.is_none()
+            && event.provenance == "economic-core"
+            && event.causal_refs.is_empty()
+            && event.payload == fact.to_json()
+    }
+
+    // Gate fresh dispositions before detaching the OMS row or rehydrating a
+    // terminal archive. Legacy pre-start failures also enter ProvenNotSent.
+    fn check_unsent_transport(&self, fact: &TransportFact, replay: Option<&DomainEvent>) -> Result<()> {
+        use crate::event::TransportKind::{ProvenNotSent, StopClosed, WriteFailed};
+
+        if !matches!(fact.kind, ProvenNotSent | WriteFailed | StopClosed) {
+            return Ok(());
+        }
+        let order = self.orders.get(&fact.logical_order_id)
+            .ok_or_else(|| EconError::UnknownOrder { id: fact.logical_order_id.hex() })?;
+        if fact.kind != ProvenNotSent && order.writer_started {
+            return Ok(());
+        }
+        order.check_unsent(fact)?;
+        if self.client_index.get(order.client_order_id.as_str()) != Some(&order.id)
+            || self.terminal_disputed(&order.id)
+            || self.pending_fills.values().any(|(id, _, _)| *id == order.id)
+            || replay.is_some_and(|event| !Self::unsent_event(order, fact, event))
+        {
+            return Err(EconError::Conflict { what: "placement non-delivery conflicts with order evidence" });
+        }
+        Ok(())
+    }
+
+    fn index_unsent(&mut self, order: &OrderEntry, fact: &TransportFact, event: &DomainEvent) {
+        if fact.kind != crate::event::TransportKind::ProvenNotSent {
+            return;
+        }
+        self.index_independent_unsent(order, fact, event);
+        if order.state == OrderState::ProvenNotSent
+            && order.unsent_identity(fact)
+            && Self::unsent_event(order, fact, event)
+            && self.transport_seen.get(&(fact.writer_id.clone(), fact.writer_sequence))
+                == Some(&Some(fact.content_digest()))
+        {
+            let reason = UnsentDiagnostic {
+                wire: fact.wire_digest,
+                local: fact.writer_id == local_not_sent_writer_id(&order.id),
+                causal_ref: fact.causal_ref,
+                sequence: event.sequence,
+                detail: None,
+            };
+            self.unsent_diagnostics.entry(order.id)
+                .and_modify(|prior| {
+                    if prior.as_ref().is_some_and(|p| p.sequence != reason.sequence
+                        || p.wire != reason.wire || p.local != reason.local || p.causal_ref != reason.causal_ref)
+                    {
+                        *prior = None;
+                    }
+                })
+                .or_insert(Some(reason));
+        }
+    }
+
+    // Only project a machine code with the original order/request binding.
+    // The release carries no new authority. Even a malformed optional annotation
+    // cannot change accounting or turn an ambiguous send into a refusal.
+    fn seal_code<'a>(&self, id: &LogicalOrderId, evidence: &'a Json) -> Option<&'a str> {
+        if let Ok(request) = evidence.str_field("request_id") {
+            if self.personal_order_ref(request)?.logical_order_id != *id { return None; }
+            LocalNotSentReason::evidence_code(evidence)
+        } else {
+            LocalNotSentReason::strategy_seal_code(id, evidence)
+        }
+    }
+
+    fn index_seal(&mut self, event: &DomainEvent) {
+        let Some(evidence) = event.payload.get("seal") else { return };
+        let Some(id) = event.order_ref else { return };
+        let Some(code) = self.seal_code(&id, evidence) else { return };
+        let Some(Some(reason)) = self.unsent_diagnostics.get_mut(&id) else { return };
+        if reason.local && reason.wire == LocalNotSentReason::SealedBeforeHandoff.wire_digest()
+            && reason.sequence.checked_add(1) == Some(event.sequence)
+            && event.payload.str_field("reason") == Ok("PROVEN_NOT_SENT")
+            && event.payload.str_field("writer_id").ok() == Some(local_not_sent_writer_id(&id).as_str())
+            && event.payload.int_field("writer_sequence") == Ok(1)
+            && reason.causal_ref == Some(Digest::of_json(evidence))
+        {
+            reason.detail = Some(code.to_owned());
+        }
+    }
+
     fn install_transport_fact_inner(
         &mut self,
         order: &mut OrderEntry,
@@ -4000,8 +4171,8 @@ impl EconomicCore {
         digest: Digest,
         logical: &LogicalTime,
         mono: &MonoTime,
+        seal: Option<&Json>,
     ) -> Result<()> {
-        self.check_independent_unsent(order, fact, None)?;
         self.apply_order_transport(order, fact, logical, mono)?;
         if fact.kind == crate::event::TransportKind::ProvenNotSent {
             let _released = self.release_order_reservation(order)?;
@@ -4026,7 +4197,7 @@ impl EconomicCore {
             logical,
             mono,
         );
-        self.index_independent_unsent(order, fact, &event);
+        self.index_unsent(order, fact, &event);
         self.emit(event);
         if fact.kind == crate::event::TransportKind::ProvenNotSent {
             self.next_sequence();
@@ -4034,6 +4205,10 @@ impl EconomicCore {
                 .set("reason", Json::str("PROVEN_NOT_SENT"))
                 .set("writer_id", Json::str(fact.writer_id.clone()))
                 .set("writer_sequence", Json::int(fact.writer_sequence as i64));
+            let payload = match seal.filter(|e| self.seal_code(&order_id, e).is_some()) {
+                Some(evidence) => payload.set("seal", evidence.clone()),
+                None => payload,
+            };
             let release_event = self.issue_event(
                 DomainEventType::ReservationReleased,
                 payload,
@@ -4044,6 +4219,7 @@ impl EconomicCore {
                 logical,
                 mono,
             );
+            self.index_seal(&release_event);
             self.emit(release_event);
         }
         Ok(())
@@ -4141,7 +4317,8 @@ impl EconomicCore {
             clock: mono.clone(),
             causal_ref: Some(Digest::of_json(evidence)),
         };
-        self.install_transport_fact(&fact, logical, mono)?;
+        let seal = (reason == LocalNotSentReason::SealedBeforeHandoff).then_some(evidence);
+        self.install_transport_with_evidence(&fact, logical, mono, seal)?;
         let released_after = self
             .orders
             .get(order_id)
@@ -7205,6 +7382,7 @@ impl EconomicCore {
                         id: order_id.hex(),
                     });
                 }
+                self.index_seal(event);
                 Ok(())
             }
             DomainEventType::TransportInstalled => self.replay_transport_installed(event),
@@ -7612,6 +7790,8 @@ impl EconomicCore {
                         None => summary.identities_absent_from_state += 1,
                     }
                 }
+                DomainEventType::ReservationReleased if event.logical_run == self.config.logical_run
+                    && event.sequence <= self.seq => self.index_seal(event),
                 DomainEventType::TransportInstalled => {
                     let fact = TransportFact::from_json(&event.payload)?;
                     let key = (fact.writer_id.clone(), fact.writer_sequence);
@@ -7633,7 +7813,7 @@ impl EconomicCore {
                         && event.logical_run == self.config.logical_run && event.sequence <= self.seq
                     {
                         if let Some(order) = self.orders.get(&fact.logical_order_id).cloned() {
-                            self.index_independent_unsent(&order, &fact, event);
+                            self.index_unsent(&order, &fact, event);
                         }
                     }
                 }
@@ -7668,6 +7848,7 @@ impl EconomicCore {
                 reference.logical_order_id == order.id && reference.native_order == order.native_order
                     && reference.client_order_id == order.client_order_id
                     && reference.strategy_instance == order.strategy
+                    && reference.auth_generation == order.auth_generation
                     && reference.perp_estimate == order.perp_estimate
                     && reference.close_authority_ref == order.close_authority_ref
             }) {
@@ -7719,12 +7900,12 @@ impl EconomicCore {
                 what: "replayed writer sequence regression",
             });
         }
+        self.check_unsent_transport(&fact, Some(event))?;
         let mut order = self
             .orders
             .remove(&order_id)
             .ok_or(EconError::UnknownOrder { id: order_id.hex() })?;
         let result = (|| -> Result<()> {
-            self.check_independent_unsent(&order, &fact, Some(event))?;
             self.apply_order_transport(&mut order, &fact, &event.logical_time, &event.mono_time)?;
             if fact.kind == crate::event::TransportKind::ProvenNotSent {
                 self.release_order_reservation(&mut order)?;
@@ -7733,7 +7914,7 @@ impl EconomicCore {
             self.transport_seen.insert(key, Some(digest));
             self.writer_sequences
                 .insert(fact.writer_id.clone(), fact.writer_sequence);
-            self.index_independent_unsent(&order, &fact, event);
+            self.index_unsent(&order, &fact, event);
             self.financial_revision += 1;
             Ok(())
         })();
@@ -10774,6 +10955,83 @@ mod tests {
         assert!(empty.replay_event(&first_event).is_err());
         assert_eq!(empty.seq(), 0);
         assert!(empty.drain_events().is_empty());
+    }
+
+    #[test]
+    fn asset_versions_preserve_unadmitted_requests_across_replay() {
+        let mut f = fixture_in(Mode::LiveControlled, "binance");
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let deadline = f.logical.ticks_ns + 1_000_000;
+        let late = LogicalTime::new(f.timeline.clone(), deadline);
+        let terms = Json::parse(r#"{
+            "schema":"myrmeon-order-request/2","account_scope":"acct-sim",
+            "book":"personal","origin":"PERSONAL","authorization_generation":1,
+            "policy_version":1,"wait_policy":"NO_WAIT",
+            "order":{"venue":"binance","product":"SPOT","instrument":"BTCUSDT",
+            "side":"BUY","order_type":"LIMIT","time_in_force":"GTC","price":"100",
+            "quantity_kind":"BASE","quantity":"1","fee_upper_bps":10}
+        }"#).unwrap().set("deadline_ns", Json::str(deadline.to_string()));
+        for id in ["withdraw", "reject", "expire"] {
+            let request = terms.clone().set("request_id", Json::str(id));
+            let confirm = Json::object().set("request_id", Json::str(id))
+                .set("terms_sha256", Json::str(Digest::of_json(&request).hex()));
+            f.core.submit_personal_request(&request, &confirm, &f.logical, &f.mono).unwrap();
+            match id {
+                "withdraw" => f.core.withdraw_personal_request(id, &f.logical, &f.mono),
+                "reject" => f.core.reject_personal_request(id, "REVIEW_REQUIRED", &f.logical, &f.mono),
+                _ => f.core.expire_personal_request(id, &late, &f.mono),
+            }.unwrap();
+        }
+        let events = f.core.drain_events();
+        assert_eq!(events.len(), 6);
+        let mut restored = EconomicCore::from_state_json(&opening).unwrap();
+        let start = restored.seq();
+        restored.replay_events(&events).unwrap();
+        for core in [&f.core, &restored] {
+            assert_eq!(core.asset_version(&core.config.quote), start);
+            assert_eq!(core.asset_version(&core.config.base), start);
+            assert_eq!(core.active_orders().count(), 0);
+        }
+        let mut inconsistent = events.last().unwrap().clone();
+        inconsistent.payload = inconsistent.payload.set("approved", Json::object());
+        assert!(f.core.event_asset_scope(&inconsistent).is_none());
+    }
+
+    #[test]
+    fn asset_versions_separate_local_holds_from_intervening_fills() {
+        let mut f = fixture();
+        let opening = f.core.to_state_json();
+        f.core.drain_events();
+        let quote = f.core.config.quote.clone();
+        let base = AssetId::new("BTC").unwrap();
+        let mut idle = make_proposal(&f, 0, Side::Buy, "100", "1");
+        idle.actions = vec![Action::NoOrder];
+        let start = f.core.asset_version(&quote);
+        f.core.admit(&idle, &f.logical, &f.mono, None).unwrap();
+        assert_eq!(f.core.asset_version(&quote), start);
+        let first = make_proposal(&f, 1, Side::Buy, "100", "1");
+        let order = f.core.admit(&first, &f.logical, &f.mono, None).unwrap().order_refs[0].clone();
+        assert!(f.core.only_new_reservations_since(&quote, start));
+        assert!(f.core.only_new_reservations_since(&base, start));
+        let mut replay = EconomicCore::from_state_json(&opening).unwrap();
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        assert!(replay.only_new_reservations_since(&quote, start));
+        let before_fill = f.core.asset_version(&quote);
+        let fill = fill_report(&f, &order, VenueReportKind::PartiallyFilled,
+            "0.4", "100", "0.04", "crossed-read");
+        f.core.apply_report(&fill, &f.logical, &f.mono).unwrap();
+        let after_fill = f.core.asset_version(&quote);
+        let second = make_proposal(&f, 2, Side::Buy, "100", "1");
+        f.core.admit(&second, &f.logical, &f.mono, None).unwrap();
+        replay.replay_events(&f.core.drain_events()).unwrap();
+        for core in [&f.core, &replay] {
+            assert!(!core.only_new_reservations_since(&quote, before_fill));
+            assert!(!core.only_new_reservations_since(&base, before_fill));
+            assert!(core.only_new_reservations_since(&quote, after_fill));
+        }
+        let restored = EconomicCore::from_state_json(&f.core.to_state_json()).unwrap();
+        assert!(!restored.only_new_reservations_since(&quote, after_fill));
     }
 
     #[test]

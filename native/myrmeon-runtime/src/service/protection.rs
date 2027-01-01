@@ -583,18 +583,7 @@ fn inventory_sync(rt: &mut Runtime, fence: &mut Fence) -> Result<bool> {
             }
             sequence
         } else { 0 };
-        let mono = rt.authority.now();
-        let logical = rt.visible_time(&mono, None);
-        rt.core_mut().change_risk(
-            &scope,
-            expected,
-            "account-observer",
-            "confirmed inventory shortage",
-            None,
-            value,
-            &logical,
-            &mono,
-        )?;
+        rt.record_fenced_observation(&scope, expected, "confirmed inventory shortage", value)?;
         wrote = true;
     }
     Ok(wrote)
@@ -646,12 +635,8 @@ fn inventory_resolution_sync(rt: &mut Runtime, fence: &mut Fence, watch: Option<
                 continue;
             }
         }
-        let mono = rt.authority.now();
-        let logical = rt.visible_time(&mono, None);
-        rt.core_mut().change_risk(
-            &scope, expected, "account-observer", "verified late own fills explain inventory gap",
-            None, proof.value.clone(), &logical, &mono,
-        )?;
+        rt.record_fenced_observation(&scope, expected,
+            "verified late own fills explain inventory gap", proof.value.clone())?;
         watch.inventory_proofs.insert(asset, proof);
         wrote = true;
     }
@@ -767,6 +752,7 @@ struct Watch {
     next: i64,
     failures: u32,
     discarded: u64,
+    last_reservation_overlap: Option<(u64, u64)>,
     last_discard: Option<(&'static str, Cut, Cut)>,
     outcome: &'static str,
     verified: Option<Cut>,
@@ -846,6 +832,7 @@ impl Watch {
             next: 0,
             failures: 0,
             discarded: 0,
+            last_reservation_overlap: None,
             last_discard: None,
             outcome: "UNOBSERVED",
             verified: None,
@@ -1404,20 +1391,34 @@ impl Watch {
                         ),
                     );
                 }
+                // An installation moves free funds to a local hold. It cannot
+                // change the venue balance. Rebuild capacity from this read
+                // and *all* current obligations, including every new hold.
+                // Inventory confirmation still requires an unchanged version.
+                let mut capacity = accepted.clone();
+                if now.sequence != cut.sequence {
+                    capacity.extend(start_versions.iter().filter_map(|(asset, &v)| {
+                        (current_versions.contains_key(asset)
+                            && snapshot.balances.contains_key(asset.as_str())
+                            && rt.core().only_new_reservations_since(asset, v))
+                            .then(|| asset.clone())
+                    }));
+                }
+                let crossed_hold = capacity.len() != accepted.len();
                 let stale: BTreeSet<AssetId> = snapshot
                     .balances
                     .keys()
                     .filter_map(|name| AssetId::new(name).ok())
-                    .filter(|asset| !accepted.contains(asset))
+                    .filter(|asset| !capacity.contains(asset))
                     .collect();
-                if !prepared.valid(rt.core(), &accepted) { prepared = Default::default(); }
+                if crossed_hold || !prepared.valid(rt.core(), &accepted) { prepared = Default::default(); }
                 let inputs = match crate::account_watch::resource_inputs(
                     prepared.selection.as_ref(), &self.archive,
                     rt.core(),
                     &snapshot,
                     &stamp,
                     &self.reflected_fills,
-                    Some(&accepted),
+                    Some(&capacity),
                 ) {
                     Ok(inputs) => inputs,
                     Err(reason) => {
@@ -1508,7 +1509,18 @@ impl Watch {
                     }
                 };
                 view.versions = start_versions.clone();
-                view.stale = stale.clone();
+                view.stale = stale;
+                if crossed_hold {
+                    // A crossed component cannot clear an earlier deficit.
+                    if let Some(prior) = fence.resources.as_ref() {
+                        for asset in capacity.difference(&accepted) {
+                            if let Some(&amount) = prior.shortages.get(asset) {
+                                let missing = view.shortages.entry(asset.clone()).or_default();
+                                *missing = (*missing).max(amount);
+                            }
+                        }
+                    }
+                }
                 if localized {
                     match self.observe_inventory(
                         &prepared,
@@ -1576,7 +1588,10 @@ impl Watch {
                 if diff.is_none() {
                     // Keep all stale components unavailable. A coherent read,
                     // never a timestamp rewrite, can make them usable again.
-                    if !view.stale.is_empty() {
+                    if crossed_hold {
+                        self.last_reservation_overlap = Some((cut.sequence, now.sequence));
+                    }
+                    if !view.stale.is_empty() || crossed_hold {
                         self.recheck.request();
                     }
                     self.archive = prepared.proofs.clone();
@@ -1987,8 +2002,7 @@ pub(super) fn inventory_gap_disposition(
 pub(super) struct Protection {
     cash_ack: Option<u64>,
     pub(super) guards: exit_guard::Guards,
-    pub(super) completed_contracts: BTreeSet<String>,
-    pub(super) pending_exit: Option<(u64, myrmeon_core::event::ApprovedOrderRef, Option<MarketTicket>, Option<(u64,Digest)>)>,
+    pub(super) pending_exits: Vec<operator::PendingExit>,
     pub(super) unbroadcast: Option<Digest>,
     limits: loss::Limits,
     fence: Fence,
@@ -2076,6 +2090,7 @@ pub(super) fn init(rt: &mut Runtime, read: Option<Read>) -> Result<()> {
             let v=record.get("value").ok_or(EconError::Unsupported("invalid book retirement"))?;
             if !rt.config.personal_books() || v.str_field("contract")? != contract.contract_id
                 || v.str_field("strategy")? != contract.strategy.as_str()
+                || v.get("generation").is_some() && v.uint_field::<u64>("generation")? != contract.generation
                 || v.str_field("instrument")? != contract.definition.str_field("instrument")?
                 || v.str_field("product")? != rt.config.product.as_str()
                 || v.str_field("venue")? != rt.config.venue_name
@@ -2140,7 +2155,7 @@ pub(super) fn registered_pair(rt:&mut Runtime){
 }
 pub(super) fn drain_pending(rt: &Runtime) -> bool {
     rt.protection.watch.as_ref().is_some_and(|watch| watch.busy)
-        || rt.protection.pending_exit.is_some() || rt.protection.cash_ack.is_some()
+        || !rt.protection.pending_exits.is_empty() || rt.protection.cash_ack.is_some()
 }
 
 /// Install the replayed inventory veto before opening the personal lane.
@@ -2295,6 +2310,10 @@ pub(super) fn tick(rt: &mut Runtime) {
 /// already-shared Fence so the actual writer excludes only its own reservation
 /// and still deducts every other unreflected obligation.
 pub(super) fn refresh_resource(rt: &mut Runtime) {
+    refresh_resource_after(rt, &[]);
+}
+
+pub(super) fn refresh_resource_after(rt: &mut Runtime, events: &[myrmeon_core::event::DomainEvent]) {
     // A first lost response can invalidate the previous matched observation
     // before the watch has entered reservation-only mode. Request the existing
     // bounded read now. No new account fence and no renewal of the old proof.
@@ -2356,7 +2375,10 @@ pub(super) fn refresh_resource(rt: &mut Runtime) {
         expanded.as_ref().unwrap_or(&observed.baseline),
         &observed.shortages,
         rt.protection.fence.resources.as_ref(),
-    ) {
+    ).and_then(|mut view| {
+        view.posted_since_cut(rt.core(), events, &observed.shortages)?;
+        Ok(view)
+    }) {
         Ok(view) => view,
         Err(_) => {
             if let Some(watch) = rt.protection.watch.as_mut() {
@@ -2852,6 +2874,11 @@ impl Protection {
         self.fence.reducing_books.insert(owner);
         gateway.set_risk_fence(self.fence.clone());
     }
+    pub(super) fn retire_reduction(&mut self, gateway: &gateway::GatewayWriter, owner: &StrategyId) {
+        if self.fence.reducing_books.remove(owner) {
+            gateway.set_risk_fence(self.fence.clone());
+        }
+    }
     pub(super) fn reducing(&self, owner: &StrategyId) -> bool {
         self.fence.manual_reducing.as_ref() == Some(owner) || self.fence.reducing_books.contains(owner)
     }
@@ -2885,6 +2912,14 @@ impl Protection {
         self.account_sync_reason(rt).is_none()
             && self.fence.restriction(strategy, false, rt.authority.now().ticks_ns,
                 rt.core().auth_generation()).is_none()
+    }
+
+    pub(super) fn worker_lease_ready(&self, rt: &Runtime, strategy: &StrategyId) -> bool {
+        self.account_sync_reason(rt).is_none()
+            && self.fence.worker_lease_restriction(
+                strategy, super::operator::exit_requested(rt, strategy),
+                rt.authority.now().ticks_ns, rt.core().auth_generation(),
+            ).is_none()
     }
 
     pub(super) fn account_sync_reason(&self, rt: &Runtime) -> Option<&'static str> {
@@ -3020,6 +3055,12 @@ impl Protection {
 
     /// A current-account proof for the personal scope. Never a history,
     /// restart, authority or permission to resubmit the retained order.
+    pub(super) fn reverse_open(&self, rt: &Runtime, order: &myrmeon_core::oms::OrderEntry) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.outcome == "MATCHED"
+            && w.verified.is_some_and(|cut| w.verified_matches(cut, Cut::here(rt)))
+            && w.binance.as_ref().is_some_and(|proof| proof.confirms_open(order)))
+    }
+
     pub(super) fn binance_liabilities_matched(&self, rt: &Runtime) -> bool {
         self.restart_matched(rt) && self.binance_funded(rt)
     }
@@ -3027,9 +3068,13 @@ impl Protection {
         !self.uncertain(rt) && self.release.is_none() && self.watch.as_ref().is_some_and(|w|
             w.outcome=="MATCHED" && w.verified.is_some_and(|cut|w.verified_matches(cut,Cut::here(rt))))
     }
-    #[cfg(feature="interval")]
+    #[cfg(any(feature="interval", test))]
     pub(super) fn refresh_after_restart(&mut self) {
         if let Some(w)=&mut self.watch { w.next=0; }
+    }
+    #[cfg(test)]
+    pub(super) fn observed_fence(&self) -> Fence {
+        self.fence.clone()
     }
     pub(super) fn uncertain(&self, rt: &Runtime) -> bool {
         self.blocked
@@ -3065,20 +3110,25 @@ impl Protection {
         let desk = core.ledger().strategy(&owner).map(|book| book.assets.balance(quote).free)
             .unwrap_or(Cash::ZERO).min(free);
         let shared = free.checked_sub(desk).ok()?;
-        let (available, venue) = match self.fence.resources.as_ref() {
+        let (available, venue, (external_hold, external_fee_bound)) = match self.fence.resources.as_ref() {
             Some(view) if view.stamp.fresh(core.auth_generation(), rt.authority.now().ticks_ns)
                 && self.fence.inventory_asset_block(std::slice::from_ref(quote)).is_none() =>
-                (view.ceiling_for_new(&owner, quote)?, Some(view.assets.get(quote)?.available)),
+                (view.ceiling_for_new(&owner, quote)?, Some(view.assets.get(quote)?.available),
+                    view.external_reserves(quote)),
             None if !self.watch.as_ref()?.managed_personal || rt.config.product == Product::Perpetual =>
-                (free, None),
+                (free, None, (None, None)),
             _ => return None,
         };
+        let amount = |value: Option<Cash>| value.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null);
         Some(Json::object().set("asset", Json::str(quote.as_str()))
+            .set("financial_revision", Json::int(core.financial_revision() as i64))
             .set("reserved", Json::str(reserved.to_canonical()))
             .set("desk_free", Json::str(desk.to_canonical()))
             .set("shared_free", Json::str(shared.to_canonical()))
             .set("ledger_free", Json::str(free.to_canonical()))
-            .set("venue_free", venue.map(|v| Json::str(v.to_canonical())).unwrap_or(Json::Null))
+            .set("venue_free", amount(venue))
+            .set("external_hold", amount(external_hold))
+            .set("external_fee_bound", amount(external_fee_bound))
             .set("available", Json::str(available.min(free).to_canonical())))
     }
 
@@ -3098,6 +3148,10 @@ impl Protection {
                         self.cash_status(rt).unwrap_or(Json::Null)
                     } else { Json::Null })
                     .set("discarded_cuts", Json::int(w.discarded.min(i64::MAX as u64) as i64))
+                    .set("last_reservation_overlap", w.last_reservation_overlap.map_or(Json::Null, |(from, to)| {
+                        Json::object().set("start_sequence", Json::int(from as i64))
+                            .set("end_sequence", Json::int(to as i64))
+                    }))
                     .set("last_discard", w.last_discard.map(|(reason, from, to)| {
                         Json::object()
                             .set("reason", Json::str(reason))

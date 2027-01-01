@@ -7,7 +7,8 @@ import wordmark from "./assets/brand/myrmeon-quant-wordmark.svg";
 import wordmarkDark from "./assets/brand/myrmeon-quant-wordmark-dark.svg";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   isWorkbenchPage,
   routeForPage,
@@ -22,11 +23,67 @@ const NAV: TopPage[] = ["capture", "strategies", "settings"];
 const LANGUAGE_KEY = "myrmeon.v1.language";
 const THEME_KEY = "myrmeon.v1.theme";
 
-function applyTheme(value: string) {
-  const resolved = value === "system"
-    ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
-    : value;
-  document.documentElement.dataset.theme = resolved === "light" ? "light" : "dark";
+function themeValue(value: unknown) {
+  return value === "dark" || value === "light" || value === "system" ? value : undefined;
+}
+
+function initialTheme() {
+  try {
+    return themeValue(localStorage.getItem(THEME_KEY));
+  } catch {
+    return undefined;
+  }
+}
+
+function useDesktopTheme() {
+  const [choice, setChoice] = useState(initialTheme);
+  const preferences = useQuery({
+    queryKey: ["settings", "prefs"],
+    queryFn: () => invoke<{ preferences: { theme?: string } }>("settings_preferences"),
+    enabled: choice === undefined,
+    staleTime: Infinity,
+  });
+  const theme = choice ?? themeValue(preferences.data?.preferences?.theme) ?? "dark";
+  const [systemLight, setSystemLight] = useState(() => window.matchMedia("(prefers-color-scheme: light)").matches);
+  const light = theme === "system" ? systemLight : theme === "light";
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+  }, [light]);
+
+  useEffect(() => {
+    if (theme !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    const sync = () => setSystemLight(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, [theme]);
+
+  // Serialize quick switches so a slow earlier save cannot overwrite the latest selection.
+  const save = useMutation({
+    scope: { id: THEME_KEY },
+    mutationFn: (value: string) => invoke("settings_update", { preferences: { theme: value } }),
+  });
+  const { reset, status } = save;
+  useEffect(() => {
+    if (status !== "success" && status !== "error") return;
+    const id = window.setTimeout(reset, status === "success" ? 1800 : 6000);
+    return () => window.clearTimeout(id);
+  }, [reset, status]);
+
+  function onTheme(value: string) {
+    const next = themeValue(value);
+    if (!next) return;
+    setChoice(next);
+    try {
+      localStorage.setItem(THEME_KEY, next);
+    } catch {
+      // The selected theme still applies when WebView storage is unavailable.
+    }
+    save.mutate(next);
+  }
+  return { theme, light, onTheme, status };
 }
 
 function initialLanguage(): Language {
@@ -40,7 +97,10 @@ function initialLanguage(): Language {
 export default function App() {
   const [route, setRoute] = useState<WorkbenchRoute>(() => routeFromHash(window.location.hash));
   const [language, setLanguage] = useState<Language>(initialLanguage);
-  const [theme, setTheme] = useState<string>(() => { try { return localStorage.getItem(THEME_KEY) ?? "dark"; } catch { return "dark"; } });
+  const { theme, light, onTheme, status } = useDesktopTheme();
+  const switchLabel = language === "zh"
+    ? (light ? "切换到深色主题" : "切换到浅色主题")
+    : (light ? "Switch to dark theme" : "Switch to light theme");
   const handledOpen = useRef(new Set<string>());
 
   useEffect(() => {
@@ -87,10 +147,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    applyTheme(theme);
-  }, [theme]);
-
-  useEffect(() => {
     try {
       localStorage.setItem(LANGUAGE_KEY, language);
     } catch {
@@ -108,9 +164,9 @@ export default function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <div className="brand">
+        <div className="brand" role="img" aria-label="Myrmeon Quant">
           <img className="brand-ant" src={antMark} width={30} height={30} alt="" aria-hidden />
-          <img className="brand-wordmark wordmark-for-dark" src={wordmarkDark} alt="Myrmeon Quant" />
+          <img className="brand-wordmark wordmark-for-dark" src={wordmarkDark} alt="" aria-hidden />
           <img className="brand-wordmark wordmark-for-light" src={wordmark} alt="" aria-hidden />
         </div>
         <nav aria-label="Myrmeon Quant">
@@ -125,13 +181,32 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <div className="lang" role="radiogroup" aria-label={t(language, "language")}>
-          <button role="radio" aria-checked={language === "zh"} className={language === "zh" ? "on" : ""} onClick={() => setLanguage("zh")}>
-            中文
+        <div className="shell-tools">
+          <div className="lang" role="radiogroup" aria-label={t(language, "language")}>
+            {(["zh", "en"] as const).map((value) => (
+              <label key={value} lang={value}>
+                <input type="radio" name="language" className="visually-hidden" checked={language === value}
+                  onChange={() => setLanguage(value)} />
+                <span>{value === "zh" ? "中文" : "English"}</span>
+              </label>
+            ))}
+          </div>
+          <button type="button" className="shell-theme" title={switchLabel} aria-label={switchLabel}
+            onClick={() => onTheme(light ? "dark" : "light")}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              {light ? <path d="M10 3a9.2 9.2 0 1 0 11 11A9.2 9.2 0 0 1 10 3Z" /> : (
+                <>
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5" />
+                </>
+              )}
+            </svg>
           </button>
-          <button role="radio" aria-checked={language === "en"} className={language === "en" ? "on" : ""} onClick={() => setLanguage("en")}>
-            English
-          </button>
+          <div role="status" className={status === "error" || route.page === "settings" ? "theme-notice" : "visually-hidden"}>
+            {status === "success" && t(language, "saved")}
+            {status === "error" && (language === "zh" ? "已切换主题，未能写入桌面设置。" : "Theme applied. Could not save to desktop settings.")}
+          </div>
         </div>
       </header>
       <main>
@@ -139,7 +214,7 @@ export default function App() {
         {route.page === "strategies" ? (
           <StrategyCenterPage key={viewKey} language={language} initialTab={route.tab} initialLivePage={route.livePage} />
         ) : null}
-        {route.page === "settings" ? <SettingsPage key={viewKey} initialAccounts={route.panel === "accounts"} language={language} onTheme={(value) => { setTheme(value); try { localStorage.setItem(THEME_KEY, value); } catch { /* display-only preference */ } }} /> : null}
+        {route.page === "settings" ? <SettingsPage key={viewKey} initialAccounts={route.panel === "accounts"} language={language} theme={theme} onTheme={onTheme} /> : null}
       </main>
     </div>
   );

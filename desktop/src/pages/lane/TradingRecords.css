@@ -17,7 +17,7 @@
   border: 0;
   border-inline-end: 1px solid var(--border-soft);
   border-radius: var(--card-radius) 0 0 var(--card-radius);
-  background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+  background: var(--panel);
 }
 
 .records-workspace .trading-sidebar-head { margin: 0 4px 14px; }
@@ -53,20 +53,21 @@
 .records-workspace .lane-list {
   max-height: min(62vh, 640px);
   overflow-y: auto;
-  gap: 4px;
+  gap: 0;
   padding: 3px;
 }
 .records-workspace .lane-item {
   padding: 12px;
   border: 0;
-  border-radius: var(--btn-radius);
+  border-bottom: 1px solid var(--sep);
+  border-radius: 0;
 }
-.records-workspace .lane-item:hover { background: var(--border-soft); }
+.records-workspace .lane-item:hover { background: var(--hover); }
 .records-workspace .lane-item.on {
-  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  background: var(--pick);
   box-shadow: inset 3px 0 var(--accent);
 }
-.records-workspace .lane-item-main strong { white-space: normal; }
+.records-workspace .lane-item-main strong { white-space: normal; font-size: 15px; font-weight: 500; }
 .records-workspace .badge-paper { background: var(--ok-surface); color: var(--ok); border-color: var(--ok-border); }
 .records-workspace .badge-live {
   background: var(--bad-surface);
@@ -93,7 +94,7 @@
   align-items: center;
   margin-bottom: 16px;
 }
-.records-workspace .trading-head h2 { font-size: 24px; line-height: 1.3; font-weight: 600; }
+.records-workspace .trading-head h2 { font-size: 18px; line-height: 1.3; font-weight: 600; }
 .records-workspace .trading-head p { margin: 0; }
 .records-workspace .trading-actions { margin-inline-start: auto; }
 .records-workspace .paper-actions { justify-content: flex-end; }

@@ -1,5 +1,13 @@
 # Desktop funds and risk
 
+## What reduces the available balance
+
+Expand the balance to inspect local reserves, external order principal and the upper bound on external fees. These amounts are already reflected in the calculation. Do not subtract them again. A fee cap covers a possible charge until the actual fee is known. External amounts require the same verified observation as the displayed balance. Older services may omit this detail. Missing information is never interpreted as a zero charge.
+
+A successful local balance check belongs to the current reader request and service generation. When its evidence expires, Settings clears the success indication even if background refresh has stopped. A missing currency, inconsistent breakdown or malformed amount leaves the balance unverified. Refresh the account to request a new observation. This check moves no money and changes no permission.
+
+During STOP or recovery with known order reserves, Funds & risk can show the same verified available amount in read-only mode. The verification expires at its original deadline. An incompatible writer, credential generation, resource observation or ledger version leaves the amount unavailable. Viewing a balance cannot restore trading or start a transfer.
+
 ## Cash after termination or revocation
 
 Expiry, a confirmed early contract end and withdrawal of the funding delegation release settled idle cash to the eligible account balance. Pending orders keep their reserves. Later releases automatically increase free cash by the remaining amount. A resumable pause preserves the contract. Dedicated allocations stay private while active. Account settings show available cash, reserves and exchange cash. Balance details explains the ledger total. Contract limits and placement authorization still apply.
@@ -90,7 +98,7 @@ This guide describes the current desktop source. It makes no claim about a relea
 
 Check service connectivity and synchronization first. If disconnected, verify the original Journal database and the actual exchange proxy listener. Saved proxy settings apply to new processes. Running programs can retain the old value. Avoid interrupting an active trading service to reload settings. Windows can start the existing PostgreSQL cluster separately at boot. Avoid duplicate registration with an existing database service. Starting the database grants no trading authority.
 
-For personal Polymarket accounts, Funds & risk shows the original service’s pUSD balance, locked funds, external holds, open orders, pending settlement and covered outcome tokens. Check the snapshot time. A dash means unknown. Wallet availability is shown before external holds and local reservations. Older services can remain read-only. For verified accounts use Allocatable now. See POLY-01.
+For personal Polymarket accounts, Funds & risk shows the original service’s pUSD balance, locked funds, external holds, open orders, pending settlement and covered outcome tokens. Check the snapshot time. A dash means unknown. Wallet availability is shown before external holds and local reservations. Older services can remain read-only. For verified accounts check Available balance before a new order. A transfer limit only applies to a dedicated allocation. See POLY-01.
 
 ## Paper receipts and strategy stops
 
@@ -122,7 +130,15 @@ The funding host retains up to two idle bridge processes. Each request resolves 
 
 ## Start a cash strategy
 
-In a Binance Spot or Polymarket contract, check the transfer from Manual before confirming. A new account budget covers this strategy and amount through contract expiry. An existing budget must already cover the strategy. A funded strategy shows a zero transfer even after a loss. If a reply is missing, check progress from the same review or reopen the same draft. A confirmed transfer stays in the book if activation fails. Check strategy status separately.
+In the development version after 2.5.0, an ordinary Binance Spot or registered Polymarket continuous strategy can use the available account balance directly. Leave the initial transfer out of the draft. Review the strategy, instrument, maximum order, funding limits and expiry, then choose **Confirm and submit**. Check **My contracts** for activation and **My orders** for individual orders. Submission alone proves neither execution nor a fill.
+
+- With no prior funding grant, the review can authorize this strategy alone. The grant and task limit use the lower of the configured cap, current free desk cash and any applicable venue draw limit. The limit must be positive and finite. The strategy does not receive this money in advance.
+- If you already know the strategies, list them together in **Funds & risk**. To add one later, open its new account-funded contract and check the proposed addition, task, limits and deadline. **Confirm and submit** adds the named strategy during activation. A running strategy keeps its orders, reserves and original limits. Ordinary renewal alone keeps the existing list.
+- This operation needs an existing single task, a new strategy without a book and an instrument already covered by the grant. It cannot be combined with a principal or inventory transfer. A changed grant requires a fresh review. If confirmation times out, check the original request. Never assume the Worker started just because the contract was accepted.
+- An explicit initial allocation requests dedicated funds. Existing shared and dedicated books retain their terms. An inventory transfer still requires its own source and quantity checks. Fixed Paper and USD-M workflows keep their original capital requirements.
+- If a reply is missing, check the original request. A confirmed grant or dedicated transfer can remain effective if activation fails.
+
+**Available balance** comes from a current service observation. A dash means that the amount cannot be verified. Exchange cash, book balances and unused grant limits are separate figures. Do not add them. With 20 free and an order reserving 15 including fees, 5 remains available across manual and strategy orders. A zero-principal strategy reports deployed funds and P&L. It has no initial-principal return percentage or percentage-based principal alert.
 
 ## Manage a shared budget or transfer funds separately
 
@@ -130,7 +146,7 @@ When authorizing a group, the optional cumulative turnover limit applies across 
 
 1. In Funds & risk, check Manual availability, external holds, the committed budget and currency. A dash indicates missing evidence.
 2. Review the budget, expiry, strategy list, top-up and rotation permissions. Use the default group for a single group. Connecting an account grants no authority.
-3. Choose the strategy and transfer an amount from Manual. Review the program, order limit, risk and expiry separately. A continuous cash strategy uses its funded book without entering principal again.
+3. For a dedicated book only, choose the strategy and transfer an amount from Manual. Review the program, order limit, risk and expiry separately.
 4. Use Budget and expiry to change the amount, date or both. Compare the old and proposed values. For an extension, the original deadline applies until the owner confirms the change. If a reply is lost, check the original operation and the current grant status. A recorded request alone cannot establish the [confirmed deadline](adr/0039-grant-confirmation-replay.md). Check each contract’s own deadline after confirmation. Existing STOP decisions remain in force. A changed budget, an earlier future deadline or renewal after expiry requires replacement. A new generation retires the previous generation’s trading rights. Confirm a fresh contract to continue. Live revocation is terminal.
 5. Check realized net PnL and optionally set an alert as a percentage of deployed principal. To return money to Manual or move it within a group, enter the amount, review the source, breakdown and recipients, then check the receipt. No exchange withdrawal occurs.
 
@@ -159,7 +175,15 @@ The desktop requires a connected, verified owner service and current account evi
 
 [ADR-0012](adr/0012-desk-cancellation.md) The owner can cancel an identified cash strategy order under its current contract, including after expiry, revocation or renewal of the same Grant. Cancellation reuses the service deadline, contract, allocation, grant generation, order revision and journal receipt. Automatic wind-down still requires a lease and approved exit terms. Group exit readiness checks the lease too.
 
-A cancel request preserves reservations and confers no trading authority. Fills can arrive until the venue confirms cancellation. STOP, identity conflicts and pending ownership changes still apply. Replacement contracts, cancellation across restart and disposal of positions filled after expiry remain open.
+A cancel request preserves reservations and confers no trading authority. Fills can arrive until the venue confirms cancellation. STOP, identity conflicts and pending ownership changes still apply. A restart can still leave cancellation unavailable when the previous writer did not close and its cancellation history is incomplete.
+
+## Order recovery and refusal details
+
+Open **My orders** and expand the order to check its identity and the last verified failure. For strategy actions also check the original contract. A refusal before submission may only have a request ID. A confirmed unsent order can show whether the Service stopped it before handoff or the Gateway stopped it before writing. Older records may show less detail. If the result is unknown, keep the original request and check the venue before taking further action.
+
+A partially filled order can return to open status after its remaining quantity and booked trades agree with the venue and the journal is durable. Only the remaining quantity is cancellable. Funds stay reserved until the outcome is established. This check covers individual supported orders. Group orders, algorithmic futures orders and hedge mode have different requirements.
+
+After a restart, check each contract control separately. Worker resumption alone grants no operator permission. Stopping new exposure and closing an existing position require different checks. A pending cancellation or incomplete prior cancellation history can still prevent a repeat request.
 
 Revolving books defer the buy fee for open units. When POL costs lack a conversion, settlement is pending or attribution is uncertain, net profit and return are unavailable and alerts pause. Reporting leaves principal, fee liabilities, settlement and transfer eligibility unchanged.
 

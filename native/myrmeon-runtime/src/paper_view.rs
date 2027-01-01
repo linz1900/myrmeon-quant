@@ -61,7 +61,8 @@ pub(super) fn query(rt: &Runtime, req: &Json) -> Result<Json> {
                 Json::array(
                     rt.reader_sources
                         .values()
-                        .map(ReaderSource::to_json)
+                        // Omit account-wide subscription details from run-scoped queries.
+                        .map(|reader| reader.to_json(None))
                         .collect(),
                 ),
             )));

@@ -850,7 +850,9 @@ impl Client {
 
     fn schedule(pool: &crate::reconciliation::Scheduler, permit: MonitorPermit,
         mut tracked: Tracker, mut pending: Option<Pending>, mut reply: Option<crate::reconciliation::ResponseSlot>,
-        mut initial_spot_read: Option<Box<recovery::InitialSpotRead>>) {
+        mut initial_spot_read: Option<Box<recovery::InitialSpotRead>>,
+        observer: Option<(myrmeon_core::ids::LogicalOrderId, crate::recovery::PartialObserver)>) {
+        let mut observed_partial = Qty::ZERO;
         let restored = reply.is_none();
         let mut first = !restored;
         let mut interrupted = None;
@@ -994,6 +996,16 @@ impl Client {
                 if report.kind == Kind::Rejected { return None; }
             } else if !reports.is_empty() && !(client.sink)(VenueAdapterEvent::Reports(reports)) {
                 return None;
+            }
+            if uncertain || tracked.unknown_reported {
+                observed_partial = Qty::ZERO;
+            } else if let Some((id, send)) = &observer {
+                if tracked.cumulative != observed_partial {
+                    if let Some(fills) = tracked.verified_partial_fills(&client.scope) {
+                        observed_partial = tracked.cumulative;
+                        send(crate::recovery::PartialOpen { id: *id, cumulative: observed_partial, fills });
+                    }
+                }
             }
             if tracked.complete() || client.stopping.load(Ordering::Acquire) {
                 return None;
@@ -1371,7 +1383,17 @@ impl BinanceTransport {
         &self,
         core: &myrmeon_core::core::EconomicCore,
         startup_conflicts: &BTreeSet<String>,
+        startup: StartupConstraints,
+    ) -> Result<()> {
+        self.resume_reviewed(core, startup_conflicts, startup, None)
+    }
+
+    pub(crate) fn resume_reviewed(
+        &self,
+        core: &myrmeon_core::core::EconomicCore,
+        startup_conflicts: &BTreeSet<String>,
         mut startup: StartupConstraints,
+        observer: Option<crate::recovery::PartialObserver>,
     ) -> Result<()> {
         for order in recovery::recovery_orders(core) {
             // Only a fresh recovery batch can disambiguate competing bindings.
@@ -1401,7 +1423,8 @@ impl BinanceTransport {
             crate::reconciliation::reserve(&self.client.active_monitors, self.client.monitor_capacity, true)
                 .map_err(|_| invalid("Binance recovery counter overflow"))?;
             let permit = MonitorPermit(self.client.clone());
-            Client::schedule(&self.scheduler, permit, tracked, None, None, initial_spot_read);
+            Client::schedule(&self.scheduler, permit, tracked, None, None, initial_spot_read,
+                observer.clone().map(|send| (order.id, send)));
         }
         Ok(())
     }
@@ -1521,7 +1544,7 @@ impl VenueTransport for BinanceTransport {
             Err(err) if started => (None, Err(err)),
             Err(err) => return Err(err),
         };
-        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, Some(reply), None);
+        Client::schedule(&self.scheduler, permit, Tracker::new(order), pending, Some(reply), None, None);
         write_outcome
     }
     fn capability(&self) -> String {

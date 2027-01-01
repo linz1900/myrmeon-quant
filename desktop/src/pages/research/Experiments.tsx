@@ -65,7 +65,8 @@ export function ReportLinks({ id, digest, language, onRun, onSelect, tasks }: Li
 
 const sources = { ALL: "experimentAll", NATIVE: "experimentNative", EXTERNAL: "experimentExternal" } as const;
 
-export function ExperimentList({language, selected, onRun, onSelect, onReport}: Links & {
+export function ExperimentList({language, selected, selectedRun, onRun, onSelect, onReport}: Links & {
+  selectedRun?: string | null;
   selected: string | null; onReport: (id: string, digest: string) => void;
 }) {
   const [source, setSource] = useState<keyof typeof sources>("ALL");
@@ -94,18 +95,34 @@ export function ExperimentList({language, selected, onRun, onSelect, onReport}: 
             onClick={() => { setSource(key); setPages([]); }}>{t(language, sources[key])}</button>)}
       </div>
       {page.isPending && <p role="status">{t(language, "loading")}</p>}
-      {page.error && <p className="error">{String(page.error)}</p>}
-      {page.data && !page.data.experiments.length && <p className="research-prompt">{t(language, "noRuns")}</p>}
-      {page.data?.experiments.length ? <div className="table-wrap"><table>
-        <thead><tr>{["experimentSource", "experimentMarket", "experimentState", "experimentSamples", "experimentResult"].map(key =>
-          <th key={key}>{t(language, key)}</th>)}<th>UTC</th><th>{t(language, "open")}</th></tr></thead>
-        <tbody>{page.data.experiments.map(row => <tr key={row.task_id ?? row.experiment_id}>
-          <td>{t(language, sources[row.source])}</td><td>{row.market ?? "—"}</td><td>{row.status}</td>
-          <td>{row.sample_size ?? "—"}</td><td>{row.result ?? "—"}</td><td>{utc(row.created_at_ns)}</td>
-          <td><button className="link" title={row.task_id ?? row.experiment_id}
-            onClick={() => row.task_id ? onRun(row.task_id) : onSelect(row.experiment_id!)}>
-            {row.hypothesis || row.task_id || row.experiment_id}</button></td>
-        </tr>)}</tbody>
+      {page.error && <div role="alert">
+        <p className="error">{t(language, "backtestsReadFailed")}</p>
+        <button disabled={page.isFetching} onClick={() => void page.refetch()}>{t(language, "reloadList")}</button>
+      </div>}
+      {page.data && !page.error && !page.isFetching && !page.data.experiments.length && <p className="research-prompt">{t(language, "noRuns")}</p>}
+      {page.data?.experiments.length ? <div className="table-wrap"><table className="experiment-list">
+        <thead><tr>
+          <th scope="col">{zh ? "实验 / 来源" : "Experiment / source"}</th>
+          <th scope="col">{t(language, "experimentMarket")}</th>
+          <th scope="col">{t(language, "experimentState")}</th>
+          <th scope="col">{t(language, "experimentResult")}</th>
+          <th scope="col" className="samples">{t(language, "experimentSamples")}</th>
+          <th scope="col">{zh ? "创建时间" : "Created"} (UTC)</th>
+        </tr></thead>
+        <tbody>{page.data.experiments.map(row => {
+          const active = row.task_id ? row.task_id === selectedRun : !!row.experiment_id && row.experiment_id === selected;
+          return <tr key={row.task_id ?? row.experiment_id} className={active ? "selected" : undefined}>
+            <td><button className="link" title={row.task_id ?? row.experiment_id} aria-current={active || undefined}
+              onClick={() => row.task_id ? onRun(row.task_id) : onSelect(row.experiment_id!)}>
+              {row.hypothesis || row.task_id || row.experiment_id}</button>
+              <small>{t(language, sources[row.source])}</small></td>
+            <td data-label={t(language, "experimentMarket")}>{row.market ?? "—"}</td>
+            <td data-label={t(language, "experimentState")}>{row.status}</td>
+            <td data-label={t(language, "experimentResult")}>{row.result ?? "—"}</td>
+            <td className="samples" data-label={t(language, "experimentSamples")}>{row.sample_size ?? "—"}</td>
+            <td data-label={zh ? "创建时间 (UTC)" : "Created (UTC)"}>{utc(row.created_at_ns)}</td>
+          </tr>;
+        })}</tbody>
       </table></div> : null}
       <div className="backtest-footer">
         <span>{t(language, "independentRunsHint")}</span>
@@ -116,10 +133,11 @@ export function ExperimentList({language, selected, onRun, onSelect, onReport}: 
         </div>}
       </div>
     </section>
-    <div className="backtest-tools">
+    <details className="backtest-tools">
+      <summary>{zh?"高级工具":"Advanced tools"} <span>{zh?"查询运行结果 · 外部模拟估算":"Run lookup · External estimates"}</span></summary>
       <SeriesResult zh={zh} />
       <Study language={language} onSelect={onSelect} />
-    </div>
+    </details>
     {detail.error && <p className="error">{String(detail.error)}</p>}
     {record && detail.data && <section>
       <h3>{t(language, "experimentExternal")} · {t(language, "experimentDetails")}</h3>

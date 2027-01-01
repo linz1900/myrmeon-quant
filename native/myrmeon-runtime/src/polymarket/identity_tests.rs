@@ -461,7 +461,10 @@ fn controlled_permission_denial_precedes_intent_save_and_first_order_byte() {
     });
     let msg = protocol::approved_venue_order(&approval, &Digest::of(b"attempt").hex());
     let error = venue.send_order(&msg, &mut |_| panic!("unexpected order write")).unwrap_err();
-    assert!(error.to_string().contains("pUSD exchange allowance insufficient"), "{error}");
+    assert_eq!(
+        error.get_ref().and_then(|cause| cause.downcast_ref::<PlacementRefusal>()),
+        Some(&PlacementRefusal::ExchangeAllowanceInsufficient),
+    );
     assert!(!root.exists());
     assert_eq!(core.semantic_digest(), before);
     stop.send(()).unwrap();

@@ -83,20 +83,47 @@ impl EconomicCore {
     /// Its task and grant still bound simultaneous deployment across all books.
     /// For a first-write recheck the candidate is already in the ledger.
     pub(super) fn shared_headroom(&self, owner: &StrategyId, posted: Cash) -> Result<Option<Cash>> {
-        if !self.participates(owner) { return Ok(None); }
         let Some(allocation) = self.capital.allocation_for_strategy(owner) else { return Ok(None) };
+        let shared = self.participates(owner);
+        // In a mixed desk, a later dedicated order must see the same task
+        // and grant usage as the order that drew from the account first.
+        // Keep the dedicated book ceiling and its private cash source too.
+        if !shared && (self.capital.confirmed_contract(owner).is_none()
+            || !self.capital.contracts().any(|c| c.account_task().is_some())) {
+            return Ok(None);
+        }
         let grant = self.capital.confirmed_grant().ok_or(EconError::Conflict {what: "missing shared grant"})?;
         let limit = grant.task_limits.get(&allocation.task_id).ok_or(EconError::Conflict {what: "missing shared task"})?;
         let mut task = Cash::ZERO;
         let mut managed = Cash::ZERO;
+        let mut own = Cash::ZERO;
+        let mut account_used = false;
         for a in self.capital.allocations() {
             let (_, mut used) = self.capital_book_amounts(&a.strategy)?;
-            if &a.strategy == owner { used = used.checked_sub(posted)?; }
+            if &a.strategy == owner {
+                used = used.checked_sub(posted)?;
+                own = used;
+            }
+            account_used |= used.is_positive() && a.revolving.as_ref().is_some_and(|r| r.account_free);
             managed = managed.checked_add(used)?;
             if a.task_id == allocation.task_id { task = task.checked_add(used)?; }
         }
-        let remaining = limit.max_principal.checked_sub(task)?.min(
+        if !shared && !account_used { return Ok(None); }
+        let mut remaining = limit.max_principal.checked_sub(task)?.min(
             grant.principal_limit.unwrap_or(self.config.capital.cap).checked_sub(managed)?);
+        if !shared {
+            remaining = remaining.min(self.capital.trading_limit(allocation)?.checked_sub(own)?);
+        }
+        if grant.desk_source.is_some() {
+            // The desk is outside the managed grant but still consumes the
+            // same account ceiling. Count its personal orders and cost lots
+            // exactly as check_capital does, including reserved quote fees.
+            let desk = self.ledger.strategy(&StrategyId::new(crate::capital::DESK)?)
+                .ok_or(EconError::Conflict { what: "missing shared desk" })?;
+            let personal = desk.deployed_cost(desk.assets.balance(&self.config.quote).reserved,
+                !self.untracked_lot_edits)?;
+            remaining = remaining.min(self.config.capital.cap.checked_sub(managed.checked_add(personal)?)?);
+        }
         Ok(Some(remaining.max(Cash::ZERO)))
     }
 

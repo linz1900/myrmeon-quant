@@ -304,6 +304,18 @@ fn retained_opposing_limit_reuses_admission_margin_and_fee() {
     }
 }
 
+impl Snapshot {
+    // Reuse the signed account/open-order parser in the Service watch test.
+    pub(crate) fn r6_usdm_cut(rows: Vec<Json>) -> Self {
+        let mut cut = snapshot(Product::Perpetual, rows, "10000", true);
+        cut.balances.insert("USDT".into(), c("10000"));
+        cut.positions.insert(("BTCUSDT".into(), "BOTH".into()), c("0.4"));
+        cut.mark = Some(c("100"));
+        cut.margin = Some(c("4"));
+        cut
+    }
+}
+
 #[test]
 fn retained_usdm_denies_unexplained_margin_or_position() {
     let mut core = funded(Product::Perpetual);

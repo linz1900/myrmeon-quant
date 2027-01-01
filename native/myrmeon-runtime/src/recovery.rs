@@ -58,6 +58,15 @@ use myrmeon_platform::pg::{self, PgConfig, PgConnection, PgError, QueryBudget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Private, in-memory observation from a restored monitor. The financial FIFO
+/// delivers the executions first. This witness is never a replayable ACK.
+pub(crate) struct PartialOpen {
+    pub(crate) id: myrmeon_core::ids::LogicalOrderId,
+    pub(crate) cumulative: Qty,
+    pub(crate) fills: Vec<myrmeon_core::event::VenueReport>,
+}
+pub(crate) type PartialObserver = std::sync::Arc<dyn Fn(PartialOpen) + Send + Sync>;
+
 /// PostgreSQL schema shared with the independent Journal.
 pub const JOURNAL_SCHEMA: &str = "myrmeon_journal";
 /// Hard bound on the number of replayed events; recovery refuses to allocate unbounded.

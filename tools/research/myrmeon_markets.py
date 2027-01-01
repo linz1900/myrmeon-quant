@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 
 
 class MarketError(ValueError):
@@ -404,12 +405,16 @@ def _product_sources(program, errors):
         protocol = row.get("wire_protocol")
         channels = {_CHANNEL[c] for c in row["channels"] if isinstance(c, str) and c in _CHANNEL}
         if isinstance(protocol, str) and channels:
-            public[protocol] = channels
+            limit = row.get("max_depth")
+            if type(limit) is not int or limit <= 0 or "DEPTH" not in channels:
+                channels.discard("DEPTH")
+                limit = None
+            public[protocol] = channels, limit
     if not public:
         errors.append("READER_UNAVAILABLE")
-    for protocol, channels in public.items():
+    for protocol, (channels, limit) in public.items():
         venue, product = _PRODUCTS.get(protocol, (protocol, "UNKNOWN"))
-        yield protocol, venue, product, "adapter", sorted(channels)
+        yield protocol, venue, product, "adapter", sorted(channels), limit
 
     interval = _discovery(program, "examples/interval", "catalog", "myrmeon-interval/1")
     series = interval.get("public_series")
@@ -431,7 +436,7 @@ def _product_sources(program, errors):
         references.setdefault((protocol, product), set()).add(parts[3])
     for (protocol, product), fields in references.items():
         venue = _REFERENCE_PRODUCTS.get(protocol, (protocol, product))[0]
-        yield protocol, venue, product, "reference", sorted(fields)
+        yield protocol, venue, product, "reference", sorted(fields), None
 
 
 _NEXT = {
@@ -500,16 +505,24 @@ def market_selection(params):
     return key, instrument, period
 
 
-def _feed_spec(caps, protocol, compiled):
+def _feed_spec(caps, protocol, compiled, limit):
     cap = caps.get(protocol, {})
     channels = sorted(set(compiled).intersection(cap.get("channels", ())))
-    return channels, list(cap.get("depths", ())), list(cap.get("transport", ()))
+    # Presets are suggestions. Intersect the installed Reader limit with
+    # the archive format supported here, retaining no book option without both.
+    maximum = min(limit, cap["max_depth"]) if "DEPTH" in channels and limit and cap.get("max_depth") else None
+    if not maximum and "DEPTH" in channels:
+        channels.remove("DEPTH")
+    depths = [d for d in cap.get("depths", ()) if d <= (maximum or 1)]
+    return channels, depths, list(cap.get("transport", ())), maximum
 
 
-def market_subscription(*, program_root, data_root, request):
-    """Dispatch one explicit desktop request. No implicit start, profile or endpoint."""
+def market_subscription(*, program_root, data_root, request, before_action=None):
+    """Dispatch one explicit public feed request. No implicit start, profile or endpoint."""
+    keys = {"action", "source_id", "instrument", "channels", "depth", "consumer"}
     if (not isinstance(request, dict)
-            or set(request) != {"action", "source_id", "instrument", "channels", "depth", "consumer"}
+            or set(request) not in (keys, keys | {"expected_capture_id"})
+            or "expected_capture_id" in request and request["action"] != "STOP_RECORD"
             or request["action"] not in ("CHECK", "SUBSCRIBE", "PAUSE", "RESUME", "STOP", "RECORD", "STOP_RECORD")
             or type(request["channels"]) is not list or not 1 <= len(request["channels"]) <= 8
             or any(type(x) is not str for x in request["channels"])
@@ -527,12 +540,12 @@ def market_subscription(*, program_root, data_root, request):
             feeds = modules.myrmeon_subscriptions
             # Detaching remains possible if discovery has since gone offline.
             if request["action"] not in ("PAUSE", "STOP", "STOP_RECORD"):
-                installed = {k + ":" + p: c for p, _, _, k, c in _product_sources(program, [])}
-                fields, depths, _ = _feed_spec(feeds.capabilities(), protocol, installed.get(key, []))
-                if not set(request["channels"]) <= set(fields) or request["depth"] not in depths:
+                installed = {k + ":" + p: (c, limit) for p, _, _, k, c, limit in _product_sources(program, [])}
+                fields, _, _, maximum = _feed_spec(feeds.capabilities(), protocol, *installed.get(key, ([], None)))
+                if not set(request["channels"]) <= set(fields) or not 1 <= request["depth"] <= (maximum or 1):
                     raise MarketError("PARAMS_INVALID")
             try:
-                return feeds.command(program, Path(data_root), request)
+                return feeds.command(program, Path(data_root), request, before_action=before_action)
             except feeds.SubscriptionError as exc:
                 code = getattr(exc, "code", "")
                 raise MarketError(code if re.fullmatch("[A-Z0-9_]{1,80}", code) else "PUBLIC_FEED_UNAVAILABLE") from None
@@ -692,7 +705,8 @@ def _live_capability(accounts, error):
     def common(key):
         values = {a[key] for a in accounts}
         return values.pop() if len(values) == 1 else None
-    if len({(a["ready"], a["configured"], a["trading_authorized"], a["scoped"]) for a in accounts}) > 1:
+    if len({(a["ready"], a["configured"], a["trading_authorized"], a["scoped"], a.get("recent_price"))
+            for a in accounts}) > 1:
         return _cap(True, common("configured"), common("trading_authorized"), common("ready"), "MIXED")
     grant = common("trading_authorized")
     if common("ready"):
@@ -701,6 +715,8 @@ def _live_capability(accounts, error):
         reason = "NOT_CONFIGURED"
     elif grant is False and not any(a["send_control"] for a in accounts):
         reason = "NO_AUTHORIZATION"
+    elif all(a["reason"] == "NO_RECENT_PRICE" for a in accounts):
+        reason = "NO_RECENT_PRICE"
     else:
         reason = "ACCOUNT_RESTRICTED"
     return _cap(True, common("configured"), grant, common("ready"), reason)
@@ -762,15 +778,50 @@ def _observed(rows, selected, active, reference, problem):
     return result, problem or status
 
 
-def _directory_feeds(data, errors, chosen, instrument, *, desktop):
-    caps, states, records, problem = {}, [], [], None
+def _capture_view(row, *, desktop):
+    record = {k:row[k] for k in (
+        "source_id", "instrument", "integrity", "gaps", "capture_id", "channels", "events",
+        "recorded_bytes", "limit_bytes", "depth", "recording", "environment")}
+    for field in ("start_ns", "end_ns"):
+        record[field] = str(row[field]) if row.get(field) is not None else None
+    if desktop and row["recording"] is False and row.get("revision") and row.get("key"):
+        record.update(key=row["key"], revision=row["revision"])
+    return dict(kind="capture", usable=False, **record)
+
+
+def desktop_capture_archive(data_root, request=None):
+    """Only a reviewed public capture can be changed. Never accept a file path."""
+    try:
+        with _siblings("myrmeon_subscriptions") as modules:
+            feeds = modules.myrmeon_subscriptions
+            try:
+                if request is None:
+                    return dict(items=[_capture_view(row, desktop=True) for row in feeds.capture_trash(data_root)])
+                return feeds.capture_manage(data_root, request)
+            except feeds.SubscriptionError as exc:
+                raise MarketError(exc.code) from None
+    except MarketError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError):
+        raise MarketError("CAPTURE_UNAVAILABLE") from None
+
+
+def _directory_feeds(program, data, errors, chosen, instrument, *, desktop):
+    caps, states, records, problem, predictions = {}, [], [], None, []
     try:
         with _siblings("myrmeon_subscriptions") as modules:
             feeds = modules.myrmeon_subscriptions
             caps = feeds.capabilities()
+            try:
+                predictions = feeds.prediction_instruments(program, data)
+            except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+                errors.append("GAMMA_BINDING_REQUIRED")
+            verified = {row["instrument"] for row in predictions}
             if chosen and not chosen.startswith("local:") and chosen.split(":", 1)[1] in caps:
                 try:
                     feeds.resolve(data, dict(source_id=chosen, instrument=instrument, channels=["QUOTE"], depth=1))
+                    if chosen == "adapter:polymarket" and instrument not in verified:
+                        problem = "GAMMA_BINDING_REQUIRED"
                 except feeds.SubscriptionError as exc:
                     problem = exc.code
             # Never include files, endpoints, account or host metadata.
@@ -782,7 +833,9 @@ def _directory_feeds(data, errors, chosen, instrument, *, desktop):
                 try:
                     current = feeds.resolve(data, row)
                     states[-1]["configured"] = (current["key"] == row["key"]
-                                                 and current["environment"] == row["environment"])
+                                                 and current["environment"] == row["environment"]
+                                                 and (row["source_id"] != "adapter:polymarket"
+                                                      or row["instrument"] in verified))
                 except feeds.SubscriptionError:
                     states[-1]["configured"] = False
                 if states[-1].get("last_received_at_ns") is not None:
@@ -790,16 +843,62 @@ def _directory_feeds(data, errors, chosen, instrument, *, desktop):
                 if desktop and row.get("latest"):
                     states[-1]["latest"] = {k:row["latest"].get(k) for k in
                                             ("channel", "payload", "received_at_ns", "occurred_at_ns", "sequence")}
+            # Receipt bounds belong to the capture. A shared Reader can predate it
+            # and continue after it stops. Reuse the directory's existing archive read.
+            active = {row["capture_id"]: row for row in states if row["recording"]}
             for row in feeds.captures(data):
-                record = {k:row[k] for k in (
-                    "source_id", "instrument", "integrity", "gaps", "capture_id", "channels", "events",
-                    "recorded_bytes", "limit_bytes", "depth", "recording", "environment")}
-                for time in ("start_ns", "end_ns"):
-                    record[time] = str(row[time]) if row.get(time) is not None else None
-                records.append(dict(kind="capture", usable=False, **record))
+                record = _capture_view(row, desktop=desktop)
+                state = active.get(row["capture_id"])
+                if state and all(row[k] == state[k] for k in (
+                        "source_id", "instrument", "channels", "depth", "environment")):
+                    state.update(recorded_first_ns=record["start_ns"], recorded_last_ns=record["end_ns"])
+                records.append(record)
     except Exception:
         errors.append("PUBLIC_FEED_UNAVAILABLE")
-    return caps, states, records, problem
+    return caps, states, records, problem, predictions
+
+
+# Same five-second local observation window as the public subscription view.
+# Neither the observation nor this display threshold authorizes execution.
+_READER_WINDOW_NS = 5_000_000_000
+_PRICE_CHANNELS = ("QUOTE", "BOOK_SNAPSHOT", "BOOK_DELTA")
+
+
+def _reader_observations(rows, accounts, venue, product, symbol):
+    now = time.time_ns()
+    aliases = {a["name"] for a in accounts}
+    products = ("PREDICTION_CLAIM", "PREDICTION") if product == "PREDICTION" else (product,)
+    routes = {venue.lower()}
+    if venue == "Binance":
+        routes.add("binance-spot" if product == "SPOT" else "binance-usdm")
+    observations = []
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("account_id") not in aliases
+                or row.get("environment") != "LIVE" or row.get("venue") != venue.lower()
+                or row.get("product") not in products):
+            continue
+        for stream in row.get("market_reader_rows") or []:
+            if (not isinstance(stream, dict) or stream.get("venue") not in routes
+                    or stream.get("product") not in products or (symbol and stream.get("symbol") != symbol)):
+                continue
+            at = stream.get("received_at_ns")
+            age = now - int(at) if isinstance(at, str) and re.fullmatch("[1-9][0-9]{0,18}", at) else -1
+            quality = stream.get("quality")
+            if stream.get("book_gap") is True or quality == "GAP":
+                state = "GAP"
+            elif age < 0 or stream.get("book_gap") is not False or not stream.get("channel"):
+                state = "UNKNOWN"
+            elif quality == "PARTIAL":
+                state = "PARTIAL"
+            elif quality != "COMPLETE":
+                state = "UNKNOWN"
+            else:
+                state = "RECENT" if age < _READER_WINDOW_NS else "STALE"
+            observations.append(dict(account=row["account_id"], state=state,
+                expires_at_ns=str(int(at) + _READER_WINDOW_NS) if state == "RECENT" else None,
+                **{k:stream.get(k) for k in ("symbol", "alias", "channel", "strategies", "session", "gaps",
+                                              "open_gaps", "delivery_ms", "reader_input_ns", "received_at_ns")}))
+    return observations
 
 
 def market_overview(*, program_root, data_root, paper, account_rows=None, accounts_error=None, selection=None):
@@ -811,8 +910,8 @@ def market_overview(*, program_root, data_root, paper, account_rows=None, accoun
         accounts_error = "PRIVATE_ACCOUNTS_HIDDEN"
     if accounts_error:
         account_rows = []
-    caps, states, datasets, problem = _directory_feeds(
-        data, errors, chosen, instrument, desktop=accounts_error != "PRIVATE_ACCOUNTS_HIDDEN")
+    caps, states, datasets, problem, predictions = _directory_feeds(
+        program, data, errors, chosen, instrument, desktop=accounts_error != "PRIVATE_ACCOUNTS_HIDDEN")
     catalog, bindings, local_error = None, {}, None
     try:
         catalog, bindings = _local_profiles(program, data, paper)
@@ -824,14 +923,14 @@ def market_overview(*, program_root, data_root, paper, account_rows=None, accoun
     disabled = _cap(False, False, False, False, "NOT_SUPPORTED")
     replay = _engine(program, "myrmeon-replay")
     simulator = _engine(program, "myrmeon-sim-venue")
-    for protocol, venue, product, kind, fields in _product_sources(program, errors):
+    for protocol, venue, product, kind, fields, limit in _product_sources(program, errors):
         adapter = kind == "adapter" and protocol in _PRODUCTS
         accounts = _overview_accounts(account_rows or [], venue, product) if adapter else []
         key = kind + ":" + protocol
         executable = adapter and (protocol != "polymarket" or _native_prediction(program))
         symbol = instrument if chosen == key else None
         selected = window if symbol else None
-        channels, depths, transport = _feed_spec(caps, protocol, fields)
+        channels, depths, transport, maximum = _feed_spec(caps, protocol, fields, limit)
         active = bool(channels and depths and transport)
         subscriptions = [s for s in states if s["source_id"] == key]
         matching = [s for s in subscriptions if s["configured"] and (not symbol or s["instrument"] == symbol)]
@@ -848,31 +947,25 @@ def market_overview(*, program_root, data_root, paper, account_rows=None, accoun
         backtest = _cap(True, False, True, False, study) if adapter else disabled
         # Operator visibility into local Replay is not a strategy authorization.
         practice = _cap(True, False, None if paper else False, False, simulation) if adapter else disabled
+        observations = _reader_observations(account_rows or [], accounts, venue, product, symbol) if accounts else []
+        if symbol:
+            # Only a complete local price for this account and instrument can
+            # narrow its readiness. Never infer a grant from a receipt.
+            covered = {r["account"] for r in observations if r["symbol"] == symbol
+                       and r["channel"] in _PRICE_CHANNELS and r["state"] == "RECENT"}
+            for account in accounts:
+                account["recent_price"] = account["name"] in covered
+                if account["ready"] and not account["recent_price"]:
+                    account.update(ready=False, reason="NO_RECENT_PRICE")
         live = _live_capability(accounts, accounts_error) if executable else disabled
         if live["ready"] and not symbol:
             live = _cap(True, live["configured"], live["authorized"], False, "SELECT_INSTRUMENT")
         operations = dict(OBSERVE=observe, BACKTEST=backtest, PAPER=practice, LIVE=live)
-        # These are reader-level observations, never exchange latency or a grant.
-        observations = []
-        if accounts and account_rows:
-            aliases = {a["name"] for a in accounts}
-            for row in account_rows:
-                if (not isinstance(row, dict) or row.get("account_id") not in aliases
-                        or row.get("venue") != venue.lower() or row.get("environment") != "LIVE"):
-                    continue
-                for stream in row.get("market_reader_rows") or []:
-                    if (stream["venue"].lower() != venue.lower() or stream["product"] not in
-                            (("PREDICTION_CLAIM","PREDICTION") if product == "PREDICTION" else (product,))):
-                        continue
-                    observations.append(dict(account=row["account_id"], **{k:stream[k] for k in
-                        ("symbol","strategies","gaps","open_gaps","delivery_ms","last_input_ns")}))
-        if live["ready"] and not all(any(r["account"] == a["name"] and r["symbol"] == symbol
-                                           and r["open_gaps"] == 0 and r["last_input_ns"]
-                                           for r in observations) for a in accounts):
-            operations["LIVE"] = _cap(True, live["configured"], live["authorized"], False, "ACCOUNT_RESTRICTED")
         latest = max((int(r["last_received_at_ns"]) for r in matching if r.get("last_received_at_ns")), default=None)
         sources.append(dict(id=key, name=protocol, kind="public" if adapter else "reference", venue=venue,
                             readers=observations, subscriptions=subscriptions, depths=depths, subscribable=active,
+                            **({"max_depth": maximum} if maximum is not None else {}),
+                            instruments=predictions if key == "adapter:polymarket" else [],
                             provider=venue, product=product, symbol=symbol, fields=channels or fields,
                             transport=transport, status=feed_status, as_of_ns=str(latest) if latest else None))
         markets.append(dict(id=key, venue=venue, product=product, symbol=symbol, kind=kind if adapter else "reference",

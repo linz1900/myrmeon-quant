@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { AccountCash } from "./api";
 
 export type FundingAction =
   | "authorize" | "renew" | "revoke" | "allocate" | "add" | "split" | "return" | "exit" | "exit_position"
@@ -32,6 +33,7 @@ export type FundingRisk = {
 
 export type FundingBook = {
   allocation_id: string; strategy_id: string; task_id: string;
+  account_task_v1?: string;
   principal: string | null; net_inflow: string | null; deployed: string | null; committed: string | null;
   initial_principal?: string | null; quote_realized_net?: string | null; unrealized_profit?: string | null;
   free: string | null; loss: string | null; trading_limit: string | null; profit: string | null;
@@ -44,7 +46,7 @@ export type FundingBook = {
 
 type ObservedAsset = {
   asset: string; available: string | null; locked: string | null;
-  total: string | null; external_hold: string | null;
+  total: string | null; external_hold: string | null; external_fee_bound?: string | null;
 };
 export type AccountSnapshot = ObservedAsset & {
   source: "ACCOUNT_WATCH"; observed_at_ms: number | null;
@@ -53,6 +55,7 @@ export type AccountSnapshot = ObservedAsset & {
 };
 export type FundingView = FundingScope & {
   paper_fixed_cap?: string;
+  account_available?: string | null; account_available_until_ms?: number | null; account_cash?: AccountCash;
   personal?: {
     product?: string; account_snapshot?: AccountSnapshot;
     database_issue?: string | null;

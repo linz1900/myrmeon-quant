@@ -27,6 +27,7 @@ class CapitalStop(unittest.TestCase):
             connection_id=lambda *args: "pin",
             static_operator_grant=lambda service: dict(authorization_ref="static", strategy_id="demo"))
         self.status_calls = 0
+        self.contract_actions = []
         self.stops = []
         self.paths = []
         self.override = {}
@@ -52,8 +53,10 @@ class CapitalStop(unittest.TestCase):
         options = dict(zip(args[::2], args[1::2], strict=True))
         if options["--action"] == "operator-contract":
             request = json.loads(Path(options["--request"]).read_text())
-            self.assertEqual(request["operation"], "STATUS")
-            self.status_calls += 1
+            if request["operation"] == "STATUS":
+                self.status_calls += 1
+            else:
+                self.contract_actions.append(request)
             return self.status.copy()
         self.assertEqual(options["--action"], "stop")
         self.assertEqual(options["--strategy"], "demo")
@@ -101,6 +104,66 @@ class CapitalStop(unittest.TestCase):
             with self.subTest(generation=generation), self.assertRaises(ValueError):
                 self.stop()
         self.assertFalse(self.stops)
+
+    def test_successor_revision_cannot_be_used_from_a_retired_book(self):
+        for generation in (2, None, True, "1"):
+            self.status.update(capital_stop_generation=generation, revision="3" * 64)
+            for action in ("STATUS", "REDUCE_ONLY", "CLOSE_AND_STOP", "CANCEL"):
+                request = dict(operation=action, id=self.identity)
+                if action != "STATUS":
+                    request["revision"] = self.status["revision"]
+                if action == "CANCEL":
+                    request.update(order="4" * 64, order_revision="5" * 64)
+                with self.subTest(generation=generation, action=action), self.assertRaisesRegex(
+                        ValueError, "LIVE_CONTRACT_UNVERIFIED"):
+                    self.operator.manage(request)
+        self.assertEqual(self.contract_actions, [])
+        self.assertFalse(list((self.operator.root / "manual-contracts").glob("*.command.json")))
+
+    def test_bound_mutation_checks_revision_and_preserves_selected_order(self):
+        request = dict(id=self.identity, operation="REDUCE_ONLY", revision="6" * 64)
+        with self.assertRaisesRegex(ValueError, "Refresh the original contract"):
+            self.operator.manage(request)
+        self.assertFalse(self.contract_actions)
+        request.update(revision=self.status["revision"])
+        self.operator.manage(request)
+        self.operator.manage(dict(request, operation="CLOSE_AND_STOP", group_guard="durable_reduction"))
+        selected = dict(order="4" * 64, order_revision="5" * 64)
+        self.status.update(order_scope="SELECTED_ORDER", capital_stop_generation=None,
+                           orders=[dict(id=selected["order"], revision=selected["order_revision"], cancelable=True)])
+        self.operator.manage(dict(request, operation="CANCEL", **selected))
+        with self.assertRaisesRegex(ValueError, "Selected order binding"):
+            self.operator.manage(dict(request, operation="CANCEL", **{**selected, "order": "6" * 64}))
+        with self.assertRaisesRegex(ValueError, "Selected order binding"):
+            self.operator.manage(request)
+        self.assertEqual([r["operation"] for r in self.contract_actions],
+                         ["REDUCE_ONLY", "CLOSE_AND_STOP", "CANCEL"])
+        self.assertEqual(self.contract_actions[1]["group_guard"], "durable_reduction")
+        self.assertEqual(self.contract_actions[2], dict(contract="capital", operation="CANCEL",
+                         revision=self.status["revision"], **selected))
+
+    def test_emergency_account_stop_needs_no_contract_pre_read(self):
+        self.operator.manage(dict(id=self.identity, operation="EMERGENCY_STOP"))
+        self.assertEqual(self.status_calls, 0)
+        self.assertEqual(self.contract_actions, [dict(contract="capital", operation="EMERGENCY_STOP")])
+
+    def test_emergency_stop_after_successor_returns_only_the_account_result(self):
+        request = dict(id=self.identity, operation="EMERGENCY_STOP")
+        self.status.update(capital_stop_generation=2, stopped=True, send_control="PARENT_STOP",
+                           orders=[dict(id="successor-order")], revision="3" * 64)
+        for durable in (True, False):
+            self.status["stop_durable"] = durable
+            self.assertEqual(self.operator.manage(request), dict(schema="myrmeon-operator-account-stop/1",
+                id=self.identity, account="demo", stopped=True, send_control="PARENT_STOP", stop_durable=durable))
+        for field, invalid in (("stopped", 1), ("send_control", "AUTHORIZED"), ("account", "different"),
+                               ("stop_durable", 1), ("stop_durable", None)):
+            saved = self.status
+            self.status = dict(saved, **{field: invalid})
+            with self.subTest(field=field, invalid=invalid), self.assertRaisesRegex(ValueError, "stop not verified"):
+                self.operator.manage(request)
+            self.status = saved
+        self.assertEqual(self.status_calls, 0)
+        self.assertEqual(self.contract_actions, [dict(contract="capital", operation="EMERGENCY_STOP")] * 7)
 
     def test_invalid_status_never_dispatches(self):
         for fields in ({}, *[dict(capital_stop_target=value) for value in

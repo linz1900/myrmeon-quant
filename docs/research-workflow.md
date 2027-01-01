@@ -1,5 +1,13 @@
 # Practical research workflows
 
+## Reading results in development after 2.5.0
+
+In Strategy center, open **Advanced tools** below the backtest list to look up an existing Shadow or Paper run with its 64-character lowercase hexadecimal run ID. For **Estimate fills from external samples**, select a sample and review the rules before locking the input. The locked run ID can be used to read the estimate later. Times in the rules are in seconds. These estimates are separate from platform backtests and real fills. Raw data is available on expansion. If an old report lacks required verification information, the entry remains listed. Rerun the backtest to obtain a new report.
+
+## Find a registered dataset
+
+In custom backtest setup, search by dataset ID, label, instrument or alias and submit the search. The list shows the matching count and pages of 50. Select the intended revision by ID and digest. Clear the search to see all entries. A failed read offers a retry, an empty catalog has no entries and a search with no matches retains its query. Catalog changes can move entries between pages.
+
 ## Choose the input before starting a run
 
 For a repeatable comparison, record a public subscription or retain an API export. Select a fixed time interval and one clock convention. Review the coverage and gaps in **Data library**, then follow the instrument link to check readiness. Keep the selected revision and mapping with the run. Reusing a provider name alone does not identify a dataset.

@@ -41,7 +41,7 @@ class IsolatedPeer(NativeSpotPeer):
         return super().route(method,path,params)
 
     def balances(self, fault):
-        known = 15 * len(self.orders)
+        known = sum(Decimal(row["origQty"]) * Decimal(row["price"]) for row, _ in self.orders.values())
         return [dict(asset="USDT", free=str(20-known), locked=str(known)),
                 dict(asset="BTC", free="0", locked="0"), dict(asset="ETH", free="0", locked="0")]
 
@@ -49,18 +49,20 @@ class IsolatedPeer(NativeSpotPeer):
         client = params["newClientOrderId"]
         assert client and client not in self.submitted
         assert params["side"] == "BUY" and params["symbol"] in (BTC, ETH)
-        assert Decimal(params["quantity"]) == Decimal("0.15") and Decimal(params["price"]) == 100
+        quantity = "0.03" if getattr(self, "join", False) and params["symbol"] == BTC else "0.15"
+        assert Decimal(params["quantity"]) == Decimal(quantity) and Decimal(params["price"]) == 100
         assert params["type"] == "LIMIT" and params["timeInForce"] == "GTC"
         self.submitted.add(client)
         self.updated = now_ms()
         row = dict(symbol=params["symbol"], side="BUY", orderId=710 + len(self.submitted), orderListId=-1,
-                   clientOrderId=client, origQty="0.15", price="100", executedQty="0",
+                   clientOrderId=client, origQty=quantity, price="100", executedQty="0",
                    cummulativeQuoteQty="0", type="LIMIT", timeInForce="GTC", status="NEW",
                    updateTime=self.updated, transactTime=self.updated)
         self.orders[client] = row, []
         return 200, dict(row, fills=[])
 
-def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, expiry=False, ending=None):
+def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, expiry=False, ending=None,
+             account=False, join=False):
     assert __debug__ and folder.is_absolute()
     symbols = (BTC, ETH)
     fault = dispute = None
@@ -71,12 +73,13 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
         op.env[k] = str(op.profile)
     with ExitStack() as stack:
         peer = stack.enter_context(closing(IsolatedPeer(op.keys, folder)))
+        peer.join = join
         class Buy:
             @staticmethod
             def rules(name, compare):
                 return [dict(id="buy", when=dict(kind="ALWAYS"),
                         action=dict(kind="PLACE_NATIVE",side="BUY",price=dict(kind="CONST", value="100"),
-                                    quantity=dict(kind="CONST",value="0.15"),reduce_only=False,
+                                    quantity=dict(kind="CONST",value="0.03" if name == "B" else "0.15"),reduce_only=False,
                                     native_order=dict(order_type="LIMIT",time_in_force="GTC")))]
         contract = strategy(op, "C", ETH, dispute=Buy())
         definition = contract["definition"]
@@ -95,6 +98,9 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
                         authorized_scope="data:controlled:read"),
                    dict(venue="binance", product="SPOT", instrument=ETH, channels=["BOOK_SNAPSHOT","OBSERVATION"],
                         authorized_scope="data:controlled:read")]
+        if join:
+            # Both Workers use the synthetic snapshot schema from strategy().
+            sources[0] = dict(sources[1], instrument=BTC)
         domain_id = "scope-" + secrets.token_hex(5)
         svc = dict(common, bind=address(), control_token=secrets.token_hex(16), mode="LIVE_CONTROLLED",
                    logical_run="isolated-" + domain_id, client_namespace="spot" + secrets.token_hex(3),
@@ -242,10 +248,28 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
 
         allocation = dict(G, action="ALLOCATE", command_id="fund-C", strategy_id="C", allocation_id="C",
                           task_id="desktop", amount="19" if manual else "1", allow_additional_principal=True)
-        row = desk_post(call, allocation)
-        require(row["status"] == "DURABLE", row)
-        activate = dict(G, action="ACTIVATE_CONTRACT", command_id="activate-C",
-                        contract=dict(contract, expires_at_ms=now + (14000 if expiry else 160000)))
+        if account:
+            # Exercise the shipped contract encoder against the native validator.
+            # Redirect only its executable lookup to the supplied candidate.
+            from unittest.mock import patch
+            request = dict(execution_scope=dict(venue="binance", product="SPOT", instrument=ETH),
+                           manifest=definition["manifest"], program=definition["program"])
+            terms = dict(G, command_id="activate-C", strategy_request=request,
+                         contract_id=contract["contract_id"], generation=1, kind="CONTINUOUS",
+                         expires_at_ms=now + 160000, allocation_id="C")
+            def candidate(name):
+                assert name == "examples/validate_strategy_manifest"
+                return bins / (name + (".exe" if os.name == "nt" else ""))
+            with patch.dict(cli["capital_contract"].__globals__, binary=candidate):
+                exact = cli["capital_contract"](terms, svc["mode"], desk_limits={"max_order": "15"},
+                                                account_task="desktop")
+            terms_for_worker = terms
+            activate = dict(exact, action="ACTIVATE_CONTRACT")
+        else:
+            row = desk_post(call, allocation)
+            require(row["status"] == "DURABLE", row)
+            activate = dict(G, action="ACTIVATE_CONTRACT", command_id="activate-C",
+                            contract=dict(contract, expires_at_ms=now + (14000 if expiry else 160000)))
         wait(lambda: call(dict(action="STATUS"))["capital"]["source_balance"]["funding_evidence_ready"],
              "activation funding evidence", 15)
         review = call(dict(action="PREFLIGHT", command=activate))
@@ -253,6 +277,13 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
         row = call(dict(action="CONFIRM_CONTRACT", command=activate, review_sha256=review["review_sha256"]))
         require(row["status"] == "DURABLE", row)
         wait(lambda: any(w["worker_ready"] for w in call(dict(action="STATUS"))["workers"]), "Worker startup")
+        if account:
+            cap = call(dict(action="STATUS"))["capital"]
+            book, = cap["allocations"]
+            assert cap["source_balance"]["free"] == "20" and cap["allocated_principal"] == "0", cap
+            assert book["account_task_v1"] == "desktop" and book["principal"] == "0", book
+            assert book["order_cash_capacity"] == "20" and not peer.writes, book
+            print("account contract ready, zero principal, 20 free", flush=True)
         if ending:
             assert refresh()["available"] == "1"
             if ending == "revoke":
@@ -296,7 +327,8 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
             check_window(bins.parent, folder, op.env)
             assert not peer.writes
             return
-        send(BTC, "mark")
+        if not join:
+            send(BTC, "mark")
         intent = dict(execution_id="manual", execution=dict(base="BTC",quote="USDT"), fee_upper_bps=0,
                       max_order="15", order=dict(side="BUY", order_type="LIMIT", time_in_force="GTC",
                                                 quantity="0.15",price="100"))
@@ -306,17 +338,18 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
             result = query("PREVIEW", "manual", terms=terms)
             return None if str(result.get("reason", "")).startswith("EXECUTION_BOOK_") else result
 
-        def trigger():
-            path = folder / "tick.jsonl"
+        def trigger(instrument=ETH):
+            key = "tick-" + instrument
+            path = folder / (key + ".jsonl")
             path.write_text(json.dumps(dict(ts_ns=time.time_ns(), last_price="100",
                 bids=[dict(price=str(99-i), qty="5") for i in range(5)],
                 asks=[dict(price=str(101+i), qty="5") for i in range(5)])) + "\n")
             cfg = dict(common, logical_run=svc["logical_run"], service_addr=svc["bind"], dataset=str(path),
-                       ready_file=str(folder / "tick-ready.json"), raw_dir=str(folder / "tick-raw"),
-                       venue="binance", instrument=ETH, interval_ms=150, loop=False, limit=0, start_sequence=1,
+                       ready_file=str(folder / (key + "-ready.json")), raw_dir=str(folder / (key + "-raw")),
+                       venue="binance", instrument=instrument, interval_ms=150, loop=False, limit=0, start_sequence=1,
                        feed_mode="legacy", publish_depth=5, raw_queue=1024, authorized_scope="data:controlled:read",
                        product="SPOT")
-            require(start("reader", "tick", cfg, False).wait(15) == 0, "tick")
+            require(start("reader", key, cfg, False).wait(15) == 0, key)
 
         if race:
             from concurrent.futures import ThreadPoolExecutor
@@ -350,6 +383,51 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
             assert not call(dict(action="STATUS"))["workers"]
             print("PASS", ending or "expiry", "14 drawn on demand, sent once, 15 held, 5 available")
             return
+        if join:
+            # Keep the first Worker's ACKed order live across the second confirmation.
+            old = call(dict(action="STATUS"))
+            old_grant = old["capital"]["grant"]
+            original, = peer.submitted
+            assert old_grant["principal_source"]["strategies_by_task"] == {"desktop": ["C"]}
+            assert cli["_desk_binding"](svc, call(dict(action="STATUS"))) == old_grant["credential_binding"]
+            b = strategy(op, "B", BTC, dispute=Buy())
+            request_b = dict(execution_scope=dict(venue="binance", product="SPOT", instrument=BTC),
+                             manifest=b["definition"]["manifest"], program=b["definition"]["program"])
+            terms_b = dict(terms_for_worker, command_id="activate-B", strategy_request=request_b,
+                           contract_id=b["contract_id"], allocation_id="B")
+            with patch.dict(cli["capital_contract"].__globals__, binary=candidate):
+                joined = cli["capital_contract"](terms_b, svc["mode"], desk_limits={"max_order": "3"},
+                         account_task="desktop", add_strategy_grant_sha256=cli["_desk_digest"](old_grant))
+            add = dict(joined, action="ACTIVATE_CONTRACT")
+            pre = call(dict(action="PREFLIGHT", command=add))
+            require(pre["status"] == "PREFLIGHTED", pre)
+            assert call(dict(action="STATUS"))["capital"]["grant"] == old_grant
+            confirm = dict(action="CONFIRM_CONTRACT", command=add, review_sha256=pre["review_sha256"])
+            for _ in range(2):
+                ack = call(confirm)
+                require(ack["status"] == "DURABLE", ack)
+            def both():
+                current = call(dict(action="STATUS"))
+                workers = current["workers"]
+                return current if len(workers) == 2 and all(w["worker_ready"] for w in workers) else None
+            updated = wait(both, "original and new Workers")
+            expected = json.loads(json.dumps(old_grant))
+            expected["principal_source"]["strategies_by_task"]["desktop"] = ["B", "C"]
+            assert updated["capital"]["grant"] == expected
+            assert sorted((r["strategy_id"], r["principal"]) for r in updated["capital"]["allocations"]) == [("B", "0"), ("C", "0")]
+            assert len(peer.writes) == 1 and refresh()["reserved"] == "15"
+            trigger(BTC)
+            wait(lambda: len(peer.writes) >= 2, "new strategy delivery", 12)
+            wait(lambda: sum(o["state"] == "ACKED" for o in status()["responsibilities"]["orders"]) == 2, "both ACKs")
+            final = refresh()
+            assert both() and len(peer.writes) == len(peer.submitted) == 2
+            assert [w["symbol"] for w in peer.writes] == [ETH, BTC]
+            assert peer.orders[original][0]["status"] == "NEW"
+            assert (final["available"], final["reserved"]) == ("2", "18"), final
+            draws = [e["payload"]["shared_sources"] for e in events() if "shared_sources" in e["payload"]]
+            assert draws == [{"desk-tickets": "15"}, {"desk-tickets": "3"}], draws
+            print("PASS add B to running C, repeated confirmation, unchanged grant terms, both ACKed, 18 held, 2 free")
+            return
         if race:
             manual = peer.writes[0]["symbol"] == BTC
         if manual:
@@ -364,10 +442,14 @@ def exercise(bins, folder, pg, db, manual, *, check_window=None, race=False, exp
             print("second request", verdict.get("reason"))
         assert len(peer.writes) == 1 and len(peer.submitted) == 1
         assert peer.writes[0]["symbol"] == (BTC if manual else ETH)
+        if account:
+            draws = [e["payload"]["shared_sources"] for e in events() if "shared_sources" in e["payload"]]
+            assert draws == ([] if manual else [{"desk-tickets": "15"}]), draws
+            print("journal draws", draws)
         print("PASS", "manual first" if manual else "worker first", "one write, 15 held, 5 available")
 
 if __name__ == "__main__":
-    assert sys.argv[3] in ("worker", "manual", "race", "expiry", "revoke", "end")
+    assert sys.argv[3] in ("worker", "manual", "race", "expiry", "revoke", "end", "account", "account-race", "account-manual", "account-join")
     bins = Path(sys.argv[1]).resolve(strict=True)
     pg_bin = Path(sys.argv[2]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="spot-isolation-") as t:
@@ -375,7 +457,10 @@ if __name__ == "__main__":
         with database(root, pg_bin) as db:
             folder=root/"lane"
             try:
-                exercise(bins,folder,read(root/"test.json")["pg"], db, sys.argv[3] in ("manual", "expiry", "end", "revoke"), race=sys.argv[3] == "race", expiry=sys.argv[3] == "expiry",
+                exercise(bins,folder,read(root/"test.json")["pg"], db, sys.argv[3] in ("manual", "expiry", "end", "revoke", "account-manual"),
+                         account=sys.argv[3].startswith("account"), race=sys.argv[3] in ("race", "account-race"),
+                         join=sys.argv[3] == "account-join",
+                         expiry=sys.argv[3] == "expiry",
                          ending=sys.argv[3] if sys.argv[3] in ("end", "revoke") else None)
             except Exception:
                 for name in ("service","journal","mark-old"):

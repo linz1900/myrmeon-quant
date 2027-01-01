@@ -6,15 +6,26 @@ use std::sync::atomic::AtomicBool;
 
 const BUDGET: Duration = Duration::from_secs(15);
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Delivery {
+    // Standalone counter tests have no writer. Production binds once
+    // before the first producer, even before a restart reads pending orders.
+    registration: Option<gateway::ReportGate>,
     accepted: AtomicU64,
     rejected: AtomicBool,
 }
 
 impl Delivery {
+    pub(super) fn bound(gate: &gateway::PreparedGate) -> Self {
+        Self { registration: Some(gate.reports()), accepted: AtomicU64::new(0), rejected: AtomicBool::new(false) }
+    }
+
     // Rejection precedes the decrement on a failed batch. Check in this
     // order so a rolled-back count cannot restore the old writer prefix.
+    pub(super) fn ahead_of(&self, applied: u64) -> bool {
+        self.accepted.load(Ordering::Acquire) > applied && !self.rejected.load(Ordering::Acquire)
+    }
+
     pub(super) fn intact_at(&self, applied: u64) -> bool {
         self.accepted.load(Ordering::Acquire) == applied && !self.rejected.load(Ordering::Acquire)
     }
@@ -27,7 +38,13 @@ impl Delivery {
         let count = reports.len() as u64;
         // Account for the whole in-flight batch before its first report
         // becomes visible. A correction ACK must not jump ahead of queued input.
-        if self.accepted.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(count)).is_err() {
+        // Registration and every nonblocking write have one order on this
+        // lane. Drop the guard before entering the financial FIFO.
+        let registered = match &self.registration {
+            Some(gate) => gate.register(&self.accepted, count),
+            None => self.accepted.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(count)).is_ok(),
+        };
+        if !registered {
             self.reject();
             return false;
         }
@@ -40,7 +57,7 @@ impl Delivery {
     }
 }
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct State {
     pub(super) delivery: Arc<Delivery>,
     pub(super) stop_record: Option<Json>,
@@ -52,6 +69,7 @@ pub(super) struct State {
     monitors: Option<Vec<String>>,
     facts: u64,
     reports: u64,
+    pub(super) placements_deferred: bool,
     pub(super) redemption_pending: bool,
     operation: Option<Operation>,
 }
@@ -78,7 +96,14 @@ impl State {
             queue: financial.queue_signals(),
             financial: Some(financial),
             delivery,
-            ..Self::default()
+            stop_record: None,
+            writers: false,
+            monitors: None,
+            facts: 0,
+            reports: 0,
+            placements_deferred: false,
+            redemption_pending: false,
+            operation: None,
         }
     }
 

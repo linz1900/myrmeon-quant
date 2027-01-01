@@ -9,7 +9,7 @@ import { useEconomicRefresh } from "../../refresh";
 import type { Language } from "../../i18n";
 import { faultMessage, usePersonalAccountSelection, usePersonalAccounts } from "../../personalAccounts";
 import { ContractManagement, type OperationDraft } from "./ContractManagement";
-import { submissionMessage, orderReviewError } from "./OrderActivity";
+import { refreshSubmittedOrders, submissionMessage, orderReviewError } from "./OrderActivity";
 import "./Funding.css";
 import "./StrategyWorkspace.css";
 
@@ -24,6 +24,34 @@ export function cashContract(doc: Contract) {
 
 export function positiveAmount(amount: string) {
   return /^\d+(?:\.\d+)?$/.test(amount) && /[1-9]/.test(amount);
+}
+
+// Sharing is explicitly confirmed by the service, never inferred from an
+// absent transfer amount. A transfer review must still match the user's intent.
+export function matchesFundingMode(review: ManualLiveReview, intent: Contract) {
+  const transfer = intent.initial_allocation !== undefined || intent.position_transfer !== undefined;
+  if (review.adds_strategy && (!review.account_funded || review.initial_funding || review.funding_pending)) return false;
+  if (review.account_funded === true)
+    return cashContract(intent) && !transfer && review.desk_activation === true && !review.account_only;
+  return !review.initial_funding || (review.desk_activation === true && transfer);
+}
+
+function ContractSummary({review, language}: {review: ManualLiveReview; language: Language}) {
+  if (!review.account_funded) return <pre>{review.summary}</pre>;
+  // Keep amounts, deadlines and authorizations visible. Only collapse complete
+  // digest lines. Do not parse or reconstruct any terms for confirmation.
+  const details: string[] = [], terms: string[] = [];
+  for (const line of review.summary.split(/\r?\n/)) {
+    if (/^(?:(?:Manifest|Program|Config) SHA-256 )?[0-9a-f]{64}$/.test(line)) details.push(line);
+    else terms.push(line);
+  }
+  return <>
+    <pre>{terms.join("\n")}</pre>
+    {details.length > 0 && <details className="strategy-checksums">
+      <summary>{language === "zh" ? "查看合同校验信息" : "Contract verification details"}</summary>
+      <pre>{details.join("\n")}</pre>
+    </details>}
+  </>;
 }
 
 type PositionSource = { source: string; quantity: string };
@@ -141,7 +169,7 @@ export const labels: Record<string, [string, string]> = {
   base: ["基础资产", "Base asset"], quote: ["计价资产", "Quote asset"], price: ["限价", "Limit price"],
   quantity: ["数量", "Quantity"], cost: ["分配库存的总成本", "Assigned cost basis"],
   payment_cap: ["本单最高支付金额（不含手续费）", "Payment cap excluding fees"],
-  market_cap: ["本单市价单金额上限", "Market order cap"],
+  market_cap: ["本单市价单金额上限", "Market order cap"], ticket_cap: ["本单上限", "Ticket cap"],
   capital: ["本次预算", "Ticket budget"], max_order: ["本单上限", "Ticket cap"],
   max_position_notional: ["持仓金额上限", "Position cap"], fee_upper_bps: ["费率上限 (bps)", "Fee cap (bps)"],
   initial_margin_bps: ["初始保证金 (bps)", "Initial margin (bps)"], maintenance_margin_bps: ["维持保证金 (bps)", "Maintenance margin (bps)"],
@@ -169,6 +197,18 @@ export function needsPaymentCap(v: Values) {
   return v.product === "SPOT" && v.side === "BUY" && v.tif === "MARKET";
 }
 
+export const ticketSettingFields = ["min_order_notional", "max_open_orders", "max_in_flight_notional", "price_band_bps"] as const;
+
+export function inheritedDraft(v: Values): Values {
+  const next = { ...v };
+  // Opening max_order belongs to this order. The account ceiling can be higher.
+  if (v.tif === "MARKET") {
+    if (!needsPaymentCap(v) && v.max_order && !v.market_cap) next.market_cap = v.max_order;
+  } else if (v.max_order && v.max_order.trim() !== unbounded) next.ticket_cap = v.max_order;
+  for (const key of ["capital", "max_order", "max_position_notional", ...ticketSettingFields]) delete next[key];
+  return next;
+}
+
 export function orderDraft(v: Values, id: string, zh = true, bound = false): Contract {
   const get = (key: string) => {
     const value = v[key]?.trim();
@@ -192,10 +232,12 @@ export function orderDraft(v: Values, id: string, zh = true, bound = false): Con
     limits.max_order = cap;
   } else if (!bound) {
     limits.max_order = get("max_order");
+  } else if (v.ticket_cap !== undefined) {
+    limits.max_order = get("ticket_cap");
   }
   if (pm || bound || v.fee_upper_bps?.trim()) limits.fee_upper_bps = bps("fee_upper_bps");
   const settings: Contract = {};
-  for (const k of ["min_order_notional", "max_open_orders", "max_in_flight_notional", "price_band_bps"]) {
+  for (const k of ticketSettingFields) {
     if (v[k] === undefined || (typeof v[k] === "string" && !v[k].trim())) continue;
     if (bound || typeof v[k] !== "string") throw Error(labels[k][zh ? 0 : 1]);
     if (k === "max_open_orders") {
@@ -484,7 +526,12 @@ export function StrategyWorkspace({
       const amount = allocation.trim();
       if (funding && !positiveAmount(amount))
         throw Error(t("请填写大于零的划拨金额。", "Enter a positive transfer amount."));
-      const next = await manualLiveReview(funding ? { ...intent, initial_allocation: amount } : intent, chosen, language);
+      if (funding) intent.initial_allocation = amount;
+      // An edited proposal is a new desktop draft. The bridge independently
+      // verifies the original inbox document before recording provenance.
+      const proposalId = mode === "proposal" && proposal && !editedProposal
+        && JSON.stringify(intent) === JSON.stringify(proposal.contract) ? proposal.id : undefined;
+      const next = await manualLiveReview(intent, chosen, language, proposalId);
       if (!mounted.current || run !== epoch.current) return;
       if (positions && (next.funding_required || !next.initial_funding || !next.desk_activation))
         throw Error(t("未收到持仓划拨预览。请核对交易服务版本。", "No position transfer review was returned. Check the trading service version."));
@@ -494,6 +541,8 @@ export function StrategyWorkspace({
         return;
       }
       if (next.market_only) throw Error(t("行情尚未就绪，订单未提交。请重新检查订单。", "Market not ready. No order submitted. Review again."));
+      if (!matchesFundingMode(next, intent))
+        throw Error(t("资金来源与合同不符，请重新核对。", "Funding source does not match the contract. Review it again."));
       if (next.funding_pending && next.initial_funding && next.desk_activation && next.id && next.review_sha256) {
         setFunding(undefined);
         setAllocation("");
@@ -503,8 +552,8 @@ export function StrategyWorkspace({
         setMessage(next.summary);
         return;
       }
-      if (next.funding_pending || (next.initial_funding && ((!positions && !funding && !parsed?.initial_allocation) || !next.desk_activation)))
-        throw Error(t("请重新核对首次划拨。", "Review the initial transfer again."));
+      if (next.funding_pending)
+        throw Error(t("请重新核对资金回执。", "Check the funding receipt again."));
       setFunding(undefined);
       setAllocation("");
       setReview(next);
@@ -541,14 +590,17 @@ export function StrategyWorkspace({
     setBusy(true);
     setAttempted(true);
     setMessage("");
+    let refreshOrders = true;
     try {
       const reply = await manualLiveConfirm(confirmation.id, confirmation.review_sha256);
+      refreshOrders = reply.status !== "PERSONAL_ACCOUNT_ENABLED";
       if (!mounted.current || run !== epoch.current) return;
       if (confirmation.initial_funding && ["FUNDING_PENDING", "POSITION_RENEWAL_UNVERIFIED",
           "POSITION_RENEWAL_TIMEOUT"].includes(reply.status)) {
         setPending(true);
         submitting.current = "";
-        setMessage(positions ? t("尚未核实原请求的回执。请勿重复提交。核对并继续会在划拨成功后启动策略。", "Receipt not verified. Do not resubmit. Continuing will start the strategy once the transfer is confirmed.") : t("正在核对首次划拨。请检查原请求进度，无需再次划款。重新打开页面后可导入原合同并检查进度。",
+        setMessage(confirmation.account_funded ? t("正在核对授权。请查询原请求，勿重复提交。", "Authorization pending. Check the original request without resubmitting.")
+          : positions ? t("尚未核实原请求的回执。请勿重复提交。核对并继续会在划拨成功后启动策略。", "Receipt not verified. Do not resubmit. Continuing will start the strategy once the transfer is confirmed.") : t("正在核对首次划拨。请检查原请求进度，无需再次划款。重新打开页面后可导入原合同并检查进度。",
           "Initial transfer pending. Check the original request without transferring again. If you reopen this page, import and review the same contract to resume."));
         return;
       }
@@ -559,7 +611,8 @@ export function StrategyWorkspace({
         setAttempted(false);
         setReview(undefined);
         submitting.current = "";
-        setMessage(closed || (positions ? t("策略未启动。请在资金与风控中核对持仓归属。", "Strategy not started. Check your holdings under Funds & risk.") : t("策略尚未启动。请重新核对合同，已划拨的资金会保留在原分账中。",
+        setMessage(closed || (confirmation.account_funded ? t("策略尚未启动，请重新核对合同与资金授权。", "Strategy not started. Review the contract and funding grant again.")
+          : positions ? t("策略未启动。请在资金与风控中核对持仓归属。", "Strategy not started. Check your holdings under Funds & risk.") : t("策略尚未启动。请重新核对合同，已划拨的资金会保留在原分账中。",
           "Strategy not started. Review the contract again. Any funds already transferred stay in the existing book.")));
         return;
       }
@@ -581,12 +634,14 @@ export function StrategyWorkspace({
       setConfirmedRequest(rawOrder && !pending && reply.execution_id ? reply.execution_id : "");
       setMessage(submissionMessage(reply.status, language));
     } catch (error) {
+      const notSubmitted = String(error).includes("PREFLIGHT_NOT_SUBMITTED");
+      refreshOrders = pending || !notSubmitted;
       if (!mounted.current || run !== epoch.current) return;
-      if (confirmation.initial_funding && !String(error).includes("PREFLIGHT_NOT_SUBMITTED")) {
+      if (confirmation.initial_funding && !notSubmitted) {
         setPending(true);
         submitting.current = "";
       }
-      if (!pending && String(error).includes("PREFLIGHT_NOT_SUBMITTED")) {
+      if (!pending && notSubmitted) {
         if (receipts.get(accountKey) === confirmation.id) receipts.delete(accountKey);
         setAttempted(false);
         setReview(undefined);
@@ -596,6 +651,7 @@ export function StrategyWorkspace({
       }
     } finally {
       void refreshEconomic();
+      if (refreshOrders && activeAccount) void refreshSubmittedOrders(queryClient, activeAccount.account_id);
       if (mounted.current && run === epoch.current) setBusy(false);
     }
   }
@@ -716,8 +772,6 @@ export function StrategyWorkspace({
             {external && !digest && <p className="strategy-file-error" role="alert">{t("合同中缺少有效的组件哈希。", "The contract has no valid strategy file hash.")}</p>}
           </div>
           {missing.map(field)}
-          {cashStrategy && !positions && <p className="wide">{t("策略使用对应分账的可交易资金，包含日后实现的收益。首次划拨需确认，不会自动补亏，单笔上限和账户风控仍然生效。",
-            "The strategy may use available book funds, including future realized gains. The first transfer requires your confirmation. Losses are never replenished automatically. Order caps and account controls apply.")}</p>}
           {parseError && <p className="wide" role="alert">{parseError}</p>}
         </fieldset>
         <div className="strategy-details">
@@ -738,9 +792,10 @@ export function StrategyWorkspace({
       </section>
       <aside className="panel"><h2>{attempted ? t("提交结果", "Submission status") : review?.desk_activation ? t("核对实盘合同", "Review live contract") : review ? t("最终确认", "Confirm details") : t("提交预览", "Preview")}</h2>
         {!attempted && strategy && !rawOrder && <>
-          <p className="muted small">{t("同一账户的闲置资金由手动交易和策略共享。每笔订单按实际需要预占，合同上限仍然生效。",
-            "Manual orders and strategies share unused cash. Orders reserve only what they need within contract limits.")}</p>
-          {restartSupported ? <label><input type="checkbox" checked={resumeRunning} disabled={locked || !!funding}
+          {cashStrategy && !positions && !review && !funding && <p className="muted small">{parsed?.initial_allocation !== undefined
+            ? t("此合同指定了首次划拨金额。确认前请核对分账及金额。", "This contract specifies an initial transfer. Check the book and amount before confirming.")
+            : t("普通新策略直接使用账户可用余额，按订单预占，无需先划本金。已有分账沿用原约定。", "New standard strategies reserve account funds per order. No initial transfer is needed. Existing books retain their terms.")}</p>}
+          {restartSupported ? <label className="strategy-resume"><input type="checkbox" checked={resumeRunning} disabled={locked || !!funding}
             onChange={e => setResumeRunning(e.target.checked)} />
             {t("允许服务重启后自动续跑此策略（仅限重启前正在运行且授权仍有效）",
               "Resume after a service restart only if previously running and still authorized")}</label>
@@ -749,16 +804,20 @@ export function StrategyWorkspace({
         </>}
         {attempted ? <>
         <p role="status">{message || t("正在提交…", "Waiting for the service receipt…")}</p>
-        <details><summary>{t("相关回执", "Receipt details")}</summary>
-          <p>{review?.id}</p>{confirmedRequest && <p>{confirmedRequest}</p>}
+        <details className="submission-receipt"><summary>{t("相关回执", "Receipt details")}</summary>
+          <dl>
+            <div><dt>{t("确认编号", "Confirmation ID")}</dt><dd><code>{review?.id ?? "—"}</code></dd></div>
+            {confirmedRequest && <div><dt>{t("执行编号", "Execution ID")}</dt><dd><code>{confirmedRequest}</code></dd></div>}
+          </dl>
           {review?.summary && <pre>{review.summary}</pre>}
         </details>
         {pending && <button className="deal-primary" disabled={busy} onClick={confirm}>
-          {t("核对划拨并继续启动", "Check transfer and continue activation")}
+          {review?.account_funded ? t("核对授权并继续启动", "Check authorization and continue activation")
+            : t("核对划拨并继续启动", "Check transfer and continue activation")}
         </button>}
         {mode === "import" && <button className="ghost" disabled={busy} onClick={resetDraft}>{t("新建草稿", "New draft")}</button>}
         </> : funding ? <><pre>{funding.summary}</pre>
-          {funding.available != null && <p>{t("可用余额", "Available balance")} · {funding.available} {funding.asset}</p>}
+          {funding.available != null && <p>{t("核对时可划拨", "Transferable at review")} · {funding.available} {funding.asset}</p>}
           <label>{t("首次划拨金额", "Initial transfer amount")} ({funding.asset})
             <input inputMode="decimal" autoComplete="off" disabled={busy} value={allocation}
               onChange={event => { setAllocation(event.target.value); setMessage(""); }} />
@@ -767,14 +826,19 @@ export function StrategyWorkspace({
             {t("核对划拨与启动信息", "Review transfer and activation")}
           </button>
           <button disabled={busy} className="ghost" onClick={() => clearOutcome()}>{t("返回编辑", "Edit")}</button>
-        </> : review ? <><pre>{review.summary}</pre>
+        </> : review ? <><ContractSummary review={review} language={language}/>
           <p>{positions ? t("确认后将划拨上述持仓并启动实盘策略，不转入现金。", "Confirm to transfer these positions and start live trading. No cash will be transferred.")
+            : review.adds_strategy ? t("确认后，本策略将加入上述授权并启动实盘交易。无需划拨本金，每笔订单仍受合同限额和账户风控约束。", "Confirm to add this strategy to the grant above and start live trading. No principal transfer. Contract limits and account risk controls apply to each order.")
+            : review.account_funded ? (review.initial_funding
+              ? t("确认后将授权并启动实盘策略，直接使用账户可用余额，不划拨本金。每笔订单均受合同限额和账户风控约束。", "Confirm to authorize and start live trading from the available account balance. No principal transfer. Contract limits and account risk controls apply to each order.")
+              : t("确认后策略按现有授权使用账户可用余额，启动实盘交易。每笔订单仍受合同限额和账户风控约束。", "Confirm to start live trading from the available account balance under the existing grant. Contract limits and account risk controls apply to each order."))
             : review.initial_funding ? t("确认后将授权策略使用资金、分配额度、划入分账并启动实盘交易。不会自动追加资金。", "This authorizes the strategy to use funds, sets its allocation, transfers funds to its book and starts live trading. No automatic top-ups.")
             : review.desk_activation ? t("本次只启动策略，不再划款。策略可使用分账内可交易的收益并提交真实订单。", "Starts trading with the existing book without another transfer. Available gains can fund real orders.")
             : review.account_only ? t("本次仅启用账户", "Account activation only")
             : t("确认将使用真实资金", "Confirmation uses real funds")}</p>
           <button className="deal-primary" disabled={busy} onClick={() => void confirm()}>
-            {review.account_only ? t("确认启用账户", "Enable account")
+            {review.adds_strategy ? t("确认增补授权并启动", "Add strategy and start trading")
+              : review.account_only ? t("确认启用账户", "Enable account")
               : t("确认并提交", "Confirm and submit")}
           </button>
           <button disabled={busy} className="ghost" onClick={() => clearOutcome()}>{t("返回编辑", "Edit")}</button>
@@ -788,7 +852,7 @@ export function StrategyWorkspace({
           </button>
           {strategyId && !positions && !rawOrder && activeAccount?.environment === "LIVE" && ["SPOT", "PREDICTION_CLAIM"].includes(activeAccount.product) &&
             <button className="ghost" disabled={busy} onClick={() => onFunding(strategyId)}>
-              {t("核对分账与划拨", "Review book and transfers")}
+              {t("查看资金与限额", "View funds and limits")}
             </button>}
         </>}
         {!attempted && busy && <p role="status">{t("正在核对合同信息…", "Checking contract details…")}</p>}
@@ -896,17 +960,21 @@ export function AgentProposals(props: AgentProposalsProps) {
     <div><h2>{t("待确认提案", "Pending proposals")}</h2>
       <button disabled={!!opening} onClick={() => void refresh(true)}>{t("刷新", "Refresh")}</button>
     </div>
-    <p>{t("打开提案后，你可以先核对草稿。交付并不意味着执行授权；只有你确认后才会提交。单次订单见「我的订单」，持续策略见「我的合同」。归档只会从列表中移除草稿，不影响已提交合同。",
-      "Open a proposal to review the draft. Delivery is not execution authorization; nothing is submitted until you confirm. See My orders for tickets and My contracts for strategies. Archiving removes a draft from this list only.")}</p>
+    <p>{t("提案仅为草稿，收到提案不会授权执行。请核对后再确认提交。",
+      "Proposals are drafts. Receiving one grants no execution authority. Review it before confirming submission.")}</p>
     {error ? <p role="alert">{error}</p> : loading ? <p role="status">{t("读取中…", "Loading…")}</p>
       : !rows.length && <p>{t("暂无待确认提案。", "No pending proposals.")}</p>}
-    {rows.map(row => <div key={row.id}>
-      <code title={row.id}>{row.id.slice(0, 12)}</code>
-      <time>{new Date(row.received * 1000).toLocaleString()}</time>
+    {rows.map(row => <div className="proposal-row" key={row.id}>
+      <div>
+        <strong>{t("提案", "Proposal")} <code title={row.id}>{row.id.slice(0, 12)}</code></strong>
+        <time>{t("收到时间", "Received")} {new Date(row.received * 1000).toLocaleString()}</time>
+      </div>
       <button disabled={!!opening} onClick={() => void open(row.id)}>
         {opening === row.id ? t("正在打开…", "Opening…") : t("打开草稿", "Open draft")}
       </button>
       <button className="ghost" disabled={!!opening} onClick={() => void archive(row.id)}>{t("归档", "Archive")}</button>
     </div>)}
+    {rows.length > 0 && <p className="small">{t("归档仅从此列表移除草稿。已提交的单次订单见「我的订单」，持续策略见「我的合同」。",
+      "Archiving only removes the draft from this list. Check submitted tickets in My orders and strategies in My contracts.")}</p>}
   </section>;
 }

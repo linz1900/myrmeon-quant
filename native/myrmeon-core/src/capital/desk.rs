@@ -126,6 +126,16 @@ impl DeskPrincipal {
             && self.account.as_str() == account && self.quote.as_str() == quote
     }
 
+    pub(super) fn admit_new_strategy(&mut self, task: &str, owner: &StrategyId) -> bool {
+        owner.as_str() != DESK && !self.by_task.values().any(|ids| ids.contains(owner))
+            && self.by_task.get_mut(task).is_some_and(|ids| ids.insert(owner.clone()))
+    }
+
+    // Restore a historical review without changing the installed grant.
+    pub(super) fn remove_added_strategy(&mut self, task: &str, owner: &StrategyId) -> bool {
+        self.by_task.get_mut(task).is_some_and(|ids| ids.len() > 1 && ids.remove(owner))
+    }
+
     pub(crate) fn allows(&self, task: &str, owner: &StrategyId) -> bool {
         self.by_task
             .get(task)
@@ -137,6 +147,9 @@ impl DeskPrincipal {
 /// principal again, even when later trades earn back the lost cash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevolvingBook {
+    /// The original contract created an attribution book without a cash transfer.
+    /// Persist this independently of the current contract across renewals.
+    pub account_free: bool,
     pub returned: Cash,
     pub loss: Cash,
     pub other_returned: Cash,
@@ -156,6 +169,15 @@ impl RevolvingBook {
     }
 
     pub(crate) fn loss_and_deficit(&self, principal: Cash) -> Result<(Cash, Cash)> {
+        if self.account_free {
+            // Realized losses consume the account cash drawn by this strategy.
+            // There is no dedicated principal to impair. Unpaid obligations
+            // remain actual settlement debts in the asset ledger.
+            if !principal.is_zero() {
+                return Err(EconError::Conflict { what: "account book has dedicated principal" });
+            }
+            return Ok((Cash::ZERO, Cash::ZERO));
+        }
         let shortfall = self.other_flow()?.checked_add(self.transferred_basis_out)?
             .checked_add(self.net)?.min(Cash::ZERO).checked_neg()?;
         // Existing non-principal value absorbs a loss first. A real negative
@@ -170,6 +192,7 @@ impl RevolvingBook {
         } else {
             Json::object().set("transferred_basis_out", cash_json(self.transferred_basis_out))
         };
+        let row = if self.account_free { row.set("account_free_v1", Json::Bool(true)) } else { row };
         row.set("returned_principal", cash_json(self.returned))
             .set("principal_loss", cash_json(self.loss))
             .set("other_returned", cash_json(self.other_returned))
@@ -185,6 +208,7 @@ impl RevolvingBook {
 
     pub(super) fn read(row: &Json) -> Result<Self> {
         let value = Self {
+            account_free: row.config_bool("account_free_v1")?.unwrap_or(false),
             returned: cash(row, "returned_principal")?,
             loss: cash(row, "principal_loss")?,
             other_returned: cash(row, "other_returned")?,

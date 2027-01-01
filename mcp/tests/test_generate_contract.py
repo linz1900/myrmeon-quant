@@ -101,6 +101,15 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(draft["strategy"],original["strategy"])
         self.assertNotIn("capital",draft["limits"])
         self.assertEqual(draft["initial_allocation"],"100.00")
+        del self.args["initial_allocation"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server, "DATA_ROOT", Path(tmp)):
+            ordinary = self.run_tool().structured_content["contract"]
+            self.assertNotIn("initial_allocation", ordinary)
+            result = server._dispatch(self.instance, "propose_contract", dict(contract=ordinary))
+            self.assertFalse(result.structured_content["execution_authorized"])
+            row, = proposals.desktop(tmp, "list")
+            self.assertEqual(proposals.desktop(tmp, "read", row["id"])["contract"], ordinary)
+            self.instance.bridge.control.assert_not_called()
         self.assertTrue(self.run_tool(market=dict(self.args["market"],base="BTC")).is_error)
         self.instance.bridge.validate_manifest.return_value={"ok":False}
         self.assertTrue(self.run_tool().is_error)

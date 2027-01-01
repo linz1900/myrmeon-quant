@@ -1,5 +1,6 @@
-"""The three-capability AI permission model and the single grants.json writer."""
+"""The AI permission model and the single grants.json writer."""
 import json
+from itertools import product
 import os
 import asyncio
 from pathlib import Path
@@ -46,18 +47,19 @@ class CapabilityTests(TestCase):
         self.write({"schema": "myrmeon-mcp-grants/1", "principal": "local-research", "grants": []})
         state = self.state()
         self.assertEqual({key: state[key] for key in CAPABILITIES}, DEFAULT_CAPABILITIES)
-        self.assertEqual(DEFAULT_CAPABILITIES, {"research": True, "paper": True, "live_proposal": False})
+        self.assertEqual(DEFAULT_CAPABILITIES, {"research": True, "paper": True, "live_proposal": False,
+                                                "live_read": False})
         self.assertFalse(state["migration_required"])
         self.assertEqual(GrantStore(self.path, "local-research").require_capabilities(("research",))["granted_scopes"],
                          ["research", "paper"])
         with self.assertRaises(PolicyError):
             GrantStore(self.path, "local-research").require_capabilities(("live_proposal",))
 
-    def test_only_research_only_live_and_paper_combinations(self):
-        # Explicit managed selections: any subset is representable.
-        for scopes in (["research"], ["live_proposal"], ["paper"], ["research", "live_proposal"],
-                       ["paper", "live_proposal"], []):
-            value = {cap: cap in scopes for cap in CAPABILITIES}
+    def test_managed_capability_combinations(self):
+        # A managed grant may contain any subset, including live_read alone.
+        for bits in product((False, True), repeat=len(CAPABILITIES)):
+            value = dict(zip(CAPABILITIES, bits))
+            scopes = [cap for cap in CAPABILITIES if value[cap]]
             self.write(document(scopes, CAPABILITY_GRANT_ID, {"source": "desktop-ai-access"}))
             state = self.state()
             self.assertEqual({cap: state[cap] for cap in CAPABILITIES}, value)
@@ -126,7 +128,7 @@ class CapabilityTests(TestCase):
         self.assertEqual(managed["expires_at_ns"], MAX)
         self.assertEqual(Path(result["audit_path"]).read_text(encoding="utf-8").count("\n"), 1)
         audit = json.loads(Path(result["audit_path"]).read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(audit["new"], {"research": True, "paper": True, "live_proposal": False})
+        self.assertEqual(audit["new"], DEFAULT_CAPABILITIES)
         self.assertTrue((self.root / result["backup"]).is_file())
         # An explicit all-off state is preserved (not mistaken for a fresh default).
         off = set_capability_state(self.path, "local-research",
@@ -188,7 +190,33 @@ class CapabilityTests(TestCase):
         self.assertEqual(saved["grants"][0]["expires_at_ns"], 1_800_000_000_000_000_999)
         self.assertTrue(limited["paper"])
 
-    def test_public_catalog_is_three_capabilities_and_retired_are_hidden(self):
+    def test_live_read_requires_explicit_managed_grant_and_legacy_writes_turn_it_off(self):
+        legacy = dict(research=True, paper=True, live_proposal=True)
+        self.write(document(legacy, CAPABILITY_GRANT_ID))
+        before = self.state()
+        self.assertFalse(before["live_read"])
+        store = GrantStore(self.path, "local-research")
+        result = set_capability_state(self.path, "local-research", dict(legacy, live_read=True),
+                                      expected_revision=before["revision"])
+        self.assertTrue(store.require_capabilities(("live_read",)))
+        for invalid in (dict(legacy, live_read=1), dict(legacy, unexpected=False), dict(research=True, paper=True)):
+            with self.assertRaises(PolicyError) as fault:
+                set_capability_state(self.path, "local-research", invalid)
+            self.assertEqual(fault.exception.code, "INVALID_CAPABILITIES")
+        current = set_capability_state(self.path, "local-research", legacy, expected_revision=result["revision"])
+        self.assertFalse(current["live_read"])
+        self.assertEqual(store.require_capabilities(())["granted_scopes"], list(legacy))
+        audit = json.loads(Path(current["audit_path"]).read_text(encoding="utf-8").splitlines()[-1])
+        self.assertTrue(audit["old"]["live_read"])
+        self.assertFalse(audit["new"]["live_read"])
+        for grant in (document(["live_read"]), document(["live_read"], CAPABILITY_GRANT_ID, {"revoked": True}),
+                      document(["live_read"], CAPABILITY_GRANT_ID, {"expires_at_ns": 1})):
+            self.write(grant)
+            with self.assertRaises(PolicyError) as fault:
+                store.require_capabilities(("live_read",))
+            self.assertEqual(fault.exception.code, "PERMISSION_DENIED")
+
+    def test_public_catalog_includes_independent_capabilities_and_hides_retired(self):
         public = {tool.name for tool in server.PUBLIC_TOOL_OBJECTS}
         self.assertEqual(public, set(PUBLIC_TOOLS))
         self.assertFalse(public & set(RETIRED_TOOLS))
@@ -244,6 +272,28 @@ class ServerCapabilityAuthorizationTests(TestCase):
         for tool in ("compose_strategy", "submit_strategy_plan", "propose_contract"):
             with self.assertRaises(PolicyError):
                 self.facade._authorize(tool)
+
+    def test_new_tool_capabilities_are_independent(self):
+        groups = {
+            "research": ("start_market_recording", "stop_market_recording", "check_market_feed"),
+            "paper": ("start_paper_service", "shutdown_paper_service", "pause_paper_strategy", "resume_paper_strategy"),
+            "live_read": ("get_live_account", "get_live_activity", "get_live_contract", "get_live_pending_review"),
+            "live_proposal": ("propose_contract",),
+        }
+        self.assertEqual(CAPABILITY_TOOLS["live_read"], set(groups["live_read"]))
+        self.assertTrue(CAPABILITY_TOOLS["live_read"].isdisjoint(policy.WRITE_TOOLS))
+        for allowed in CAPABILITIES:
+            self.write([allowed])
+            for required, tools in groups.items():
+                for tool in tools:
+                    with self.subTest(grant=allowed, tool=tool):
+                        self.assertEqual(TOOL_CAPABILITIES[tool], (required,))
+                        if allowed == required:
+                            self.assertEqual(self.facade._authorize(tool)["granted_scopes"], [allowed])
+                        else:
+                            with self.assertRaises(PolicyError) as denied:
+                                self.facade._authorize(tool)
+                            self.assertEqual(denied.exception.code, "PERMISSION_DENIED")
 
     def test_one_snapshot_even_if_file_is_replaced_during_decision(self):
         rows = [dict(grant_id=key, source="desktop-ai-access", expires_at_ns=expiry, scopes=[scope])
@@ -426,9 +476,16 @@ class BridgeAiPermissionsPayloadTests(TestCase):
             })
             self.assertTrue(nested["research"] and nested["paper"])
             self.assertFalse(nested["live_proposal"])
-            # Existing flat callers remain supported.
+            self.assertFalse(nested["live_read"])
+            read_only = workbench_bridge.ai_permissions_set({
+                "values": {"research": False, "paper": False, "live_proposal": False, "live_read": True},
+                "expected_revision": nested["revision"],
+            })
+            self.assertEqual([cap for cap in CAPABILITIES if read_only[cap]], ["live_read"])
+            self.assertTrue(workbench_bridge.ai_permissions_get({})["live_read"])
+            # Existing flat callers remain supported. Omission must disable Live reads.
             off = workbench_bridge.ai_permissions_set({
                 "research": False, "paper": False, "live_proposal": False,
-                "expected_revision": nested["revision"],
+                "expected_revision": read_only["revision"],
             })
             self.assertFalse(any(off[name] for name in CAPABILITIES))

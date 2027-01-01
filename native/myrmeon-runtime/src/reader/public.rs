@@ -44,6 +44,21 @@ fn field(channel: ChannelKind) -> &'static str {
     }
 }
 
+// Public recordings emit the Reader's certified compact levels per side.
+// Binance bootstrap snapshot limits do not describe the published stream.
+fn recording_depth(request: &Json, source: &str) -> Result<u32> {
+    let limit = if source.starts_with("reference:") {
+        1 // Quote/trade only. No book is exposed by the reference feed.
+    } else {
+        myrmeon_core::event::MAX_CUT_DEPTH as u32
+    };
+    let depth: u32 = request.uint_field("depth")?;
+    if !(1..=limit).contains(&depth) {
+        return Err(INVALID);
+    }
+    Ok(depth)
+}
+
 fn observe(request: &Json) -> Result<()> {
     request.config_fields(
         "public",
@@ -58,13 +73,13 @@ fn observe(request: &Json) -> Result<()> {
     )?;
     let source = request.str_field("source_id")?;
     let symbol = request.str_field("instrument")?;
-    let depth: u32 = request.uint_field("depth")?;
+    let depth = recording_depth(request, source)?;
     let fields = request.config_array("channels")?.ok_or(INVALID)?;
     let selected: BTreeSet<_> = fields
         .iter()
         .map(|s| s.as_str().ok_or(INVALID))
         .collect::<Result<_>>()?;
-    if selected.is_empty() || fields.len() != selected.len() || !matches!(depth, 1 | 5 | 10 | 20) {
+    if selected.is_empty() || fields.len() != selected.len() {
         return Err(INVALID);
     }
     // Only exact numeric loopback addresses or compiled public endpoints.
@@ -81,12 +96,10 @@ fn observe(request: &Json) -> Result<()> {
         .transpose()?;
     #[cfg(feature = "interval")]
     if let Some(venue) = source.strip_prefix("reference:") {
-        if depth != 1
-            || !matches!(
-                venue,
-                "okx-spot" | "okx-swap" | "bybit-spot" | "bybit-linear"
-            )
-            || !selected.iter().all(|c| matches!(*c, "QUOTE" | "TRADE"))
+        if !matches!(
+            venue,
+            "okx-spot" | "okx-swap" | "bybit-spot" | "bybit-linear"
+        ) || !selected.iter().all(|c| matches!(*c, "QUOTE" | "TRADE"))
         {
             return Err(INVALID);
         }
@@ -358,4 +371,25 @@ fn reference(
             )?;
         }
     }
+}
+
+#[test]
+fn public_recording_depth_matches_catalog() {
+    let parse = |source: &str, value: Json| {
+        recording_depth(&Json::object().set("depth", value), source).ok()
+    };
+    for source in [
+        "adapter:binance-spot",
+        "adapter:binance-usdm-perp",
+        "adapter:polymarket",
+    ] {
+        for depth in [1, 7, 20] {
+            assert_eq!(parse(source, Json::int(depth)), Some(depth as u32));
+        }
+        for invalid in [Json::int(-1), Json::int(0), Json::int(21), Json::str("7")] {
+            assert_eq!(parse(source, invalid), None);
+        }
+    }
+    assert_eq!(parse("reference:okx-spot", Json::int(1)), Some(1));
+    assert_eq!(parse("reference:bybit-linear", Json::int(2)), None);
 }

@@ -7,6 +7,9 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod build;
+pub(super) use build::build_info;
+
 static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
 
 pub(super) fn program() -> Option<&'static Path> {
@@ -40,10 +43,10 @@ fn check_pending(path: &Path) -> io::Result<()> {
     }
 }
 
-fn record(path: &Path, schema: &str) -> io::Result<(File, Value)> {
+fn plain_file(path: &Path) -> io::Result<File> {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    let mut file = File::options()
+    let file = File::options()
         .read(true)
         .share_mode(1) // FILE_SHARE_READ only. No write, delete, rename or replace.
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -53,6 +56,11 @@ fn record(path: &Path, schema: &str) -> io::Result<(File, Value)> {
     if !info.is_file() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(Error::other("Invalid installation metadata file."));
     }
+    Ok(file)
+}
+
+fn record(path: &Path, schema: &str) -> io::Result<(File, Value)> {
+    let mut file = plain_file(path)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
@@ -187,6 +195,81 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    fn package(exe: &Path, service: &str) -> String {
+        let root = exe.parent().unwrap().parent().unwrap();
+        fs::create_dir_all(root.join("desktop/bridge")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(exe, b"shared desktop").unwrap();
+        fs::write(root.join("desktop/bridge/workbench_bridge.py"), b"bridge").unwrap();
+        fs::write(root.join("bin/myrmeon-trading-service.exe"), service).unwrap();
+        let release = json!({"schema":"myrmeon-release-manifest/2", "version":env!("CARGO_PKG_VERSION")});
+        fs::write(root.join("RELEASE-MANIFEST.json"), release.to_string()).unwrap();
+        let files: Vec<_> = ["desktop/Myrmeon.exe", "desktop/bridge/workbench_bridge.py",
+            "bin/myrmeon-trading-service.exe", "RELEASE-MANIFEST.json"].iter().map(|p| {
+            json!({"path":p, "sha256":build::digest(File::open(root.join(p)).unwrap()).unwrap()})
+        }).collect();
+        let package = root.join("PACKAGE-MANIFEST.json");
+        fs::write(&package, json!({"schema":"myrmeon-package-manifest/1",
+            "product":"Myrmeon", "files":files}).to_string()).unwrap();
+        build::digest(File::open(package).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn about_distinguishes_standalone_rebuilds_with_one_desktop_and_version() {
+        let prefix = Prefix::new();
+        let path = prefix.0.join("desktop/Myrmeon.exe");
+        let first = package(&path, "first");
+        let exe = path.canonicalize().unwrap();
+        let one = build::describe(&exe);
+        assert_eq!(one["selection"], "standalone");
+        assert_eq!(one["manifest_sha256"], first);
+        assert!(!one.contains_key("selected"));
+        assert!(!one.contains_key("zip_sha256"));
+        let second = package(&path, "second");
+        let two = build::describe(&exe);
+        assert_eq!(two["manifest_sha256"], second);
+        assert_ne!(first, second);
+        assert_eq!(one["exe_sha256"], two["exe_sha256"]);
+        fs::write(prefix.0.join("bin/myrmeon-trading-service.exe"), "other").unwrap();
+        assert!(build::describe(&exe)["manifest_sha256"].is_null());
+        fs::remove_file(prefix.0.join("PACKAGE-MANIFEST.json")).unwrap();
+        assert!(build::describe(&exe)["manifest_sha256"].is_null());
+    }
+
+    #[test]
+    fn about_requires_matched_history_and_respects_continuous_selection_lock() {
+        let prefix = Prefix::new();
+        let exe = prefix.install(Some(&"c".repeat(32))).canonicalize().unwrap();
+        let package = package(&exe, "release");
+        let root = installed_root(&exe).unwrap();
+        let manifest = root.join("install-manifest.json");
+        let mut fields = record(&manifest, "myrmeon-install-manifest/1").unwrap().1;
+        let zip = "a".repeat(64);
+        fields["source"] = json!({"kind":"zip","sha256":zip});
+        fields["files"] = json!([{"path":"desktop/Myrmeon.exe","sha256":build::digest(File::open(&exe).unwrap())},
+            {"path":"PACKAGE-MANIFEST.json","sha256":package}]);
+        fs::write(&manifest, fields.to_string()).unwrap();
+        fields["install_manifest"] = json!(format!("{}/install-manifest.json",fields["dir"].as_str().unwrap()));
+        fields["install_manifest_sha256"] = json!(build::digest(File::open(&manifest).unwrap()));
+        fields["package_kind"] = json!("zip");
+        fields["package_sha256"] = json!(zip);
+        let history = prefix.0.join("history.json");
+        fs::write(&history, json!({"schema":"myrmeon-install-history/1","prefix":prefix.0,"entries":[fields]}).to_string()).unwrap();
+        let _pin = pin_for(&exe, None, None).unwrap().unwrap();
+        let info = build::describe(&exe);
+        assert_eq!(info["selected"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(info["selection"], "current");
+        assert_eq!(info["zip_sha256"], zip);
+        fs::remove_file(history).unwrap();
+        assert!(build::describe(&exe)["zip_sha256"].is_null());
+        fs::write(prefix.0.join("selection.pending.json"), b"pending").unwrap();
+        let pending = build::describe(&exe);
+        assert_eq!(pending["selection"], "pending");
+        assert!(!pending.contains_key("selected"));
+        assert_eq!(pending["manifest_sha256"], package);
+        assert!(pin_for(&exe, None, None).is_err());
     }
 
     #[test]

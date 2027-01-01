@@ -13,6 +13,10 @@
 .funding :is(h2,h3) { margin: 0; font-size: 17px; line-height: 1.4; }
 .funding :is(small,dt,.fund-head time) { color: var(--secondary); font-size: 13px; }
 .funding .panel { padding: 18px; min-width: 0; margin: 0; }
+.funding > .account-balance { margin-bottom: 12px; }
+.funding > .account-balance strong { font-size: 20px; }
+.funding > .account-balance p { margin: 6px 0 0; }
+.funding > .account-balance ~ .panel { margin-bottom: 12px; }
 .funding .fund-primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 650; }
 .funding .fund-warning {
   padding: 10px 14px;

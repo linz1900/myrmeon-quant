@@ -2,8 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { changeImport, FaultError, importFields, listImports, type ImportRow } from "../../api";
 import { t, type Language } from "../../i18n";
-import { Coverage } from "./MarketFeeds";
-import type { Scope } from "../../marketOverview";
 import "./imports.css";
 
 const pageSize = 12;
@@ -52,8 +50,7 @@ function Fields({ row, language, busy }: { row: ImportRow; language: Language; b
   </>;
 }
 
-function ImportDetails({ row, language, busy, submit, open }: {
-  open: (scope: Scope) => void;
+export function ImportDetails({ row, language, busy, submit }: {
   row: ImportRow; language: Language; busy: boolean; submit: (row: ImportRow) => void;
 }) {
   const [confirm, setConfirm] = useState(false);
@@ -80,9 +77,6 @@ function ImportDetails({ row, language, busy, submit, open }: {
       <span>{label("importFields")} <strong>{row.field_count}</strong></span>
       <span>{label("import_MAPPED")} <strong>{row.mapped_count}</strong></span>
     </div>
-    <Coverage data={{ source_id: row.source_id ?? null, instrument: row.instrument ?? "",
-      start_ns: row.first_ns, end_ns: row.last_ns, integrity: row.integrity ?? "UNKNOWN",
-      usable: row.usable === true && !row.trashed && row.status === "NORMALIZED" }} language={language} open={open} />
     <details>
       <summary>{label("importDetails")} · {row.receipt_sha256.slice(0, 12)}</summary>
       <dl>{[
@@ -95,38 +89,55 @@ function ImportDetails({ row, language, busy, submit, open }: {
   </article>;
 }
 
-export function MarketImports({ language, open, draft }: { draft: string; language: Language; open: (scope: Scope) => void }) {
-  const [trashed, setTrashed] = useState(false);
-  const [query, setQuery] = useState("");
-  const [offset, setOffset] = useState(0);
-  const [selected, select] = useState<string>();
+// The overview only carries a short import preview. Follow the catalogue cursor,
+// keeping earlier pages usable when the register changes or a later read fails.
+export async function readImports(trashed: boolean, query: string, signal: AbortSignal) {
+  const items = new Map<string, ImportRow>();
+  let offset: number | null = 0;
+  while (offset !== null) {
+    signal.throwIfAborted();
+    try {
+      const page = await listImports(query, trashed, offset, 50);
+      for (const row of page.items) {
+        if (items.has(row.receipt_sha256)) return { items, incomplete: true };
+        items.set(row.receipt_sha256, row);
+      }
+      offset = page.next_offset;
+    } catch (error) {
+      if (!items.size) throw error;
+      return { items, incomplete: true };
+    }
+  }
+  return { items, incomplete: false };
+}
+
+export function useLibraryImports(active: boolean, trashed: boolean, search: string, close: () => void) {
   const [notice, setNotice] = useState("");
-  const label = (key: string) => t(language, key);
+  const [query, setQuery] = useState("");
   const client = useQueryClient();
   const submitted = useRef(false);
   const busy = useIsMutating({ mutationKey: ["import-change"] }) > 0;
-  const searching = query !== draft;
   useEffect(() => {
-    setOffset(0);
-    select(undefined);
-    const timer = window.setTimeout(() => setQuery(draft), 200);
+    const timer = window.setTimeout(() => setQuery(search), 220);
     return () => window.clearTimeout(timer);
-  }, [draft]);
+  }, [search]);
+  useEffect(() => { setNotice(""); }, [trashed, search]);
+
+  // Keep manual refresh for imports. Rehashing every archived input on the
+  // recording timer would be costly. Search also covers indexed field names.
+  const enabled = active && !busy;
   const list = useQuery({
-    queryKey: ["imports", trashed, query, offset],
-    queryFn: () => listImports(query, trashed, offset, pageSize),
-    enabled: !searching && !busy,
-    ...queryOptions,
+    queryKey: ["imports", trashed, ""], enabled, meta: { autoRefresh: enabled },
+    queryFn: ({ signal }) => readImports(trashed, "", signal), ...queryOptions,
+  });
+  const searching = enabled && !!search && query === search;
+  const matches = useQuery({
+    queryKey: ["imports", trashed, "search", query], enabled: searching, meta: { autoRefresh: searching },
+    queryFn: ({ signal }) => readImports(trashed, query, signal), ...queryOptions,
   });
 
-  function navigate(page = 0) {
-    select(undefined);
-    setOffset(page);
-    setNotice("");
-  }
-
-  // Only the confirmed receipt and its exact revision are eligible. Re-read after
-  // any outcome, including a lost response, without repeating the mutation.
+  // Only the confirmed receipt and revision can be changed. On a lost response
+  // re-read both views without retrying the write.
   const update = useMutation({
     mutationKey: ["import-change"], networkMode: "always", retry: false,
     mutationFn: (row: ImportRow) => changeImport(row, row.trashed ? "restore" : "trash"),
@@ -134,49 +145,21 @@ export function MarketImports({ language, open, draft }: { draft: string; langua
     onError: error => setNotice(error instanceof FaultError && error.code === "IMPORT_CHANGED"
       ? "importChanged" : "importUnknown"),
     onSettled: () => {
-      select(undefined);
-      setOffset(0);
+      close();
       submitted.current = false;
       void client.invalidateQueries({ queryKey: ["imports"] });
       void client.invalidateQueries({ queryKey: ["market-overview"] });
     },
   });
-
-  const loading = searching || busy || list.isFetching;
-  const items = loading || list.error ? [] : list.data?.items ?? [];
-  const chosen = items.find(row => row.receipt_sha256 === selected);
-  return <section className="market-imports" aria-label={label("importsTab")}>
-    <div className="import-tools">
-      <strong>{label("importsTab")}</strong>
-      <div className="segmented">
-        {[false, true].map(trash => <button key={String(trash)} disabled={busy} aria-pressed={trashed === trash}
-          onClick={() => { navigate(); setTrashed(trash); }}>{label(trash ? "importTrash" : "importLibrary")}</button>)}
-      </div>
-    </div>
-    {notice && <p role="status">{label(notice)}</p>}
-    {loading ? <p role="status" className="research-prompt">{label("loading")}</p>
-      : list.error ? <p role="alert">{label("importUnavailable")}</p>
-      : !items.length ? <>
-        <p className="research-prompt">{label(query ? "importNoMatch" : trashed ? "importTrashEmpty" : "importEmpty")}</p>
-        <Pager language={language} offset={offset} next={null} go={navigate} busy={busy} />
-      </> : <div className="import-grid">
-        <aside>
-          {items.map(row => <button key={row.receipt_sha256} data-receipt={row.receipt_sha256}
-            aria-pressed={chosen === row} onClick={() => { select(row.receipt_sha256); setNotice(""); }}>
-            <strong>{row.symbol ?? label("importUnknownSymbol")}</strong>
-            <small>{row.format?.toUpperCase()}</small>
-            <span>{[row.provider, row.source, row.venue].filter(Boolean).join(" · ")}</span>
-            <span>{label("import_" + row.status)} · {row.receipt_sha256.slice(0, 12)}</span>
-          </button>)}
-          <Pager language={language} offset={offset} next={list.data?.next_offset} go={navigate} busy={busy} />
-        </aside>
-        {chosen ? <ImportDetails open={open} key={chosen.receipt_sha256 + ":" + chosen.revision} row={chosen}
-          busy={busy} language={language} submit={row => {
-            if (submitted.current || busy || row !== chosen) return;
-            submitted.current = true;
-            update.mutate(row);
-          }} />
-          : <p className="research-prompt">{label("importChoose")}</p>}
-      </div>}
-  </section>;
+  const items = active && !busy && !list.error ? list.data?.items : undefined;
+  return {
+    busy, notice, items, matches: searching && !matches.error ? matches.data?.items : undefined,
+    loading: active && (busy || list.isPending || (!!search && (!searching || matches.isPending))),
+    incomplete: active && (list.isError || list.data?.incomplete || (searching && (matches.isError || matches.data?.incomplete))),
+    submit(row: ImportRow) {
+      if (submitted.current || busy || items?.get(row.receipt_sha256) !== row) return;
+      submitted.current = true;
+      update.mutate(row);
+    },
+  };
 }

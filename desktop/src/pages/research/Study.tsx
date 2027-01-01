@@ -70,14 +70,16 @@ export function LinkedStudy({run, experiment, language}: {run:string; experiment
       <p role="status">{language==="zh"?"核对逐笔记录…":"Verifying entries…"}</p>;
 }
 
+const defaultRules = JSON.stringify({anchors:[[300,420]], delays:[2,30], extras:["0","0.01"],
+  curves:["archive"], evidence:"NEXT_BOOK", max_age:30, wait:30, fraction:"0.05", retain:"0.25"}, null, 2);
+
 export function Study({language, onSelect}: {language: Language; onSelect: (id: string) => void}) {
   const zh = language === "zh";
   const cache = useQueryClient();
   const [inputs, setInputs] = useState<Input[]>([]);
   const [next, setNext] = useState<number | null>(null);
   const [source, setSource] = useState("");
-  const [rules, setRules] = useState(JSON.stringify({anchors:[[300,420]], delays:[2,30], extras:["0","0.01"],
-    curves:["archive"], evidence:"NEXT_BOOK", max_age:30, wait:30, fraction:"0.05", retain:"0.25"}, null, 2));
+  const [rules, setRules] = useState(defaultRules);
   const [id,setId] = useState("");
   const [page,setPage] = useState<StudyPage>();
   const [busy,setBusy] = useState(false);
@@ -106,27 +108,34 @@ export function Study({language, onSelect}: {language: Language; onSelect: (id: 
     });
   }
   return <details className="panel">
-    <summary>{zh?"外部模拟估算":"External simulation estimates"}</summary>
+    <summary>{zh?"用外部样本估算成交":"Estimate fills from external samples"}</summary>
     <fieldset disabled={busy}>
-      <p>{zh?"独立于平台回测，时间单位为秒。后续首笔报价仅用于估算。规则与输入数据一起锁定。":
-        "Separate from Myrmeon backtests. Times are in seconds. The next quote is used for estimates only. Rules and data are locked together."}</p>
+      <p>{zh?"选择样本并锁定规则，再评估并登记。结果根据后续首笔报价估算，与平台回测分开记录。":
+        "Choose a sample and lock the rules before evaluation. Estimates use the next quote and are recorded separately from platform backtests."}</p>
       <div className="toolbar">
         <button type="button" onClick={()=>list()}>{zh?"查看样本":"View samples"}</button>
-        <select value={source} onChange={e=>{setSource(e.target.value);reset();}}>
+        {!!inputs.length && <select aria-label={zh?"外部样本":"External sample"} value={source} onChange={e=>{setSource(e.target.value);reset();}}>
           {inputs.map(x=><option key={x.input_id} value={x.input_id}>{x.input_id} · {x.sha256.slice(0,10)}</option>)}
-        </select>
+        </select>}
         {next!==null && <button type="button" onClick={()=>list(next)}>{zh?"下一页":"Next"}</button>}
       </div>
-      <textarea aria-label="Study rules JSON" rows={7} style={{width:"100%"}} value={rules}
-        onChange={e=>{setRules(e.target.value);reset();}}/>
+      <details className="study-rules">
+        <summary>{rules===defaultRules ? (zh?"查看或修改默认规则":"Review or edit default rules") : (zh?"查看已修改的规则":"Review edited rules")}</summary>
+        <label className="field">{zh?"估算规则（JSON，时间单位为秒）":"Estimate rules (JSON, times in seconds)"}
+          <textarea rows={7} spellCheck={false} value={rules} onChange={e=>{setRules(e.target.value);reset();}}/>
+        </label>
+      </details>
       <div className="toolbar">
         <button type="button" disabled={!source} onClick={()=>void perform(async()=>{
           const data=await experimentRequest<{run_id:string}>("freeze",{...inputs.find(x=>x.input_id===source),rules:JSON.parse(rules)});
           setId(data.run_id);setPage(undefined);setReason("");
         })}>{zh?"锁定输入":"Lock inputs"}</button>
-        <input aria-label={zh?"运行 ID":"Run ID"} placeholder={zh?"运行 ID":"Run ID"} value={id} onChange={e=>{reset();setId(e.target.value.trim());}}/>
+      </div>
+      <p>{zh?"锁定后会自动填入运行 ID。已有估算记录可直接输入 ID 查看。":"Locking fills in the run ID. To read an existing estimate, paste its ID below."}</p>
+      <div className="toolbar">
+        <input className="run-lookup" aria-label={zh?"外部估算运行 ID":"External estimate run ID"} placeholder={zh?"外部估算运行 ID":"External estimate run ID"} value={id} onChange={e=>{reset();setId(e.target.value.trim());}}/>
         <button type="button" disabled={!id} onClick={()=>read(0,"",0,true)}>{zh?"评估并登记":"Evaluate and register"}</button>
-        <button type="button" disabled={!id} onClick={()=>read()}>{zh?"查看结果":"View results"}</button>
+        <button type="button" disabled={!id} onClick={()=>read()}>{zh?"查看已有估算":"View existing estimate"}</button>
       </div>
       {error && <p role="alert">{error}</p>}
       {page && <Results {...{page,language,read,reason,offset,onSelect}}/>}

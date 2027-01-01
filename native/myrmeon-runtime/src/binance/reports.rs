@@ -553,6 +553,28 @@ impl Tracker {
             && !self.needs_trade_page()
     }
 
+    /// The direct signed order and every native trade must agree. USD-M
+    /// still requires the independent reverse row from the account watch.
+    pub(super) fn verified_partial_fills(&self, scope: &Scope) -> Option<Vec<VenueReport>> {
+        let standalone = match scope.product {
+            Product::Spot => self.verified_spot_open(),
+            Product::Perpetual => self.signed_usdm_open && !scope.perp_hedge_mode
+                && self.order.terms.approved.order_type == "LIMIT" && !self.order.terms.algo
+                && self.order.terms.approved.price_match.is_none() && self.algo_id.is_none(),
+            _ => false,
+        };
+        if !standalone || self.terminal || self.native_id.is_none_or(|id| id <= 0)
+            || self.terminal_status.is_some() || self.required_terminal.is_some()
+            || !self.cumulative.is_positive() || self.accounted != self.cumulative
+            || self.cumulative >= self.order.qty || self.needs_trade_page()
+            || self.order.terms.list_kind().is_some() || self.list_id.is_some()
+            || self.fills.values().any(|f| f.allocation || !f.native_time || f.completed_order)
+        {
+            return None;
+        }
+        Some(self.fills.values().map(|f| self.fill_report(scope, f)).collect())
+    }
+
     pub(super) fn has_list_trade(&self, id: i64) -> bool {
         self.fills.contains_key(&(false, id))
     }
@@ -1049,6 +1071,27 @@ impl Tracker {
             || self.order.terms.approved.sor == Some(true))
     }
 
+    fn fill_report(&self, scope: &Scope, fill: &Fill) -> VenueReport {
+        let kind = if fill.completed_order { Kind::Filled } else { Kind::PartiallyFilled };
+        let provenance = match (fill.native_time, scope.product) {
+            (true, Product::Spot) if fill.allocation => "binance:myAllocations:allocation-time",
+            (false, _) => "binance:spot-full:order-transact-time",
+            (true, Product::Spot) => "binance:myTrades:trade-time",
+            (true, Product::Perpetual) => "binance:userTrades:trade-time",
+            (true, Product::PredictionClaim) => unreachable!("not a Binance product"),
+        };
+        let mut r = self.report(scope, kind, fill.ns, provenance);
+        // USD-M and fixed controlled Spot can need a native quote as a
+        // cross-check without changing their economic report schema.
+        if self.reports_payment(scope) { r.gross_quote = fill.gross_quote; }
+        r.native_trade_id = Some(if fill.allocation { format!("sor:{}", fill.id) } else { fill.id.to_string() });
+        r.price = fill.price;
+        r.qty = fill.qty;
+        r.fee = fill.fee;
+        r.fee_asset = fill.asset.clone();
+        r
+    }
+
     fn install(
         &mut self,
         scope: &Scope,
@@ -1072,30 +1115,10 @@ impl Tracker {
                 };
                 if !fill.native_time { self.missing_trade_times += 1; }
             }
-            let kind = if fill.completed_order {
-                Kind::Filled
-            } else {
-                Kind::PartiallyFilled
-            };
-            let provenance = match (fill.native_time, scope.product) {
-                (true, Product::Spot) if fill.allocation => "binance:myAllocations:allocation-time",
-                (false, _) => "binance:spot-full:order-transact-time",
-                (true, Product::Spot) => "binance:myTrades:trade-time",
-                (true, Product::Perpetual) => "binance:userTrades:trade-time",
-                (true, Product::PredictionClaim) => return Err(invalid("unsupported Binance product")),
-            };
-            let mut r = self.report(scope, kind, fill.ns, provenance);
-            // USD-M and fixed controlled Spot can need a native quote as a
-            // cross-check without changing their economic report schema.
-            if self.reports_payment(scope) {
-                r.gross_quote = fill.gross_quote;
+            if fill.native_time && scope.product == Product::PredictionClaim {
+                return Err(invalid("unsupported Binance product"));
             }
-            r.native_trade_id = Some(if fill.allocation { format!("sor:{}", fill.id) } else { fill.id.to_string() });
-            r.price = fill.price;
-            r.qty = fill.qty;
-            r.fee = fill.fee;
-            r.fee_asset = fill.asset.clone();
-            reports.push(r);
+            reports.push(self.fill_report(scope, &fill));
             self.fills.insert(key, fill);
         }
         Ok(())

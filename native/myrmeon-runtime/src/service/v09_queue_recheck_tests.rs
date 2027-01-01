@@ -1384,6 +1384,13 @@ fn t08_no_wait_personal_handoff_rechecks_before_first_write() {
             route_fact(&mut sim, &facts[0]);
             personal_gateway::release_confirmed(&mut sim.rt);
             assert_eq!(sim.rt.core().personal_request(id).unwrap().str_field("write"), Ok("PROVEN_NOT_SENT"));
+            let query = Json::object().set("operation", Json::str("ACCOUNT_ACTIVITY"))
+                .set("account_id", Json::str(&sim.rt.config.account)).set("request_id", Json::str("read"));
+            let page = personal::dispatch(&mut sim.rt, &command(1, query)).unwrap();
+            let row = &page.get("orders").unwrap().as_array().unwrap()[0];
+            assert_eq!(row.str_field("id").unwrap(), order.logical_order_id.hex());
+            assert_eq!(row.str_field("_request_id"), Ok(id));
+            assert_eq!(row.get("failure").unwrap().str_field("category"), Ok(reason.as_str()));
             assert_eq!(probe.first_bytes(), 0);
         } else {
             assert_eq!(facts[0].kind, TransportKind::WriterStarted);

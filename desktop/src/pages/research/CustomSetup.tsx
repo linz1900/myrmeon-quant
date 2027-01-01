@@ -15,6 +15,7 @@ import { t, type Language } from "../../i18n";
 
 import { CoveragePreview, PredictionSegments, type Selection } from "./PredictionSegments";
 
+const DATASET_PAGE_SIZE = 50;
 const FORMATS = [
   "SYNTHETIC_SPOT_BOOK_JSONL",
   "SYNTHETIC_SPOT_OBSERVATION_JSONL",
@@ -90,7 +91,25 @@ export function CustomSetup({ language, blocked, onSubmit }: {
   });
   const fileRef = useRef<HTMLInputElement | null>(null);
 
-  const datasets = useQuery({ queryKey: ["datasets"], queryFn: researchDatasets, retry: false });
+  const zh = language === "zh";
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [offset, setOffset] = useState(0);
+  const datasets = useQuery({
+    queryKey: ["datasets", query, offset],
+    queryFn: () => researchDatasets(query, offset, DATASET_PAGE_SIZE),
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const page = datasets.isSuccess ? datasets.data : undefined;
+  useEffect(() => {
+    if (page && offset > 0 && offset >= page.total) setOffset(0);
+  }, [page, offset]);
+  const filter = (value: string) => {
+    setSearch(value);
+    setQuery(value.trim());
+    setOffset(0);
+  };
   const strategies = useQuery({ queryKey: ["strategies"], queryFn: researchStrategies, retry: false });
   const targets = useQuery({ queryKey: ["targets"], queryFn: researchTargets, retry: false });
 
@@ -133,8 +152,7 @@ export function CustomSetup({ language, blocked, onSubmit }: {
       if (!current()) return;
       if (result.dataset_id !== datasetForm.dataset_id) throw new Error("DATASET_IDENTITY_MISMATCH");
       setRegistered({ dataset_id: result.dataset_id, alias: binding.alias, sha256: result.sha256 });
-      await datasets.refetch();
-      queryClient.invalidateQueries({ queryKey: ["datasets"] });
+      await queryClient.invalidateQueries({ queryKey: ["datasets"] });
     });
   };
 
@@ -240,7 +258,7 @@ export function CustomSetup({ language, blocked, onSubmit }: {
           setTargetForm({...execution_scope, base: instrument, quote: "pUSD", fee_bps: "", capital: "100",
             target_id: "pm-" + data.segment.segment_key!.slice(0, 20)});
           setSubmitForm({...data.window, capital: "100"});
-          datasets.refetch();
+          void queryClient.invalidateQueries({ queryKey: ["datasets"] });
         }} />
         {selection && <CoveragePreview data={selection} language={language} />}
         <div className="grid-2" onChangeCapture={resetInput}>
@@ -278,18 +296,46 @@ export function CustomSetup({ language, blocked, onSubmit }: {
           </span>}
         </div>
         <p className="muted small">{t(language, "registeredSpotHint")}</p>
-        {table((datasets.data?.datasets ?? []).map((row: DatasetRow) => {
+        <form className="toolbar" role="search" onSubmit={event => { event.preventDefault(); filter(search); }}>
+          <input type="search" maxLength={160} disabled={!!busy} value={search}
+            aria-label={zh ? "搜索数据集" : "Search datasets"}
+            placeholder={zh ? "编号、标签、标的或别名" : "ID, label, instrument or alias"}
+            onChange={event => setSearch(event.target.value)} />
+          <button type="submit" disabled={!!busy}>{zh ? "搜索" : "Search"}</button>
+          {(query || search) && <button type="button" className="ghost" disabled={!!busy}
+            onClick={() => filter("")}>{zh ? "清除搜索" : "Clear search"}</button>}
+        </form>
+        {datasets.isError ? <div className="fault" role="alert">
+          {zh ? "无法读取数据集目录。" : "Could not load the dataset catalog."}{" "}
+          <button type="button" disabled={datasets.isFetching} onClick={() => void datasets.refetch()}>
+            {zh ? "重试" : "Retry"}
+          </button>
+        </div> : !page || (offset > 0 && offset >= page.total) ?
+          <p role="status">{zh ? "正在读取数据集…" : "Loading datasets…"}</p> :
+          !page.total ? <p role="status">{query
+            ? (zh ? "没有匹配的数据集。" : "No matching datasets.")
+            : (zh ? "尚未登记数据集。" : "No registered datasets.")}</p> :
+          <div className="toolbar">
+            <span role="status">{zh
+              ? "第 " + (offset + 1) + "–" + (offset + page.datasets.length) + " 项，共 " + page.total + " 项"
+              : "Datasets " + (offset + 1) + "–" + (offset + page.datasets.length) + " of " + page.total}</span>
+            <button type="button" className="ghost" disabled={!!busy || offset === 0}
+              onClick={() => setOffset(offset - DATASET_PAGE_SIZE)}>{zh ? "上一页" : "Previous datasets"}</button>
+            <button type="button" className="ghost" disabled={!!busy || offset + DATASET_PAGE_SIZE >= page.total}
+              onClick={() => setOffset(offset + DATASET_PAGE_SIZE)}>{zh ? "下一页" : "Next datasets"}</button>
+          </div>}
+        {table((page?.datasets ?? []).map((row: DatasetRow) => {
           const { dataset_id, alias, sha256 } = row;
           const ready = row.product === "SPOT" && row.availability === "LOCAL_AVAILABLE" &&
             !!alias && !!sha256 && /^[0-9a-f]{64}$/.test(sha256);
-          return [dataset_id, alias ?? "", row.channel ?? "", row.availability ?? "", row.provenance ?? "",
+          return [dataset_id, row.label ?? "", row.instrument ?? "", alias ?? "", row.channel ?? "", row.availability ?? "", row.provenance ?? "",
             choose(ready, registered?.dataset_id === dataset_id && registered?.sha256 === sha256, () => {
               if (!ready) return;
               resetInput();
               setRegistered({ dataset_id, alias, sha256 });
               if (selection) setTarget(null);
             })];
-        }), ["dataset", "alias", "channel", "availability", "provenance", ""])}
+        }), ["dataset", t(language, "label"), "instrument", "alias", "channel", "availability", "provenance", ""])}
       </section>
 
       <section>

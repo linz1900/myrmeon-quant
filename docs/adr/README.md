@@ -225,6 +225,18 @@ Records 0001–0006 were reconstructed on 2026-12-20 from code, commits and test
 | ADR-0217 | [Contract cash](0217-contract-cash.md) | When can the desk reuse released cash after termination or revocation? |
 | ADR-0218 | [Order review](0218-order-review.md) | How do subscription, confirmation and historical review stay independent? |
 | ADR-0219 | [Historical order monitoring](0219-historical-monitor.md) | When may a recovered order wait without a polling deadline? |
+| ADR-0220 | [Account cash at order admission](0220-account-funded-contracts.md) | How can a strategy keep accounting ownership without an initial transfer? |
+| ADR-0221 | [Reviewed strategy membership](0221-strategy-membership.md) | How can another strategy join a task while existing contracts keep running? |
+| ADR-0222 | [Controlled desk ownership](0222-controlled-desk-owner.md) | How does a normal loopback writer verify a strategy grant and its principal review? |
+| ADR-0223 | [Contract review across idle decisions](0223-idle-contract-review.md) | When can a contract be confirmed while another strategy evaluates market data? |
+| ADR-0224 | [One desktop review through confirmation](0224-desktop-review-continuity.md) | How does a private desktop preserve the reviewed command across empty decisions? |
+| ADR-0225 | [Capacity across a local reservation](0225-reservation-overlap.md) | Which changes invalidate a wallet read before the first write? |
+| ADR-0226 | [Queued placement revalidation](0226-placement-revalidation.md) | When can a queued order survive a wallet refresh during historical review? |
+| ADR-0227 | [Order review and release](0227-order-review-and-release.md) | Which changes retire another placement and what proves non-delivery? |
+| ADR-0231 | [Order reservations and recovery](0231-order-reservations-and-recovery.md) | Which evidence can retire a queued order or restore one operator action? |
+| ADR-0230 | [Contract closure and order review after venue reports](0230-contract-closure-and-report-review.md) | When can an earlier exit or a separate execution affect a pending order? |
+| ADR-0229 | [Separate local observations, public captures and Paper control](0229-mcp-observation-and-control.md) | Which rights does a connected Agent have? |
+| ADR-0228 | [Exit review and desktop task identity](0228-exit-and-task-identity.md) | What binds a delayed action to the original request? |
 
 ## Maintaining the record
 

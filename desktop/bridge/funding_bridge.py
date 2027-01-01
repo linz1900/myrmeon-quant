@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
-from operator_live import Operator, account_workspace, read_account_status
+from operator_live import Operator, _stop_binding, _stop_writer, account_workspace, read_account_status
 
 
 _ID = re.compile(r"desk-[0-9a-f]{32}")
@@ -133,6 +133,33 @@ def _registered(ctx, account):
             and svc["account_policy"]["schema"] == "personal-policy/1")
 
 
+def _read_only_cash(ctx, view, summary, state, risk, watch, started):
+    """A single owner STATUS may attest cash while principal operations remain blocked."""
+    read = summary.get("local_read") or {}
+    cash = read.get("cash")
+    if (not cash or state.get("type") != "STATUS_REPORT" or risk.get("conflict") is not False
+            or summary.get("detail") == "SHARED_HISTORY_CONFLICT"
+            or view["personal"]["last_sync_at_ms"] is None):
+        return
+    try:
+        binding = _stop_binding(ctx["cli"], ctx["lane"], ctx["svc"])
+        if _stop_writer(state, binding) is None:
+            return
+    except (KeyError, ValueError, OSError, TypeError):
+        return
+    # read_account_status checks the watch account, epoch, ticket, quote and
+    # ledger breakdown. A contradictory resource observation invalidates the read.
+    if risk.get("resource") is not None or view["personal"]["product"] == "PREDICTION_CLAIM":
+        from funding_view import account_snapshot
+        snapshot = account_snapshot(cash["asset"], dict(summary, watch=watch, resource=risk.get("resource"),
+                                                        auth_generation=state.get("auth_generation")))
+        if snapshot["available"] is None or snapshot["available"] != cash.get("venue_free"):
+            return
+    if time.monotonic_ns() < started + watch["remaining_ns"] and _now() < read["expires_at_ms"]:
+        view.update(asset=cash["asset"], account_available=cash["available"], account_cash=cash,
+                    account_available_until_ms=read["expires_at_ms"])
+
+
 def _personal_context(bridge, cli, account, read_summary, read_view):
     """Only a verified native owner may upgrade the health view to private principal operations."""
     state = account.get("state")
@@ -141,10 +168,12 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
     info = dict(credential_state=state, service_status="not_enabled", connected=None, sync_ready=None,
                 last_sync_at_ms=None, stopped=None, next_step="CHECK_SETTINGS")
     prediction = account.get("venue") == "polymarket" and account.get("product") == "PREDICTION_CLAIM"
+    if account.get("product") in {"SPOT", "PERP", "PREDICTION_CLAIM"}:
+        info["product"] = account["product"]
     if prediction:
         # A verified observation is never desk authority, even for receipt lookup.
         from funding_view import account_snapshot
-        info.update(product=account["product"], account_snapshot=account_snapshot("pUSD"))
+        info["account_snapshot"] = account_snapshot("pUSD")
     view = dict(environment="live", account_id=account["account_id"], revision=str(account["revision"]),
                 observed_at_ms=_now(), stage="BLOCKED", personal=info, allowed_actions=[],
                 blocked_reasons=["LIVE_FUNDING_READ_ONLY"], missing_evidence=[], asset=None,
@@ -178,7 +207,7 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
         return fallback
     svc = ctx["svc"]
     domain = svc["domain"]
-    summary = {}
+    summary = {"account_id": account["account_id"], "ticket_defaults": {"quote": svc.get("quote")}}
     started = time.monotonic_ns()
     reply = read_account_status(cli, lane, svc["execution_risk"].get("account_watch") is True,
                                 summary, expected_scope=f"{domain['venue']}-{domain['instrument']}")
@@ -213,6 +242,8 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
         info["next_step"] = "CHECK_SYNC"
     if (not registered or summary["service_status"] != "available" or stopped is not False
             or not synced or info["last_sync_at_ms"] is None):
+        if read_view and registered and (stopped or control["recovery_basis"] == "ORDER_RESERVES_RETAINED"):
+            _read_only_cash(ctx, view, summary, state, risk, watch, started)
         return fallback
     epoch, writer = control["restore_epoch"], control["writer_instance_id"]
     if (watch.get("account") != account["account_id"] or type(epoch) is not int or epoch < 0
@@ -241,7 +272,8 @@ def _personal_context(bridge, cli, account, read_summary, read_view):
     if binding is None:
         return fallback
     ctx.update(status=status, operator=True, now_ms=_now(), personal=info, fallback=view,
-               watch_deadline=deadline, owner=dict(writer=writer, epoch=epoch, binding=binding))
+               local_read=summary.get("local_read"), watch_deadline=deadline,
+               owner=dict(writer=writer, epoch=epoch, binding=binding))
     return ctx
 
 

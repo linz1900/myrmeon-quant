@@ -895,8 +895,21 @@ pub(super) fn observe_mark(rt: &mut Runtime, next: &super::MarketCut) {
                             .is_none())
         })
     {
-        invalidate(rt);
+        invalidate_market(rt, &next.instrument);
     }
+}
+
+// Only the matching history handoff depends on this source's continuity.
+// Ordinary orders have a separate per-order valuation and book review.
+pub(super) fn invalidate_market(rt: &mut Runtime, symbol: &InstrumentId) {
+    let Some(owner) = rt.capital_owner.as_mut() else { return; };
+    if owner.pending_independent.as_ref().is_none_or(|pending| pending.terms().0 != symbol) {
+        return;
+    }
+    rt.gateway.invalidate_independent_spot();
+    rt.domains.core_mut(&rt.risk_domain).expect("installed economic lane")
+        .invalidate_independent_spot_sale();
+    owner.history = Acquisition::Unused;
 }
 
 // Check the side, offset and size together against one installed IOC

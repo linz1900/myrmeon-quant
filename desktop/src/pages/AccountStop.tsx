@@ -21,6 +21,8 @@ function RegisteredStop({ account, target, language, unavailable }: Required<Pro
   const current = latest && (!request || latest.observed_at_ms > request.at) ? latest : undefined;
   const active = emergencyClosed(current);
   const conflict = known && current && !active;
+  const routine = !known && !request && current?.emergency === false &&
+    current.service_closed === false && current.gateway_closed === false;
 
   async function stop() {
     if (client.getQueryData<StopHistory>(key)?.request?.pending) return;
@@ -68,12 +70,15 @@ function RegisteredStop({ account, target, language, unavailable }: Required<Pro
         "Blocks new ordinary orders across this account. Existing orders may still fill. No cancellation or liquidation.")}</span>
     </div>
     <div role="status" className="account-stop-status">
-      <div>
+      {routine ? <details>
+        <summary>{t("最近一次停止状态核对", "Last stop status check")}</summary>
+        {evidence(current)}
+      </details> : <div>
         <strong>{request?.pending ? t("正在请求紧急停止…", "Requesting emergency stop…")
           : !current ? t("当前停止状态未确认。", "Current stop status unconfirmed.")
           : active ? t("紧急停止生效", "Emergency stop active") : t("最近查询", "Last check")}</strong>
         {current && <> · {evidence(current)}</>}
-      </div>
+      </div>}
       {active && current.command_id && current.command_id !== request?.id &&
         <div>{t("生效的停止命令", "Effective STOP")} · <code className="muted">{current.command_id}</code></div>}
       {request && <div>{t("停止请求", "STOP request")} · <code className="muted">{request.id}</code>

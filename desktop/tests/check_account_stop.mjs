@@ -28,8 +28,12 @@ const result = await build({
         document.head.appendChild(sheet);
         const root = createRoot(document.body);
         const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        window.setAccountFixture = async state => {
+          window.state = state;
+          await client.invalidateQueries({ queryKey:["personal-accounts"] });
+        };
         window.show = (settings, language = "en") => root.render(<QueryClientProvider client={client}>
-          {settings ? <SettingsPage language={language} onTheme={()=>{}} /> : <ManualLive language={language} />}
+          {settings ? <SettingsPage language={language} theme="dark" onTheme={()=>{}} /> : <ManualLive language={language} />}
         </QueryClientProvider>);
         window.show(true);`;
     }
@@ -75,13 +79,48 @@ try {
             review_before:{held_count:1, legacy_missing_position:3, last_result:"AWAITING_EVIDENCE"}}};
           return {ok:false, account:"demo", error:"CLOB_AUTH_REJECTED"};
         case "manual_live_contract": throw Error("No contract service");
+        case "funding_view": {
+          if (window.state !== "cashDemo") throw Error("No funding service");
+          if (window.readOnlyCash) return {
+            environment:"live",account_id:"demo",stage:"BLOCKED",asset:"USDT",observed_at_ms:Date.now(),revision:"3",
+            account_available:"16",account_available_until_ms:Date.now()+60000,
+            personal:{product:"SPOT",credential_state:"CONFIGURED",service_status:"emergency_stopped",connected:true,
+              sync_ready:true,stopped:true,last_sync_at_ms:Date.now(),next_step:"CHECK_SERVICE"},
+            books:[],strategies:[],tasks:[],allowed_actions:[],blocked_reasons:["LIVE_FUNDING_READ_ONLY"],missing_evidence:[],
+            ...window.readOnlyCash,
+          };
+          return {environment:"live",account_id:"demo",stage:"READY",asset:"USDT",observed_at_ms:Date.now(),
+            account_available:"16",account_available_until_ms:Date.now()+60000,manual_free:"5",reserved:"3",settlement_due:"0",
+            personal:{product:"SPOT",credential_state:"CONFIGURED",service_status:"available",connected:true,
+              sync_ready:true,stopped:false,last_sync_at_ms:Date.now(),next_step:"CHECK_ACTIVITY"},
+            books:[],strategies:[],tasks:[],allowed_actions:["authorize"],blocked_reasons:[],missing_evidence:[],
+            risk:{fresh:true,latched:false,restricted:false}};
+        }
+        case "funding_status": return null;
+        case "manual_live_review":
+          window.reviewRequest = args;
+          if (args.intent.strategy?.manifest?.strategy_id === "fixture-B") return {
+            id:"addition",review_sha256:"digest-B",status:"REVIEW_REQUIRED",desk_activation:true,
+            account_funded:true,adds_strategy:true,
+            summary:"Add strategy fixture-B to task trend and activate this contract.\nCurrent grant demo · Generation 3 · Expires 2032-01-01T00:00:00Z",
+          };
+          return {id:"local-review",review_sha256:"digest",status:"REVIEW_REQUIRED",
+            summary:args.language === "zh" ? "合成演示 · demo · ETHUSDT\n策略 fixture · 单笔上限 3 USDT\n仅授权本策略，按订单预占。\nConfig SHA-256 " + "a".repeat(64) : "Fixture grant",
+            desk_activation:true,initial_funding:true,account_funded:args.intent.initial_allocation === undefined};
+        case "manual_live_confirm":
+          window.confirmRequest = args;
+          return {status:args.id === "addition" ? "CONTRACT_COMMITTED" : "FUNDING_PENDING"};
         case "personal_accounts": {
           if (window.state === "error") throw Error("Disconnected");
           const id = window.actions.at(-1)?.commandId ?? "maintenance";
           const row = {...owner, stop_registration:"first", stop_target:"registered", allowed_actions:[]};
           const data = {
             unknown: {service_status:"control_unavailable", detail:"CONTROL_EXIT_UNVERIFIED", allowed_actions:["retry"]},
-            blocked: {service_status:"needs_review", local_read:{finished:9,matched:9,trusted:true,
+            cashDemo: {service_status:"available",stop_registration:"fixture",service_control:{account_sync_ready:true},
+              stop_observation:{...proof(null,false), emergency:false, service_closed:false, gateway_closed:false, sequence:null},
+              local_read:{finished:9,matched:9,trusted:true,expires_at_ms:Date.now()+60000,
+                cash:{asset:"USDT",desk_free:"5",shared_free:"12",ledger_free:"17",available:"16",venue_free:"16",reserved:"3"}}},
+            blocked: {service_status:"needs_review", local_read:{finished:9,matched:9,trusted:true,expires_at_ms:Date.now()+1600,
               cash:{asset:"USDT",desk_free:"5",shared_free:"12",ledger_free:"17",available:"16",venue_free:"16",reserved:"3"}},
               service_control:{active_stop:"MAINTENANCE", writer_instance_id:"w", restore_epoch:5,
                 order_isolation:{held_count:1, attempts:4, last_result:"AWAITING_EVIDENCE",
@@ -212,7 +251,11 @@ try {
     assert.equal(await cash.evaluate(el => el.open), false);
     await cash.locator("summary").click();
     assert.match(await cash.innerText(), /手动账户闲钱 5 ＋ 策略可共享闲钱 12 ＝ 账本可用 17 USDT/);
-    console.log("PASS available balance, collapsed details and exact cash breakdown");
+    await page.getByText("账户可用余额 — 待核对").waitFor();
+    await page.getByText(/上次余额核验已过期/).waitFor();
+    assert.equal(await page.getByText(/已完成本次余额核验/).count(), 0);
+    assert.equal(await cash.count(), 0);
+    console.log("PASS available balance, collapsed details, exact cash breakdown and expiry without refresh");
     console.log("PASS maintenance STOP, historical field and refresh comparison, no resume");
   }
   await page.evaluate(() => { window.state = "rechecked"; });
@@ -254,6 +297,106 @@ try {
   console.log("PASS Settings owner action during maintenance, memory-only ACK and disconnected status");
   await review(true);
   await page.evaluate(() => window.show(false));
+  if (!cases) {
+    await page.evaluate(()=>window.setAccountFixture("cashDemo"));
+    await page.getByText("Available balance 16 USDT").waitFor();
+    for (const asset of result.output) {
+      if (asset.type === "asset" && asset.fileName.endsWith(".css")) await page.addStyleTag({content:asset.source});
+    }
+    await page.evaluate(()=>window.show(false,"zh"));
+    await button("资金与风控").click();
+    await page.locator(".funding").getByText("账户可用余额 16 USDT").waitFor();
+    const capture = async name => {
+      if (process.env.ACCOUNT_BALANCE_IMAGES) await page.locator(".dealing").screenshot({
+        path:resolve(process.env.ACCOUNT_BALANCE_IMAGES,name+".png")});
+    };
+    await capture("funds-zh");
+    const funds = page.locator(".funding");
+    const checkFunds = async override => {
+      await page.evaluate(value => { window.readOnlyCash = value; }, override);
+      await funds.getByRole("button", {name:"刷新核对"}).click();
+    };
+    const unverified = funds.getByText("账户可用余额 — 待核对");
+    await checkFunds({});
+    await funds.getByText(/停止仍生效。余额仅供核对/).waitFor();
+    await funds.getByText("账户可用余额 16 USDT").waitFor();
+    assert.equal(await button("设置授权").count(), 0);
+    await checkFunds({revision:"2"});
+    await unverified.waitFor();
+    await checkFunds({account_available:"0"});
+    await funds.getByText("账户可用余额 0 USDT").waitFor();
+    await checkFunds({account_available:null});
+    await unverified.waitFor();
+    await checkFunds({personal:{product:"SPOT",credential_state:"CONFIGURED",service_status:"needs_review",
+      connected:true,sync_ready:false,stopped:false,last_sync_at_ms:Date.now(),next_step:"CHECK_SERVICE"},
+      account_available_until_ms:Date.now()+1300});
+    await funds.getByText(/账户仍在核对，资金页仅供查看/).waitFor();
+    await funds.getByText("账户可用余额 16 USDT").waitFor();
+    await unverified.waitFor();
+    await checkFunds({});
+    await funds.getByText("账户可用余额 16 USDT").waitFor();
+    await checkFunds({account_id:"other"});
+    await unverified.waitFor();
+    await checkFunds(null);
+    await funds.getByText("账户可用余额 16 USDT").waitFor();
+    console.log("PASS read-only STOP and retained-order cash, zero, expiry, replacement, missing evidence and mismatched account");
+    await page.evaluate(()=>window.show(false));
+    await button("Import Strategy").click();
+    await page.getByText("Paste contract JSON").click();
+    const contract = {kind:"CONTINUOUS",strategy:{manifest:{strategy_id:"fixture"}},execution:{
+      venue:"binance", product:"SPOT", base:"ETH",quote:"USDT",instrument:"ETHUSDT"},
+      max_order:"3", max_position_notional:"10", expires_at:"2032-01-01T00:00:00Z"};
+    const draft = page.getByLabel("Contract JSON",{exact:true});
+    await draft.fill(JSON.stringify({...contract,initial_allocation:"7"}));
+    await button("Review strategy").click();
+    await page.getByText(/transfers funds to its book/).waitFor();
+    assert.equal((await page.evaluate(()=>window.reviewRequest)).intent.initial_allocation, "7");
+    await button("Edit").click();
+    await draft.fill(JSON.stringify(contract));
+    await page.evaluate(()=>window.show(false,"zh"));
+    await page.getByText("合同与组件详情").click();
+    await button("检查策略").click();
+    await page.getByText(/直接使用账户可用余额，不划拨本金/).waitFor();
+    const verification = page.getByText("查看合同校验信息");
+    await verification.waitFor();
+    const checksum = page.getByText("Config SHA-256 " + "a".repeat(64));
+    assert.equal(await checksum.isVisible(), false);
+    await verification.click();
+    await checksum.waitFor();
+    await verification.click();
+    await capture("contract-zh");
+    await page.evaluate(()=>window.show(false));
+    await page.getByText(/No principal transfer/).waitFor();
+    const request = await page.evaluate(()=>window.reviewRequest);
+    assert.equal(request.account, "demo");
+    assert.equal(Object.hasOwn(request.intent,"initial_allocation"), false);
+    assert.equal(await page.getByText(/Initial transfer amount/).count(), 0);
+    assert.equal(await page.evaluate(()=>window.calls.includes("manual_live_confirm")),false);
+    await button("Confirm and submit").click();
+    await button("Check authorization and continue activation").waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.confirmRequest),{id:"local-review",reviewSha256:"digest"});
+    await button("New draft").click();
+    if (!await draft.isVisible()) await page.getByText("Paste contract JSON").click();
+    await draft.fill(JSON.stringify({...contract,strategy:{manifest:{strategy_id:"fixture-B"}}}));
+    await button("Review strategy").click();
+    await page.getByText(/Add strategy fixture-B to task trend/).waitFor();
+    await page.getByText(/Current grant demo · Generation 3/).waitFor();
+    await page.getByText(/Confirm to add this strategy to the grant above/).waitFor();
+    await button("Add strategy and start trading").waitFor();
+    await page.evaluate(()=>window.show(false,"zh"));
+    await button("确认增补授权并启动").waitFor();
+    await page.evaluate(()=>window.show(false));
+    assert.equal(await page.evaluate(()=>window.calls.filter(m=>m==="manual_live_confirm").length),1);
+    assert.equal(Object.hasOwn((await page.evaluate(()=>window.reviewRequest)).intent,"initial_allocation"),false);
+    await button("Add strategy and start trading").click();
+    await page.getByText(/Submitted. Check progress/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.confirmRequest),{id:"addition",reviewSha256:"digest-B"});
+    assert.equal(await page.evaluate(()=>window.calls.filter(m=>m==="manual_live_confirm").length),2);
+    console.log("PASS explicit active grant addition, bilingual action and one matching confirmation");
+    await page.evaluate(()=>window.setAccountFixture("offline"));
+    await panel.getByText(/Original receipt/).waitFor();
+    console.log("PASS explicit cash transfer, ordinary strategy review, separate confirmation and pending grant");
+  }
   await button("My contracts").click();
   await page.waitForFunction(() => window.calls.includes("manual_live_contract"));
   await panel.getByText(/Original receipt/).waitFor();

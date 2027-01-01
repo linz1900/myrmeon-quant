@@ -13,10 +13,9 @@
   gap: 10px;
   margin: 0 0 16px;
   padding: 12px 16px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--raised);
+  background: var(--panel);
 }
 
 .strategy-proposal-context {
@@ -25,11 +24,25 @@
   align-items: center;
   gap: 5px 16px;
   color: var(--secondary);
-  font-size: 13px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
 }
 
 .strategy-proposal-context code {
   color: var(--text);
+}
+
+.strategy-draft-grid label.strategy-resume {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.strategy-draft-grid .strategy-resume input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 3px 0 0;
 }
 
 .strategy-contract-file,
@@ -48,7 +61,7 @@
   padding: 12px 14px;
   border: 1px solid var(--border-soft);
   border-radius: 8px;
-  background: var(--raised);
+  background: var(--panel);
 }
 
 .strategy-file-status {
@@ -95,7 +108,7 @@
   background: var(--ok);
   color: var(--on-accent);
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1;
 }
 
@@ -139,5 +152,28 @@
   padding-inline: 16px;
   background: var(--accent);
   color: var(--on-accent);
-  font-weight: 650;
+  font-weight: 600;
 }
+
+.proposal-inbox > .proposal-row { gap: 10px; }
+.proposal-row > div {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 18rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.proposal-row strong { font-size: 15px; font-weight: 500; }
+.proposal-row time { font-size: 13px; }
+.dealing .submission-receipt {
+  margin-bottom: 12px;
+  border-block: 1px solid var(--sep);
+}
+.submission-receipt > summary {
+  padding-block: 10px;
+  color: var(--sub);
+  cursor: pointer;
+}
+.submission-receipt > summary:hover { color: var(--txt); }
+.dealing .submission-receipt dl { margin-bottom: 0; }
+.dealing .submission-receipt dd { min-width: 0; font-weight: 400; }

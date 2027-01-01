@@ -1,5 +1,13 @@
 # Cash book rules
 
+## New account-funded strategies in development after 2.5.0
+
+A reviewed personal cash strategy can use a zero-principal book. An order reserves eligible account cash only when needed. For example, with 20 available and no other constraints, a 15 reservation leaves 5 for both Manual and strategy requests together. A second 15 request cannot use the first reservation. A cancellation releases only the unused part after confirmation. Fills, fees and realized results retain the original strategy identity.
+
+A new strategy can join a current single-task grant when you explicitly confirm its [first activation](adr/0221-strategy-membership.md). The shared ceiling and expiry remain unchanged. Existing orders retain their owners.
+
+The transfer rows below concern explicit transfers. The strategy still needs a valid grant and contract. See [first activation and existing grants](desktop-funding.md#start-a-cash-strategy) and [ADR 0220](adr/0220-account-funded-contracts.md).
+
 ## Outstanding orders and the shared balance
 
 A new instruction may use unused verified capacity under its own grant. The engine keeps existing holds, fees and booked inventory attached to their owners. It does not transfer another strategy's outstanding liability. An Agent can propose allocation through approved contracts. A fresh observation cannot expand a contract or release an unresolved debit. See [the funding display](desktop-funding.md) and [execution protection](execution-protection.md).
