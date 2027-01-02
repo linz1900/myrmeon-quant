@@ -1,5 +1,9 @@
 # Defects and open work
 
+## 2027-01-02 · Installed research report verification
+
+The previous experiment read verified the report reference without returning the narrative. The paged Markdown read checks registered ownership and integrity. A local two-page check confirmed the full digest. Optional ledger and event views still require compatible evidence. This check establishes neither experiment ranking nor profitability attribution. See [report access](docs/adr/0236-verified-research-pages.md).
+
 ## 2027-01-01 · Missing active Backtest evidence
 
 A task could lack safe evidence of the last observed stage. Looking up task details could also reconcile results. Fixed in development with a non-reconciling principal-bound read. Tests cover cancellation races, repeated queries, interrupted ownership, legacy snapshots and error filtering. Old tasks lack retrospective events. A terminated child may leave no finish code. See [validation and pending work](VALIDATION-BACKTEST-DIAGNOSTICS.md).

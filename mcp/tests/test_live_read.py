@@ -76,6 +76,9 @@ class LocalReader(unittest.TestCase):
         self.assertEqual(name, "myrmeon-control")
         if args == ("credentials", "status"):
             return dict(ok=True, accounts=self.accounts)
+        if args == ("credentials", "observations", ALPHA):
+            self.calls.append((ALPHA, "cache"))
+            return dict(schema="myrmeon-account-observations/1", account=self.observation)
         self.assertEqual(args[::2], ("--config", "--action"))
         self.assertEqual(args[-1], "status")
         account, = [a for a, lane in self.lanes.items() if args[1] == str(lane / "control.json")]
@@ -105,6 +108,49 @@ class LocalReader(unittest.TestCase):
             return result
         finally:
             self.assertEqual(before, files())
+
+    def test_position_cache_requires_matching_identity_revision_and_latest_segment(self):
+        at = 1700000000000000000
+        def part(data):
+            return dict(status="OBSERVED", observed_at_ns=at, attempted_at_ns=at,
+                        value=dict(status="OBSERVED", data=data))
+        self.accounts[0].update(venue="binance", product="SPOT")
+        balances = part([dict(asset="ETH", free="1.5", locked="0", note="private")])
+        segments = dict(balances=balances, account_type=part("SPOT"))
+        self.observation = dict(credential_revision=1, identity_comparison="MATCH",
+            identity=dict(status="OBSERVED", data="private"), last_attempt_at_ns=at,
+            last_matched_at_ns=at, segments=segments)
+        def read():
+            return self.read("get_live_account", include_positions=True)["position_snapshot"]
+        self.assertNotIn("position_snapshot", self.read("get_live_account"))
+        self.assertNotIn((ALPHA, "cache"), self.calls)
+        self.assertEqual(read()["rows"][0]["free"], "1.5")
+        self.assertEqual(self.calls[-1], (ALPHA, "cache"))
+        for item, fields in [(self.observation, dict(credential_revision=2)),
+                             (self.observation, dict(identity_comparison="MISMATCH")),
+                             (balances, dict(status="STALE")), (balances, dict(observed_at_ns=at-1)),
+                             (balances, dict(partial_value={})), (balances["value"], dict(status="PARTIAL")),
+                             (balances["value"], dict(data=[{}]))]:
+            with patch.dict(item, fields):
+                self.assertEqual(read(), dict(historical_only=True, complete=False))
+        domain = self.services[ALPHA]["domain"]
+        def change(venue, product):
+            domain.update(venue=venue, product=product)
+            self.accounts[0].update(venue=venue, product=product)
+            path = self.lanes[ALPHA] / "control.json"
+            self.status[ALPHA]["scope"] = venue + "-BTCUSDT"
+            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), scope=self.status[ALPHA]["scope"])))
+            (self.lanes[ALPHA] / "service.json").write_text(json.dumps(self.services[ALPHA]))
+        change("binance", "PERP")
+        segments.update(account_type=part("USD_M"), positions=part([dict(symbol="BTCUSDT",
+            positionSide="SHORT", positionAmt="-0.7", entryPrice="1", markPrice="2", unRealizedProfit="-0.7")]))
+        self.assertEqual(read()["rows"][0]["positionAmt"], "-0.7")
+        change("polymarket", "PREDICTION_CLAIM")
+        token_id = "1" + "2" * 77
+        segments["positions"] = part([dict(token_id=token_id, current_size="2.5", proxy_wallet="private")])
+        self.assertFalse(read()["complete"])
+        segments["positions"]["value"]["coverage"] = "COMPLETE_OPEN_POSITIONS"
+        self.assertEqual(read()["rows"], [dict(instrument=token_id, side="HOLDING", current_size="2.5")])
 
     def test_cash_current_stale_and_missing_are_distinct(self):
         current = self.read("get_live_account")

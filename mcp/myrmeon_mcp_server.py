@@ -138,6 +138,8 @@ from myrmeon_mcp_policy import (
     PAPER_LIFECYCLE_TOOLS,
     MARKET_RECORDING_TOOLS,
     LIVE_READ_TOOLS,
+    LOCAL_RESEARCH_READS,
+    SYNC_RESEARCH_TOOLS,
     WRITE_TOOLS as POLICY_WRITE_TOOLS,
     PUBLIC_TOOLS,
     RETIRED_TOOLS,
@@ -148,6 +150,7 @@ from myrmeon_mcp_policy import (
     ApprovalStore,
     GrantStore,
     PolicyError,
+    tool_audience,
 )
 from myrmeon_mcp_env import setting, user_dirs
 from myrmeon_mcp_proc import cancel_owned_backtest, pid_alive, start_windows_supervisor
@@ -632,17 +635,30 @@ for _module, _expected in ((recording, MARKET_RECORDING_TOOLS),
         SCHEMAS[_name] = _item["inputSchema"]
         DESCRIPTIONS[_name] = _item["description"]
 TOOL_ORDER = (*TOOL_ORDER, *_OPERATIONS)
-TOOL_OBJECTS = [
-    Tool(name=name, description=DESCRIPTIONS[name], input_schema=SCHEMAS[name],
-         annotations=ToolAnnotations(read_only_hint=name not in POLICY_WRITE_TOOLS,
-                                     open_world_hint=name in MARKET_RECORDING_TOOLS)
-         if name in _OPERATIONS else
-         ToolAnnotations(read_only_hint=True, open_world_hint=False)
-         if name in ("market_overview", "local_market_capabilities", "search_local_data", "read_local_fields", "read_backtest_diagnostics") else
-         ToolAnnotations(read_only_hint=name != "register_dataset", open_world_hint=False)
-         if name in DATASET_TOOLS else None)
-    for name in TOOL_ORDER
-]
+
+
+def _tool_definition(name: str) -> Tool:
+    meta = {"myrmeon/audience": tool_audience(name)}
+    if name == "read_research_report":
+        meta["myrmeon/result"] = "research-report/1"
+    if name == "request_stop":
+        # Clients must first restrict the schema and verify the assigned strategy.
+        meta["myrmeon/strategyAudience"] = "research"
+    annotations = None
+    if name in SYNC_RESEARCH_TOOLS:
+        meta["myrmeon/execution"] = "research-sync-v1"
+        annotations = ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                      open_world_hint=name == "prepare_backtest_data")
+    elif name in _OPERATIONS:
+        annotations = ToolAnnotations(read_only_hint=name not in POLICY_WRITE_TOOLS,
+                                      open_world_hint=name in MARKET_RECORDING_TOOLS)
+    elif name in LOCAL_RESEARCH_READS or name in DATASET_TOOLS:
+        annotations = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+    return Tool(name=name, description=DESCRIPTIONS[name], input_schema=SCHEMAS[name],
+                meta=meta, annotations=annotations)
+
+
+TOOL_OBJECTS = [_tool_definition(name) for name in TOOL_ORDER]
 # Ordinary clients see only capability tools and base helpers.
 # The local workbench still uses the older read-only projections from TOOL_OBJECTS.
 PUBLIC_TOOL_OBJECTS = tuple(tool for tool in TOOL_OBJECTS if tool.name in PUBLIC_TOOLS)
@@ -2919,7 +2935,19 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
                 FACADE._authorize(name)
                 return _context_result(arguments, session_entry.unavailable_context(alert))
             return _tool_error(name, alert, session_entry.RECONNECT)
-        return _dispatch_selected(name, arguments)
+        if name not in SYNC_RESEARCH_TOOLS:
+            return _dispatch_selected(name, arguments)
+        # Hash the original validated input before a handler can normalize it.
+        request_digest = sha256_text(canonical_json(arguments))
+        result = _dispatch_selected(name, arguments)
+        payload = result.structured_content
+        if result.is_error or not isinstance(payload, dict) or payload.get("ok") is not True:
+            return result
+        bound = {k: v for k, v in payload.items() if k not in {"tool", "server", "ok", "research_receipt"}}
+        if bound.get("schema") == TOOL_RESULT_SCHEMA:
+            del bound["schema"]
+        receipt = {"request_sha256": request_digest, "result_sha256": sha256_text(canonical_json(bound))}
+        return _result(name, {**payload, "research_receipt": receipt}, is_error=False)
 
 
 def _dispatch_selected(name: str, arguments: dict[str, Any]) -> CallToolResult:
@@ -2935,7 +2963,8 @@ def _dispatch_selected(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _dispatch_operation(instance, name, arguments)
     if name not in ("get_session_context", "read_research_method", "update_research_objective",
                     "generate_contract", "propose_contract", "open_workbench", "market_overview", "local_market_capabilities",
-                    "search_local_data", "read_local_fields", "read_backtest_diagnostics", *DATASET_TOOLS):
+                     "search_local_data", "read_local_fields", "read_backtest_diagnostics",
+                     "read_research_report", *DATASET_TOOLS):
         instance.ensure_recovered()
     # No blanket writer transaction here: pure reads (get_task/read_backtest_result/
     # list pages/status) must never wait for a writer, and long external effects

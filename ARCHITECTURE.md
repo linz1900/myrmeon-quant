@@ -1,5 +1,17 @@
 # Myrmeon architecture
 
+The development MCP catalog now advertises [strategy-bound Paper stop eligibility](mcp/README.md#tool-audience). Default Parent scope, native request syntax and Quant grants remain unchanged. This is a source change only.
+
+## MCP client roles in development
+
+[ADR-0233](docs/adr/0233-mcp-tool-audience.md) separates role eligibility in tool discovery from capability grants at dispatch. The SDK serializes the audience alongside standard operation hints. Requests carry no new role parameter.
+
+[ADR-0234](docs/adr/0234-synchronous-research-receipts.md) binds the original arguments and returned payload for designated synchronous research commands. Asynchronous jobs keep their existing independent lifecycle.
+
+[ADR-0235](docs/adr/0235-local-position-observations.md) keeps optional historical positions separate from current cash, execution and venue refresh.
+
+[ADR-0236](docs/adr/0236-verified-research-pages.md) binds original Markdown pages to an existing external experiment and the caller's principal. The client cannot select a filesystem path.
+
 ## Backtest diagnostics in development
 
 [ADR-0232](docs/adr/0232-backtest-diagnostics.md) records why the task owner stores bounded events with each task and why a separate research read skips recovery. The observer never controls Replay. Only existing outcome and report verification paths establish completion.

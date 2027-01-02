@@ -1,5 +1,15 @@
 # Myrmeon Quant 2.5.1 · Windows x64
 
+Development source adds [optional historical positions](mcp/README.md#historical-positions) to the registered Live account query. The existing grant remains necessary. No release or installation has been performed for this change.
+
+The development MCP catalog now advertises [strategy-bound Paper stop eligibility](mcp/README.md#tool-audience). Default Parent scope, native request syntax and Quant grants remain unchanged. This is a source change only.
+
+## Unreleased source change · MCP discovery
+
+Tool listings expose [Agent audience metadata](mcp/README.md#tool-audience) for clients that load tools on demand. Input schemas, capability checks and approvals are unchanged. The installed 2.5.1 package does not include this update.
+
+Designated [synchronous research tools](mcp/README.md#synchronous-research) now add a receipt to successful responses. Consumers enforcing an exact result key set must accept the new `research_receipt` field. Existing native result identities and asynchronous command formats are unchanged.
+
 ## Unreleased source change · Backtest diagnostics
 
 Research clients can inspect [observed Backtest stages](mcp/README.md#backtest-diagnostics) without task reconciliation. The supervised worker requests bounded Replay codes and older tasks remain readable. Clients must discover the tool in the live catalogue. No new installer, version tag or desktop control is included. See [development checks](VALIDATION-BACKTEST-DIAGNOSTICS.md).

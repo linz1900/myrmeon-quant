@@ -1,5 +1,29 @@
 # Testing Myrmeon on Windows
 
+## External report pages
+
+From `mcp/`, run `python -B -X utf8 -m unittest discover -s tests -p test_research_experiments.py`. Repeat for `test_tool_audience.py`, `test_portfolio_returns.py`, `test_ai_capabilities.py`, `test_policy.py` and `test_event_study.py`.
+
+The report tests use temporary registrations and a synthetic grant boundary. Check exact reconstruction across Unicode pages, changed and missing bytes, invalid UTF-8, oversized files, unknown experiments, foreign ownership, modified registrations, unexpected paths and denied research access. The SDK catalog test checks the research audience, effect hints and result marker. These tests do not establish delivery to a model or an installed client.
+
+## Historical position checks
+
+Run `python -m pytest mcp/tests/test_live_read.py mcp/tests/test_ai_capabilities.py` from the source directory. Development checks passed 34 tests and 48 subtests with synthetic data. Coverage includes the optional local read, three product projections, omitted flag, identity and revision rejection, stale and partial segments and unchanged temporary files. No account queries against real services, venue refresh, installed build or desktop were tested.
+
+## Tool audience validation
+
+After adding the strategy-specific stop hint, the nine tests in `test_tool_audience.py` passed on Windows. The additional check verifies that only `request_stop` advertises the narrower option and that its ordinary audience remains Parent. No native control was executed.
+
+From `mcp/` with the project Python environment, run `python -B -X utf8 -m unittest discover -s tests -p test_tool_audience.py`. Repeat with `test_ai_capabilities.py`, `test_policy.py`, `test_backtest_diagnostics.py` and `test_local_markets.py`.
+
+On 2027-01-02 these Windows source checks passed 4, 21, 16, 10 and 6 tests respectively with Python 3.12.7 and MCP 2.4.1. The real listing handler and SDK JSON round trip preserved names and input schemas across public and workbench catalogs. Connection observation was stubbed. The public source snapshot contained 69 research, 10 Parent and one human entry. Counts describe discovery only. These tests did not launch a desktop, install or publish an upgrade, exercise live accounts, verify external clients or invoke every tool.
+
+A separate in-process check passed that public SDK response to the Agent development client's `bridge._inventory` through a stub transport. All 80 names matched and `audience_allows` agreed with the declared ceiling for Parent, Ant A and Meta. This exercised discovery and role interpretation only. It did not verify production transport, grants or tool execution.
+
+After adding [synchronous research receipts](mcp/README.md#synchronous-research), the same five suites and `test_prediction_studies.py`, `test_research_experiments.py`, `test_event_study.py` and `test_backtest_receipts.py` passed 100 tests in total, including eight audience and receipt checks. Counts overlap with the preceding run. A separate stub-handler check passed the Quant dispatcher's serialized SDK results for `register_dataset` and a synthetic `analyze_factor_exposure` to the Agent receipt validator. It accepted both matching replies and rejected changes to either request or result. This isolates receipt verification from client permissions, provider invocation and native execution.
+
+With the same source descriptors, the Agent classified eleven synchronous operations and four job or recording operations as execution paths. Direct user turns for Parent, Ant A and Meta passed client eligibility checks with synthetic research grants and matching intent. Disabling sharing blocked each case. Four job schemas accepted their model arguments and the full native arguments with host-supplied identities. The synthetic new tool also passed discovery and eligibility. No experiment, recording, account or native service operation was sent.
+
 ## Backtest diagnostics · development
 
 From `mcp/` run `python -B -X utf8 -m unittest discover -s tests -p test_backtest_diagnostics.py` with the project MCP environment. From `native/` run `cargo test --locked -p myrmeon-runtime --bin myrmeon-replay`. Use a separate build target. See [test procedure and observed scope](VALIDATION-BACKTEST-DIAGNOSTICS.md).

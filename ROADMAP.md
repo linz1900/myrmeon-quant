@@ -1,5 +1,13 @@
 # Myrmeon roadmap
 
+The development MCP catalog now advertises [strategy-bound Paper stop eligibility](mcp/README.md#tool-audience). Default Parent scope, native request syntax and Quant grants remain unchanged. This is a source change only.
+
+## Agent discovery · 2027-01-02
+
+Implemented [tool audiences](mcp/README.md#tool-audience) in source and checked SDK serialization. Packaging and installed-client validation remain open.
+
+Source now advertises [synchronous research execution](mcp/README.md#synchronous-research) separately from role scope. Existing asynchronous operations still require task-specific handling.
+
 ## Backtest observation · 2027-01-01
 
 Implemented a [read-only task timeline](mcp/README.md#backtest-diagnostics) and opt-in Replay codes in source. Isolated Windows MCP and CLI checks passed. Packaging, installed upgrade checks, desktop acceptance and real workload evidence remain open. See [validation](VALIDATION-BACKTEST-DIAGNOSTICS.md).

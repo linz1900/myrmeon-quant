@@ -406,30 +406,40 @@ TASK_OWNER_SCOPE = {
 #: Tools that need no capability beyond a readable grant document.
 BASE_TOOLS = frozenset({"get_session_context", "get_local_activity", "open_workbench"})
 
+# Members inherit the research audience and closed-world read annotations.
+LOCAL_RESEARCH_READS = frozenset({
+    "market_overview", "local_market_capabilities", "search_local_data", "read_local_fields",
+    "read_backtest_diagnostics", "get_strategy_language", "get_component_plan", "read_research_report",
+})
+
+# A successful return completes the named operation. No queue, service control,
+# replacement of existing registrations or Live effects belong in this group.
+SYNC_RESEARCH_TOOLS = frozenset({
+    "run_interval_backtest", "run_interval_portfolio", "run_prediction_study",
+    "register_research_experiment", "prepare_backtest_data", "prepare_backtest_example",
+    "register_backtest_dataset", "register_backtest_target", "register_dataset",
+    "select_prediction_segment", "freeze_prediction_study",
+})
+
 RESEARCH_TOOLS = frozenset({
-    "update_research_objective", "list_components", "list_market_sources", "market_overview", "local_market_capabilities",
-    "search_local_data", "read_local_fields",
-    "get_market_data_schema",
+    *LOCAL_RESEARCH_READS, *SYNC_RESEARCH_TOOLS,
+    "update_research_objective", "list_components", "list_market_sources", "get_market_data_schema",
     "inspect_data_sample",
     "validate_data_mapping",
     "validate_market_data",
-    "register_dataset",
     "get_dataset_capabilities",
     "read_dataset_rows",
     "validate_strategy_manifest", "submit_backtest", "cancel_backtest",
     "get_storage_usage", "set_storage_retention", "read_research_method",
-    "run_interval_series", "read_interval_series", "run_interval_portfolio",
-    "run_interval_backtest", "read_interval_result",
+    "run_interval_series", "read_interval_series", "read_interval_result",
     "discover_polymarket_markets", "read_polymarket_book", "read_polymarket_trades",
     "list_datasets", "get_dataset_quality", "read_market_history", "get_market_snapshot",
     "list_market_captures", "read_market_capture", "read_recent_market", *MARKET_RECORDING_TOOLS,
-    "get_strategy_language", "compose_strategy", "generate_contract", "get_component_plan",
-    "list_backtest_versions", "list_backtest_runs", "prepare_backtest_data",
-    "read_backtest_result", "read_backtest_diagnostics", "register_research_experiment", "list_research_experiments",
+    "compose_strategy", "generate_contract",
+    "list_backtest_versions", "list_backtest_runs",
+    "read_backtest_result", "list_research_experiments",
     "read_research_experiment", "record_prediction_books", "list_prediction_segments",
-    "select_prediction_segment", "read_event_study", "freeze_prediction_study",
-    "run_prediction_study", "read_prediction_study", "prepare_backtest_example",
-    "register_backtest_dataset", "register_backtest_target", "get_task",
+    "read_event_study", "read_prediction_study", "get_task",
 })
 
 #: Paper management is PAPER-only.  get_task is handled dynamically by task type.
@@ -463,6 +473,20 @@ RETIRED_TOOLS = frozenset({
 })
 
 PUBLIC_TOOLS = BASE_TOOLS | frozenset(TOOL_CAPABILITIES)
+
+
+def tool_audience(name: str) -> str:
+    """Declare the widest intended Agent role. Never use this to authorize a request."""
+    if name == "set_storage_retention":
+        return "human"
+    if name in LIVE_PROPOSAL_TOOLS or name in LIVE_READ_TOOLS or name in {
+        "open_workbench", "update_research_objective", "start_paper_service",
+        "shutdown_paper_service", "request_stop",
+    }:
+        return "parent"
+    if name in RESEARCH_TOOLS or name in PAPER_TOOLS or name in BASE_TOOLS:
+        return "research"
+    return "human"
 
 
 MAX_GRANT_EXPIRES_AT_NS = 9223372036854775807

@@ -26,9 +26,10 @@ _PAGE = _inputs(limit=dict(type="integer", minimum=1, maximum=25),
                 cursor=_string(r"[a-f0-9]{32}\.[a-z0-9:-]{1,100}", 133))
 _RECEIPT = _inputs(receipt_id=_string("[a-f0-9]{32}", 32), proposal_id=_string("[a-f0-9]{64}", 64))
 TOOLS = [
-    dict(name="get_live_account", inputSchema=_inputs(),
+    dict(name="get_live_account", inputSchema=_inputs(include_positions=dict(type="boolean")),
          description="Read one registered account's local service status, verified cash and reserves. "
                      "Check reserves_complete before treating recorded_reserves as exhaustive. "
+                     "Optional include_positions returns a separate historical snapshot only. "
                      "Missing or expired evidence never means zero. No venue refresh."),
     dict(name="get_live_activity", inputSchema=_PAGE,
          description="Read one account's local requests, orders, fills and holds. Follow next_cursor "
@@ -107,7 +108,7 @@ def _local(server, account):
     cli.local_addr(service["bind"])
     return SimpleNamespace(account=account, mode=mode, config=config, operator=operator,
                            desktop=desktop, cli=cli, lane=lane, service=service, binding=binding,
-                           identity=(lane, entry["revision"], cli._desk_digest(service)))
+                           entry=entry, identity=(lane, entry["revision"], cli._desk_digest(service)))
 
 
 def _reserves(responsibilities):
@@ -132,6 +133,59 @@ def _reserves(responsibilities):
         complete = valid and len(records) < limit
     return dict(recorded_reserves=records, reserve_count=count, reserve_detail_limit=limit,
                 reserves_complete=complete)
+
+
+def _positions(ctx):
+    """Use only the single-account local cache for the last identity-matched read."""
+    entry, domain = ctx.entry, ctx.service["domain"]
+    revision = entry["revision"]
+    _require(ctx.mode == "LIVE" and entry.get("live_enabled") is True
+             and type(revision) is int and revision > 0
+             and all(entry.get(k) == domain[k] for k in ("venue", "product")))
+    saved = ctx.cli.native("myrmeon-control", "credentials", "observations", ctx.account, timeout=10)
+    _require(saved["schema"] == "myrmeon-account-observations/1")
+    row = saved["account"]
+    at = row["last_attempt_at_ns"]
+    _require(type(at) is int and 0 < at <= time.time_ns() and row.get("last_matched_at_ns") == at
+             and type(row.get("credential_revision")) is int and row["credential_revision"] == revision
+             and row.get("identity_comparison") == "MATCH" and row["identity"]["status"] == "OBSERVED"
+             and isinstance(row["identity"]["data"], str) and row["identity"]["data"])
+
+    def segment(name):
+        part = row["segments"][name]
+        _require(part["status"] == part["value"]["status"] == "OBSERVED"
+                 and part["observed_at_ns"] == part["attempted_at_ns"] == at
+                 and "partial_value" not in part and "error" not in part)
+        return part["value"]
+
+    product = domain["product"]
+    if domain["venue"] == "binance" and product in ("SPOT", "PERP"):
+        spot = product == "SPOT"
+        _require(segment("account_type")["data"] == ("SPOT" if spot else "USD_M"))
+        items = segment("balances" if spot else "positions")["data"]
+        keys = ("free locked" if spot else "positionAmt entryPrice markPrice unRealizedProfit").split()
+    else:
+        _require(domain["venue"] == "polymarket" and product == "PREDICTION_CLAIM")
+        positions = segment("positions")
+        _require(positions["coverage"] == "COMPLETE_OPEN_POSITIONS")
+        items, keys = positions["data"], ["current_size"]
+    _require(isinstance(items, list))
+    rows, seen = [], set()
+    for item in items:
+        symbol = item[{"SPOT": "asset", "PERP": "symbol", "PREDICTION_CLAIM": "token_id"}[product]]
+        side = item["positionSide"] if product == "PERP" else "HOLDING"
+        pattern = "[0-9]{1,80}" if product == "PREDICTION_CLAIM" else "[A-Za-z0-9_.-]{1,64}"
+        _require(isinstance(symbol, str) and re.fullmatch(pattern, symbol)
+                 and side in (("LONG", "SHORT", "BOTH") if product == "PERP" else ("HOLDING",))
+                 and (symbol, side) not in seen)
+        seen.add((symbol, side))
+        amounts = {key: str(item[key]) for key in keys}
+        _require(all(re.fullmatch(r"-?[0-9]{1,30}(?:\.[0-9]{1,24})?", v) for v in amounts.values()))
+        if product == "SPOT" and all(not v.strip("-0.") for v in amounts.values()):
+            continue
+        rows.append(dict(instrument=symbol, side=side, **amounts))
+        _require(len(rows) <= 100)
+    return dict(observed_at_ns=str(at), historical_only=True, complete=True, product=product, rows=rows)
 
 
 def _account(ctx):
@@ -323,6 +377,11 @@ def call(server, name, args):
         ctx = _local(server, args["account"])
         if name == "get_live_account":
             result = _account(ctx)
+            if args.get("include_positions"):
+                try:
+                    result["position_snapshot"] = _positions(ctx)
+                except Exception:
+                    result["position_snapshot"] = dict(historical_only=True, complete=False)
         elif name == "get_live_contract":
             result = _contract(server, ctx, args)
         else:

@@ -45,6 +45,90 @@ class Experiments(unittest.TestCase):
         validate(exp.SCHEMAS["register_research_experiment"], row)
         return exp.register(self.product, row, self.ledger)["experiment"]
 
+    def read_report(self, key, **options):
+        args = dict(experiment_id=key, **options)
+        validate(exp.SCHEMAS["read_research_report"], args)
+        return exp.call(self.product, "read_research_report", args, self.ledger)
+
+    def test_report_pages_keep_original_utf8_and_newlines(self):
+        text = "\ufeff# 研究 📊\r\n\r\nline\n" * 350
+        raw = text.encode("utf-8")
+        self.report.write_bytes(raw)
+        ref = dict(id="topic/a.md", sha256=hashlib.sha256(raw).hexdigest())
+        key = self.register(report=ref, evidence=[])["experiment_id"]
+        pages, offset = [], 0
+        while offset is not None:
+            page = self.read_report(key, offset=offset)
+            self.assertEqual(page["experiment_id"], key)
+            self.assertEqual(page["report_id"], ref["id"])
+            self.assertEqual(page["sha256"], ref["sha256"])
+            self.assertEqual(page["integrity"], "VERIFIED")
+            self.assertEqual(page["total_chars"], len(text))
+            self.assertEqual(page["offset"], offset)
+            self.assertEqual(page["limit"], 2048)
+            self.assertEqual(page["markdown"], text[offset:offset + 2048])
+            pages.append(page["markdown"])
+            offset = page["next_offset"]
+            self.assertTrue(offset is None or offset == page["offset"] + 2048)
+        self.assertEqual("".join(pages).encode("utf-8"), raw)
+        self.assertEqual(self.read_report(key, offset=len(text))["markdown"], "")
+        with self.assertRaisesRegex(BridgeError, "INVALID_REPORT_OFFSET"):
+            self.read_report(key, offset=len(text) + 1)
+
+    def test_report_rechecks_each_page_and_rejects_missing_or_invalid_bytes(self):
+        key = self.register()["experiment_id"]
+        self.assertEqual(self.read_report(key, limit=1)["next_offset"], 1)
+        for raw, reason in ((b"modified", "HASH_MISMATCH"), (b"x" * (exp.REPORT_BYTES + 1), "TOO_LARGE")):
+            self.report.write_bytes(raw)
+            with self.assertRaisesRegex(BridgeError, reason):
+                self.read_report(key, offset=1)
+        self.report.rename(self.report.with_suffix(".bak"))
+        with self.assertRaisesRegex(BridgeError, "MISSING"):
+            self.read_report(key)
+        self.report.write_bytes(b"\xff")
+        invalid = dict(id="topic/a.md", sha256=hashlib.sha256(b"\xff").hexdigest())
+        key = self.register(report=invalid, evidence=[])["experiment_id"]
+        with self.assertRaisesRegex(BridgeError, "RESEARCH_REPORT_INVALID_UTF8"):
+            self.read_report(key)
+
+    def test_report_requires_registered_owner_and_no_path(self):
+        preview = self.register(preview=True)
+        key = preview["experiment_id"]
+        with self.assertRaisesRegex(BridgeError, "EXPERIMENT_NOT_FOUND"):
+            self.read_report(key)
+        self.register()
+        for options in (dict(path="topic/a.md"), dict(report_id="topic/a.md"), dict(offset=-1),
+                        dict(limit=0), dict(limit=4097), dict(ledger_page={"evidence": 0})):
+            with self.assertRaises(SchemaViolation):
+                self.read_report(key, **options)
+        self.product.principal = "other"
+        with self.assertRaisesRegex(BridgeError, "EXPERIMENT_INTEGRITY_FAILED"):
+            self.read_report(key)
+        self.product.principal = "alice"
+        path = self.product.state / "experiments" / (key + ".json")
+        row = json.loads(path.read_text(encoding="utf-8"))
+        row["report"]["id"] = "other.md"
+        path.write_text(json.dumps(row), encoding="utf-8")
+        with self.assertRaisesRegex(BridgeError, "EXPERIMENT_INTEGRITY_FAILED"):
+            self.read_report(key)
+
+    def test_report_dispatch_requires_research_without_recovery(self):
+        import myrmeon_mcp_server as server
+        args = dict(experiment_id=self.register()["experiment_id"])
+        instance = SimpleNamespace(local_workbench=False, grants=Mock(), product=self.product,
+                                   ensure_recovered=Mock(), ledger=self.ledger)
+        instance._authorize = server.ManagementFacade._authorize.__get__(instance)
+        self.product.call = server.product.Product.call.__get__(self.product)
+        with patch.object(server, "facade", return_value=instance), \
+                patch.object(server.session_entry, "installation_alert", return_value=None):
+            result = server._dispatch_selected("read_research_report", args)
+            self.assertEqual(result.structured_content["markdown"], "analysis")
+            instance.grants.require_capabilities.assert_called_once_with(("research",))
+            instance.grants.require_capabilities.side_effect = server.PolicyError("PERMISSION_DENIED", "research")
+            with self.assertRaises(server.PolicyError):
+                server._dispatch_selected("read_research_report", args)
+            instance.ensure_recovered.assert_not_called()
+
     def test_mixed_evidence_keeps_unknown_columns_and_independent_research(self):
         import myrmeon_mcp_studies as api
         data = b"published,temp,rain,note,bid,ask\n900,2,.2,dry,4,5\n1200,4,.3,storm,6,7\n"
@@ -323,4 +407,3 @@ class Validation(unittest.TestCase):
         self.assertEqual(report["settled"], 0)
         self.assertIsNone(report["win_rate"])
         self.assertLessEqual(holdout.account(rows[:1], False, Decimal(0), 100)["committed_cost"], 5)
-
