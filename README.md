@@ -21,6 +21,13 @@
 
 **Myrmeon Quant 2.5.1 for Windows x64** · [Release notes](RELEASE-NOTES.md) · [Start here](START-HERE.md) · [Supported operations](CAPABILITIES.md)
 
+## Two ways to use AI with Myrmeon Quant
+
+Quant handles the computation. Its local engine processes market data and runs backtests and paper trading simulations. Choose how you want to direct the research.
+
+1. **Use your existing coding agent.** Connect Codex or another MCP-compatible client to [the Quant MCP server](INSTALL.md#install-and-connect-from-an-agent). Query data, run experiments and inspect results in your usual workspace.
+2. **Use [Myrmeon Agent](https://github.com/linz1900/myrmeon-agent).** This standalone financial research agent was built specifically for Myrmeon Quant. It calls your chosen model through an API and uses MCP to work with Quant. Parent coordinates the investigation, Ants test ideas and Meta independently reviews the evidence.
+
 Markets separates support from current conditions. Open Data sources to choose an instrument and start recording. Search recordings and registered imports in Data library. Coverage, integrity and eligibility for replay are separate checks.
 
 **Agent access** now includes [public recording, Paper controls and optional private local queries](mcp/README.md#tools-added-for-251). Live reads and proposals are independent and off by default. Check the most recent client connection in Settings.

@@ -1,5 +1,9 @@
 # Defects and open work
 
+## Choosing a research agent
+
+The quick start mentioned a coding agent without explaining how the dedicated research agent fits. Both introductions now describe the two options together. No changes to permissions or execution.
+
 ## 2027-01-02 · Installed research report verification
 
 The previous experiment read verified the report reference without returning the narrative. The paged Markdown read checks registered ownership and integrity. A local two-page check confirmed the full digest. Optional ledger and event views still require compatible evidence. This check establishes neither experiment ranking nor profitability attribution. See [report access](docs/adr/0236-verified-research-pages.md).
