@@ -27,7 +27,7 @@
 Myrmeon Quant 负责计算。它的本地引擎处理行情数据，运行回测和模拟交易。你可以选择用哪种智能体来组织研究。
 
 1. **使用你熟悉的编程智能体。** 将 Codex 或其他支持 MCP 的客户端接入 [Quant 的 MCP 服务](INSTALL.md#install-and-connect-from-an-agent)，就能在原来的工作环境中查询数据、开展实验、查看结果。
-2. **使用 [Myrmeon Agent](https://github.com/linz1900/myrmeon-agent/blob/main/README_CN.md)。** 这是专为 Myrmeon Quant 设计、可独立安装的金融研究智能体。它通过 API 调用你选择的模型，通过 MCP 使用 Quant 的研究工具。Parent 负责组织研究，Ant 分头验证不同想法，Meta 独立复核证据。
+2. **使用 [Myrmeon Colony](https://github.com/linz1900/myrmeon-colony/blob/main/README_CN.md)。** 这是专为 Myrmeon Quant 设计、可独立安装的金融研究智能体。它通过 API 调用你选择的模型，通过 MCP 使用 Quant 的研究工具。Parent 负责组织研究，Ant 分头验证不同想法，Meta 独立复核证据。
 
 市场总览分别显示功能支持情况和当前状态。打开「行情源」选择标的并开始录制。在「数据资料库」中统一搜索录制和导入记录。是否可用于回测还要看数据覆盖范围、完整性和引擎支持。
 

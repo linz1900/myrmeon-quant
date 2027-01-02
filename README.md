@@ -26,7 +26,7 @@
 Quant handles the computation. Its local engine processes market data and runs backtests and paper trading simulations. Choose how you want to direct the research.
 
 1. **Use your existing coding agent.** Connect Codex or another MCP-compatible client to [the Quant MCP server](INSTALL.md#install-and-connect-from-an-agent). Query data, run experiments and inspect results in your usual workspace.
-2. **Use [Myrmeon Agent](https://github.com/linz1900/myrmeon-agent).** This standalone financial research agent was built specifically for Myrmeon Quant. It calls your chosen model through an API and uses MCP to work with Quant. Parent coordinates the investigation, Ants test ideas and Meta independently reviews the evidence.
+2. **Use [Myrmeon Colony](https://github.com/linz1900/myrmeon-colony).** This standalone financial research agent was built specifically for Myrmeon Quant. It calls your chosen model through an API and uses MCP to work with Quant. Parent coordinates the investigation, Ants test ideas and Meta independently reviews the evidence.
 
 Markets separates support from current conditions. Open Data sources to choose an instrument and start recording. Search recordings and registered imports in Data library. Coverage, integrity and eligibility for replay are separate checks.
 
